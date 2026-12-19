@@ -1,17 +1,21 @@
-# magpie-fusion
+# Weave（magpie-fusion）
 
-把 Fusion 的 Lead + Worker 引擎挂到 Magpie 上，按「一组预设对 = 一个
-模型 id」暴露（内置 `fusion/auto`，其余见下文「切换大脑 / 执行者」）。请求
-进入 Magpie 后，插件在本进程里跑完整的 Fusion 编排
-（Lead 规划，Worker 执行；Worker 的工具调用会以 `tool_use` 注入回客户端，
-由客户端原生执行后以 `tool_result` 续请求），再自己产出 Anthropic Messages
-响应。插件不会连接任何远程端点：`api` 字段是不可达哨兵
-`http://127.0.0.1:1/fusion`，所有响应由 `loader.fetch` 自产。
+把 **Fusion / Swarm / Advisor 三种工作流**挂到 Magpie 上，按「一组预设对
+（pair）= 一个模型 id」暴露（内置 `fusion/auto`）。每条对用 `workflow`
+选择工作流（缺省 `fusion`），并复用 `lead` / `worker` 两个模型槽。请求进入
+Magpie 后，插件在本进程内完成编排：规划、委派、共享看板、独立验收、顾问审阅；
+工具调用以 `tool_use` 注入客户端，由客户端原生执行后以 `tool_result` 续请求，
+最后自己产出 Anthropic Messages 响应。插件不会连接任何远程端点：`api` 字段是
+不可达哨兵 `http://127.0.0.1:1/fusion`，所有响应由 `loader.fetch` 自产。
+
+对外插件清单名称为 **Weave（织流）**；`provider id` 仍是 `fusion`、模型前缀仍是
+`fusion/*`，所以已有 Magpie 配置、模型选择器里的 `fusion/...` 与数据目录
+`~/.magpie-fusion/` 无需迁移。
 
 ## 安装
 
 仓库根目录的 `package.json` 就是 Magpie 插件包（`main` 指向
-`gateway/plugin/index.mjs`，`magpie` 清单声明 Fusion 面板 / 选项）：
+`gateway/plugin/index.mjs`，`magpie` 清单名称 `Weave` 并声明 Weave 面板 / 选项）：
 
 ```bash
 # 1. 装进 Magpie（GitHub 仓库；Bun 把它装进 ~/.config/magpie/plugins/node_modules）
@@ -19,13 +23,13 @@ magpie plugin add github:lwj19959632901-alt/magpie-fusion
 
 # 2. 登录一次（keyless 方法也要一条账号条目，Magpie 才会运行 loader）
 magpie plugin login fusion
-# 或在 Magpie UI 里点 Fusion -> 使用「本机 Fusion（无需密钥）」登录
+# 或在 Magpie UI 里点 Weave -> 使用「本机 Fusion（无需密钥）」登录
 
 # 3. 重启 Magpie 完成首次安装；之后改组合不需要重启
 ```
 
 也可以在 Magpie 的 Plugins → Discover → **Unofficial, on GitHub** 里找到
-Fusion 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
+Weave 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 `magpie plugin add <仓库根目录或本目录路径>` 原地运行。
 
 安装后 `curl http://127.0.0.1:3425/v1/models | grep fusion` 应出现
@@ -40,18 +44,46 @@ Fusion 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 ## 配置（options）
 
 前两个选项都是**全限定 Magpie 模型 id**（`provider/model`，provider 段必须是
-Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切分）：
+Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切分），并按每条对的
+`workflow` 复用为不同角色：
 
 | option | 含义 | 默认 |
 | --- | --- | --- |
-| `leadModel` | Lead 模型，例如 `dumate/kimi-k31` | 空（必填，未配置时请求返回 400） |
-| `workerModel` | Worker 模型，例如 `workbuddy/hy4flash` | 空（回落 `leadModel`） |
+| `leadModel` | Lead（Fusion）/ Coordinator（Swarm）/ Main（Advisor）模型，例如 `dumate/kimi-k31` | 空（必填，未配置时请求返回 400） |
+| `workerModel` | Worker（Fusion）/ 默认命名工人（Swarm）/ Advisor（Advisor，无工具）模型，例如 `workbuddy/hy4flash` | 空（回落 `leadModel`） |
 | `pairs` | 旧版面板保存的组合表（数组）；**非空 = 旧版运行时事实源**，但被 `hot:true` 文件覆盖 | `[]`（= 文件侧生效） |
 | `servicePort` | loopback 控制服务端口；只绑定 `127.0.0.1`，冲突时失败关闭 | `39427` |
 
-**图形入口只有一处**：供应商编辑页里的「Fusion」面板（`panel.html`）是启动器，
+**图形入口只有一处**：供应商编辑页里的「Weave」面板（`panel.html`）是启动器，
 授权后导航到同一份组合列表 + 「＋ 新建」+「保存组合」。`hot:true` 文件优先于所有
 选项；只有旧版回退仍写 `pairs`/`leadModel`/`workerModel`（见「优先级」）。
+
+### 工作流字段：`workflow` 与 `workflowOptions`
+
+每条 pair 可选 `workflow`（`fusion` / `swarm` / `advisor`，缺省或空串 =
+`fusion`）与 `workflowOptions`（该工作流的小 schema）：
+
+| workflow | `lead` 槽 | `worker` 槽 | 额外模型 | `workflowOptions`（默认 / 钳制范围） |
+| --- | --- | --- | --- | --- |
+| `fusion` | Lead：只读规划/审查/验收 | Worker：持久执行与返工 | 验收器沿用 Worker 路由（shell-only） | `maxVerifierSteps` 12 / 1–64 |
+| `swarm` | Coordinator：只读规划/拆片/仲裁 | 默认命名工人模型 | `verifierModel` 可空（默认 Worker 路由） | `maxWorkers` 3 / 1–4；`verifierMode` `auto\|off` / `auto`；`verifierModel` `""`；`maxWorkerSteps` 60 / 1–150；`maxReverify` 2 / 0–5；`maxReworkRounds` 3 / 0–10；`maxCoordinatorSteps` 64 / 1–200 |
+| `advisor` | Main：持全部客户端工具，负责实际工作与交付 | Advisor：无工具，只读快照 | — | `mode` `on_demand\|proactive` / `on_demand`；`reviewEverySteps` 10 / 1–50；`autoOnFailures` 0 / 0–10；`maxConsultations` 30 / 0–999；`advisorTimeoutMs` 300000 / 10000–600000；`maxAdviceChars` 6000 / 500–20000；`maxSnapshotChars` 120000 / 20000–500000；`maxDeliveryReviews` 2 / 0–5；`maxMainSteps` 64 / 1–200 |
+
+校验与兼容规则：
+
+- 非法 `workflow` 在面板、CLI 与热保存（严格校验）里直接报错；手改的旧文件走宽松
+  加载时回落 `fusion` 并打一行日志。
+- `workflowOptions` 必须是对象；只保留该工作流的已知字段（未知字段忽略并 log），
+  数字字段按表中范围 clamp，数字字符串也接受（面板/CLI 表单值）。
+- Swarm 的 `workflowOptions.verifierModel` 非空时必须是 `provider/model` 形式，且
+  provider 段不能是 `fusion`（自环）；非 Swarm 工作流里的 `verifierModel` 被忽略。
+- **只有非 `fusion` 行写出 `workflow` 字段**；`workflowOptions` 只在归一化后有键时
+  写出。默认 `fusion` 行的 JSON 形状与 0.13 完全一致，旧文件零迁移。
+- 工作流、归一化选项与解析出的 verifier 路由都进入 `engineCacheKey`；改动后面板/
+  CLI 热保存或下一条请求重建 engine，在途请求继续旧 engine 直到流结束。
+- 模型显示名按工作流前缀生成：`Fusion · lead+worker` / `Swarm · ...` /
+  `Advisor · ...`；未自定义名字的 pair 默认 `Fusion|Swarm|Advisor · <lead 短名>`。
+  内置 `fusion/auto` 无名字时仍叫 `Fusion (Lead+Worker)` 以兼容旧客户端。
 
 🔴 **自环拒绝**：`fusion/...` 一律拒绝（Lead 与 Worker 两路，构造时与每次
 出站 HTTP 前各断言一次），错误文案「lead/worker 不能指向 fusion 自身」。
@@ -65,7 +97,7 @@ Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切
 
 ## 热保存（无需重启 Magpie）
 
-Fusion 面板是**启动器**：先通过 Magpie 的 Fusion provider 授权门，再让自身 iframe
+Weave 面板是**启动器**：先通过 Magpie 的 Fusion provider 授权门，再让自身 iframe
 导航到 `127.0.0.1:39427` 的 loopback 控制页；桌面端 Sandbox 不能 fetch，这条
 导航是唯一通道（Web 模式优先使用 `magpie.service`，没有则回退控制端口）。
 控制页复用同一份 `panel.js`，从 `GET /state` 读权威组合，保存走
@@ -96,21 +128,25 @@ Fusion 面板是**启动器**：先通过 Magpie 的 Fusion provider 授权门�
   进入显式错误态，不复活旧选项；修复文件后用「重新读取」恢复。401 表示 token
   已轮换，控制页显示「返回 Magpie 重新打开」，不会自行铸造 token。
 
-## 切换大脑 / 执行者
+## 切换大脑 / 执行者 / 工作流
 
 「一个预设对 = 一个模型 id」：pairs 里有几条，供应商下就多出几个模型，
-在模型列表里换一个 id 就是换一组 Lead/Worker。选 `fusion/auto` 的那一组
-还可以直接在**供应商编辑页的 Fusion 面板**里改（两个下拉 + 保存，见下文
-「供应商面板」）。
+在模型列表里换一个 id 就是换一组模型与工作流。选 `fusion/auto` 的那一组
+还可以直接在**供应商编辑页的 Weave 面板**里改（工作流选择 + 两个模型下拉 +
+按工作流显示的条件字段 + 保存，见下文「组合列表管理器」）。
 
 文件是 `~/.magpie-fusion/pairs.json`（可用 `FUSION_PAIRS_FILE` 覆盖路径），
-格式：
+格式（`workflow`/`workflowOptions` 均为可选；缺省即 Fusion）：
 
 ```json
 {
   "pairs": [
     { "id": "auto", "name": "Fusion · kimi+hy4flash", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" },
-    { "id": "voyager", "name": "Fusion · 远航", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" }
+    { "id": "voyager", "name": "Fusion · 远航", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" },
+    { "id": "swarm", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash",
+      "workflow": "swarm", "workflowOptions": { "maxWorkers": 2, "verifierModel": "dumate/kimi-k31" } },
+    { "id": "advisor", "lead": "workbuddy/hy4flash", "worker": "dumate/kimi-k31",
+      "workflow": "advisor", "workflowOptions": { "mode": "proactive", "reviewEverySteps": 10 } }
   ]
 }
 ```
@@ -122,6 +158,77 @@ provider 段是 `fusion` 的条目会被跳过（自环，和 options 里填 `fu
 同样拒绝）。完全不填插件选项也可以：只要文件里有可用配对，插件就直接用
 文件里的配置；只有「没填 `leadModel` 且文件里也没有可用配对」时才走历史上
 的 400。
+
+### 工作流细节（0.15）
+
+**Fusion（默认）**：Lead 保持固定 5 个内部工具与只读客户端工具面（写工具在代码
+层排除）；Worker 以独立持久上下文执行，工具调用经客户端。0.15 增量：
+
+- **自动验收车道**：`implement` 工单带非空冻结 `checks` 且 Worker 提交
+  `completed` 报告时，自动启动 fresh-context verifier（独立 `createWorkerLoop`，
+  仅客户端 shell 类工具面 + `fusion_submit_verification`，写工具构造上不存在）。
+  验收器逐条执行冻结命令并提交结构化结果，写 `verification/completed` 事件。
+  Lead 的 accept 读取 `verified` / `failed` / `unverified`：`failed` 必须带实质
+  override 理由，记录仍保持 `failed`；没有 shell 工具时记
+  `unverified + no_shell_tool`，不假装通过。插件自身从不执行任何命令。
+- **委派环熔断**：同任务内相同规范化委派 digest 的第 3 次告警并继续，第 5 次
+  拒绝且零副作用（不建工单、不调 LLM），写 receipt；计数只在新的用户轮次重置。
+- `maxVerifierSteps` 控制 verifier 单次车道步数（默认 12，钳 1–64），由
+  `workflowOptions.maxVerifierSteps` 配置，只有显式配置时才进入 coordinator config。
+- 既有 Lead 流式（单路由引擎 token 级 `text_delta`）、failover、上下文预算、
+  Worker 工具面收窄、requirements 逐字引用与 only-grow `allowedPaths` 语义全部保留。
+
+**Swarm**：
+
+- **Coordinator**（`lead` 槽）工具面 = 只读客户端工具（`leadToolsFor`）+
+  `swarm_spawn` / `swarm_wait` / `swarm_post` / `swarm_read` / `swarm_verify` /
+  `swarm_finish` + `fusion_read_state`。它在 worker 运行期间不能直接输出最终答复，
+  必须用 `swarm_wait` 等待或 `swarm_finish` 收口。
+- **命名 Worker**：工具面 = 客户端工具（`workerToolsFor`；`explore` / `text` 模式
+  机械去掉写工具）+ `fusion_submit_result` + `swarm_post` / `swarm_read` /
+  `fusion_read_state`。每个 worker 独立上下文、独立步数上限、独立 `allowedPaths`
+  与冻结 `checks`；`dependsOn` 构成 DAG（拒绝自依赖与环），依赖失败时标
+  `blocked(dependency_failed)`；可选 `workerModel` 经自环哨兵解析成独立路由。
+- **共享 board**：`swarm_post` / `swarm_read` 与 worker 报告、verdict 都落 SQLite
+  `gateway_swarm_posts` 表，`swarm_wait` 返回最新看板摘要；消息是数据，提示注入
+  类文字不作为指令。
+- **并发与路径门**：每波最多 `maxWorkers` 个 worker 并行 `Promise.allSettled` 推进，
+  单个失败不拖死其它；implement 模式的写工具调用先经 `extractWritePaths` 与
+  `allowedPaths` 检查，越界整步拒发并记错重试；多个 worker 的外部 tool_use 在同一
+  客户端回合里由多 owner bridge 归属回各自 owner。
+- **独立批次 verifier**：`verifierMode: auto`（默认）在 completed implement worker
+  有冻结 checks 且未验证时启动（shell-only 工具面 + 批量提交）；对每个 worker 判
+  `pass` / `fix` / `needs_human`。`fix` 自动把 findings 作为返工反馈重开同一 worker，
+  最多 `maxReverify` 次，用尽转 `needs_human`；`off` 标
+  `unverified(verifier_disabled)`，无 shell 工具标 `unverified(no_shell_tool)`。
+- **`swarm_finish` 门禁**：summary 必填；有活跃 worker 或运行中 verifier 时拒绝；
+  任一 `failed` 且没有实质 `verificationOverride`（去空白后 ≥12 字符且非占位词）
+  时拒绝并列出失败项；`unverified` 允许但如实记录；可选 `requirements` 提供时
+  逐条校验 `{index, met, evidence}`，`met=true` 必须带非空证据。完成后写
+  `task/completed {snapshot:"swarm", verification}`，之后拒绝再 spawn。
+
+**Advisor**：
+
+- **Main**（`lead` 槽）保留客户端全部工具（含写与 shell），只排除 gateway 内部工具
+  名。`on_demand` 模式额外得到无参数内部工具 `fusion_consult_advisor`：插件拦截
+  调用（若同一步还混有外部工具则整步拒绝），把当前对话快照交给 Advisor，再把
+  建议作为内部 `tool_result` 返回 Main，均不下发客户端。
+- **`proactive` 模式**不暴露咨询工具：每 `reviewEverySteps` 个 Main 步（一次 Main
+  LLM 请求算一步，同轮并行工具调用只算一步）触发中途审阅；连续 `autoOnFailures`
+  次工具失败也可触发；Main 输出无工具的纯文本候选最终答复时先做最终审阅，发现
+  实质问题时把 `<advisor-review>` 作为内部 user 消息注入主对话继续推进，最多
+  `maxDeliveryReviews` 轮，达上限则带最后一轮意见交付并记 `delivery_review_cap`。
+  该模式关闭 token 级流式（缓冲写出，避免未审阅的最终答复提前泄露给客户端）。
+- **Advisor**（`worker` 槽）调用不带任何 tools、不流式，只收到
+  `<transcript>...</transcript>` 快照与 `</transcript>` 之后的阶段说明（中途/最终
+  文案分开以保住前缀缓存）。默认沉默 `NO_CONCERNS`（解析首个非空行，容忍 XML
+  标签）；超时（`advisorTimeoutMs`）或不可用 fail-open 并记录
+  `advisor_unavailable`；建议超 `maxAdviceChars` 截断加 `\n[truncated]`；快照超
+  `maxSnapshotChars` 保留首条用户消息与最近消息并插入省略标记。
+- **用量与状态**：Main 调用记 `role: "lead"`，Advisor 调用记
+  `role: "advisor"`；`stateInfo/adminSnapshot` 暴露 workflow、模式、mainSteps、
+  consultations、deliveryReviews、lastAdviceStatus 与分角色 usage。顾问不会以伪造
+  工具调用出现在客户端，状态在控制服务 `/state` 与日志查看。
 
 ### 优先级：hot > 旧版选项 pairs > 旧版文件
 
@@ -339,14 +446,22 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
    node gateway/plugin/pairs-cli.mjs set voyager --lead dumate/kimi-k31 --worker workbuddy/hy4flash \
      --fallback dumate/kimi-k3 --fallback glm/glm-5.3 --timeout 180000
    node gateway/plugin/pairs-cli.mjs set voyager --lead dumate/kimi-k31 --worker workbuddy/hy4flash --lead-steps 16
+   node gateway/plugin/pairs-cli.mjs set swarm --lead dumate/kimi-k31 --worker workbuddy/hy4flash \
+     --workflow swarm --workflow-options '{"maxWorkers":2}' --verifier-model dumate/kimi-k31
+   node gateway/plugin/pairs-cli.mjs set advisor --lead workbuddy/hy4flash --worker dumate/kimi-k31 \
+     --workflow advisor --workflow-options '{"mode":"proactive","reviewEverySteps":8}'
    node gateway/plugin/pairs-cli.mjs remove voyager   # auto 不能删
    ```
 
    `--fallback` 可重复、按给出顺序**替换**整条列表（不填 = 回到派生默认）；
    `--timeout` 是毫秒保险丝（钳 5000–600000）；`--lead-steps` 是 Lead 循环
-   步预算（钳 1–64，默认 8；不填 = 回到默认）。`list` 会显示每组的
-   fallback 链、timeout 与 steps（steps 带 `*` = 文件未显式设置）。
-   退出码：0 成功、1 用法错误、2 IO/校验错误。
+   步预算（钳 1–64，默认 8；不填 = 回到默认）。`--workflow` 选择
+   `fusion|swarm|advisor`（不填仍是 fusion，旧命令行为不变）；`--workflow-options`
+   接受 JSON 对象并用与插件相同的规则校验/clamp；`--verifier-model` 是 swarm 的
+   语法糖（等价于 `workflowOptions.verifierModel`，同样拒绝 `fusion/...` 自环）。
+   `list` 会显示每组的 `workflow` 列（缺省 `fusion`）、fallback 链、timeout 与
+   steps（steps 带 `*` = 文件未显式设置）。退出码：0 成功、1 用法错误、
+   2 IO/校验错误。
 4. 到供应商页面点**「重新获取模型」**：`provider.models()` 会当场重读 pairs
    文件并合并新 id，新模型立刻出现在列表里，**不需要重启 Magpie**（`config()`
    只在宿主启动时跑一次，刷新按钮走的是 `models()` 这条同样的读取路径）。
@@ -367,16 +482,33 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
 ## 组合列表管理器（供应商面板）
 
 `package.json` 的 `magpie.panels` 在**供应商编辑页**（`slot: "provider"`）
-里挂了一块标题为「Fusion」的面板（`panel.html`），由 `panel.js` 提供
+里挂了一块标题为「Weave」的面板（`panel.html`），由 `panel.js` 提供
 **组合列表管理器**：
 
 - **每行一组**：行头是组合名 + id 徽章（auto 行标「默认车道」，不渲染删除
-  键）+「删除」按钮；下面 Lead 与 Sidekick 两个下拉**顺排**（窄面板不并排）。
-  行内 label 与控件一一对应（a11y）。增删只是本地状态，「保存组合」才落盘
-  （按钮旁注明）；「＋ 新建组合」生成 `p-<base36 时间戳>` 形式的新 id，
-  **同面板会话内永不复用**（已删的 id 不回炉——`config()` 的旧模型合并按
-  id 认人，复用会让新行顶上旧幽灵的名字与上限）。最多 **12 行（含 auto）**，
-  到顶后新建自拒、保存自拒。
+  键）+「删除」按钮；接着是 **workflow 下拉**（Fusion / Swarm / Advisor），
+  下面两个模型下拉**顺排**（窄面板不并排），角色标签随工作流切换为
+  Lead / Sidekick、协调者 / 工人、主模型 / 顾问。条件字段：advisor 显示模式
+  下拉（按需 `on_demand` / 定期 `proactive`）与「每 N 步」（`reviewEverySteps`，
+  默认 10）；swarm 显示「最大并发」（`maxWorkers`，默认 3）与「验证者模型」
+  （可空 = Worker 路由）；fusion 无额外字段（`workflowOptions.maxVerifierSteps`
+  无 UI 项，未改动的行原样保留）。行内 label 与控件一一对应（a11y）。
+  切换工作流与改字段同样计为编辑（推进 editVersion）、进入脏状态与热保存
+  快照；各行只按对象原样保留未触碰的选项，不把未知字段或默认值偷偷写进
+  `workflowOptions`。增删只是本地状态，「保存组合」才落盘（按钮旁注明）；
+  「＋ 新建组合」生成 `p-<base36 时间戳>` 形式的新 id，**同面板会话内永不复用**
+  （已删的 id 不回炉——`config()` 的旧模型合并按 id 认人，复用会让新行顶上
+  旧幽灵的名字与上限）。最多 **12 行（含 auto）**，到顶后新建自拒、保存自拒。
+- **保存不丢在途编辑（0.15 P0）**：每次保存捕获 `editVersion` 快照；保存期间
+  用户继续编辑/新增/删除会推进版本，热保存成功后只刷新与快照一致的行，保留
+  更新的本地编辑并提示仍有未保存改动；保存中重复点击被 `state.saving` 拦住。
+  控制页初始化按相位推进（`authorizing → loading → ready → error`），只有就绪后
+  才启用添加/保存/重置，服务未就绪、双缺、只读备用、外来 provider 或 401
+  死令牌等失败态下写控件保持禁用，并给出对应原因。
+- **加载校验**：读取 raw 行时 `workflow` 缺省 `fusion`、`workflowOptions` 浅拷贝
+  对象；非法 workflow 枚举、非对象 `workflowOptions` 或非法 swarm
+  `verifierModel`（非 `provider/model` 或 `fusion/...`）显示**行内错误**并阻止
+  保存，而不是静默改名或丢弃。
 - **它写什么**：热模式写 schema-v2 `pairs.json`（整张表 + `expectedRevision`），
   不写 `pairs`/`leadModel`/`workerModel` 选项。旧版回退仍把整份 options map
   合并后发回，并受 Magpie 的 1 次写/秒限制。热保存**下一条请求生效**；进行中的
@@ -428,17 +560,22 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
 
 插件数据独立落在 `~/.magpie-fusion/`：
 
-- `gateway-fusion.db`（SQLite 任务状态，可用 `FUSION_MAGPIE_DATA_DIR` 覆盖目录）
+- `gateway-fusion.db`（SQLite 任务状态、事件溯源记录、Swarm board 与分角色用量，
+  可用 `FUSION_MAGPIE_DATA_DIR` 覆盖目录）
 - `gateway-samples/`（保留位，插件不写样本）
 
-插件数据只落在 `~/.magpie-fusion/`，不读写任何其他数据目录。
+插件数据只落在 `~/.magpie-fusion/`，不读写任何其他数据目录。Fusion / Swarm /
+Advisor 共用同一个库与 schema，未新增迁移版本。
 
 ## 状态在哪看
 
-Fusion 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/Worker 调用事件
-在数据库 `~/.magpie-fusion/gateway-fusion.db`，运行日志（含
-`[fusion-plugin]` 前缀行）写入 Magpie 自己的日志。旧的 3426 `/admin` 页面
-属于已弃用的独立网关，插件里不存在。
+Weave 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/Worker 调用事件、
+Swarm 看板消息与 verdict、Advisor 用量在数据库
+`~/.magpie-fusion/gateway-fusion.db`，运行日志（含 `[fusion-plugin]` 前缀行）
+写入 Magpie 自己的日志。控制服务 `GET /state` 暴露各工作流状态
+（`workflow`、Fusion 的验证状态与委派计数、Swarm 的 workers/verifier/board、
+Advisor 的 mode/mainSteps/consultations/deliveryReviews/lastAdviceStatus 与分角色
+usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里不存在。
 
 ## 已知限制
 
@@ -454,8 +591,9 @@ Fusion 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/Wor
   （可能是 502），而不是本地确定性的 400。
 - **代码仍需重启**：改插件代码必须重启 Magpie；组合热保存不受此限制。
 - **长轮次首字节**：每轮返回的 SSE 先发 `event: ping`，避免模型长时间思考时
-  客户端一个字节都收不到；真正的正文仍在完整聚合后一次写出（引擎沿用
-  非流式上游调用）。
+  客户端一个字节都收不到。Fusion 单 Lead 路由会把上游 token 级 `text_delta`
+  实时写出；Swarm / Advisor 与 Fusion 的 Worker/verifier 路径先缓冲，再由
+  `writeAssistantStream` 合成标准 SSE 事件（ping 由引擎维持）。
 - **会话键**：优先请求头 `x-magpie-session`，其次
   `metadata.session_id` / `metadata.user_id`，最后按「system + 首条 user 文本」
   做 digest。宿主不保留 metadata 时，两个 system 与首条 user 文本都相同的
@@ -465,13 +603,41 @@ Fusion 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/Wor
   路径上方言翻译由网关承担（`/v1/chat/completions` 双向、全回路实测通畅），
   插件内 `gateway/client-codec.mjs` 是直插/前向代理宿主的防御层；两类部署的
   会话钉扎通道、识别规则与 is_error 约定见 `gateway/UPSTREAM.md`。
-- **仅 Fusion 模式**：旧网关的 echo / lead 模式不再提供（那是 Magpie 自身
-  能力与测试开关），3426 独立网关在迁移验收后退役。
+- **仅插件工作流模式**：旧网关的 echo / lead 模式不再提供（那是 Magpie 自身
+  能力与测试开关），3426 独立网关在迁移验收后退役。三种工作流全部复用客户端
+  原生工具面，插件不创建 worktree、不启动子进程、不执行本地命令（验收器与
+  Swarm verifier 只能通过客户端 shell 工具执行冻结 checks，客户端拒绝/超时/
+  审批都如实记 `error` / `skipped`，不绕过、不编造）。
+- **Advisor 输出缓冲**：Advisor 的 Main 步骤（`on_demand` 与 `proactive` 相同）
+  先缓冲聚合，再由 `writeAssistantStream` 合成标准 SSE 事件、由引擎维持 ping；
+  proactive 之所以必须缓冲，是为了在交付前先审阅最终候选答复。
+- **顾问不出现在客户端 UI**：Magpie provider 插件形态下 Advisor 只以内部调用
+  返回建议，不会伪造工具调用或独立 UI 行；咨询次数/最近状态看 `/state` 与日志。
+- **Swarm 的并发是 LLM 波次并发，不是并发写工具**：多个 worker 的读写仍由客户端
+  在同一回合逐个执行；path gate 只检查工具输入里的写路径（`extractWritePaths`），
+  无法阻止 shell 命令内部改写范围外文件，边界仍依赖客户端原生权限与工单约束。
+- **Swarm 批次 verifier 需客户端 shell 工具**：无 shell 工具时 worker 标
+  `unverified(no_shell_tool)`，不会假装验收通过；verifier 必须先通过客户端 shell
+  实际调用工具后才允许调用 `fusion_submit_verification`（零工具调用提交会被拒绝）。
+- **Swarm 看门狗未实现**：插件按请求-响应协议推进，挂起等待客户端工具结果期间
+  没有后台计时器，因此不做主动「进度停滞」注入；长时间无进展依赖上游/客户端
+  超时或用户中断。看板 `@name`/`@all` 未读提及会在对应 worker 下一步前注入。
 - **图片转发不改变 Lead 的工具回合**：转发开启时，Lead 自己的工具返回的
   `tool_result` 里若带图片，仍走原有的续轮路径（`buildToolResultBlocks` →
   `toolResultText` 把内容拍平成文本），不会作为图片块送给 Lead，也不会被
   转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
   把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
+
+## 测试（0.15.0）
+
+```bash
+# 仓库根：引擎/工作流层
+node --test test/*.test.mjs                        # 333/333 pass
+# 本目录：插件层
+node --test test/*.test.mjs                        # 251/251 pass
+```
+
+2026-12-20 实测，两项全绿，`git diff --check` 干净。
 
 ## 冒烟（M3）
 

@@ -136,7 +136,9 @@ ZCode-era code (2026-12-19), the pins above remain the reference.
 - `magpie.panels` is an **array** of `{ slot, title, titles?, file, icon? }`;
   valid `slot` values are `agents`, `usage`, `settings`, `provider`; at most 8
   panels per plugin. This plugin keeps its existing `provider` panel unchanged.
-- This plugin's declaration: `magpie.panels = [{ "slot": "provider", "file": "panel.html", "title": "Fusion" }]`.
+- This plugin's declaration: `magpie.panels = [{ "slot": "provider", "file": "panel.html", "title": "Weave" }]`
+  (title was `Fusion` through 0.13; the 0.15 rename keeps provider id `fusion` and
+  model prefix `fusion/*`).
   The former `magpie.page = { "title": "Fusion", "file": "page.html" }` is gone.
 
 ### Bridge / events / directory rules (source)
@@ -183,6 +185,41 @@ ZCode-era code (2026-12-19), the pins above remain the reference.
 - Community plugin `@magpie-community/page-day-card` (page-only) and the
   privacygate-style community entry declaring both `page` and `panels` were read
   for manifest shape only; their runtime behavior was not exercised.
+
+## 0.15 Weave workflows — provenance (2026-12-20)
+
+0.15.0 turns the plugin into **Weave** with three switchable workflows: Fusion
+(Lead + Worker), Swarm (Coordinator + named workers + shared board + batch
+verifier) and Advisor (Main + tool-less advisor). The engine, store, bridge,
+prompt and panel changes in this release are original to this repository unless
+listed below. The concepts were studied from public upstreams and community
+implementations; **no source files were copied** for the Swarm or Advisor
+modules (`gateway/swarm.mjs`, `gateway/advisor.mjs`) — only workflow semantics,
+tool shapes and prompt principles were adopted.
+
+| Source | Consulted for | Adopted | Explicitly not adopted / deviations |
+|---|---|---|---|
+| Google Antigravity native `/swarm` and `agy-ext-swarm` (public docs/community write-ups) | Coordinator/worker split, spawn/wait/finish lifecycle, per-worker briefs with owned paths, independent verification, shared board with `@name`/`@all` mentions, artifacts/reports | Named workers with isolated contexts, path ownership and non-overlapping implement scopes, shared board persisted in SQLite, batch verifier verdicts `pass`/`fix`/`needs_human`, finish gate over user requirements | No git worktrees or child processes: workers run on the client's native tool face; the path gate checks tool inputs only (client permissions remain the real boundary). Consensus/leader-election and monitor agent are out of scope for the provider-plugin shape. |
+| MiniMax Code Advisor mode (on-demand `advisor()` tool + `proactive` review every N steps and before delivery, `NO_CONCERNS` silence, usage accounting) and community DSH advisor ports (`dsh-advisor`, `dsh-consult-advisor`, `@rayfinn/dsh-advisor-mode`) | Main/advisor separation, four consultation timings, transcript snapshot with stage instructions after the closing tag, silent `NO_CONCERNS`, timeout fail-open, separate advisor usage bucket, proactive delivery interception | `fusion_consult_advisor` internal no-arg tool in `on_demand`, automatic mid-run and final delivery reviews in `proactive`, `<transcript>` snapshot with truncation/elision, `NO_CONCERNS` parsing, `advisorTimeoutMs` fail-open, `role: "advisor"` usage | No provider-side special API and no fabricated advisor UI row: advisor calls are plain tool-less `callMessages` from the plugin; proactive mode buffers Main steps (no token-level streaming) so an unreviewed final answer is never streamed early. MiniMax's UI status row is represented only through control-service `/state` and logs. |
+| Cognition Devin CLI/Desktop Fusion (frontier Lead + cost-efficient Sidekick, per-model billing, `/fusion` picker, `/session-stats` savings) | Lead/Sidekick wording and pairing guidance, model display prefixes, keeping budget/usage visibility | Pairing recommendation in docs, workflow-prefixed model names, per-role usage retention (`lead`/`worker`/`verifier`/`advisor`) | No billing/savings estimator or model picker UI: Magpie's own model list and provider panel remain the entry points. |
+| `aa2246740/dsh-model-fusion` newer releases (0.2.x rework/scope growth, read-only Lead enforcement, requirement verdict evidence, baseline failures, model-fusion tests) and its docs `docs/EVIDENCE.md` | Comparison points for rework semantics, evidence-backed requirement verdicts, Lead read-only enforcement, and the idea of cache keep-alive while waiting on a Worker | Requirement verdicts with evidence in finish/review gates, only-grow `allowedPaths` rework, runtime write-tool exclusion for the Lead face (already present) | Cache keep-alive during Worker waits stays a post-0.15 optimization (explicitly deferred in `WORKFLOW-0.15.0.md`), not part of this release. |
+| Community Magpie plugins index (`magpie-community/plugins`) and DSH fusion/advisor community plugins | Manifest/panel conventions, workflow-switching UX, option naming | Provider-panel workflow select with conditional per-workflow fields, `workflowOptions` small schemas, hot-save compatibility | No external plugin code was vendored; no host core patches. |
+
+**Original additions in 0.15**: `gateway/path-gate.mjs` (path normalization /
+overlap / write-path extraction), multi-owner session-bridge classification and
+`toolu_fusionv_`/`toolu_fusions_` prefixes, `gateway_swarm_posts` board table and
+`usageByRole`, verifier lane + delegation loop breaker in `gateway/coordinator.mjs`,
+fresh-context verifier primitives in `gateway/worker.mjs`, the 9-key prompt loader
+and new prompts (`model-verifier.md`, `advisor-main.md`, `advisor-advisor.md`,
+`swarm-coordinator.md`, `swarm-worker.md`, `swarm-verifier.md`), pair
+`workflow`/`workflowOptions` schema and CLI flags, panel P0 edit-version snapshot
+and readiness gating, and the panel workflow editor.
+
+**Explicitly deferred / known deviations**: no worktree isolation or subprocess
+execution; proactive advisor cannot stream tokens; advisor has no client-visible
+UI row; Swarm concurrency is LLM-wave concurrency, not concurrent tool execution;
+cache keep-alive for waiting Leads is deferred; repo/package name and provider id
+remain `magpie-fusion` / `fusion` for compatibility.
 
 ## Reference headers
 

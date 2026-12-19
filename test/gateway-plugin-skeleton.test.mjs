@@ -54,7 +54,7 @@ test("plugin package.json: magpie manifest, module entry and options", () => {
   // the hot-save control service (introduced 2026-11-25).
   assert.deepEqual(manifest.magpie.options, { leadModel: "", workerModel: "", pairs: [], servicePort: 39427 });
   assert.equal(manifest.magpie.maxConcurrency, 2);
-  assert.equal(manifest.magpie.name, "Fusion");
+  assert.equal(manifest.magpie.name, "Weave");
 });
 
 // ---- config / auth / provider hooks ---------------------------------------
@@ -66,7 +66,7 @@ test("plugin config registers fusion with an unreachable anthropic sentinel", as
   const config = {};
   await plugin.config(config);
   const provider = config.provider[PROVIDER_ID];
-  assert.equal(provider.name, "Fusion");
+  assert.equal(provider.name, "Weave");
   assert.equal(provider.npm, "@ai-sdk/anthropic");
   assert.equal(provider.api, SENTINEL_BASE_URL);
   assert.match(provider.api, /^http:\/\/127\.0\.0\.1:1\//);

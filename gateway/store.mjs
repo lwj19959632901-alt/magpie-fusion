@@ -137,6 +137,8 @@ function resetReviewForNewSubject(state) {
     candidateReport: undefined,
     review: undefined,
     lastReport: undefined,
+    verification: "unverified",
+    verificationReport: undefined,
     reviewGeneration: (state.reviewGeneration ?? 0) + 1,
   };
 }
@@ -243,7 +245,27 @@ export function reduce(state, event) {
         throw fusionError("revision_stale", `report revision ${report.revision} cannot advance task revision ${next.revision}`);
       }
       const reset = next.candidateReport ? resetReviewForNewSubject(next) : next;
-      return { ...reset, candidateReport: report, lastReport: report, phase: "REVIEWING", verification: "unverified" };
+      return {
+        ...reset,
+        candidateReport: report,
+        lastReport: report,
+        phase: "REVIEWING",
+        verification: "unverified",
+        verificationReport: undefined,
+      };
+    }
+    case "verification/completed": {
+      const next = need(state, event);
+      const order = next.currentWorkOrder;
+      if (!order || order.id !== event.payload?.workOrderId) {
+        throw fusionError("work_order_conflict", "verification does not belong to the current work order", {
+          workOrderId: event.payload?.workOrderId,
+        });
+      }
+      if (next.phase !== "REVIEWING") throw eventConflict(`verification requires REVIEWING (current ${next.phase})`, { type: event.type });
+      const allowed = ["verified", "failed", "unverified"];
+      const verification = allowed.includes(event.payload?.verification) ? event.payload.verification : "unverified";
+      return { ...next, verification, verificationReport: event.payload?.report ?? null };
     }
     case "review/completed": {
       const next = need(state, event);
@@ -258,14 +280,16 @@ export function reduce(state, event) {
         decision,
         reason: String(event.payload.reason ?? ""),
         verdicts: Array.isArray(event.payload.verdicts) ? event.payload.verdicts : [],
+        verificationOverride:
+          typeof event.payload?.verificationOverride === "string" ? event.payload.verificationOverride : null,
         workOrderId: next.currentWorkOrder?.id ?? null,
         at: event.createdAt,
       };
       if (decision === "rework") return { ...next, review, phase: "REWORK" };
       if (decision === "needs-decision") return { ...next, review, phase: "NEEDS_DECISION" };
-      // An accept is a review result, not a verified acceptance (Stage 2 runs no
-      // acceptance commands). Phase stays REVIEWING until task/completed.
-      return { ...next, review, phase: "REVIEWING", verification: "unverified" };
+      // An accept is a review result; the current verification status is
+      // preserved (Stage 2 forced unverified here; 0.14 records it truthfully).
+      return { ...next, review, phase: "REVIEWING" };
     }
     case "task/stop-requested": {
       const next = need(state, event);
@@ -427,6 +451,17 @@ CREATE TABLE IF NOT EXISTS gateway_usage (
 );
 CREATE INDEX IF NOT EXISTS gateway_usage_task ON gateway_usage(task_id, at DESC);
 CREATE INDEX IF NOT EXISTS gateway_usage_session ON gateway_usage(session_key, at DESC);
+CREATE TABLE IF NOT EXISTS gateway_swarm_posts (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  sender TEXT NOT NULL,
+  recipients_json TEXT NOT NULL,
+  kind TEXT,
+  content TEXT NOT NULL,
+  at TEXT NOT NULL,
+  UNIQUE(task_id, seq)
+);
 `;
 
 function parseJson(raw, fallback = null) {
@@ -509,7 +544,14 @@ export function createGatewayStore(options = {}) {
   // Task-scoped child tables, in deletion order. Every one of them keys on
   // task_id and is joined to the pruned task set, so a row can only be removed
   // when its OWN task is terminal and older than the cutoff.
-  const TASK_CHILD_TABLES = ["gateway_events", "gateway_receipts", "gateway_worker_calls", "gateway_work_orders", "gateway_usage"];
+  const TASK_CHILD_TABLES = [
+    "gateway_events",
+    "gateway_receipts",
+    "gateway_worker_calls",
+    "gateway_work_orders",
+    "gateway_usage",
+    "gateway_swarm_posts",
+  ];
 
   function loadState(taskId) {
     const row = sql("SELECT state_json FROM gateway_tasks WHERE task_id = ?").get(taskId);
@@ -728,6 +770,102 @@ export function createGatewayStore(options = {}) {
     }
   }
 
+  /**
+   * Token usage grouped by role (lead/worker/verifier/advisor/swarm:...).
+   * Additive read model for the 0.15 workflows; `usageForTask` keeps its exact
+   * lead/worker/total shape. Missing task or broken query => {}.
+   */
+  function usageByRole(taskId) {
+    try {
+      const id = typeof taskId === "string" ? taskId.trim() : taskId == null ? "" : String(taskId).trim();
+      if (!id) return {};
+      const rows = sql(
+        `SELECT role, COUNT(*) AS calls,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
+           FROM gateway_usage WHERE task_id = ? GROUP BY role`,
+      ).all(id);
+      const byRole = {};
+      for (const row of rows) {
+        const role = typeof row.role === "string" && row.role ? row.role : "worker";
+        byRole[role] = {
+          calls: Number(row.calls) || 0,
+          input: Number(row.input_tokens) || 0,
+          output: Number(row.output_tokens) || 0,
+          cacheRead: Number(row.cache_read_tokens) || 0,
+          cacheWrite: Number(row.cache_write_tokens) || 0,
+        };
+      }
+      return byRole;
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Append one public swarm-board post. The per-task sequence number is
+   * allocated atomically inside the transaction (MAX(seq)+1), so concurrent
+   * appends never collide on the UNIQUE(task_id, seq) constraint.
+   */
+  function appendSwarmPost(post = {}) {
+    const source = post && typeof post === "object" ? post : {};
+    const taskId = typeof source.taskId === "string" ? source.taskId.trim() : "";
+    const sender = typeof source.sender === "string" ? source.sender.trim() : "";
+    const content = typeof source.content === "string" ? source.content : "";
+    if (!taskId) throw fusionError("swarm_post_invalid", "appendSwarmPost requires a non-empty taskId", { field: "taskId" });
+    if (!sender) throw fusionError("swarm_post_invalid", "appendSwarmPost requires a non-empty sender", { field: "sender" });
+    if (!content.trim()) throw fusionError("swarm_post_invalid", "appendSwarmPost requires non-empty content", { field: "content" });
+    if (!Array.isArray(source.recipients) || source.recipients.some((item) => typeof item !== "string")) {
+      throw fusionError("swarm_post_invalid", "recipients must be an array of strings", { field: "recipients" });
+    }
+    const recipients = source.recipients.slice();
+    let kind = null;
+    if (source.kind !== undefined && source.kind !== null) {
+      if (typeof source.kind !== "string") {
+        throw fusionError("swarm_post_invalid", "kind must be a string or null", { field: "kind" });
+      }
+      kind = source.kind;
+    }
+    return withTransaction(db, () => {
+      const nextRow = sql("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM gateway_swarm_posts WHERE task_id = ?").get(taskId);
+      const seq = Number(nextRow?.next_seq) || 1;
+      const id = randomUUID();
+      const at = now();
+      sql(
+        `INSERT INTO gateway_swarm_posts (id, task_id, seq, sender, recipients_json, kind, content, at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(id, taskId, seq, sender, JSON.stringify(recipients), kind, content, at);
+      return { id, taskId, seq, sender, recipients, kind, content, at };
+    });
+  }
+
+  /** List board posts for one task in ascending seq order (seq > sinceSeq). */
+  function listSwarmPosts(taskId, options = {}) {
+    const id = typeof taskId === "string" ? taskId.trim() : "";
+    if (!id) return [];
+    const rawSince = options?.sinceSeq;
+    const sinceSeq = Number.isFinite(rawSince) ? Math.max(0, Math.trunc(rawSince)) : 0;
+    const rawLimit = options?.limit;
+    const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.trunc(rawLimit))) : 200;
+    return sql(
+      `SELECT id, task_id, seq, sender, recipients_json, kind, content, at
+         FROM gateway_swarm_posts WHERE task_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+    )
+      .all(id, sinceSeq, limit)
+      .map((row) => ({
+        id: row.id,
+        taskId: row.task_id,
+        seq: Number(row.seq),
+        sender: row.sender,
+        recipients: parseJson(row.recipients_json, []),
+        kind: row.kind ?? null,
+        content: row.content,
+        at: row.at,
+      }));
+  }
+
   function recordReceipt(receipt = {}) {
     const id = randomUUID();
     sql("INSERT INTO gateway_receipts (id, task_id, kind, at, payload_json) VALUES (?, ?, ?, ?, ?)").run(
@@ -814,8 +952,8 @@ export function createGatewayStore(options = {}) {
    * Delete the persisted rows of tasks that are FINISHED and OLD.
    *
    * This is the only DELETE in the store: gateway_events / gateway_receipts /
-   * gateway_worker_calls / gateway_work_orders / gateway_usage used to grow
-   * forever. It is deliberately conservative:
+   * gateway_worker_calls / gateway_work_orders / gateway_usage /
+   * gateway_swarm_posts used to grow forever. It is deliberately conservative:
    *   * a task is eligible only when its `phase` is TERMINAL (COMPLETED /
    *     CANCELLED / FAILED) — a running or paused task is never touched;
    *   * and only when its `updated_at` is strictly older than the cutoff
@@ -903,6 +1041,9 @@ export function createGatewayStore(options = {}) {
     recordWorkerCall,
     recordUsage,
     usageForTask,
+    usageByRole,
+    appendSwarmPost,
+    listSwarmPosts,
     recordReceipt,
     listWorkerCalls,
     listReceipts,

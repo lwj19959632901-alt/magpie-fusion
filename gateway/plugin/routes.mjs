@@ -69,7 +69,7 @@ export function splitMagpieModelId(modelId) {
  */
 export function assertNotFusionRoute(modelId, { role = "lead" } = {}) {
   const { provider } = splitMagpieModelId(modelId);
-  if (provider === FUSION_PROVIDER_SEGMENT) {
+  if (provider.toLowerCase() === FUSION_PROVIDER_SEGMENT) {
     throw fusionError("fusion_self_route", `${SELF_ROUTE_MESSAGE}（${role} 路由 ${modelId} 会以 fusion/auto 回到本插件）`, {
       role,
       modelId,

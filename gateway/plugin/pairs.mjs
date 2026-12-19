@@ -205,6 +205,42 @@ export const HOT_SCHEMA_VERSION = 2;
 export const EMPTY_PAIRS_REVISION = crypto.createHash("sha256").update("").digest("hex");
 export const PAIRS_LOCK_STALE_MS = 30_000;
 
+// Workflows (0.15): one pair row selects Fusion, Swarm or Advisor. Existing
+// rows without a workflow field are Fusion and byte-compatible with 0.13.
+export const WORKFLOWS = Object.freeze(["fusion", "swarm", "advisor"]);
+export const DEFAULT_WORKFLOW = "fusion";
+export const WORKFLOW_DISPLAY_NAMES = Object.freeze({ fusion: "Fusion", swarm: "Swarm", advisor: "Advisor" });
+
+// Small per-workflow option schema. Each coordinator also has its own clamp;
+// these ranges document the public configuration surface and let validation
+// report clamping. Unknown keys are ignored (and logged) so an option added
+// for another workflow never leaks into the wrong coordinator.
+export const WORKFLOW_OPTION_SPECS = Object.freeze({
+  fusion: Object.freeze({
+    maxVerifierSteps: Object.freeze({ kind: "int", min: 1, max: 64 }),
+  }),
+  swarm: Object.freeze({
+    maxWorkers: Object.freeze({ kind: "int", min: 1, max: 4 }),
+    verifierMode: Object.freeze({ kind: "enum", values: Object.freeze(["auto", "off"]) }),
+    verifierModel: Object.freeze({ kind: "model" }),
+    maxWorkerSteps: Object.freeze({ kind: "int", min: 1, max: 150 }),
+    maxReverify: Object.freeze({ kind: "int", min: 0, max: 5 }),
+    maxReworkRounds: Object.freeze({ kind: "int", min: 0, max: 10 }),
+    maxCoordinatorSteps: Object.freeze({ kind: "int", min: 1, max: 200 }),
+  }),
+  advisor: Object.freeze({
+    mode: Object.freeze({ kind: "enum", values: Object.freeze(["on_demand", "proactive"]) }),
+    reviewEverySteps: Object.freeze({ kind: "int", min: 1, max: 50 }),
+    autoOnFailures: Object.freeze({ kind: "int", min: 0, max: 10 }),
+    maxConsultations: Object.freeze({ kind: "int", min: 0, max: 999 }),
+    advisorTimeoutMs: Object.freeze({ kind: "int", min: 10000, max: 600000 }),
+    maxAdviceChars: Object.freeze({ kind: "int", min: 500, max: 20000 }),
+    maxSnapshotChars: Object.freeze({ kind: "int", min: 20000, max: 500000 }),
+    maxDeliveryReviews: Object.freeze({ kind: "int", min: 0, max: 5 }),
+    maxMainSteps: Object.freeze({ kind: "int", min: 1, max: 200 }),
+  }),
+});
+
 /** The plugin's data directory under `home`: ~/.magpie-fusion. */
 export function fusionDataDir(home) {
   return path.join(home, PAIRS_DIRNAME);
@@ -610,7 +646,7 @@ export function sanitizeLeadFallbacks(rawList, ownLead, { log } = {}) {
       emit(`pairs: fallback ${id} 是本组合自己的 lead，已跳过`);
       continue;
     }
-    if (providerSegment(id) === FUSION_PROVIDER_SEGMENT) {
+    if (providerSegment(id).toLowerCase() === FUSION_PROVIDER_SEGMENT) {
       emit(`pairs: fallback ${id} 指向 fusion 自身，已跳过`);
       continue;
     }
@@ -705,6 +741,107 @@ export function normalizeOutputLimit(value) {
  * provider/model keys catalogFromModelsPayload writes). undefined when the
  * catalog is not an array, has no such entry or the id is not a string.
  */
+/**
+ * Normalize a workflow name. Missing/empty resolves to fusion; anything else
+ * that is not an enum member also falls back to fusion with a log line (used
+ * by lenient paths like resolveWorkflow on hand-built pairs).
+ */
+export function normalizeWorkflow(raw, { log } = {}) {
+  const emit = typeof log === "function" ? log : () => {};
+  if (raw === undefined || raw === null) return DEFAULT_WORKFLOW;
+  if (typeof raw !== "string") {
+    emit(`pairs: workflow ${JSON.stringify(raw ?? null)} 不合法，按 ${DEFAULT_WORKFLOW} 处理`);
+    return DEFAULT_WORKFLOW;
+  }
+  const value = raw.trim();
+  if (!value) return DEFAULT_WORKFLOW;
+  if (WORKFLOWS.includes(value)) return value;
+  emit(`pairs: workflow ${JSON.stringify(raw)} 不合法（只支持 ${WORKFLOWS.join("/")}），按 ${DEFAULT_WORKFLOW} 处理`);
+  return DEFAULT_WORKFLOW;
+}
+
+/**
+ * Normalize workflowOptions for one workflow: keep only the workflow's known
+ * keys, clamp integers into their documented range, validate enum strings and
+ * verifierModel ids, and log/ignore anything invalid. Returns a fresh plain
+ * object with only the keys the caller actually supplied (defaults are the
+ * coordinators' job, so an empty object and an absent field behave the same).
+ * Numbers and numeric strings are both accepted (panel/CLI fields arrive as
+ * strings).
+ */
+export function normalizeWorkflowOptions(workflow, raw, { log } = {}) {
+  const emit = typeof log === "function" ? log : () => {};
+  const wf = WORKFLOWS.includes(workflow) ? workflow : DEFAULT_WORKFLOW;
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    emit(`pairs: ${wf} workflowOptions 必须是对象，已忽略`);
+    return {};
+  }
+  const spec = WORKFLOW_OPTION_SPECS[wf];
+  const out = {};
+  for (const key of Object.keys(raw)) {
+    if (!Object.prototype.hasOwnProperty.call(spec, key)) {
+      emit(`pairs: ${wf} workflowOptions 忽略未知字段 ${key}`);
+      continue;
+    }
+    const field = spec[key];
+    const value = raw[key];
+    if (value === undefined || value === null) continue;
+    if (field.kind === "int") {
+      const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value.trim()) : NaN;
+      if (!Number.isFinite(numeric)) {
+        emit(`pairs: ${wf} workflowOptions.${key} 不是数字，已忽略`);
+        continue;
+      }
+      const clamped = Math.min(field.max, Math.max(field.min, Math.round(numeric)));
+      if (clamped !== numeric) emit(`pairs: ${wf} workflowOptions.${key} ${numeric} 已钳制到 ${clamped}`);
+      out[key] = clamped;
+    } else if (field.kind === "enum") {
+      const candidate = typeof value === "string" ? value.trim() : "";
+      if (!field.values.includes(candidate)) {
+        emit(`pairs: ${wf} workflowOptions.${key} 必须是 ${field.values.join("/")}，已忽略`);
+        continue;
+      }
+      out[key] = candidate;
+    } else if (field.kind === "model") {
+      const candidate = typeof value === "string" ? value.trim() : "";
+      if (!candidate) continue;
+      if (!isQualifiedModelId(candidate)) {
+        emit(`pairs: ${wf} workflowOptions.${key} ${candidate} 不是 provider/model 形式，已忽略`);
+        continue;
+      }
+      if (providerSegment(candidate).toLowerCase() === FUSION_PROVIDER_SEGMENT) {
+        emit(`pairs: ${wf} workflowOptions.${key} 不能指向 fusion 自身，已忽略`);
+        continue;
+      }
+      out[key] = candidate;
+    }
+  }
+  return out;
+}
+
+/** Effective workflow for a pair (invalid or absent -> fusion). */
+export function resolveWorkflow(pair) {
+  const raw = typeof pair?.workflow === "string" ? pair.workflow.trim() : "";
+  return WORKFLOWS.includes(raw) ? raw : DEFAULT_WORKFLOW;
+}
+
+/** Effective normalized workflowOptions for a pair's workflow. */
+export function resolveWorkflowOptions(pair) {
+  return normalizeWorkflowOptions(resolveWorkflow(pair), pair?.workflowOptions);
+}
+
+/**
+ * The optional Swarm verifier model override ("provider/model"), trimmed, or
+ * "" (fall back to the pair's worker route). Non-swarm pairs have no such
+ * option (normalizeWorkflowOptions drops it).
+ */
+export function resolveVerifierModel(pair) {
+  if (resolveWorkflow(pair) !== "swarm") return "";
+  const options = resolveWorkflowOptions(pair);
+  return typeof options.verifierModel === "string" ? options.verifierModel : "";
+}
+
 export function catalogEntryFor(catalog, modelId) {
   if (!Array.isArray(catalog)) return undefined;
   const id = typeof modelId === "string" ? modelId.trim() : "";
@@ -799,11 +936,43 @@ export function validatePair(raw, { log } = {}) {
   if (!worker) return { error: `${id}: worker 必须是非空模型 id` };
   if (!isQualifiedModelId(lead)) return { error: `${id}: lead ${lead} 不是 provider/model 形式（如 dumate/kimi-k31）` };
   if (!isQualifiedModelId(worker)) return { error: `${id}: worker ${worker} 不是 provider/model 形式（如 workbuddy/hy4flash）` };
-  if (providerSegment(lead) === FUSION_PROVIDER_SEGMENT || providerSegment(worker) === FUSION_PROVIDER_SEGMENT) {
+  if (
+    providerSegment(lead).toLowerCase() === FUSION_PROVIDER_SEGMENT ||
+    providerSegment(worker).toLowerCase() === FUSION_PROVIDER_SEGMENT
+  ) {
     return { error: `${id}: lead/worker 不能指向 fusion 自身` };
   }
-  const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : `Fusion · ${pairShortName(lead)}`;
+  let workflow = DEFAULT_WORKFLOW;
+  if (raw.workflow !== undefined && raw.workflow !== null && !(typeof raw.workflow === "string" && raw.workflow.trim() === "")) {
+    if (typeof raw.workflow !== "string" || !WORKFLOWS.includes(raw.workflow.trim())) {
+      return { error: `${id}: workflow 必须是 ${WORKFLOWS.join("/")}` };
+    }
+    workflow = raw.workflow.trim();
+  }
+  const defaultName = `${WORKFLOW_DISPLAY_NAMES[workflow]} · ${pairShortName(lead)}`;
+  const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : defaultName;
   const pair = { id, name, lead, worker };
+  if (workflow !== DEFAULT_WORKFLOW) pair.workflow = workflow;
+  if (raw.workflowOptions !== undefined && raw.workflowOptions !== null) {
+    if (typeof raw.workflowOptions !== "object" || Array.isArray(raw.workflowOptions)) {
+      return { error: `${id}: workflowOptions 必须是对象` };
+    }
+    if (workflow === "swarm" && raw.workflowOptions.verifierModel !== undefined && raw.workflowOptions.verifierModel !== null) {
+      const rawVerifier = raw.workflowOptions.verifierModel;
+      if (typeof rawVerifier !== "string") {
+        return { error: `${id}: workflowOptions.verifierModel 必须是 provider/model 字符串` };
+      }
+      const verifier = rawVerifier.trim();
+      if (verifier && !isQualifiedModelId(verifier)) {
+        return { error: `${id}: workflowOptions.verifierModel ${verifier} 不是 provider/model 形式` };
+      }
+      if (verifier && providerSegment(verifier).toLowerCase() === FUSION_PROVIDER_SEGMENT) {
+        return { error: `${id}: workflowOptions.verifierModel 不能指向 fusion 自身` };
+      }
+    }
+    const options = normalizeWorkflowOptions(workflow, raw.workflowOptions, { log: emit });
+    if (Object.keys(options).length > 0) pair.workflowOptions = options;
+  }
   if (Array.isArray(raw.leadFallbacks)) {
     const fallbacks = sanitizeLeadFallbacks(raw.leadFallbacks, lead, { log: emit });
     // An explicit list that sanitizes to nothing means the entries were all
@@ -1008,7 +1177,10 @@ export function applyOptionOverrides(pairs, { leadModel, workerModel, log } = {}
         ? "contextLimit/outputLimit 不再沿用文件值（limit 描述的是旧 lead）"
         : "lead 未变，保留文件里的 contextLimit/outputLimit"),
   );
-  const overridden = { id: auto.id, name: pairDisplayName(lead, worker), lead, worker };
+  const autoWorkflow = resolveWorkflow(auto);
+  const overridden = { id: auto.id, name: pairDisplayName(lead, worker, autoWorkflow), lead, worker };
+  if (autoWorkflow !== DEFAULT_WORKFLOW) overridden.workflow = autoWorkflow;
+  if (auto.workflowOptions !== undefined) overridden.workflowOptions = auto.workflowOptions;
   if (!leadChanged) {
     if (auto.contextLimit !== undefined) overridden.contextLimit = auto.contextLimit;
     if (auto.outputLimit !== undefined) overridden.outputLimit = auto.outputLimit;
@@ -1205,11 +1377,12 @@ export function resolveLeadRoutes(pair, pairs, { log } = {}) {
  * The display name both roles: "Fusion · k3+hy4flash". When both roles are the
  * same model the second part adds nothing, so it collapses to "Fusion · k3".
  */
-export function pairDisplayName(lead, worker) {
+export function pairDisplayName(lead, worker, workflow = DEFAULT_WORKFLOW) {
   const leadName = pairShortName(lead);
   const workerName = pairShortName(worker);
   if (!leadName) return "";
-  return workerName && workerName !== leadName ? `Fusion · ${leadName}+${workerName}` : `Fusion · ${leadName}`;
+  const prefix = WORKFLOW_DISPLAY_NAMES[WORKFLOWS.includes(workflow) ? workflow : DEFAULT_WORKFLOW];
+  return workerName && workerName !== leadName ? `${prefix} · ${leadName}+${workerName}` : `${prefix} · ${leadName}`;
 }
 
 /** The pair's effective lead fuse: its leadTimeoutMs or the 180 s default. */
@@ -1336,5 +1509,7 @@ export function engineCacheKey(pair, pairs, { log, routes, imageForward } = {}) 
   const list = Array.isArray(routes) ? routes : resolveLeadRoutes(pair, pairs, { log });
   const leadTools = JSON.stringify(resolveLeadTools(pair));
   const workerTools = JSON.stringify(resolvePairWorkerTools(pair));
-  return `${list.join("|")}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${resolveMaxLeadSteps(pair)}\n${resolveLeadCooldownMs(pair)}\n${resolveLeadContextBudgetBytes(pair)}\n${leadTools}\n${workerTools}\n${imageForward === true ? "1" : "0"}`;
+  const workflow = resolveWorkflow(pair);
+  const workflowOptions = JSON.stringify(resolveWorkflowOptions(pair));
+  return `${list.join("|")}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${resolveMaxLeadSteps(pair)}\n${resolveLeadCooldownMs(pair)}\n${resolveLeadContextBudgetBytes(pair)}\n${leadTools}\n${workerTools}\n${imageForward === true ? "1" : "0"}\n${workflow}\n${workflowOptions}`;
 }

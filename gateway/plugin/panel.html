@@ -36,8 +36,10 @@ body { margin: 0; padding: 16px 4px 8px; }
 .pair-error { font-weight: 600; }
 .pair-row select[aria-invalid="true"],
 .pair-row input[aria-invalid="true"] { border: 2px solid currentColor; }
-.pair-row select, .pair-row input[type="text"] { width: 100%; box-sizing: border-box;
+.pair-row select, .pair-row input[type="text"], .pair-row input[type="number"] { width: 100%; box-sizing: border-box;
   padding: 6px 8px; border-radius: 8px; }
+.pair-workflow-options { display: grid; gap: 6px; }
+.pair-workflow-options > label { font-weight: 600; }
 .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 #add-pair, #save { padding: 5px 14px; border-radius: 8px; }
 .linkish { border: none; background: none; color: var(--magpie-muted, GrayText);
@@ -54,7 +56,7 @@ body { margin: 0; padding: 16px 4px 8px; }
 <body>
 <section class="panel" aria-labelledby="fusion-title">
   <div class="head">
-    <h2 id="fusion-title">Fusion</h2>
+    <h2 id="fusion-title">Weave</h2>
     <span class="where" id="where" hidden></span>
   </div>
 
@@ -70,9 +72,9 @@ body { margin: 0; padding: 16px 4px 8px; }
   <div id="pairs-list" class="pairs"></div>
 
   <div class="row">
-    <button type="button" id="add-pair">＋ 新建组合</button>
-    <button type="button" id="save">保存组合</button>
-    <button type="button" id="reset-pairs" class="linkish" hidden>回到 pairs.json</button>
+    <button type="button" id="add-pair" disabled>＋ 新建组合</button>
+    <button type="button" id="save" disabled>保存组合</button>
+    <button type="button" id="reset-pairs" class="linkish" hidden disabled>回到 pairs.json</button>
     <a id="reopen" hidden>返回 Magpie 重新打开</a>
     <span class="status" id="status" role="status" aria-live="polite"></span>
   </div>

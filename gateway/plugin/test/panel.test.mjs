@@ -26,7 +26,7 @@ const PANEL_IDS = ["pairs-list", "add-pair", "save", "reset-pairs", "reopen", "s
 
 test("package.json declares the Fusion panel in the provider slot", () => {
   assert.equal(Array.isArray(pkg.magpie.panels), true);
-  assert.deepEqual(pkg.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Fusion" }]);
+  assert.deepEqual(pkg.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Weave" }]);
   // magpie's limit is 8 panels per plugin; this one is not near it.
   assert.ok(pkg.magpie.panels.length <= 8);
 });
@@ -36,7 +36,7 @@ test("package.json has no separate sidebar page; only the provider panel", () =>
   // Plugins list already owns install/update, and the provider panel is the
   // model picker. No magpie.page, and the retired page shell is gone.
   assert.equal("page" in pkg.magpie, false, "no standalone magpie.page");
-  assert.deepEqual(pkg.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Fusion" }]);
+  assert.deepEqual(pkg.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Weave" }]);
   for (const file of ["panel.html", "panel.js", "control-service.mjs", "pairs-cli.mjs"]) {
     assert.ok(pkg.files.includes(file), `files must list ${file}`);
   }
@@ -73,7 +73,7 @@ test("panel.html references no separate page shell or static models.js/pairs.js"
 });
 
 test("panel.html carries the DSH copy: both roles, the saving tip and the foot notes", () => {
-  assert.match(html, /<h2[^>]*>Fusion<\/h2>/);
+  assert.match(html, /<h2[^>]*>Weave<\/h2>/);
   assert.match(html, /选择 Lead 和 Sidekick。Lead 处理日常请求、安排工作并审查结果；Sidekick 执行委派的任务。/);
   assert.match(html, /省钱提示：Lead 选强模型，Sidekick 选便宜得多的模型/);
   // Local-until-saved and the restart truth, both in the notes.
@@ -252,12 +252,29 @@ function fakeNode(id) {
  * Any <script> the panel injects (models.js / pairs.js) FAILS to load; tests
  * that want a catalog or a feed preset the respective global instead. The
  * fake setTimeout fires on a microtask so the retry backoffs settle fast.
+ * `ready` / `optionsGet` let tests hold the bridge handshake or hydration
+ * pending; `bridge: false` runs the panel with no `window.magpie` at all.
  */
-function runPanel({ provider, options = {}, models, feed, control, controlPage = false, fetchImpl, service, locationHref = "http://127.0.0.1:3425/fusion" } = {}) {
+function runPanel({
+  provider,
+  options = {},
+  models,
+  feed,
+  control,
+  controlPage = false,
+  fetchImpl,
+  service,
+  locationHref = "http://127.0.0.1:3425/fusion",
+  ready = Promise.resolve(),
+  optionsGet,
+  bridge = true,
+} = {}) {
   const nodes = new Map(PANEL_IDS.map((id) => [id, fakeNode(id)]));
   // The markup's `hidden` attributes: the foreign note, reset/reopen links,
-  // the 双缺 note and the "which provider" hint all start hidden.
+  // the 双缺 note and the "which provider" hint all start hidden. The three
+  // write controls start disabled in panel.html; mirror that here.
   for (const id of ["foreign", "where", "reset-pairs", "reopen", "feed-note"]) nodes.get(id).hidden = true;
+  for (const id of ["add-pair", "save", "reset-pairs"]) nodes.get(id).disabled = true;
   const calls = { get: 0, set: [], fetch: [] };
   const sandbox = {
     document: {
@@ -286,21 +303,24 @@ function runPanel({ provider, options = {}, models, feed, control, controlPage =
       if (typeof fetchImpl === "function") return fetchImpl(path, init);
       throw new Error("unexpected fetch");
     },
-    magpie: {
-      ready: Promise.resolve(),
+  };
+  if (bridge) {
+    sandbox.magpie = {
+      ready,
       context: { provider },
       ...(service === undefined ? {} : { service }),
       options: {
         async get() {
           calls.get += 1;
+          if (typeof optionsGet === "function") return optionsGet();
           return { ...options };
         },
         async set(next) {
           calls.set.push(next);
         },
       },
-    },
-  };
+    };
+  }
   if (models) sandbox.MAGPIE_FUSION_MODELS = models;
   if (feed) sandbox.MAGPIE_FUSION_PAIRS = feed;
   if (control) sandbox.MAGPIE_FUSION_CONTROL = control;
@@ -316,7 +336,7 @@ function runPanel({ provider, options = {}, models, feed, control, controlPage =
 }
 
 async function settle() {
-  for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 40; i += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
 function walk(node, pred, out = []) {
@@ -328,6 +348,10 @@ function walk(node, pred, out = []) {
 const rowNodes = (nodes) => walk(nodes.get("pairs-list"), (n) => n.className === "pair-row");
 const deleteButtons = (nodes) => walk(nodes.get("pairs-list"), (n) => n.dataset && n.dataset.action === "delete");
 const pickerOf = (rowNode, role) => walk(rowNode, (n) => n.dataset && n.dataset.role === role)[0];
+const workflowSelectOf = (rowNode) => walk(rowNode, (n) => n.dataset && n.dataset.role === "workflow")[0];
+const optionControlOf = (rowNode, option) => walk(rowNode, (n) => n.dataset && n.dataset.option === option)[0];
+const optionGroupOf = (rowNode, workflow) => walk(rowNode, (n) => n.dataset && n.dataset.workflow === workflow)[0];
+const labelForOf = (rowNode, control) => walk(rowNode, (n) => n.htmlFor && n.htmlFor === control.id)[0];
 const rowErrorOf = (rowNode) => walk(rowNode, (n) => n.className === "pair-error")[0];
 const badgeOf = (rowNode) => walk(rowNode, (n) => n.className === "pair-id")[0];
 const click = (node) => {
@@ -343,6 +367,17 @@ const fire = (nodes, type, target) => {
  * and would fail deepStrictEqual despite identical content.
  */
 const plainClone = (value) => JSON.parse(JSON.stringify(value));
+
+/** A promise a test can resolve later (deferred bridge/fetch responses). */
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 const CATALOG = [
   { id: "dumate/kimi-k31", name: "Kimi K3.1", context: 1_000_000 },
@@ -1480,4 +1515,904 @@ test("control page: an authoritative file error renders no rows and still allows
   assert.equal(resets, 1);
   assert.equal(rowNodes(nodes).length, 1);
   assert.equal(nodes.get("save").disabled, false);
+});
+
+// ---- C1: hot save preserves in-flight edits and guards re-entry -------------
+
+test("C1 hot save: an edit made while the POST is pending survives and the next save posts it", async () => {
+  const posts = [];
+  const pending = deferred();
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (posts.length === 1) return pending.promise;
+      return Response.json({ ok: true, revision: "c".repeat(64), pairs: body.pairs, requiresModelRefresh: true });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 1);
+  const snapshotA = plainClone(posts[0].pairs);
+  assert.equal(snapshotA[0].worker, "glm/glm-5.3");
+
+  // Change the same row while the POST is still in flight.
+  const second = pickerOf(rowNodes(nodes)[0], "worker");
+  second.value = "dumate/kimi-k3";
+  fire(nodes, "change", second);
+
+  pending.resolve(Response.json({ ok: true, revision: "b".repeat(64), pairs: snapshotA, requiresModelRefresh: true }));
+  await settle();
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, "dumate/kimi-k3", "the later edit is preserved");
+  assert.match(nodes.get("status").textContent, /已热保存/);
+  assert.match(nodes.get("status").textContent, /仍未保存/);
+  assert.equal(nodes.get("save").disabled, false, "save stays available for the dirty table");
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].expectedRevision, "b".repeat(64), "the baseline revision advanced without a row replace");
+  assert.equal(posts[1].pairs[0].worker, "dumate/kimi-k3", "the second save posts the latest rows");
+});
+
+test("C1 hot save: additions and deletions made while pending are preserved", async () => {
+  const twoRow = {
+    ...CONTROL_STATE,
+    pairs: [
+      { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER },
+      { id: "solo", name: "Fusion · solo", lead: "dumate/kimi-k3", worker: WORKER },
+    ],
+  };
+  const posts = [];
+  const pending = deferred();
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(twoRow);
+    if (path === "./pairs") {
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (posts.length === 1) return pending.promise;
+      return Response.json({ ok: true, revision: "c".repeat(64), pairs: body.pairs, requiresModelRefresh: true });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  assert.equal(rowNodes(nodes).length, 2);
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 1);
+
+  // Delete the second row and add a new one while the POST is pending.
+  fire(nodes, "click", deleteButtons(nodes)[0]);
+  await settle();
+  click(nodes.get("add-pair"));
+  await settle();
+  assert.equal(rowNodes(nodes).length, 2, "one row deleted, one added");
+
+  pending.resolve(Response.json({ ok: true, revision: "b".repeat(64), pairs: plainClone(posts[0].pairs), requiresModelRefresh: true }));
+  await settle();
+  const rows = rowNodes(nodes);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map((row) => badgeOf(row).textContent), ["auto · 默认车道", badgeOf(rows[1]).textContent]);
+  const newId = badgeOf(rows[1]).textContent;
+  assert.match(newId, /^p-/);
+  assert.equal(rows.some((row) => badgeOf(row).textContent === "solo"), false, "the deleted row is not resurrected");
+
+  // Complete the new row, then save again with the new revision.
+  const newLead = pickerOf(rows[1], "lead");
+  newLead.value = "dumate/kimi-k3";
+  fire(nodes, "change", newLead);
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].expectedRevision, "b".repeat(64));
+  assert.deepEqual(posts[1].pairs.map((pair) => pair.id), ["auto", newId]);
+  assert.equal(posts[1].pairs[0].worker, "glm/glm-5.3");
+});
+
+test("C1 hot save: only rows unchanged since the snapshot adopt the saved baseline", async () => {
+  const autoRow = { id: "auto", name: "手工 auto", lead: LEAD, worker: WORKER, contextLimit: 960_000, outputLimit: 32_000 };
+  const soloRow = { id: "solo", name: "Fusion · solo", lead: "dumate/kimi-k3", worker: WORKER, leadFallbacks: ["glm/glm-5.3"] };
+  const initialState = { ...CONTROL_STATE, pairs: [autoRow, soloRow] };
+  const savedA = { id: "auto", name: "服务端命名", lead: LEAD, worker: "glm/glm-5.3", contextLimit: 960_000, outputLimit: 32_000, maxLeadSteps: 24 };
+  const savedB = { ...soloRow, name: "服务端 solo 名", leadTimeoutMs: 123 };
+  const posts = [];
+  const pending = deferred();
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(initialState);
+    if (path === "./pairs") {
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (posts.length === 1) return pending.promise;
+      return Response.json({ ok: true, revision: posts.length === 2 ? "c".repeat(64) : "d".repeat(64), pairs: body.pairs, requiresModelRefresh: true });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const autoWorker = pickerOf(rowNodes(nodes)[0], "worker");
+  autoWorker.value = "glm/glm-5.3";
+  fire(nodes, "change", autoWorker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 1);
+
+  // Edit row B only while the POST is pending.
+  const soloWorker = pickerOf(rowNodes(nodes)[1], "worker");
+  soloWorker.value = "glm/glm-5.3";
+  fire(nodes, "change", soloWorker);
+
+  pending.resolve(Response.json({ ok: true, revision: "b".repeat(64), pairs: [savedA, savedB], requiresModelRefresh: true }));
+  await settle();
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 2);
+  const second = plainClone(posts[1]);
+  assert.deepEqual(second.pairs[0], savedA, "unchanged row passes its saved loaded object verbatim");
+  assert.equal(second.pairs[0].name, "服务端命名");
+  assert.equal(second.pairs[0].maxLeadSteps, 24);
+  assert.equal(second.pairs[1].worker, "glm/glm-5.3", "the row edited during flight is rebuilt from its new values");
+  assert.equal(second.pairs[1].name, "Fusion · kimi-k3+glm-5.3");
+  assert.notEqual(second.pairs[1].name, "服务端 solo 名");
+  assert.deepEqual(second.pairs[1].leadFallbacks, ["glm/glm-5.3"]);
+
+  // After the second save every row matches its snapshot: the next click is a no-op.
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 2, "an all-unchanged table is a no-op after a successful hot save");
+  assert.match(nodes.get("status").textContent, /未改动/);
+});
+
+test("C1 hot save: a second click while saving is refused and only one POST is sent", async () => {
+  const posts = [];
+  const pending = deferred();
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      posts.push(JSON.parse(init.body));
+      return pending.promise;
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.equal(nodes.get("save").disabled, true, "save is disabled while pending");
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 1, "the second click is guarded, not posted");
+  assert.match(nodes.get("status").textContent, /保存进行中，请稍候/);
+
+  pending.resolve(Response.json({ ok: true, revision: "b".repeat(64), pairs: posts[0].pairs, requiresModelRefresh: true }));
+  await settle();
+  assert.equal(nodes.get("save").disabled, false, "save recovers after the response");
+  assert.match(nodes.get("status").textContent, /已热保存/);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, false);
+});
+
+// ---- C2: initialization / authorization phase --------------------------------
+
+test("C2 static: panel.html starts with add/save/reset disabled (reset also hidden)", () => {
+  const button = (id) => {
+    const match = html.match(new RegExp(`<button[^>]*id="${id}"[^>]*>`));
+    assert.ok(match, `button #${id} exists`);
+    return match[0];
+  };
+  assert.match(button("add-pair"), /\bdisabled\b/);
+  assert.match(button("save"), /\bdisabled\b/);
+  assert.match(button("reset-pairs"), /\bdisabled\b/);
+  assert.match(button("reset-pairs"), /\bhidden\b/);
+});
+
+test("C2 handshake: controls stay disabled until api.ready resolves", async () => {
+  const ready = deferred();
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    models: CATALOG,
+    ready: ready.promise,
+  });
+  await settle();
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  click(nodes.get("save"));
+  click(nodes.get("add-pair"));
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(calls.get, 0, "options are not read before the handshake resolves");
+  assert.deepEqual(calls.set, []);
+  assert.equal(rowNodes(nodes).length, 0);
+
+  ready.resolve();
+  await settle();
+  assert.equal(rowNodes(nodes).length, 1);
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("add-pair").disabled, false);
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+});
+
+test("C2 handshake failure: controls stay disabled and status reports the failure", async () => {
+  const ready = deferred();
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    models: CATALOG,
+    ready: ready.promise,
+  });
+  await settle();
+  ready.reject(new Error("handshake timeout"));
+  await settle();
+  assert.match(nodes.get("status").textContent, /握手失败/);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  click(nodes.get("save"));
+  click(nodes.get("add-pair"));
+  await settle();
+  assert.equal(calls.get, 0);
+  assert.deepEqual(calls.set, []);
+  assert.equal(rowNodes(nodes).length, 0);
+});
+
+test("C2 control page: controls stay disabled until authoritative state arrives", async () => {
+  const statePending = deferred();
+  const { nodes, calls } = runPanel({
+    controlPage: true,
+    models: CATALOG,
+    fetchImpl: async (path) => {
+      if (path === "./state") return statePending.promise;
+      throw new Error(`unexpected ${path}`);
+    },
+  });
+  await settle();
+  assert.equal(calls.fetch.length, 1);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  click(nodes.get("save"));
+  click(nodes.get("add-pair"));
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(calls.fetch.length, 1, "clicks before ready issue no extra fetch");
+  assert.equal(rowNodes(nodes).length, 0);
+
+  statePending.resolve(Response.json(CONTROL_STATE));
+  await settle();
+  assert.equal(rowNodes(nodes).length, 1);
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("add-pair").disabled, false);
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, false);
+});
+
+test("C2 control page: a non-401 state fetch failure leaves the page in error and non-writable", async () => {
+  const { nodes, calls } = runPanel({
+    controlPage: true,
+    models: CATALOG,
+    fetchImpl: async (path) => {
+      if (path === "./state") return Response.json({ ok: false, error: "boom" }, { status: 500 });
+      throw new Error(`unexpected ${path}`);
+    },
+  });
+  await settle();
+  assert.match(nodes.get("status").textContent, /读取权威组合失败/);
+  assert.equal(rowNodes(nodes).length, 0);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  click(nodes.get("save"));
+  click(nodes.get("add-pair"));
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(calls.fetch.length, 1, "no write/fetch from an error page");
+  assert.equal(rowNodes(nodes).length, 0);
+  assert.equal(nodes.get("reopen").hidden, true, "a 500 is not a dead token");
+});
+
+test("C2 guards: a foreign editor ignores synthetic add/reset/save clicks", async () => {
+  const { nodes, calls } = runPanel({
+    provider: { id: "dumate", name: "DuMate" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    models: CATALOG,
+  });
+  await settle();
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  click(nodes.get("add-pair"));
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0);
+  assert.match(nodes.get("status").textContent, /只管理 Fusion/);
+  click(nodes.get("reset-pairs"));
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.get, 0);
+  assert.deepEqual(calls.set, []);
+});
+
+test("C2 guards: hot outage ignores add/delete/reset clicks (no rows, no writes)", async () => {
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    control: { ready: false, hot: true, port: null, bootstrapPath: "" },
+    models: CATALOG,
+  });
+  await settle();
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  click(nodes.get("add-pair"));
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0);
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.deepEqual(calls.set, []);
+});
+
+test("C2 guards: a dead token blocks add/delete/reset clicks and keeps rows read-only", async () => {
+  const twoRow = {
+    ...CONTROL_STATE,
+    pairs: [
+      { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER },
+      { id: "solo", name: "Fusion · solo", lead: "dumate/kimi-k3", worker: WORKER },
+    ],
+  };
+  let pairs = 0;
+  const fetchImpl = async (path) => {
+    if (path === "./state") return Response.json(twoRow);
+    if (path === "./pairs") {
+      pairs += 1;
+      return Response.json({ ok: false, error: "token rotated" }, { status: 401 });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes, calls } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  assert.equal(rowNodes(nodes).length, 2);
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(pairs, 1);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.equal(deleteButtons(nodes)[0].disabled, true);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, true);
+
+  const fetchesBefore = calls.fetch.length;
+  click(nodes.get("add-pair"));
+  await settle();
+  assert.equal(rowNodes(nodes).length, 2, "add is refused");
+  fire(nodes, "click", deleteButtons(nodes)[0]);
+  await settle();
+  assert.equal(rowNodes(nodes).length, 2, "delete is refused");
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(calls.fetch.length, fetchesBefore, "reset does not fetch after a dead token");
+  assert.match(nodes.get("status").textContent, /本页不再保存/);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, "glm/glm-5.3");
+  assert.deepEqual(calls.set, []);
+});
+
+test("C2 guards: a missing bridge fails closed with disabled controls", async () => {
+  const { nodes } = runPanel({ bridge: false, models: CATALOG });
+  await settle();
+  assert.match(nodes.get("status").textContent, /页面桥接未加载/);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  click(nodes.get("save"));
+  click(nodes.get("add-pair"));
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0);
+});
+
+test("C2 launcher: controls stay disabled until options hydration finishes", async () => {
+  const optionsPending = deferred();
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    models: CATALOG,
+    optionsGet: () => optionsPending.promise,
+  });
+  await settle();
+  assert.equal(calls.get, 1, "options.get is awaiting hydration");
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.equal(rowNodes(nodes).length, 0);
+  click(nodes.get("add-pair"));
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0, "no row may be added before hydration");
+
+  optionsPending.resolve({ pairs: [{ id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER }] });
+  await settle();
+  assert.equal(rowNodes(nodes).length, 1);
+  assert.equal(nodes.get("add-pair").disabled, false);
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, false);
+});
+
+test("C2 launcher: 双缺 hydrates ready with add enabled and save locked", async () => {
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { leadModel: LEAD, workerModel: WORKER },
+    models: CATALOG,
+  });
+  await settle();
+  assert.equal(rowNodes(nodes).length, 1);
+  assert.equal(nodes.get("add-pair").disabled, false);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+  assert.equal(nodes.get("feed-note").hidden, false);
+  assert.deepEqual(calls.set, []);
+});
+
+// ---- 0.15 workflow switching (panel) ----------------------------------------
+
+test("workflow UI: each row renders its selector, role labels and conditional fields", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", name: "Fusion · a", lead: LEAD, worker: WORKER },
+        { id: "sw", name: "Swarm · s", lead: LEAD, worker: WORKER, workflow: "swarm" },
+        { id: "ad", name: "Advisor · d", lead: LEAD, worker: WORKER, workflow: "advisor" },
+        {
+          id: "sw2",
+          name: "Swarm · s2",
+          lead: LEAD,
+          worker: WORKER,
+          workflow: "swarm",
+          workflowOptions: { maxWorkers: 2, verifierModel: "dumate/kimi-k3" },
+        },
+        {
+          id: "ad2",
+          name: "Advisor · d2",
+          lead: LEAD,
+          worker: WORKER,
+          workflow: "advisor",
+          workflowOptions: { mode: "proactive", reviewEverySteps: 5 },
+        },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  const rows = rowNodes(nodes);
+  assert.equal(rows.length, 5);
+
+  // Workflow select offers Fusion / Swarm / Advisor with enum values.
+  const fusionWf = workflowSelectOf(rows[0]);
+  assert.equal(fusionWf.value, "fusion");
+  assert.deepEqual(
+    fusionWf.children.map((option) => [option.value, option.textContent]),
+    [
+      ["fusion", "Fusion"],
+      ["swarm", "Swarm"],
+      ["advisor", "Advisor"],
+    ],
+  );
+
+  // fusion: Lead / Sidekick; no conditional fields visible.
+  assert.equal(labelForOf(rows[0], pickerOf(rows[0], "lead")).textContent, "Lead");
+  assert.equal(labelForOf(rows[0], pickerOf(rows[0], "worker")).textContent, "Sidekick");
+  assert.equal(optionGroupOf(rows[0], "advisor").hidden, true);
+  assert.equal(optionGroupOf(rows[0], "swarm").hidden, true);
+
+  // swarm: 协调者 / 工人; maxWorkers defaults to 3, verifierModel defaults empty.
+  assert.equal(workflowSelectOf(rows[1]).value, "swarm");
+  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "lead")).textContent, "协调者");
+  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "worker")).textContent, "工人");
+  assert.equal(optionGroupOf(rows[1], "swarm").hidden, false);
+  assert.equal(optionGroupOf(rows[1], "advisor").hidden, true);
+  assert.equal(optionControlOf(rows[1], "maxWorkers").value, "3");
+  assert.equal(optionControlOf(rows[1], "maxWorkers").type, "number");
+  assert.equal(optionControlOf(rows[1], "verifierModel").value, "");
+  assert.equal(optionControlOf(rows[1], "verifierModel").type, "text");
+  assert.equal(labelForOf(rows[1], optionControlOf(rows[1], "maxWorkers")).textContent, "最大并发");
+  assert.equal(labelForOf(rows[1], optionControlOf(rows[1], "verifierModel")).textContent, "验证者模型");
+
+  // advisor: 主模型 / 顾问; mode defaults on_demand, reviewEverySteps 10.
+  assert.equal(workflowSelectOf(rows[2]).value, "advisor");
+  assert.equal(labelForOf(rows[2], pickerOf(rows[2], "lead")).textContent, "主模型");
+  assert.equal(labelForOf(rows[2], pickerOf(rows[2], "worker")).textContent, "顾问");
+  assert.equal(optionGroupOf(rows[2], "advisor").hidden, false);
+  assert.equal(optionGroupOf(rows[2], "swarm").hidden, true);
+  assert.equal(optionControlOf(rows[2], "mode").value, "on_demand");
+  assert.equal(optionControlOf(rows[2], "mode").children.map((option) => [option.value, option.textContent]).join("|"), "on_demand,按需|proactive,定期");
+  assert.equal(optionControlOf(rows[2], "reviewEverySteps").value, "10");
+  assert.equal(optionControlOf(rows[2], "reviewEverySteps").type, "number");
+  assert.equal(labelForOf(rows[2], optionControlOf(rows[2], "mode")).textContent, "模式");
+  assert.equal(labelForOf(rows[2], optionControlOf(rows[2], "reviewEverySteps")).textContent, "每 N 步");
+
+  // Loaded workflowOptions render in their inputs.
+  assert.equal(optionControlOf(rows[3], "maxWorkers").value, "2");
+  assert.equal(optionControlOf(rows[3], "verifierModel").value, "dumate/kimi-k3");
+  assert.equal(optionControlOf(rows[4], "mode").value, "proactive");
+  assert.equal(optionControlOf(rows[4], "reviewEverySteps").value, "5");
+
+  // Switching workflow updates labels and visibility immediately.
+  const wfSelect = workflowSelectOf(rows[0]);
+  wfSelect.value = "advisor";
+  fire(nodes, "change", wfSelect);
+  await settle();
+  const updated = rowNodes(nodes)[0];
+  assert.equal(workflowSelectOf(updated).value, "advisor");
+  assert.equal(labelForOf(updated, pickerOf(updated, "lead")).textContent, "主模型");
+  assert.equal(labelForOf(updated, pickerOf(updated, "worker")).textContent, "顾问");
+  assert.equal(optionGroupOf(updated, "advisor").hidden, false);
+  assert.equal(optionGroupOf(updated, "swarm").hidden, true);
+  assert.equal(optionControlOf(updated, "mode").value, "on_demand");
+  assert.equal(optionControlOf(updated, "reviewEverySteps").value, "10");
+
+  // Switching from advisor to swarm hides advisor fields and shows swarm ones.
+  const wf2 = workflowSelectOf(updated);
+  wf2.value = "swarm";
+  fire(nodes, "change", wf2);
+  await settle();
+  const updated2 = rowNodes(nodes)[0];
+  assert.equal(labelForOf(updated2, pickerOf(updated2, "lead")).textContent, "协调者");
+  assert.equal(labelForOf(updated2, pickerOf(updated2, "worker")).textContent, "工人");
+  assert.equal(optionGroupOf(updated2, "advisor").hidden, true);
+  assert.equal(optionGroupOf(updated2, "swarm").hidden, false);
+  assert.equal(optionControlOf(updated2, "maxWorkers").value, "3");
+});
+
+test("workflow save: swarm/advisor rows emit workflow + options, fusion omits them, names carry the prefix", async () => {
+  const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [autoRow] },
+    models: CATALOG,
+  });
+  await settle();
+
+  // Row 1: brand-new Swarm row.
+  click(nodes.get("add-pair"));
+  await settle();
+  let rows = rowNodes(nodes);
+  const lead1 = pickerOf(rows[1], "lead");
+  lead1.value = "dumate/kimi-k3";
+  fire(nodes, "change", lead1);
+  const worker1 = pickerOf(rows[1], "worker");
+  worker1.value = WORKER;
+  fire(nodes, "change", worker1);
+  const wf1 = workflowSelectOf(rows[1]);
+  wf1.value = "swarm";
+  fire(nodes, "change", wf1);
+  await settle();
+  rows = rowNodes(nodes);
+  const maxWorkers = optionControlOf(rows[1], "maxWorkers");
+  maxWorkers.value = "2";
+  fire(nodes, "change", maxWorkers);
+  const verifier = optionControlOf(rows[1], "verifierModel");
+  verifier.value = "dumate/kimi-k31";
+  fire(nodes, "change", verifier);
+  await settle();
+
+  // Row 2: brand-new Advisor row.
+  click(nodes.get("add-pair"));
+  await settle();
+  rows = rowNodes(nodes);
+  const lead2 = pickerOf(rows[2], "lead");
+  lead2.value = LEAD;
+  fire(nodes, "change", lead2);
+  const worker2 = pickerOf(rows[2], "worker");
+  worker2.value = WORKER;
+  fire(nodes, "change", worker2);
+  const wf2 = workflowSelectOf(rows[2]);
+  wf2.value = "advisor";
+  fire(nodes, "change", wf2);
+  await settle();
+  rows = rowNodes(nodes);
+  const mode = optionControlOf(rows[2], "mode");
+  mode.value = "proactive";
+  fire(nodes, "change", mode);
+  const every = optionControlOf(rows[2], "reviewEverySteps");
+  every.value = "7";
+  fire(nodes, "change", every);
+  await settle();
+
+  // Row 3: brand-new Fusion row (the default workflow).
+  click(nodes.get("add-pair"));
+  await settle();
+  rows = rowNodes(nodes);
+  const lead3 = pickerOf(rows[3], "lead");
+  lead3.value = "glm/glm-5.3";
+  fire(nodes, "change", lead3);
+  const worker3 = pickerOf(rows[3], "worker");
+  worker3.value = WORKER;
+  fire(nodes, "change", worker3);
+  await settle();
+
+  rows = rowNodes(nodes);
+  const swarmId = badgeOf(rows[1]).textContent;
+  const advisorId = badgeOf(rows[2]).textContent;
+  const fusionId = badgeOf(rows[3]).textContent;
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  const payload = plainClone(calls.set[0]);
+  assert.deepEqual(payload.pairs[0], autoRow, "the untouched fusion auto row passes through verbatim");
+  assert.deepEqual(payload.pairs[1], {
+    id: swarmId,
+    name: "Swarm · kimi-k3+hy4flash",
+    lead: "dumate/kimi-k3",
+    worker: WORKER,
+    workflow: "swarm",
+    workflowOptions: { maxWorkers: 2, verifierModel: "dumate/kimi-k31" },
+  });
+  assert.deepEqual(payload.pairs[2], {
+    id: advisorId,
+    name: "Advisor · kimi-k31+hy4flash",
+    lead: LEAD,
+    worker: WORKER,
+    workflow: "advisor",
+    workflowOptions: { mode: "proactive", reviewEverySteps: 7 },
+  });
+  assert.deepEqual(payload.pairs[3], {
+    id: fusionId,
+    name: "Fusion · glm-5.3+hy4flash",
+    lead: "glm/glm-5.3",
+    worker: WORKER,
+  });
+  assert.equal("workflow" in payload.pairs[3], false, "fusion omits workflow");
+  assert.equal("workflowOptions" in payload.pairs[3], false, "empty fusion options are omitted");
+  assert.equal(payload.leadModel, LEAD);
+  assert.equal(payload.workerModel, WORKER);
+});
+
+test("workflow options: fusion keeps maxVerifierSteps; unknown and irrelevant fields never leak", async () => {
+  const fusionRow = {
+    id: "fu",
+    name: "Fusion · custom",
+    lead: LEAD,
+    worker: WORKER,
+    workflowOptions: { maxVerifierSteps: 8 },
+  };
+  const swarmRow = {
+    id: "sw",
+    name: "Swarm · custom",
+    lead: LEAD,
+    worker: WORKER,
+    workflow: "swarm",
+    workflowOptions: { maxWorkers: 9, verifierModel: "dumate/kimi-k3", junk: 1, mode: "proactive" },
+  };
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, fusionRow, swarmRow] },
+    models: CATALOG,
+  });
+  await settle();
+  let rows = rowNodes(nodes);
+  assert.equal(rows.length, 3);
+  // Edit both rows' worker so pairForRow rebuilds them from their options.
+  const workerFu = pickerOf(rows[1], "worker");
+  workerFu.value = "glm/glm-5.3";
+  fire(nodes, "change", workerFu);
+  const workerSw = pickerOf(rows[2], "worker");
+  workerSw.value = "glm/glm-5.3";
+  fire(nodes, "change", workerSw);
+  await settle();
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  const saved = plainClone(calls.set[0]).pairs;
+  assert.deepEqual(saved[1], {
+    id: "fu",
+    name: "Fusion · kimi-k31+glm-5.3",
+    lead: LEAD,
+    worker: "glm/glm-5.3",
+    workflowOptions: { maxVerifierSteps: 8 },
+  });
+  assert.equal("workflow" in saved[1], false);
+  assert.deepEqual(saved[2], {
+    id: "sw",
+    name: "Swarm · kimi-k31+glm-5.3",
+    lead: LEAD,
+    worker: "glm/glm-5.3",
+    workflow: "swarm",
+    workflowOptions: { maxWorkers: 4, verifierModel: "dumate/kimi-k3" },
+  });
+});
+
+test("workflow load validation: invalid workflow enum and non-object workflowOptions block save", async () => {
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: LEAD, worker: WORKER },
+        { id: "badwf", lead: LEAD, worker: WORKER, workflow: "bogus" },
+        { id: "badopt", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: ["not", "an", "object"] },
+        { id: "badver", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: 5 } },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  let rows = rowNodes(nodes);
+  assert.equal(rows.length, 4);
+  assert.equal(rowErrorOf(rows[1]).hidden, false);
+  assert.match(rowErrorOf(rows[1]).textContent, /workflow 必须是 fusion\/swarm\/advisor/);
+  assert.match(rowErrorOf(rows[2]).textContent, /workflowOptions 必须是对象/);
+  assert.match(rowErrorOf(rows[3]).textContent, /验证者模型：必须是 provider\/model 字符串/);
+  // The invalid workflow renders the fusion fallback in the selector, but the
+  // row stays errored and keeps its raw value.
+  assert.equal(workflowSelectOf(rows[1]).value, "fusion");
+
+  click(nodes.get("save"));
+  await settle();
+  assert.deepEqual(calls.set, [], "a table with workflow errors never writes");
+  rows = rowNodes(nodes);
+  assert.match(rowErrorOf(rows[1]).textContent, /workflow 必须是 fusion\/swarm\/advisor/);
+  assert.match(rowErrorOf(rows[2]).textContent, /workflowOptions 必须是对象/);
+  assert.match(rowErrorOf(rows[3]).textContent, /验证者模型：必须是 provider\/model 字符串/);
+  assert.match(nodes.get("status").textContent, /badwf：workflow 必须是/);
+  assert.match(nodes.get("status").textContent, /badopt：workflowOptions 必须是对象/);
+});
+
+test("swarm verifierModel validation: provider/model required, fusion refused, empty allowed", async () => {
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "bare" } },
+        { id: "self", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "fusion/auto" } },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  let rows = rowNodes(nodes);
+  assert.equal(rows.length, 2);
+  assert.match(rowErrorOf(rows[0]).textContent, /验证者模型：请用 provider\/model 形式/);
+  assert.equal(optionControlOf(rows[0], "verifierModel").getAttribute("aria-invalid"), "true");
+  assert.match(rowErrorOf(rows[1]).textContent, /验证者模型：不能选 fusion 自身/);
+  assert.equal(optionControlOf(rows[1], "verifierModel").getAttribute("aria-invalid"), "true");
+
+  click(nodes.get("save"));
+  await settle();
+  assert.deepEqual(calls.set, [], "an invalid verifierModel blocks the save");
+
+  // Fix through the UI: a valid verifier saves; clearing it omits workflowOptions.
+  const fix = optionControlOf(rows[0], "verifierModel");
+  fix.value = "dumate/kimi-k3";
+  fire(nodes, "change", fix);
+  const clear = optionControlOf(rows[1], "verifierModel");
+  clear.value = "";
+  fire(nodes, "change", clear);
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  const pairs = plainClone(calls.set[0]).pairs;
+  assert.equal(pairs[0].workflow, "swarm");
+  assert.equal(pairs[0].name, "Swarm · kimi-k31+hy4flash");
+  assert.deepEqual(pairs[0].workflowOptions, { verifierModel: "dumate/kimi-k3" });
+  assert.equal(pairs[1].workflow, "swarm");
+  assert.equal("workflowOptions" in pairs[1], false, "empty verifierModel omits workflowOptions");
+});
+
+test("workflow switch is dirty and survives the P0 hot-save snapshot path", async () => {
+  const posts = [];
+  const pending = deferred();
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      if (posts.length === 1) return pending.promise;
+      return Response.json({ ok: true, revision: "c".repeat(64), pairs: body.pairs, requiresModelRefresh: true });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  // Unchanged table remains a no-op after the workflow fields joined the signature.
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 0);
+
+  // Switching workflow alone marks the row dirty; set maxWorkers too.
+  let row = rowNodes(nodes)[0];
+  const wf = workflowSelectOf(row);
+  wf.value = "swarm";
+  fire(nodes, "change", wf);
+  await settle();
+  const maxWorkers = optionControlOf(rowNodes(nodes)[0], "maxWorkers");
+  maxWorkers.value = "2";
+  fire(nodes, "change", maxWorkers);
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].pairs[0].workflow, "swarm");
+  assert.deepEqual(plainClone(posts[0].pairs[0].workflowOptions), { maxWorkers: 2 });
+  assert.equal(posts[0].pairs[0].name, "Swarm · kimi-k31+hy4flash");
+
+  // While the POST is pending, switch to advisor and set reviewEverySteps.
+  row = rowNodes(nodes)[0];
+  const wf2 = workflowSelectOf(row);
+  wf2.value = "advisor";
+  fire(nodes, "change", wf2);
+  await settle();
+  const every = optionControlOf(rowNodes(nodes)[0], "reviewEverySteps");
+  every.value = "4";
+  fire(nodes, "change", every);
+  await settle();
+
+  pending.resolve(Response.json({ ok: true, revision: "b".repeat(64), pairs: plainClone(posts[0].pairs), requiresModelRefresh: true }));
+  await settle();
+  assert.equal(workflowSelectOf(rowNodes(nodes)[0]).value, "advisor", "the in-flight workflow switch is preserved");
+  assert.equal(optionControlOf(rowNodes(nodes)[0], "reviewEverySteps").value, "4");
+  assert.match(nodes.get("status").textContent, /仍未保存/);
+  assert.equal(nodes.get("save").disabled, false);
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].expectedRevision, "b".repeat(64));
+  const second = plainClone(posts[1].pairs[0]);
+  assert.equal(second.workflow, "advisor");
+  assert.deepEqual(second.workflowOptions, { reviewEverySteps: 4 });
+  assert.equal(second.name, "Advisor · kimi-k31+hy4flash");
+});
+
+test("workflow edit preserves pair-level leadTools, workerTools and clientLabel", async () => {
+  const loadedRow = {
+    id: "sw",
+    name: "Swarm · custom",
+    lead: LEAD,
+    worker: WORKER,
+    workflow: "swarm",
+    workflowOptions: { maxWorkers: 2 },
+    leadTools: ["Read", "Grep"],
+    workerTools: ["Read", "Edit"],
+    clientLabel: "Codex",
+  };
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, loadedRow] },
+    models: CATALOG,
+  });
+  await settle();
+  const rows = rowNodes(nodes);
+  const wf = workflowSelectOf(rows[1]);
+  wf.value = "advisor";
+  fire(nodes, "change", wf);
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  const saved = plainClone(calls.set[0]).pairs[1];
+  assert.equal(saved.id, "sw");
+  assert.equal(saved.workflow, "advisor");
+  assert.equal("workflowOptions" in saved, false, "swarm-only options are dropped when the workflow changes");
+  assert.deepEqual(saved.leadTools, ["Read", "Grep"]);
+  assert.deepEqual(saved.workerTools, ["Read", "Edit"]);
+  assert.equal(saved.clientLabel, "Codex");
+  assert.equal(saved.name, "Advisor · kimi-k31+hy4flash");
 });

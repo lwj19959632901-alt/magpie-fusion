@@ -42,8 +42,25 @@ export const WORKER_TOOL_ID_PREFIX = "toolu_fusionw_";
 /** Lead's own client-executed tool_use ids are the upstream ids; this prefix is
  * only used when the upstream id is missing (defensive). */
 export const LEAD_TOOL_ID_PREFIX = "toolu_fusionl_";
+/** Verifier-injected tool_use ids (fresh verification lane, 0.14 §A). */
+export const VERIFIER_TOOL_ID_PREFIX = "toolu_fusionv_";
+/** Swarm-injected tool_use ids (named worker / batch coordination, 0.15 §3.4). */
+export const SWARM_TOOL_ID_PREFIX = "toolu_fusions_";
 
 export const PENDING_TIMEOUT_DEFAULT_MS = 600_000;
+
+const INTERNAL_TOOL_ID_PREFIXES = Object.freeze([
+  LEAD_TOOL_ID_PREFIX,
+  WORKER_TOOL_ID_PREFIX,
+  VERIFIER_TOOL_ID_PREFIX,
+  SWARM_TOOL_ID_PREFIX,
+]);
+
+/** True for every gateway-injected tool_use id prefix (lead/worker/verifier/swarm). */
+export function isInjectedToolUseId(id) {
+  if (typeof id !== "string") return false;
+  return INTERNAL_TOOL_ID_PREFIXES.some((prefix) => id.startsWith(prefix));
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -299,14 +316,14 @@ export function sanitizeClientMessages(messages) {
     if (!isPlainObject(message)) continue;
     const blocks = contentBlocks(message.content);
     if (message.role === "assistant") {
-      const injected = blocks.some((block) => block.type === "tool_use" && typeof block.id === "string" && block.id.startsWith(WORKER_TOOL_ID_PREFIX));
+      const injected = blocks.some((block) => block.type === "tool_use" && typeof block.id === "string" && isInjectedToolUseId(block.id));
       if (injected) continue;
       out.push({ role: "assistant", content: blocks.map((block) => ({ ...block })) });
       continue;
     }
     if (message.role === "user") {
       const kept = blocks.filter(
-        (block) => !(block.type === "tool_result" && typeof block.tool_use_id === "string" && block.tool_use_id.startsWith(WORKER_TOOL_ID_PREFIX)),
+        (block) => !(block.type === "tool_result" && typeof block.tool_use_id === "string" && isInjectedToolUseId(block.tool_use_id)),
       );
       if (!kept.length && blocks.length) continue;
       out.push({ role: "user", content: kept.map((block) => ({ ...block })) });
@@ -381,8 +398,26 @@ export function stripClientImages(messages) {
 // pending map
 // ---------------------------------------------------------------------------
 
+const OWNER_PATTERN = /^[a-z0-9:_-]{1,64}$/;
+
+/** Accept any non-empty trimmed owner token; fall back to "worker" when invalid. */
+function normalizeOwner(owner) {
+  if (typeof owner !== "string") return "worker";
+  const trimmed = owner.trim();
+  if (!trimmed || !OWNER_PATTERN.test(trimmed)) return "worker";
+  return trimmed;
+}
+
 function pendingId(owner) {
-  return `${owner === "worker" ? WORKER_TOOL_ID_PREFIX : LEAD_TOOL_ID_PREFIX}${randomUUID().replace(/-/g, "")}`;
+  const prefix =
+    owner === "worker"
+      ? WORKER_TOOL_ID_PREFIX
+      : owner === "verifier"
+        ? VERIFIER_TOOL_ID_PREFIX
+        : owner === "lead"
+          ? LEAD_TOOL_ID_PREFIX
+          : SWARM_TOOL_ID_PREFIX;
+  return `${prefix}${randomUUID().replace(/-/g, "")}`;
 }
 
 /**
@@ -428,11 +463,12 @@ export function createSessionBridge(options = {}) {
   return {
     /** Reserve a tool_use id before it is written to the response stream. */
     register(entry = {}) {
-      const id = typeof entry.id === "string" && entry.id ? entry.id : pendingId(entry.owner);
+      const owner = normalizeOwner(entry.owner);
+      const id = typeof entry.id === "string" && entry.id ? entry.id : pendingId(owner);
       if (pending.has(id)) throw new Error(`duplicate tool_use id ${id}`);
       const record = {
         id,
-        owner: entry.owner === "lead" ? "lead" : "worker",
+        owner,
         sessionKey: String(entry.sessionKey ?? ""),
         name: typeof entry.name === "string" ? entry.name : "",
         workerToolUseId: typeof entry.workerToolUseId === "string" ? entry.workerToolUseId : null,
@@ -469,8 +505,9 @@ export function createSessionBridge(options = {}) {
      * Attribute one client continuation.
      * Returns one of:
      *   {kind:'new-turn'}
-     *   {kind:'worker'|'lead', ids, entries}
-     *   {kind:'waiting', missing}
+     *   {kind:'worker'|'lead'|'verifier'|'swarm:<name>', ids, entries}
+     *   {kind:'multi', owner:'mixed', owners, groups, ids, entries}
+     *   {kind:'waiting', missing, owners}
      *   {kind:'unknown', ids}
      */
     classify({ sessionKey, toolResultIds = [] } = {}) {
@@ -482,10 +519,27 @@ export function createSessionBridge(options = {}) {
         return { kind: "unknown", ids: [...new Set(toolResultIds)] };
       }
       const owners = new Set(matched.map((entry) => entry.owner));
-      if (owners.size > 1) {
-        return { kind: "unknown", ids: matched.map((entry) => entry.id), reason: "mixed-owners" };
+      const ownerList = [...owners];
+      if (ownerList.length > 1) {
+        // Multi-owner continuation (Swarm wave): wait until every pending id
+        // of every matched owner in this session has arrived, then group.
+        const sessionIds = [...(bySession.get(sessionKey) ?? [])].filter((id) => owners.has(pending.get(id)?.owner));
+        const missing = sessionIds.filter((id) => !toolResultIds.includes(id));
+        if (missing.length) return { kind: "waiting", missing, owners: ownerList };
+        const groups = ownerList.map((owner) => {
+          const entries = matched.filter((entry) => entry.owner === owner);
+          return { owner, ids: entries.map((entry) => entry.id), entries };
+        });
+        return {
+          kind: "multi",
+          owner: "mixed",
+          owners: ownerList,
+          groups,
+          ids: matched.map((entry) => entry.id),
+          entries: matched,
+        };
       }
-      const owner = matched[0].owner;
+      const owner = ownerList[0];
       const sessionIds = new Set([...(bySession.get(sessionKey) ?? [])].filter((id) => pending.get(id)?.owner === owner));
       const missing = [...sessionIds].filter((id) => !toolResultIds.includes(id));
       if (missing.length) return { kind: "waiting", missing, owners: owner };
@@ -527,10 +581,10 @@ export function createSessionBridge(options = {}) {
     },
 
     stats() {
-      const byOwner = { lead: 0, worker: 0 };
+      const byOwner = { lead: 0, worker: 0, verifier: 0 };
       const sessions = {};
       for (const entry of pending.values()) {
-        byOwner[entry.owner] += 1;
+        byOwner[entry.owner] = (byOwner[entry.owner] ?? 0) + 1;
         sessions[entry.sessionKey] = (sessions[entry.sessionKey] ?? 0) + 1;
       }
       return { total: pending.size, byOwner, sessions };

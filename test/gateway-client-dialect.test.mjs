@@ -387,7 +387,7 @@ test("leadSystemBase: the no-arg default bytes are unchanged; other labels subst
           `- 你的工具里没有 Edit / Write / Bash 一类写工具；工作区改动只能通过 fusion_delegate 交给 Worker。\n` +
           `- 你还有 fusion_submit_result（仅 takeover 后）、fusion_read_state、fusion_takeover、fusion_finish_direct。\n` +
           `- Worker 的工具调用会以本会话的 tool_use 出现，由 Anthropic 的原生权限面执行；用户拒绝时你会看到拒绝结果。\n` +
-          `- 本版本不自动执行验收命令：accept 表示"已审查"，不是"测试通过"。\n` +
+          `- 工单冻结的验收命令（checks）在 Worker 提交 completed 报告后，由全新上下文的独立验收器通过客户端 shell 工具执行（Anthropic 的原生权限与拒绝仍然生效）；accept 会如实记录当前 verification（verified / failed / unverified）。验收失败（failed）时 accept 需传有实质理由的 verificationOverride，且仍记为 failed；未验证（unverified）必须如实说明。\n` +
           `- Worker 路由：magpie/workbuddy/hy4flash。状态见 magpie 网关的 Fusion 插件（任务记录与运行日志在 magpie 日志里）。\n`,
       ),
       "leadSystemBase() reproduces the default string byte-for-byte",

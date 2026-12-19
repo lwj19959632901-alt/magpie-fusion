@@ -226,6 +226,11 @@ test("createMagpieCallLlm: the sentinel runs before the HTTP write on the stream
     callLlm({ route: { providerId: "magpie", modelId: "fusion/auto", baseUrl: "http://127.0.0.1:3425", apiKey: MAGPIE_API_KEY, role: "lead" } }),
     /lead\/worker 不能指向 fusion 自身/,
   );
+  // The sentinel is case-insensitive: a mixed-case provider segment is still fusion itself.
+  await assert.rejects(
+    callLlm({ route: { providerId: "magpie", modelId: "Fusion/auto", baseUrl: "http://127.0.0.1:3425", apiKey: MAGPIE_API_KEY, role: "lead" } }),
+    /lead\/worker 不能指向 fusion 自身/,
+  );
   assert.deepEqual(writes, [], "no HTTP write for a self-loop route");
 
   // A route that only becomes self-referential between the two checks is still
@@ -234,7 +239,7 @@ test("createMagpieCallLlm: the sentinel runs before the HTTP write on the stream
   const mutable = { ...route };
   const llm = createMagpieCallLlm({
     callMessages: async (request) => {
-      mutable.modelId = "fusion/auto";
+      mutable.modelId = "FUSION/auto";
       sentinelRuns += 1;
       await request.fetchImpl("http://127.0.0.1:1/v1/messages", { method: "POST", body: "{}", stream: true });
       return { content: [] };

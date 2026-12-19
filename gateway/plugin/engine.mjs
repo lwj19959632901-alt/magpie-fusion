@@ -33,11 +33,19 @@ import os from "node:os";
 import path from "node:path";
 
 import { SESSION_HEADERS, clientLabelFor } from "../client-codec.mjs";
+import { createAdvisorCoordinator } from "../advisor.mjs";
 import { createCoordinator } from "../coordinator.mjs";
 import { createStreamWriter, deriveSessionKey } from "../session-bridge.mjs";
+import { createSwarmCoordinator } from "../swarm.mjs";
 import { loadPrompts } from "../prompts.mjs";
 import { createGatewayStore } from "../store.mjs";
-import { fusionDataDir, resolveLeadTimeoutMs } from "./pairs.mjs";
+import {
+  DEFAULT_WORKFLOW,
+  WORKFLOWS,
+  fusionDataDir,
+  normalizeWorkflowOptions,
+  resolveLeadTimeoutMs,
+} from "./pairs.mjs";
 import { createMagpieCallLlm, resolveMagpieRoute } from "./routes.mjs";
 
 /** The plugin's own data dir; M4 asserts it never equals the legacy one. */
@@ -297,6 +305,23 @@ export function createFusionEngine(options = {}) {
     );
   }
   const primaryLeadModel = leadModels[0] ?? options.leadModel;
+  // 0.15 workflow selection: Fusion (Lead + Worker), Swarm (Coordinator +
+  // named workers) or Advisor (Main + tool-less advisor). The slot mapping is
+  // shared across workflows: lead slot -> Lead / Coordinator / Main, worker
+  // slot -> Worker / default Swarm worker / Advisor.
+  const requestedWorkflow =
+    options.workflow === undefined || options.workflow === null
+      ? DEFAULT_WORKFLOW
+      : typeof options.workflow === "string"
+        ? options.workflow.trim() || DEFAULT_WORKFLOW
+        : options.workflow;
+  if (!WORKFLOWS.includes(requestedWorkflow)) {
+    throw new Error(
+      `Fusion 插件 workflow 不合法：${JSON.stringify(options.workflow ?? null)}（只支持 ${WORKFLOWS.join("/")}）`,
+    );
+  }
+  const workflow = requestedWorkflow;
+  const workflowOptions = normalizeWorkflowOptions(workflow, options.workflowOptions);
   const leadRoute = resolveMagpieRoute(primaryLeadModel, { role: "lead" });
   // Every route in the list gets the self-loop sentinel again at resolution
   // (and once more per outbound write). Duplicates never reach this point:
@@ -305,7 +330,13 @@ export function createFusionEngine(options = {}) {
     resolveMagpieRoute(modelId, { role: "lead" }),
   );
   const leadTimeoutMs = resolveLeadTimeoutMs({ leadTimeoutMs: options.leadTimeoutMs });
-  const workerRoute = resolveMagpieRoute(options.workerModel ?? primaryLeadModel, { role: "worker" });
+  const workerRole = workflow === "advisor" ? "advisor" : "worker";
+  const workerRoute = resolveMagpieRoute(options.workerModel ?? primaryLeadModel, { role: workerRole });
+  const verifierModelId =
+    workflow === "swarm" ? String(options.verifierModel ?? workflowOptions.verifierModel ?? "").trim() : "";
+  const verifierRoute = verifierModelId
+    ? resolveMagpieRoute(verifierModelId, { role: "verifier" })
+    : workerRoute;
   const env = options.env ?? process.env;
   const dataDir = options.dataDir ? path.resolve(options.dataDir) : pluginDataDir(env);
   const dbFile = options.dbFile ? path.resolve(options.dbFile) : path.join(dataDir, PLUGIN_DB_NAME);
@@ -315,20 +346,30 @@ export function createFusionEngine(options = {}) {
     options.callLlm ?? createMagpieCallLlm({ callMessages: options.callMessages, fetchImpl: options.fetchImpl });
   const log = typeof options.log === "function" ? options.log : () => {};
 
-  // coordinatorFactory is an internal test seam; production always uses the
-  // real createCoordinator. The stream writer factory is injected per contract
-  // §4/§5 (the coordinator must not import session-bridge itself).
-  const makeCoordinator = options.coordinatorFactory ?? createCoordinator;
+  // Factory seams are internal test hooks; production dispatches on workflow
+  // to the real coordinator (fusion -> createCoordinator, advisor ->
+  // createAdvisorCoordinator, swarm -> createSwarmCoordinator). All three
+  // receive the same public option surface, including the self-loop-checked
+  // routes and resolveRoute for per-worker model overrides.
+  const makeCoordinator =
+    workflow === "advisor"
+      ? options.advisorFactory ?? createAdvisorCoordinator
+      : workflow === "swarm"
+        ? options.swarmFactory ?? createSwarmCoordinator
+        : options.coordinatorFactory ?? createCoordinator;
   const coordinator = makeCoordinator({
     store,
     leadRoute,
     leadRoutes,
     leadTimeoutMs,
     workerRoute,
+    verifierRoute,
+    resolveRoute: (modelId, role = "worker") => resolveMagpieRoute(modelId, { role }),
     prompts,
     callLlm,
     streamWriter: createStreamWriter,
     config: options.config,
+    workflowOptions,
     log,
   });
 
@@ -434,6 +475,9 @@ export function createFusionEngine(options = {}) {
     leadRoutes,
     leadTimeoutMs,
     workerRoute,
+    verifierRoute,
+    workflow,
+    workflowOptions,
     dataDir,
     dbFile,
     samplesDir: options.samplesDir ?? path.join(dataDir, "gateway-samples"),

@@ -30,11 +30,17 @@ export const SUBMIT_TOOL = "fusion_submit_result";
 /** Worker-side read-only state tool (model-like prompt refers to it). */
 export const READ_STATE_TOOL = "fusion_read_state";
 
+/** The internal tool that submits a structured verification report (0.14 §A). */
+export const VERIFICATION_SUBMIT_TOOL = "fusion_submit_verification";
+/** Statuses a verifier may report for one frozen check (contract §A2). */
+export const VERIFICATION_CHECK_STATUSES = Object.freeze(["passed", "failed", "error", "skipped"]);
+
 /** statuses a Worker report may carry (contracts.ts:156-168). */
 export const REPORT_STATUSES = Object.freeze(["completed", "blocked", "needs-decision"]);
 
 const MAX_SUMMARY_CHARS = 16_000;
 const MAX_UNRESOLVED = 30;
+const MAX_VERIFICATION_SUMMARY_CHARS = 2000;
 
 /** Default transport retry budget per Worker step: 1 retry = 2 attempts. */
 export const DEFAULT_MAX_TRANSPORT_RETRIES = 1;
@@ -160,6 +166,91 @@ export function normalizeWorkerReport(input) {
 }
 
 /**
+ * Validate + normalize a fusion_submit_verification payload (contract §A2/A4).
+ *
+ * `checks` is the frozen work-order check list. The submitted report must cover
+ * every frozen check id exactly once (no unknown ids, no duplicates). Returns
+ * `{ summary, checks: [{ id, status, exitCode, summary }] }` in frozen check
+ * order; throws a FusionError with code `verification_report_invalid` whose
+ * details name the offending ids/fields otherwise.
+ */
+export function normalizeVerificationReport(input, checks = []) {
+  const frozen = Array.isArray(checks) ? checks : [];
+  const frozenIds = [];
+  for (const check of frozen) {
+    if (check && typeof check.id === "string" && check.id && !frozenIds.includes(check.id)) frozenIds.push(check.id);
+  }
+  const frozenSet = new Set(frozenIds);
+  const details = { missing: [], unknown: [], duplicate: [], badStatus: [], badSummary: [], badExitCode: [] };
+  const reject = (message) => {
+    const out = {};
+    for (const [key, value] of Object.entries(details)) if (value.length) out[key] = value;
+    throw fusionError("verification_report_invalid", message, out);
+  };
+
+  if (!isPlainObject(input)) reject("fusion_submit_verification 需要对象参数");
+
+  const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+  if (!summary) details.badSummary.push({ field: "summary", length: 0 });
+  else if (summary.length > MAX_VERIFICATION_SUMMARY_CHARS) details.badSummary.push({ field: "summary", length: summary.length });
+
+  if (!Array.isArray(input.checks)) {
+    for (const id of frozenIds) details.missing.push(id);
+    reject("checks 必须是数组，并覆盖每个冻结 check id 恰好一次");
+  }
+
+  const seen = new Set();
+  const byId = new Map();
+  for (const entry of input.checks) {
+    if (!isPlainObject(entry)) {
+      details.unknown.push("");
+      continue;
+    }
+    const id = typeof entry.id === "string" ? entry.id : "";
+    if (!id || !frozenSet.has(id)) {
+      details.unknown.push(id);
+      continue;
+    }
+    if (seen.has(id)) {
+      if (!details.duplicate.includes(id)) details.duplicate.push(id);
+      continue;
+    }
+    seen.add(id);
+
+    const status = typeof entry.status === "string" ? entry.status : "";
+    if (!VERIFICATION_CHECK_STATUSES.includes(status)) details.badStatus.push({ id, status });
+
+    let exitCode = null;
+    if (entry.exitCode !== undefined && entry.exitCode !== null) {
+      if (typeof entry.exitCode === "number" && Number.isInteger(entry.exitCode)) exitCode = entry.exitCode;
+      else details.badExitCode.push({ id, exitCode: entry.exitCode });
+    }
+
+    let checkSummary = "";
+    if (entry.summary !== undefined && entry.summary !== null) {
+      if (typeof entry.summary !== "string") {
+        details.badSummary.push({ id, length: 0 });
+      } else {
+        checkSummary = entry.summary.trim();
+        if (checkSummary.length > MAX_VERIFICATION_SUMMARY_CHARS) details.badSummary.push({ id, length: checkSummary.length });
+      }
+    }
+    if ((status === "failed" || status === "error") && !checkSummary) {
+      details.badSummary.push({ id, length: 0 });
+    }
+    byId.set(id, { id, status, exitCode, summary: checkSummary });
+  }
+
+  for (const id of frozenIds) if (!seen.has(id)) details.missing.push(id);
+  if (Object.values(details).some((list) => list.length > 0)) reject("fusion_submit_verification 校验失败");
+
+  return {
+    summary,
+    checks: frozenIds.map((id) => byId.get(id)),
+  };
+}
+
+/**
  * Create a Worker loop (a step machine, not a running promise):
  *
  *   start(brief, blocks)       -> messages = [user: [text: brief, ...blocks]] ([user: brief] when no blocks)
@@ -181,6 +272,13 @@ export function normalizeWorkerReport(input) {
  *   onCall           ({step, status, tools, durationMs, usage, error}) => void
  *   readState        () => object (fusion_read_state payload)
  *   internalToolNames Set of gateway-internal tool names (submit/read_state)
+ *   submitTool       name of the internal submit tool (default SUBMIT_TOOL)
+ *   normalizeSubmit  (input) => report; throws on invalid input (default normalizeWorkerReport)
+ *   internalToolHandlers  { [toolName]: (input) => string | object | Promise<...> }
+ *                    additional gateway-internal tools answered in-process
+ *                    (never emitted to the client)
+ *   requireToolCallBeforeSubmit  when true, a submitTool call is rejected
+ *                    until at least one external tool call was emitted
  *   maxTransportRetries  bounded retry count for transient transport errors
  *                    (default 1 = 2 attempts; 0 disables)
  *   retryDelayMs     base backoff for that retry (default 200, jittered
@@ -192,6 +290,10 @@ export function createWorkerLoop(options = {}) {
   const callLlm = options.callLlm;
   const onCall = typeof options.onCall === "function" ? options.onCall : () => {};
   const readState = typeof options.readState === "function" ? options.readState : () => ({ phase: "unknown" });
+  const submitTool = typeof options.submitTool === "string" && options.submitTool ? options.submitTool : SUBMIT_TOOL;
+  const normalizeSubmit = typeof options.normalizeSubmit === "function" ? options.normalizeSubmit : normalizeWorkerReport;
+  const internalToolHandlers = isPlainObject(options.internalToolHandlers) ? options.internalToolHandlers : {};
+  const requireToolCallBeforeSubmit = options.requireToolCallBeforeSubmit === true;
   const maxSteps = Number.isFinite(options.maxSteps) && options.maxSteps > 0 ? Math.floor(options.maxSteps) : DEFAULT_POLICY.maxWorkerSteps;
   const maxTokens = Number.isFinite(options.maxTokens) && options.maxTokens > 0 ? Math.floor(options.maxTokens) : 8192;
   // Sampling/thinking passthrough, aligned with the coordinator's lead call:
@@ -210,9 +312,11 @@ export function createWorkerLoop(options = {}) {
     : DEFAULT_RETRY_DELAY_MS;
   let tools = Array.isArray(options.tools) ? options.tools : [];
   const allowed = new Set(tools.map((tool) => tool.name).filter(Boolean));
+  const internalNames = new Set([READ_STATE_TOOL, ...Object.keys(internalToolHandlers).filter((name) => typeof internalToolHandlers[name] === "function")]);
 
   let messages = [];
   let steps = 0;
+  let toolCallsEmitted = 0;
   let aborted = null;
   let finished = false;
   // Cancels a pending retry backoff when abort() is called mid-wait.
@@ -228,6 +332,27 @@ export function createWorkerLoop(options = {}) {
 
   function pushResults(blocks) {
     messages.push({ role: "user", content: blocks });
+  }
+
+  /** Answer one gateway-internal tool call in-process (never emitted to the client). */
+  async function answerInternalCall(call) {
+    try {
+      const input = call.input ?? {};
+      if (call.name === READ_STATE_TOOL && typeof internalToolHandlers[READ_STATE_TOOL] !== "function") {
+        return { type: "tool_result", tool_use_id: call.id, content: JSON.stringify(readState()) };
+      }
+      const handler = internalToolHandlers[call.name];
+      const value = await handler(input);
+      const content = typeof value === "string" ? value : JSON.stringify(value ?? null);
+      return { type: "tool_result", tool_use_id: call.id, content };
+    } catch (err) {
+      return {
+        type: "tool_result",
+        tool_use_id: call.id,
+        is_error: true,
+        content: `内部工具 ${call.name} 执行失败：${err?.message ?? err}`,
+      };
+    }
   }
 
   /** Internal retry budget per step: an invalid submit or unknown tool gets corrected by the model. */
@@ -277,48 +402,68 @@ export function createWorkerLoop(options = {}) {
         return { kind: "incomplete", text, usage: response.usage };
       }
 
-      const submit = toolUses.find((call) => call.name === SUBMIT_TOOL);
+      const submit = toolUses.find((call) => call.name === submitTool);
       if (submit) {
         pushAssistant(content);
-        try {
-          const report = normalizeWorkerReport(submit.input);
+        let rejection = null;
+        let report = null;
+        if (requireToolCallBeforeSubmit && toolCallsEmitted === 0) {
+          rejection = fusionError(
+            "submit_requires_tool_call",
+            `尚未通过工具运行任何验收命令；请先运行冻结的 checks，再调用 ${submitTool}`,
+          );
+        }
+        if (!rejection) {
+          try {
+            report = normalizeSubmit(submit.input);
+          } catch (err) {
+            rejection = err;
+          }
+        }
+        if (!rejection) {
           finished = true;
           return { kind: "report", report, text, usage: response.usage };
-        } catch (err) {
-          retries += 1;
-          if (retries > 2) return { kind: "error", error: err, message: String(err?.message ?? err) };
-          pushResults([
-            {
-              type: "tool_result",
-              tool_use_id: submit.id,
-              is_error: true,
-              content: `您的 fusion_submit_result 被拒绝：${err?.message ?? err}。请修正后重新提交。`,
-            },
-          ]);
-          continue;
         }
-      }
-
-      // Internal read-only state tool: answered in-process, never emitted.
-      const stateCalls = toolUses.filter((call) => call.name === READ_STATE_TOOL);
-      const external = toolUses.filter((call) => call.name !== READ_STATE_TOOL);
-      if (stateCalls.length) {
-        pushAssistant(content);
-        // Every tool_use of one assistant message needs a result before the
-        // next request. A mixed step cannot emit the external calls (that would
-        // be half a step), so they get an explicit error and are retried.
+        retries += 1;
+        if (retries > 2) return { kind: "error", error: rejection, message: String(rejection?.message ?? rejection) };
+        const message = `您的 ${submitTool} 被拒绝：${rejection?.message ?? rejection}。请修正后重新提交。`;
         pushResults(
           toolUses.map((call) =>
-            call.name === READ_STATE_TOOL
-              ? { type: "tool_result", tool_use_id: call.id, content: JSON.stringify(readState()) }
+            call === submit || call.id === submit.id
+              ? { type: "tool_result", tool_use_id: call.id, is_error: true, content: message }
               : {
                   type: "tool_result",
                   tool_use_id: call.id,
                   is_error: true,
-                  content: "同一步里不要混用 fusion_read_state 和普通工具；请在下一步单独调用普通工具。",
+                  content: `本步包含被拒绝的 ${submitTool} 调用，其余工具调用未执行；请修正后重新提交。`,
                 },
           ),
         );
+        continue;
+      }
+
+      // Internal tools: answered in-process, never emitted to the client.
+      const internalCalls = toolUses.filter((call) => internalNames.has(call.name));
+      const external = toolUses.filter((call) => !internalNames.has(call.name));
+      if (internalCalls.length) {
+        pushAssistant(content);
+        // Every tool_use of one assistant message needs a result before the
+        // next request. A mixed step cannot emit the external calls (that would
+        // be half a step), so they get an explicit error and are retried.
+        const names = [...new Set(internalCalls.map((call) => call.name))];
+        const mixedMessage = `同一步里不要混用 ${names.join("、")} 和普通工具；请在下一步单独调用普通工具。`;
+        const results = await Promise.all(
+          toolUses.map(async (call) => {
+            if (internalNames.has(call.name)) return answerInternalCall(call);
+            return {
+              type: "tool_result",
+              tool_use_id: call.id,
+              is_error: true,
+              content: mixedMessage,
+            };
+          }),
+        );
+        pushResults(results);
         continue;
       }
 
@@ -343,7 +488,7 @@ export function createWorkerLoop(options = {}) {
                   is_error: true,
                   content:
                     `工具 "${call.name}" 不在本会话的工具面内（可用：${[...allowed].join(", ") || "无"}）。` +
-                    `不要发明工具名：改用可用工具，或用 fusion_submit_result 汇报你无法完成的部分。`,
+                    `不要发明工具名：改用可用工具，或用 ${submitTool} 汇报你无法完成的部分。`,
                 },
           ),
         );
@@ -358,6 +503,7 @@ export function createWorkerLoop(options = {}) {
       }
 
       pushAssistant(content);
+      toolCallsEmitted += external.length;
       return {
         kind: "tools",
         calls: external.map((call) => ({
@@ -386,6 +532,7 @@ export function createWorkerLoop(options = {}) {
         ? [{ role: "user", content: [{ type: "text", text }, ...blocks.map((block) => ({ ...block }))] }]
         : [{ role: "user", content: text }];
       steps = 0;
+      toolCallsEmitted = 0;
       aborted = null;
       finished = false;
       abortWaiters.clear();
@@ -398,6 +545,31 @@ export function createWorkerLoop(options = {}) {
       pushResults(toolResults);
       // A result arrival means the Worker is continuing the same turn.
       finished = false;
+    },
+
+    /**
+     * Attach an in-process note (e.g. unread board mentions) as a text block
+     * on the pending user message; keeps tool_result blocks first. Used by
+     * Swarm before a worker's next step so the note never reaches the client.
+     */
+    note(text) {
+      const value = String(text ?? "").trim();
+      if (!value) return;
+      const last = messages[messages.length - 1];
+      if (!last || last.role !== "user") {
+        messages.push({ role: "user", content: [{ type: "text", text: value }] });
+        return;
+      }
+      if (typeof last.content === "string") {
+        last.content = [
+          { type: "text", text: last.content },
+          { type: "text", text: value },
+        ];
+      } else if (Array.isArray(last.content)) {
+        last.content.push({ type: "text", text: value });
+      } else {
+        last.content = [{ type: "text", text: value }];
+      }
     },
 
     abort(reason) {
@@ -429,6 +601,8 @@ export function createWorkerLoop(options = {}) {
         finished,
         route: route ? { providerId: route.providerId, modelId: route.modelId } : null,
         tools: [...allowed],
+        submitTool,
+        toolCalls: toolCallsEmitted,
       };
     },
   };

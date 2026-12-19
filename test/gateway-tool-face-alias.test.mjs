@@ -9,7 +9,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { isGatewayInternalTool, leadToolsFor, workerToolsFor } from "../gateway/coordinator.mjs";
+import {
+  VERIFICATION_TOOL_DEFINITION,
+  isGatewayInternalTool,
+  isShellTool,
+  isWriteTool,
+  leadToolsFor,
+  verifierFace,
+  verifierToolsFor,
+  workerToolsFor,
+} from "../gateway/coordinator.mjs";
 
 const MIXED_TOOLS = [
   { name: "fusion_delegate", description: "bare internal name", input_schema: { type: "object", properties: {} } },
@@ -126,4 +135,99 @@ test("workerToolsFor: MCP-aliased fusion tools never reach the Worker face (conf
   ]) {
     assert.equal(names.includes(forbidden), false, `${forbidden} must not reach the Worker`);
   }
+});
+
+test("shell classifier split: isShellTool covers shell names/aliases, never file-write or read tools", () => {
+  for (const name of [
+    "Bash",
+    "bash",
+    "powershell",
+    "pwsh",
+    "local_shell",
+    "run_command",
+    "run_shell",
+    "code_execution",
+    "shell_exec",
+    "mcp__x__bash",
+    "mcp__x__shell",
+  ]) {
+    assert.equal(isShellTool(name), true, `${name} should classify as a shell tool`);
+  }
+  for (const name of ["Edit", "Write", "MultiEdit", "apply_patch", "create_file", "Read", "Grep", "Glob", "WebFetch", "fusion_delegate", "BashTool", "", null]) {
+    assert.equal(isShellTool(name), false, `${String(name)} should not classify as a shell tool`);
+  }
+  // isWriteTool keeps its historical union (file writes OR shell tools).
+  for (const name of ["Edit", "Write", "apply_patch", "Bash", "run_command", "mcp__x__bash"]) {
+    assert.equal(isWriteTool(name), true, `${name} should stay a write tool`);
+  }
+  for (const name of ["Read", "Grep", "BashTool"]) {
+    assert.equal(isWriteTool(name), false, `${name} should not be a write tool`);
+  }
+});
+
+test("verification submit tool is gateway-internal (bare + MCP alias) and excluded from Lead/Worker faces", () => {
+  for (const name of [
+    "fusion_submit_verification",
+    "mcp__plugin_other-host_fusion__fusion_submit_verification",
+    "mcp__x__fusion_submit_verification",
+  ]) {
+    assert.equal(isGatewayInternalTool(name), true, `${name} should be gateway-internal`);
+  }
+  const CLIENT = [
+    { name: "Bash", description: "run", input_schema: { type: "object", properties: {} } },
+    { name: "fusion_submit_verification", description: "bare internal", input_schema: { type: "object", properties: {} } },
+    {
+      name: "mcp__x__fusion_submit_verification",
+      description: "aliased internal",
+      input_schema: { type: "object", properties: {} },
+    },
+    { name: "Read", description: "read", input_schema: { type: "object", properties: {} } },
+  ];
+  assert.deepEqual(leadToolsFor(CLIENT).map((tool) => tool.name), ["Read"]);
+  assert.deepEqual(workerToolsFor(CLIENT, null).map((tool) => tool.name), ["Bash", "Read"]);
+  // A ceiling naming the internal tool cannot re-admit it.
+  assert.deepEqual(
+    leadToolsFor(CLIENT, ["fusion_submit_verification", "mcp__x__fusion_submit_verification", "Read"]).map((tool) => tool.name),
+    ["Read"],
+  );
+  assert.deepEqual(
+    workerToolsFor(CLIENT, ["fusion_submit_verification", "mcp__x__fusion_submit_verification", "Bash"]).map((tool) => tool.name),
+    ["Bash"],
+  );
+});
+
+test("verifierToolsFor: shell-only client face, intersected with workerTools ceiling, internals excluded", () => {
+  const CLIENT = [
+    { name: "Read", description: "read", input_schema: { type: "object", properties: {} } },
+    { name: "Edit", description: "edit", input_schema: { type: "object", properties: {} } },
+    { name: "Write", description: "write", input_schema: { type: "object", properties: {} } },
+    { name: "Bash", description: "run bash", input_schema: { type: "object", properties: {} } },
+    { name: "run_command", description: "run command", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__x__shell", description: "aliased shell", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__x__other_tool", description: "unrelated", input_schema: { type: "object", properties: {} } },
+  ];
+  assert.deepEqual(verifierToolsFor(CLIENT).map((tool) => tool.name), ["Bash", "run_command", "mcp__x__shell"]);
+  assert.deepEqual(verifierToolsFor(CLIENT, ["Read", "Bash"]).map((tool) => tool.name), ["Bash"]);
+  assert.deepEqual(verifierToolsFor(CLIENT, ["Read", "Edit", "Write"]).map((tool) => tool.name), []);
+  assert.deepEqual(verifierToolsFor(CLIENT, []).map((tool) => tool.name), []);
+  // Cloned tools keep description/input_schema shape.
+  const [bash] = verifierToolsFor(CLIENT, ["Bash"]);
+  assert.equal(bash.description, "run bash");
+  assert.deepEqual(bash.input_schema, { type: "object", properties: {} });
+});
+
+test("verifierFace: shell tools + fusion_submit_verification + read_state only (no read/write/edit)", () => {
+  const shell = [{ name: "Bash", description: "run", input_schema: { type: "object", properties: {} } }];
+  const face = verifierFace(shell);
+  assert.deepEqual(face.map((tool) => tool.name), ["Bash", "fusion_submit_verification", "fusion_read_state"]);
+  assert.equal(face[1], VERIFICATION_TOOL_DEFINITION);
+  for (const forbidden of ["Read", "Edit", "Write", "Grep", "Glob"]) {
+    assert.equal(face.some((tool) => tool.name === forbidden), false, `${forbidden} must not reach the verifier`);
+  }
+  const schema = VERIFICATION_TOOL_DEFINITION.input_schema;
+  assert.equal(schema.type, "object");
+  assert.ok(schema.properties.summary);
+  assert.equal(schema.properties.checks.type, "array");
+  assert.deepEqual(schema.properties.checks.items.properties.status.enum, ["passed", "failed", "error", "skipped"]);
+  assert.equal(face[2].name, "fusion_read_state");
 });

@@ -101,11 +101,14 @@ import {
   resolvePair,
   resolvePairWorkerTools,
   resolvePairsFile,
+  resolveVerifierModel,
+  resolveWorkflow,
+  resolveWorkflowOptions,
   writePairsJs,
 } from "./pairs.mjs";
 
 export const PROVIDER_ID = "fusion";
-export const PROVIDER_NAME = "Fusion";
+export const PROVIDER_NAME = "Weave";
 /** Never connected to: loader.fetch produces every response in-process. */
 export const SENTINEL_BASE_URL = "http://127.0.0.1:1/fusion";
 /**
@@ -368,6 +371,15 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     }
     const id = pair?.id || DEFAULT_PAIR_ID;
     const workerModel = pair?.worker || leadModel;
+    // 0.15 workflow switching: every pair row picks one of fusion/swarm/
+    // advisor plus its normalized options. workflowOptions (and the Swarm
+    // verifier model) enter engineCacheKey through pairs.mjs, so changing a
+    // row's workflow or options retires the cached engine after in-flight
+    // requests drain.
+    const workflow = resolveWorkflow(pair);
+    const workflowOptions = resolveWorkflowOptions(pair);
+    const verifierModel = workflow === "swarm" ? resolveVerifierModel(pair) : "";
+    const configuredMaxVerifierSteps = workflowOptions.maxVerifierSteps;
     // The cache signature is the RESOLVED effective lead route list (this
     // pair's lead + its fallbacks, derived from the other pairs when the pair
     // configures none) plus leadTimeoutMs, maxLeadSteps and the worker — not
@@ -415,6 +427,9 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         leadModels,
         workerModel,
         leadTimeoutMs,
+        workflow,
+        workflowOptions,
+        verifierModel,
         // The step budget reaches the coordinator ONLY through options.config
         // (engine.mjs forwards config verbatim and reads nothing else — a flat
         // maxLeadSteps key would have no consumer anywhere in this repo).
@@ -426,6 +441,9 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         // just failed switchably, so a fresh turn does not re-pay it.
         // leadContextBudgetBytes (0 = off, default 1000000) caps the serialized
         // Lead request; only a configured value is forwarded (see above).
+        // maxVerifierSteps is forwarded only when the pair's fusion
+        // workflowOptions configured it, keeping the default config shape
+        // byte-identical to 0.13.
         config: {
           maxLeadSteps,
           leadTools,
@@ -433,6 +451,9 @@ export const FusionPlugin = async (input = {}, options = {}) => {
           imageForward,
           leadCooldownMs,
           ...(configuredContextBudget ? { leadContextBudgetBytes } : {}),
+          ...(workflow === "fusion" && configuredMaxVerifierSteps !== undefined
+            ? { maxVerifierSteps: configuredMaxVerifierSteps }
+            : {}),
         },
         // input.engineOptions: extra createFusionEngine options (tests only);
         // a key it sets overrides the pair-derived value, including config.

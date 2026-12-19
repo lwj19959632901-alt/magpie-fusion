@@ -523,7 +523,7 @@ test("plugin wiring: config() touches the catalog, provider.models() does NOT fe
   assert.equal(calls, 1, "the scheduled refresh runs after config() returned");
   for (let i = 0; i < 50 && !fs.existsSync(file); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.match(fs.readFileSync(file, "utf8"), /window\.MAGPIE_FUSION_MODELS = \[/);
-  assert.equal(config.provider.fusion.name, "Fusion");
+  assert.equal(config.provider.fusion.name, "Weave");
 });
 
 test("plugin wiring: modelsCatalog:false disables the refresher entirely", async (t) => {

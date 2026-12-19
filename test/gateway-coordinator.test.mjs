@@ -301,7 +301,7 @@ test("work order freezes user requirements as user-provenance constraints", () =
 
 // ---- full chain against a scripted provider --------------------------------
 
-test("chain: delegate -> worker tool -> submit_result -> review -> completed", async () => {
+test("chain: delegate -> worker tool -> submit_result -> verifier checks -> review -> completed", async () => {
   const store = createGatewayStore({ file: ":memory:" });
   const prompts = loadPrompts();
   const llm = scriptedLlm([
@@ -330,6 +330,20 @@ test("chain: delegate -> worker tool -> submit_result -> review -> completed", a
       ],
     },
     {
+      model: "worker-model",
+      content: [toolUse("Bash", { command: "node --test test/index.test.mjs" }, "toolu_verifier_bash_1")],
+    },
+    {
+      model: "worker-model",
+      content: [
+        toolUse(
+          "fusion_submit_verification",
+          { summary: "冻结验收命令通过", checks: [{ id: "check-1", status: "passed", exitCode: 0, summary: "1 passing" }] },
+          "toolu_verifier_submit_1",
+        ),
+      ],
+    },
+    {
       model: "lead-model",
       content: [
         toolUse(
@@ -351,7 +365,7 @@ test("chain: delegate -> worker tool -> submit_result -> review -> completed", a
     workerRoute: WORKER_ROUTE,
     prompts,
     callLlm: llm,
-    config: { maxLeadSteps: 6, workerTools: ["Read"] },
+    config: { maxLeadSteps: 6, workerTools: ["Read", "Bash"] },
   });
   try {
     const parsed1 = {
@@ -373,9 +387,9 @@ test("chain: delegate -> worker tool -> submit_result -> review -> completed", a
     assert.equal(leadNames.includes("Edit"), false);
     assert.equal(leadNames.includes("Bash"), false);
     assert.equal(leadNames.includes("fusion_delegate"), true);
-    // Worker request carried only Read + the two internal tools.
+    // Worker request carried Read/Bash + the two internal tools.
     const workerCall = llm.calls[1];
-    assert.deepEqual(workerCall.tools.map((tool) => tool.name), ["Read", "fusion_submit_result", "fusion_read_state"]);
+    assert.deepEqual(workerCall.tools.map((tool) => tool.name), ["Read", "Bash", "fusion_submit_result", "fusion_read_state"]);
 
     const parsed2 = {
       model: "auto",
@@ -391,16 +405,74 @@ test("chain: delegate -> worker tool -> submit_result -> review -> completed", a
     const res2 = fakeRes();
     const turn2 = await coordinator.handleTurn({ parsed: parsed2, res: res2 });
     assert.equal(turn2.status, 200);
-    assert.match(streamedText(res2), /已完成/);
+    // The completed report auto-starts the fresh verifier; its shell call is
+    // emitted to the client with the verifier bridge-id prefix.
+    const verifierTool = streamedToolUse(res2, "Bash");
+    assert.ok(verifierTool, "the verifier's shell call must be injected as tool_use");
+    assert.match(verifierTool.id, /^toolu_fusionv_/);
+    assert.deepEqual(JSON.parse(verifierTool.json), { command: "node --test test/index.test.mjs" });
+    // Fresh context: verifier sees prompts.verifier, shell-only face, no transcript.
+    const verifierCall = llm.calls[3];
+    assert.equal(verifierCall.model, "worker-model");
+    assert.equal(verifierCall.system, prompts.verifier);
+    assert.deepEqual(verifierCall.tools.map((tool) => tool.name), ["Bash", "fusion_submit_verification", "fusion_read_state"]);
+    assert.equal(verifierCall.messages[0].role, "user");
+    assert.equal(typeof verifierCall.messages[0].content, "string");
+    assert.match(verifierCall.messages[0].content, /冻结 checks/);
+    assert.match(verifierCall.messages[0].content, /node --test test\/index\.test\.mjs/);
+    assert.equal(
+      verifierCall.messages.some(
+        (message) => Array.isArray(message.content) && message.content.some((block) => block.type === "tool_result"),
+      ),
+      false,
+      "the verifier starts from its own fresh brief, not the Worker/Lead transcript",
+    );
+
+    const parsed3 = {
+      ...parsed2,
+      messages: [
+        ...parsed2.messages,
+        { role: "assistant", content: [toolUse("Bash", { command: "node --test test/index.test.mjs" }, verifierTool.id)] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: verifierTool.id, content: "1 passing" }] },
+      ],
+    };
+    const res3 = fakeRes();
+    const turn3 = await coordinator.handleTurn({ parsed: parsed3, res: res3 });
+    assert.equal(turn3.status, 200);
+    assert.match(streamedText(res3), /已完成/);
     const state = store.listTasks(1)[0];
     assert.equal(state.phase, "COMPLETED");
+    assert.equal(state.state.verification, "verified");
     assert.equal(state.state.review.decision, "accept");
+    assert.equal(state.state.verificationReport.outcome, "verified");
     assert.equal(state.state.reworkRounds, 0);
     assert.ok(store.listWorkerCalls(state.taskId, 10).length >= 2, "worker calls recorded");
+    assert.ok(
+      store.listWorkerCalls(state.taskId, 10).some((call) => call.role === "verifier"),
+      "verifier calls recorded with role verifier",
+    );
     const events = store.listEvents(state.taskId, 50).map((event) => event.type);
-    for (const type of ["task/created", "work-order/prepared", "child/accepted", "report/submitted", "review/completed", "task/completed"]) {
+    for (const type of [
+      "task/created",
+      "work-order/prepared",
+      "child/accepted",
+      "report/submitted",
+      "verification/completed",
+      "review/completed",
+      "task/completed",
+    ]) {
       assert.ok(events.includes(type), `missing event ${type}`);
     }
+    // The delegate tool_result handed to the Lead carried verification + report.
+    const finishCall = llm.calls[5];
+    const delegateResult = finishCall.messages
+      .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+      .find((block) => block.type === "tool_result" && block.tool_use_id === "toolu_lead_delegate_1");
+    assert.ok(delegateResult, "delegate tool_result must reach the Lead");
+    const delegateContent = JSON.parse(delegateResult.content);
+    assert.equal(delegateContent.verification, "verified");
+    assert.equal(delegateContent.verificationReport.outcome, "verified");
+    assert.equal(delegateContent.verificationReport.checks[0].id, "check-1");
   } finally {
     coordinator.close();
     store.close();
@@ -909,7 +981,17 @@ test("lead tool definitions expose valid anthropic input schemas", () => {
     assert.equal(tool.input_schema.type, "object");
     assert.equal(typeof tool.input_schema.properties, "object");
   }
-  assert.deepEqual(loadPrompts().digests && Object.keys(loadPrompts().digests).sort(), ["compact", "lead", "worker"]);
+  assert.deepEqual(loadPrompts().digests && Object.keys(loadPrompts().digests).sort(), [
+    "advisor",
+    "advisorMain",
+    "compact",
+    "lead",
+    "swarmCoordinator",
+    "swarmVerifier",
+    "swarmWorker",
+    "verifier",
+    "worker",
+  ]);
 });
 
 // ---- vision passthrough ("retina") -----------------------------------------

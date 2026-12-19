@@ -6,9 +6,14 @@
 // Usage:
 //   node pairs-cli.mjs list
 //   node pairs-cli.mjs set <id> --lead <provider/model> --worker <provider/model> [--name <label>]
+//                          [--workflow <fusion|swarm|advisor>] [--workflow-options <json>]
+//                          [--verifier-model <provider/model>]
 //                          [--fallback <provider/model>]... [--timeout <ms>]
 //                          [--lead-steps <n>] [--context <n>] [--output <n>]
 //   node pairs-cli.mjs remove <id>
+// --workflow selects the row's workflow (default fusion). --workflow-options
+// is a JSON object of that workflow's options; --verifier-model is swarm
+// sugar for workflowOptions.verifierModel.
 //
 // --fallback is repeatable (order preserved) and replaces the whole list;
 // omitting it drops the explicit fallbacks (the pair then derives them from
@@ -42,6 +47,7 @@ import {
   MIN_MAX_LEAD_STEPS,
   MIN_OUTPUT_LIMIT,
   PAIR_ID_PATTERN,
+  WORKFLOWS,
   loadPairs,
   normalizeContextLimit,
   normalizeLeadTimeoutMs,
@@ -50,6 +56,7 @@ import {
   resolveLeadRoutes,
   resolveLeadTimeoutMs,
   resolvePairsFile,
+  resolveWorkflow,
   validatePair,
   validatePairsStrict,
   withPairsLock,
@@ -60,6 +67,8 @@ function usage() {
   return `用法:
   node pairs-cli.mjs list
   node pairs-cli.mjs set <id> --lead <provider/model> --worker <provider/model> [--name <标签>]
+                          [--workflow <${WORKFLOWS.join("|")}>] [--workflow-options <json>]
+                          [--verifier-model <provider/model>]
                           [--fallback <provider/model>]... [--timeout <毫秒>]
                           [--lead-steps <n>] [--context <n>] [--output <n>]
   node pairs-cli.mjs remove <id>
@@ -68,6 +77,9 @@ function usage() {
 pairs 文件: $FUSION_PAIRS_FILE 或 ${resolvePairsFile({})}
 id 规则: ${PAIR_ID_PATTERN.source}（1-40 字符），最多 ${MAX_PAIRS} 条，auto 不能删除
 lead/worker: 必须是 provider/model 形式（如 dumate/kimi-k31）
+workflow: ${WORKFLOWS.join("/")}，缺省 fusion；每条预设对选择一种工作流
+workflow-options: JSON 对象，按工作流校验并钳制（如 swarm 的 maxWorkers；advisor 的 mode）
+verifier-model: swarm 的验证者模型（等价于 workflowOptions.verifierModel，不能指向 fusion 自身）
 fallback: 可重复，按给出顺序替换整条列表（不填 = 按文件里其它组合的 lead 依次派生）
 timeout: lead 单次调用保险丝，毫秒，钳 5000-600000，默认 180000
 lead-steps: Lead 单段内部循环的步数预算，钳 ${MIN_MAX_LEAD_STEPS}-${MAX_MAX_LEAD_STEPS}，默认 ${DEFAULT_MAX_LEAD_STEPS}
@@ -139,7 +151,7 @@ function cmdList(args) {
   // A trailing "*" marks a value the file did not set (the plugin default).
   const limitCell = (explicit, fallback) => (explicit === undefined ? `${fallback}*` : String(explicit));
   const rows = [
-    ["id", "name", "lead", "worker", "fallbacks", "timeout", "steps", "context", "output"],
+    ["id", "name", "workflow", "lead", "worker", "fallbacks", "timeout", "steps", "context", "output"],
     ...loaded.pairs.map((pair) => {
       // The effective chain the engine would walk: the pair's lead, then its
       // fallbacks (explicit, or derived from the other pairs when absent).
@@ -147,6 +159,7 @@ function cmdList(args) {
       return [
         pair.id,
         shown(pair.name),
+        resolveWorkflow(pair),
         shown(pair.lead),
         shown(pair.worker),
         routes.length > 1 ? routes.slice(1).join(" → ") : "—",
@@ -171,6 +184,9 @@ function parseFlags(args) {
       token === "--lead" ||
       token === "--worker" ||
       token === "--name" ||
+      token === "--workflow" ||
+      token === "--workflow-options" ||
+      token === "--verifier-model" ||
       token === "--timeout" ||
       token === "--lead-steps" ||
       token === "--context" ||
@@ -201,6 +217,27 @@ function cmdSet(args) {
   if (!flags.lead || !flags.worker) usageError("set 必须同时给 --lead 与 --worker");
 
   const raw = { id, lead: flags.lead, worker: flags.worker, name: flags.name };
+  if (flags.workflow !== undefined) raw.workflow = flags.workflow;
+  let workflowOptions;
+  if (flags["workflow-options"] !== undefined) {
+    let parsed;
+    try {
+      parsed = JSON.parse(flags["workflow-options"]);
+    } catch (err) {
+      fail(`--workflow-options 不是合法 JSON：${err?.message ?? err}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      fail("--workflow-options 必须是 JSON 对象");
+    }
+    workflowOptions = parsed;
+  }
+  if (flags["verifier-model"] !== undefined) {
+    if (flags.workflow !== "swarm") {
+      fail("--verifier-model 只适用于 --workflow swarm");
+    }
+    workflowOptions = { ...(workflowOptions ?? {}), verifierModel: flags["verifier-model"] };
+  }
+  if (workflowOptions !== undefined) raw.workflowOptions = workflowOptions;
   if (flags.fallbacks.length) raw.leadFallbacks = flags.fallbacks;
   if (flags.timeout !== undefined) {
     if (normalizeLeadTimeoutMs(flags.timeout) === null) {

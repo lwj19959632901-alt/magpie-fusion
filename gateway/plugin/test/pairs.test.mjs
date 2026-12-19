@@ -468,7 +468,7 @@ test("pairs-cli set/list/remove round-trip against FUSION_PAIRS_FILE", (t) => {
 
   result = run("list");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^id\s+name\s+lead\s+worker\s+fallbacks\s+timeout\s+steps\s+context\s+output$/m);
+  assert.match(result.stdout, /^id\s+name\s+workflow\s+lead\s+worker\s+fallbacks\s+timeout\s+steps\s+context\s+output$/m);
   assert.match(result.stdout, /^auto\s/m);
   assert.match(result.stdout, /^voyager\s/m);
   assert.match(result.stdout, /dumate\/kimi-k32/);

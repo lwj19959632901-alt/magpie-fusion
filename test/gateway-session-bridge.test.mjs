@@ -5,6 +5,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  LEAD_TOOL_ID_PREFIX,
+  SWARM_TOOL_ID_PREFIX,
+  VERIFIER_TOOL_ID_PREFIX,
   WORKER_TOOL_ID_PREFIX,
   buildToolResultBlocks,
   composeSystem,
@@ -13,6 +16,7 @@ import {
   deriveSessionKey,
   elideOldToolResults,
   isCancellationResult,
+  isInjectedToolUseId,
   imageStubText,
   lastToolResults,
   messageText,
@@ -647,4 +651,151 @@ test("elideOldToolResults: deterministic, non-mutating, pairing-preserving, othe
   );
   assert.deepEqual(resultIds, toolUseIds, "pairing order and ids are intact");
   assert.deepEqual(first.messages[1].content[0].cache_control, { type: "ephemeral" });
+});
+
+// ---- verifier/swarm owners + multi-owner classification (0.15 shared base) --
+
+test("pending ids: lead/worker/verifier/swarm prefixes and register owner sanitizing", () => {
+  const bridge = createSessionBridge({ timeoutMs: 0 });
+  assert.match(bridge.nextId("lead"), /^toolu_fusionl_[0-9a-f]+$/);
+  assert.match(bridge.nextId("worker"), /^toolu_fusionw_[0-9a-f]+$/);
+  assert.match(bridge.nextId("verifier"), /^toolu_fusionv_[0-9a-f]+$/);
+  assert.match(bridge.nextId("swarm:alpha"), /^toolu_fusions_[0-9a-f]+$/);
+  assert.match(bridge.nextId("custom-owner"), /^toolu_fusions_[0-9a-f]+$/);
+
+  const verifier = bridge.register({ owner: "verifier", sessionKey: "s", name: "Bash" });
+  assert.equal(verifier.owner, "verifier");
+  assert.match(verifier.id, /^toolu_fusionv_/);
+
+  const swarm = bridge.register({ owner: "  swarm:alpha  ", sessionKey: "s", name: "Read" });
+  assert.equal(swarm.owner, "swarm:alpha");
+  assert.match(swarm.id, /^toolu_fusions_/);
+
+  const lead = bridge.register({ owner: " lead ", sessionKey: "s", name: "Grep" });
+  assert.equal(lead.owner, "lead");
+  assert.match(lead.id, /^toolu_fusionl_/);
+
+  // Missing or invalid owners fall back to "worker" (and its prefix).
+  const missing = bridge.register({ sessionKey: "s", name: "Read" });
+  assert.equal(missing.owner, "worker");
+  assert.match(missing.id, /^toolu_fusionw_/);
+  const invalid = bridge.register({ owner: "BAD OWNER!", sessionKey: "s", name: "Read", id: "fixed-invalid-owner" });
+  assert.equal(invalid.owner, "worker");
+  assert.equal(invalid.id, "fixed-invalid-owner");
+  const absurd = bridge.register({ owner: "a".repeat(65), sessionKey: "s", name: "Read" });
+  assert.equal(absurd.owner, "worker");
+
+  const stats = bridge.stats();
+  assert.deepEqual(stats, {
+    total: 6,
+    byOwner: { lead: 1, worker: 3, verifier: 1, "swarm:alpha": 1 },
+    sessions: { s: 6 },
+  });
+  assert.deepEqual(createSessionBridge({ timeoutMs: 0 }).stats(), {
+    total: 0,
+    byOwner: { lead: 0, worker: 0, verifier: 0 },
+    sessions: {},
+  });
+});
+
+test("isInjectedToolUseId covers all four internal prefixes", () => {
+  for (const prefix of [LEAD_TOOL_ID_PREFIX, WORKER_TOOL_ID_PREFIX, VERIFIER_TOOL_ID_PREFIX, SWARM_TOOL_ID_PREFIX]) {
+    assert.equal(isInjectedToolUseId(`${prefix}abc123`), true, prefix);
+  }
+  assert.equal(isInjectedToolUseId("toolu_01native"), false);
+  assert.equal(isInjectedToolUseId("toolu_fusion_abc"), false);
+  assert.equal(isInjectedToolUseId(""), false);
+  assert.equal(isInjectedToolUseId(null), false);
+  assert.equal(isInjectedToolUseId(42), false);
+});
+
+test("sanitizeClientMessages strips verifier and swarm injected blocks too", () => {
+  const messages = [
+    { role: "assistant", content: [{ type: "text", text: "verifier said" }, { type: "tool_use", id: `${VERIFIER_TOOL_ID_PREFIX}abc`, name: "Bash", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: `${VERIFIER_TOOL_ID_PREFIX}abc`, content: "out" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: `${SWARM_TOOL_ID_PREFIX}d1`, name: "Read", input: {} }] },
+    {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: `${SWARM_TOOL_ID_PREFIX}d1`, content: "out" },
+        { type: "text", text: "保留" },
+      ],
+    },
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_lead_1", name: "Grep", input: {} }] },
+  ];
+  const clean = sanitizeClientMessages(messages);
+  assert.equal(clean.length, 2);
+  assert.equal(clean[0].role, "user");
+  assert.deepEqual(clean[0].content, [{ type: "text", text: "保留" }]);
+  assert.equal(clean[1].content[0].id, "toolu_lead_1");
+  // Lead-prefixed injected blocks are internal too.
+  assert.deepEqual(
+    sanitizeClientMessages([{ role: "assistant", content: [{ type: "tool_use", id: `${LEAD_TOOL_ID_PREFIX}x`, name: "Read", input: {} }] }]),
+    [],
+  );
+});
+
+test("classify: verifier and swarm single-owner continuations", () => {
+  const bridge = createSessionBridge({ timeoutMs: 0 });
+  const v1 = bridge.register({ owner: "verifier", sessionKey: "s", name: "Bash" });
+  const v2 = bridge.register({ owner: "verifier", sessionKey: "s", name: "Bash" });
+  const partial = bridge.classify({ sessionKey: "s", toolResultIds: [v1.id] });
+  assert.equal(partial.kind, "waiting");
+  assert.deepEqual(partial.missing, [v2.id]);
+  const both = bridge.classify({ sessionKey: "s", toolResultIds: [v1.id, v2.id] });
+  assert.equal(both.kind, "verifier");
+  assert.deepEqual(both.ids, [v1.id, v2.id]);
+  bridge.take([v1.id, v2.id]);
+
+  const s1 = bridge.register({ owner: "swarm:alpha", sessionKey: "s", name: "Read" });
+  const single = bridge.classify({ sessionKey: "s", toolResultIds: [s1.id] });
+  assert.equal(single.kind, "swarm:alpha");
+  assert.deepEqual(single.entries.map((entry) => entry.id), [s1.id]);
+});
+
+test("classify: multi-owner results group by owner and wait for missing ids of matched owners", () => {
+  const bridge = createSessionBridge({ timeoutMs: 0 });
+  const w1 = bridge.register({ owner: "worker", sessionKey: "s", name: "Read" });
+  const w2 = bridge.register({ owner: "swarm:alpha", sessionKey: "s", name: "Read" });
+  const v1 = bridge.register({ owner: "verifier", sessionKey: "s", name: "Bash" });
+  const other = bridge.register({ owner: "swarm:beta", sessionKey: "s", name: "Read" });
+  const foreign = bridge.register({ owner: "worker", sessionKey: "other", name: "Read" });
+
+  // Only worker + verifier results; swarm:alpha is not matched and does not block.
+  const multi = bridge.classify({ sessionKey: "s", toolResultIds: [v1.id, w1.id] });
+  assert.equal(multi.kind, "multi");
+  assert.equal(multi.owner, "mixed");
+  assert.deepEqual(multi.owners, ["verifier", "worker"]);
+  assert.deepEqual(multi.ids, [v1.id, w1.id]);
+  assert.deepEqual(multi.entries.map((entry) => entry.id), [v1.id, w1.id]);
+  assert.deepEqual(
+    multi.groups.map((group) => ({ owner: group.owner, ids: group.ids })),
+    [
+      { owner: "verifier", ids: [v1.id] },
+      { owner: "worker", ids: [w1.id] },
+    ],
+  );
+  assert.equal(multi.groups[0].entries[0], v1, "groups carry the pending entry records");
+
+  // A second worker id in the same session makes a partial result wait.
+  const w1b = bridge.register({ owner: "worker", sessionKey: "s", name: "Grep" });
+  const partial = bridge.classify({ sessionKey: "s", toolResultIds: [v1.id, w1.id, w2.id] });
+  assert.equal(partial.kind, "waiting");
+  assert.deepEqual(partial.missing, [w1b.id]);
+  assert.deepEqual(partial.owners, ["verifier", "worker", "swarm:alpha"]);
+  assert.equal(partial.missing.includes(foreign.id), false, "foreign session entries are not expected");
+  assert.equal(partial.missing.includes(other.id), false, "unmatched owners do not block");
+
+  // Once every pending id of the matched owners is present, multi returns them in result order.
+  const full = bridge.classify({ sessionKey: "s", toolResultIds: [v1.id, w1.id, w1b.id] });
+  assert.equal(full.kind, "multi");
+  assert.deepEqual(full.ids, [v1.id, w1.id, w1b.id]);
+  const workerGroup = full.groups.find((group) => group.owner === "worker");
+  assert.deepEqual(workerGroup.entries.map((entry) => entry.id), [w1.id, w1b.id]);
+
+  const taken = bridge.take(full.ids);
+  assert.equal(taken.length, 3);
+  assert.equal(bridge.has(v1.id), false);
+  assert.equal(bridge.has(w2.id), true);
+  assert.equal(bridge.has(other.id), true);
 });

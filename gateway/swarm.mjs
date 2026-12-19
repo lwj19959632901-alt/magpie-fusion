@@ -1,0 +1,2954 @@
+// gateway/swarm.mjs — the Swarm workflow (0.15.0, WORKFLOW §3.4 / CONTRACT §2).
+//
+// Coordinator (Lead, read-only client face + internal swarm tools) splits a
+// task into named Workers with disjoint allowedPaths, a shared public board
+// (SQLite, store.mjs), DAG dependencies and an independent fresh-context
+// Verifier that executes frozen checks through the client's shell tool face.
+//
+// The gateway never executes commands and never starts child processes. Every
+// real tool call is injected into the client transcript as a tool_use block
+// (session-bridge owners `lead`, `verifier`, `swarm:<name>`) and its
+// tool_result comes back on the next request. The plugin only orchestrates:
+// prompts, state machine, validation, board, receipts and usage attribution.
+//
+// Key contracts enforced here (CONTRACT-0.15-WORKFLOWS.md §2):
+//   * spawn validation is atomic: names, reserved names, goal/brief, verbatim
+//     user requirement quotes, checks normalization, non-empty disjoint
+//     implement allowedPaths, DAG existence/acyclicity, workerModel routes.
+//   * wave scheduling: queued workers activate when all deps are terminal (a
+//     non-completed dep blocks with reason dependency_failed); at most
+//     maxWorkers concurrent worker steps (Promise.allSettled, failures
+//     isolated per worker); internal-only worker continuations are bounded to
+//     3 per wave.
+//   * implement-mode path gate: a write-like external tool call whose extracted
+//     target path lies outside allowedPaths rejects the WHOLE step in-process
+//     (nothing is emitted to the client), the error tool_results are ingested
+//     and the worker retries at most twice before failing.
+//   * auto verifier when no client tool_use was emitted and all workers are
+//     terminal: one fresh verifier loop per batch over every completed,
+//     unverified implement worker with frozen checks. Shell tools only; an
+//     empty shell face records unverified/no_shell_tool, verifierMode "off"
+//     records unverified/verifier_disabled.
+//   * verifier pass -> verified; fix -> bounded rework (maxReverify) with fresh
+//     worker loop + feedback; needs_human / exhausted -> needs_human; verifier
+//     failure/limit/abort -> batch unverified with reason.
+//   * swarm_finish gates on non-terminal workers / active verifier, requires a
+//     substantive verificationOverride for failed verifications (still recorded
+//     as failed), validates optional requirement verdicts, writes board/receipt,
+//     task/completed and marks the session finished.
+//
+// Like coordinator.mjs this module deliberately does not use the streaming
+// writer: assistant text is only produced for the coordinator's final reply and
+// the client response is written buffered through writeAssistantStream.
+
+import { randomUUID } from "node:crypto";
+
+import { fusionError } from "../src/paths.mjs";
+import { callMessages } from "./llm.mjs";
+import { loadPrompts } from "./prompts.mjs";
+import {
+  FUSION_TOOLS,
+  FUSION_TOOL_NAMES,
+  FUSION_TOOL_READ_STATE,
+  assertRequirementQuotes,
+  isWriteTool,
+  leadToolsFor,
+  normalizeChecks,
+  normalizeRequirements,
+  workerToolsFor,
+} from "./coordinator.mjs";
+import {
+  allowedPathsOverlap,
+  extractWritePaths,
+  isPathAllowed,
+  normalizePath,
+  pathsOverlap,
+} from "./path-gate.mjs";
+import {
+  buildToolResultBlocks,
+  composeSystem,
+  createSessionBridge,
+  deriveSessionKey,
+  isCancellationResult,
+  lastToolResults,
+  sanitizeClientMessages,
+  userTexts,
+  writeAssistantStream,
+} from "./session-bridge.mjs";
+import {
+  SUBMIT_TOOL,
+  VERIFICATION_SUBMIT_TOOL,
+  createWorkerLoop,
+  normalizeWorkerReport,
+} from "./worker.mjs";
+
+// ---------------------------------------------------------------------------
+// constants / options
+// ---------------------------------------------------------------------------
+
+export const SWARM_WORKER_STATES = Object.freeze([
+  "queued",
+  "running",
+  "waiting_tool",
+  "completed",
+  "blocked",
+  "needs_decision",
+  "needs_human",
+  "failed",
+  "cancelled",
+]);
+
+const TERMINAL_WORKER_STATES = new Set([
+  "completed",
+  "blocked",
+  "needs_decision",
+  "needs_human",
+  "failed",
+  "cancelled",
+]);
+
+const RESERVED_WORKER_NAMES = new Set(["verifier", "coordinator", "all", "monitor"]);
+const WORKER_NAME_PATTERN = /^[a-z][a-z0-9-]{0,20}$/;
+const MAX_RECIPIENTS = 32;
+const MAX_BOARD_CONTENT = 4000;
+
+/** The verifier's structured batch submit tool (same name as the fusion lane). */
+export const SWARM_VERIFY_SUBMIT_TOOL = VERIFICATION_SUBMIT_TOOL;
+
+/** The seven internal tools the Swarm coordinator owns. */
+export const SWARM_TOOL_NAMES = Object.freeze([
+  "swarm_spawn",
+  "swarm_wait",
+  "swarm_post",
+  "swarm_read",
+  "swarm_verify",
+  "swarm_finish",
+  FUSION_TOOL_READ_STATE,
+]);
+
+const stringList = { type: "array", items: { type: "string" } };
+
+const CHECKS_SCHEMA = {
+  type: "array",
+  description: "验收命令（spawn 时冻结，由独立 verifier 通过客户端 shell 执行）。",
+  items: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      command: { type: "string" },
+      id: { type: "string" },
+      description: { type: "string" },
+      parser: { type: "string" },
+      kind: { type: "string", enum: ["test", "static-check"] },
+      timeoutSeconds: { type: "integer" },
+      definitionPaths: stringList,
+    },
+  },
+};
+
+const WORKER_SPAWN_PROPERTIES = {
+  name: {
+    type: "string",
+    description: "worker 名称：小写字母开头，仅小写字母/数字/连字符，1-21 字符；保留名 verifier/coordinator/all/monitor 禁用。",
+  },
+  mode: { type: "string", enum: ["implement", "explore", "text"], description: "默认 implement；explore/text 只读。" },
+  goal: { type: "string", description: "这个 worker 要达成的目标。" },
+  brief: { type: "string", description: "公开简报：范围、不能碰什么、什么算完成。" },
+  constraints: { ...stringList, description: "持久约束。" },
+  requirements: { ...stringList, description: "用户硬性要求的逐字引用（1-20 条，4-600 字符）；宿主核对用户原话。" },
+  allowedPaths: { ...stringList, description: "implement 必填且非空；并行 implement worker 之间必须互不重叠。" },
+  checks: CHECKS_SCHEMA,
+  dependsOn: { ...stringList, description: "依赖的 worker 名称（须已存在或同批，不可成环）。" },
+  workerModel: { type: "string", description: "可选的 worker 模型 id（经 resolveRoute 解析；不可指向 fusion 自身）。" },
+  reworkFeedback: { type: "string", description: "给已存在 worker 的非空返工反馈。" },
+};
+
+const SWARM_SPAWN_TOOL_DEF = {
+  name: "swarm_spawn",
+  description:
+    "创建一个或多个命名 worker（也接受单个 worker 对象作为糖），或给已存在的终止态 worker 传 reworkFeedback 返工。implement 模式的 allowedPaths 必须非空且与其它非终止 implement worker 互不重叠；checks 冻结后由独立 verifier 执行；dependsOn 必须存在且无环。",
+  input_schema: {
+    type: "object",
+    properties: {
+      workers: {
+        type: "array",
+        description: "worker 定义数组。",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          properties: WORKER_SPAWN_PROPERTIES,
+          required: ["name", "goal", "brief"],
+        },
+      },
+      ...WORKER_SPAWN_PROPERTIES,
+    },
+  },
+};
+
+const SWARM_WAIT_TOOL_DEF = {
+  name: "swarm_wait",
+  description:
+    "推进 wave 调度并等待当前 worker 批次到达终止态且本批验证完成。还有活跃 worker 或验证器时，这是结束当前协调步骤的唯一方式（会产生客户端 tool_use 并被挂起）。返回结构化状态、最新 board seq 与验证结论。",
+  input_schema: { type: "object", properties: {} },
+};
+
+const SWARM_POST_TOOL_DEF = {
+  name: "swarm_post",
+  description: "在共享看板发帖（公开，无私聊）。to 可写 @all、@name 或名称数组（省略默认 @all）；kind 如 brief/report/question/answer/diff/test/verdict/status。",
+  input_schema: {
+    type: "object",
+    properties: {
+      to: {
+        anyOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+        description: "收件人/提及：@all、@name 或数组。",
+      },
+      content: { type: "string", description: "帖子内容（非空）。" },
+      kind: { type: "string", description: "可选类型标签。" },
+    },
+    required: ["content"],
+  },
+};
+
+const SWARM_READ_TOOL_DEF = {
+  name: "swarm_read",
+  description: "读取共享看板中 seq > sinceSeq 的帖子，返回 {posts, latestSeq}。",
+  input_schema: {
+    type: "object",
+    properties: { sinceSeq: { type: "integer", description: "只返回 seq 大于它的帖子（省略/0 为全部）。" } },
+  },
+};
+
+const SWARM_VERIFY_TOOL_DEF = {
+  name: "swarm_verify",
+  description:
+    "手动对指定（默认所有已完成且未验证的 implement worker）启动或重跑独立验证；已有 verification 会先清空再重验。会推进 wave 调度并可能挂起等待客户端 shell tool_result。",
+  input_schema: {
+    type: "object",
+    properties: {
+      workers: { ...stringList, description: "要验证的 worker 名称列表；省略则默认所有已完成未验证且有 checks 的 implement worker。" },
+    },
+  },
+};
+
+const SWARM_FINISH_TOOL_DEF = {
+  name: "swarm_finish",
+  description:
+    "结束交付。要求没有活跃 worker 或验证器；failed 验证必须给出实质性 verificationOverride（≥12 字符且非占位符，记录仍保持 failed）；可选逐条 requirements 结论 {index, met, evidence}（met=true 需非空 evidence）。成功后可直接输出最终纯文本答复。",
+  input_schema: {
+    type: "object",
+    properties: {
+      summary: { type: "string", description: "给用户的完成说明（非空）。" },
+      requirements: {
+        type: "array",
+        description: "用户硬性要求逐条结论。",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            index: { type: "integer" },
+            met: { type: "boolean" },
+            evidence: { type: "string" },
+          },
+          required: ["index", "met", "evidence"],
+        },
+      },
+      verificationOverride: { type: "string", description: "failed 验证的实质性 override 理由。" },
+      unresolved: { ...stringList, description: "仍未解决的阻塞/未满足项。" },
+    },
+    required: ["summary"],
+  },
+};
+
+const READ_STATE_TOOL_DEF = FUSION_TOOLS.find((tool) => tool.name === FUSION_TOOL_READ_STATE);
+
+/** The seven internal tools appended to the coordinator's read-only face. */
+export const SWARM_COORDINATOR_TOOLS = Object.freeze([
+  SWARM_SPAWN_TOOL_DEF,
+  SWARM_WAIT_TOOL_DEF,
+  SWARM_POST_TOOL_DEF,
+  SWARM_READ_TOOL_DEF,
+  SWARM_VERIFY_TOOL_DEF,
+  SWARM_FINISH_TOOL_DEF,
+  READ_STATE_TOOL_DEF,
+]);
+
+const WORKER_SUBMIT_TOOL_DEF = {
+  name: SUBMIT_TOOL,
+  description:
+    "提交 Worker 报告并结束本轮工作。status: completed（完成）/ blocked（受阻）/ needs-decision（需要协调者或用户决定）；summary 必须具体可核查；unresolved 列出未解决项。",
+  input_schema: {
+    type: "object",
+    properties: {
+      summary: { type: "string" },
+      status: { type: "string", enum: ["completed", "blocked", "needs-decision"] },
+      unresolved: stringList,
+    },
+    required: ["summary", "status"],
+  },
+};
+
+const VERIFIER_SUBMIT_TOOL_DEF = {
+  name: SWARM_VERIFY_SUBMIT_TOOL,
+  description:
+    "提交本批次的结构化验收报告：覆盖本批每个 worker 的每条冻结 check（id 恰好一次），status passed/failed/error/skipped，verdict pass/fix/needs_human。运行完所有 shell 命令后再提交。",
+  input_schema: {
+    type: "object",
+    properties: {
+      summary: { type: "string", description: "整体验收摘要（非空，<=2000 字符）。" },
+      workers: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            name: { type: "string" },
+            checks: {
+              type: "array",
+              items: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  id: { type: "string" },
+                  status: { type: "string", enum: ["passed", "failed", "error", "skipped"] },
+                  exitCode: { type: "integer" },
+                  summary: { type: "string" },
+                },
+                required: ["id", "status"],
+              },
+            },
+            verdict: { type: "string", enum: ["pass", "fix", "needs_human"] },
+            findings: { type: "string" },
+          },
+          required: ["name", "checks", "verdict"],
+        },
+      },
+    },
+    required: ["summary", "workers"],
+  },
+};
+
+const WORKER_INTERNAL_NAMES = new Set(["swarm_post", "swarm_read", FUSION_TOOL_READ_STATE]);
+
+const ALL_INTERNAL_NAMES = new Set([...FUSION_TOOL_NAMES, ...SWARM_TOOL_NAMES, SWARM_VERIFY_SUBMIT_TOOL]);
+
+const SHELL_TOOL_PATTERNS = Object.freeze([
+  /^(bash|shell|sh|zsh|fish|pwsh|powershell|cmd|terminal|local_shell|run_command|run_shell|execute|exec|code_execution)$/i,
+  /(^|_)(bash|shell|exec)(_|$)/i,
+]);
+
+const SWITCHABLE_ERROR_CODES = new Set([
+  "llm_upstream_status",
+  "llm_upstream_unreachable",
+  "llm_upstream_invalid_json",
+  "llm_timeout",
+]);
+
+const OVERRIDE_PLACEHOLDER_PATTERN = /^(placeholder|todo|tbd|ok|done|n\/a|待定|占位)$/i;
+
+function clampInt(value, min, max, fallback) {
+  const numeric =
+    typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value.trim()) : NaN;
+  if (!Number.isFinite(numeric)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(numeric)));
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Object.keys(value)) deepFreeze(value[key]);
+  }
+  return value;
+}
+
+/**
+ * Normalize the swarm workflow options (CONTRACT §2): every numeric field is
+ * clamped into its range, verifierMode is auto|off, verifierModel trimmed.
+ */
+export function normalizeSwarmOptions(raw = {}) {
+  const source = isPlainObject(raw) ? raw : {};
+  return {
+    maxWorkers: clampInt(source.maxWorkers, 1, 4, 3),
+    verifierMode: source.verifierMode === "off" ? "off" : "auto",
+    verifierModel: typeof source.verifierModel === "string" ? source.verifierModel.trim() : "",
+    maxWorkerSteps: clampInt(source.maxWorkerSteps, 1, 150, 60),
+    maxReverify: clampInt(source.maxReverify, 0, 5, 2),
+    maxReworkRounds: clampInt(source.maxReworkRounds, 0, 10, 3),
+    maxCoordinatorSteps: clampInt(source.maxCoordinatorSteps, 1, 200, 64),
+  };
+}
+
+export function isSwarmWorkerTerminal(state) {
+  return TERMINAL_WORKER_STATES.has(state);
+}
+
+/** Shell-tool classifier for the verifier face (write tools never match). */
+export function isShellTool(name) {
+  const text = String(name ?? "").trim();
+  if (!text) return false;
+  return SHELL_TOOL_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function cloneTool(tool) {
+  return {
+    name: tool.name,
+    ...(tool.description === undefined ? {} : { description: tool.description }),
+    ...(tool.input_schema === undefined ? {} : { input_schema: tool.input_schema }),
+  };
+}
+
+/**
+ * Verifier client tool face: only shell tools from the request (intersected
+ * with the optional configured ceiling) — no write tools, no internal names.
+ */
+export function verifierToolsFor(clientTools = [], configured = null) {
+  const ceiling = Array.isArray(configured) ? new Set(configured) : null;
+  return (Array.isArray(clientTools) ? clientTools : [])
+    .filter(
+      (tool) =>
+        tool &&
+        typeof tool.name === "string" &&
+        tool.name.trim() !== "" &&
+        !ALL_INTERNAL_NAMES.has(tool.name) &&
+        isShellTool(tool.name) &&
+        (!ceiling || ceiling.has(tool.name)),
+    )
+    .map(cloneTool);
+}
+
+function stripInternalClientTools(clientTools = []) {
+  return (Array.isArray(clientTools) ? clientTools : []).filter(
+    (tool) => tool && typeof tool.name === "string" && !ALL_INTERNAL_NAMES.has(tool.name),
+  );
+}
+
+/**
+ * Self-loop sentinel: a route whose provider segment is this plugin's own id
+ * ("fusion") is rejected (WORKFLOW §3.1 invariant 2). Returns a message or null.
+ */
+export function selfRouteProblem(route) {
+  if (!route || typeof route !== "object") return "路由不是对象";
+  const providerId = typeof route.providerId === "string" ? route.providerId.trim() : "";
+  const modelId = typeof route.modelId === "string" ? route.modelId.trim() : "";
+  if (!providerId || !modelId) return "路由缺少 providerId/modelId";
+  const segment = providerId === "magpie" ? modelId.split("/")[0] : providerId;
+  if (segment.toLowerCase() === "fusion") {
+    return `路由 ${providerId}/${modelId} 指向本插件自身（fusion），拒绝自环`;
+  }
+  return null;
+}
+
+function routeLabel(route) {
+  return `${route?.providerId ?? "-"}/${route?.modelId ?? "-"}`;
+}
+
+function sendAnthropicError(sink, status, type, message) {
+  if (sink.headersSent) {
+    try {
+      sink.end();
+    } catch {
+      // Socket/stream gone.
+    }
+    return;
+  }
+  const body = JSON.stringify({ type: "error", error: { type, message } });
+  sink.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) });
+  sink.end(body);
+}
+
+function combineSignals(signals) {
+  const list = (Array.isArray(signals) ? signals : []).filter(Boolean);
+  if (!list.length) return undefined;
+  if (list.length === 1) return list[0];
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") return AbortSignal.any(list);
+  const controller = new AbortController();
+  for (const signal of list) {
+    if (signal.aborted) {
+      controller.abort();
+      break;
+    }
+    signal.addEventListener?.("abort", () => controller.abort(), { once: true });
+  }
+  return controller.signal;
+}
+
+function isSubstantiveOverride(text) {
+  const value = String(text ?? "").trim();
+  if (value.length < 12) return false;
+  return !OVERRIDE_PLACEHOLDER_PATTERN.test(value);
+}
+
+function normalizeRecipients(to) {
+  const rawList = to === undefined || to === null ? [] : Array.isArray(to) ? to : [to];
+  const tokens = [];
+  for (const item of rawList) {
+    if (typeof item !== "string") continue;
+    for (const part of item.split(/[\s,]+/)) {
+      const token = part.trim();
+      if (!token) continue;
+      tokens.push(token.startsWith("@") ? token : `@${token}`);
+    }
+  }
+  const unique = [...new Set(tokens)].slice(0, MAX_RECIPIENTS);
+  return unique.length ? unique : ["@all"];
+}
+
+function findDependencyCycle(graph) {
+  const color = new Map(); // 1 = visiting, 2 = done
+  const stack = [];
+  const visit = (node) => {
+    color.set(node, 1);
+    stack.push(node);
+    for (const dep of graph.get(node) ?? []) {
+      if (!graph.has(dep)) continue;
+      const state = color.get(dep) ?? 0;
+      if (state === 1) return [...stack.slice(stack.indexOf(dep)), dep];
+      if (state === 0) {
+        const cycle = visit(dep);
+        if (cycle) return cycle;
+      }
+    }
+    stack.pop();
+    color.set(node, 2);
+    return null;
+  };
+  for (const node of graph.keys()) {
+    if ((color.get(node) ?? 0) === 0) {
+      const cycle = visit(node);
+      if (cycle) return cycle;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validate + normalize a verifier batch report against the frozen batch spec
+ * `[{name, checks:[{id,...}]}]`. Covers every batch worker exactly once and
+ * every frozen check id exactly once, statuses/verdicts valid, failed/error
+ * checks carry a non-empty summary. Throws a FusionError with code
+ * verification_report_invalid.
+ */
+export function normalizeBatchVerificationReport(input, batchSpec = []) {
+  const specList = Array.isArray(batchSpec) ? batchSpec : [];
+  const batchNames = specList.map((spec) => spec.name);
+  const specByName = new Map(specList.map((spec) => [spec.name, spec]));
+  const reject = (message, details) => {
+    throw fusionError("verification_report_invalid", message, details);
+  };
+  if (!isPlainObject(input)) reject("fusion_submit_verification 需要对象参数");
+  const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+  if (!summary) reject("verification summary 不能为空");
+  if (summary.length > 2000) reject("verification summary 超过 2000 字符");
+  if (!Array.isArray(input.workers)) reject("workers 必须是数组，覆盖本批次每个 worker");
+  const seen = new Map();
+  for (const raw of input.workers) {
+    if (!isPlainObject(raw)) reject("workers 的每一项必须是对象");
+    const name = typeof raw.name === "string" ? raw.name.trim() : "";
+    if (!specByName.has(name)) reject(`verification 报告包含本批次之外的 worker：${JSON.stringify(raw.name ?? "")}`);
+    if (seen.has(name)) reject(`worker "${name}" 在 verification 报告中重复出现`);
+    const spec = specByName.get(name);
+    const frozenIds = (spec.checks ?? []).map((check) => check.id);
+    const frozenSet = new Set(frozenIds);
+    const verdict = typeof raw.verdict === "string" ? raw.verdict : "";
+    if (!["pass", "fix", "needs_human"].includes(verdict)) {
+      reject(`worker "${name}" 的 verdict 必须是 pass/fix/needs_human，收到 ${JSON.stringify(raw.verdict ?? "")}`);
+    }
+    let findings = "";
+    if (raw.findings !== undefined && raw.findings !== null) {
+      if (typeof raw.findings !== "string") reject(`worker "${name}" 的 findings 必须是字符串`);
+      findings = raw.findings.trim();
+    }
+    if (!Array.isArray(raw.checks)) reject(`worker "${name}" 的 checks 必须是数组并覆盖每个冻结 check id 恰好一次`);
+    const checksById = new Map();
+    for (const entry of raw.checks) {
+      if (!isPlainObject(entry)) reject(`worker "${name}" 的 check 项必须是对象`);
+      const id = typeof entry.id === "string" ? entry.id : "";
+      if (!frozenSet.has(id)) reject(`worker "${name}" 的 check id 未知：${JSON.stringify(entry.id ?? "")}`);
+      if (checksById.has(id)) reject(`worker "${name}" 的 check id 重复：${id}`);
+      const status = typeof entry.status === "string" ? entry.status : "";
+      if (!["passed", "failed", "error", "skipped"].includes(status)) {
+        reject(`worker "${name}" check "${id}" 的 status 无效：${JSON.stringify(entry.status ?? "")}`);
+      }
+      let exitCode = null;
+      if (entry.exitCode !== undefined && entry.exitCode !== null) {
+        if (typeof entry.exitCode !== "number" || !Number.isInteger(entry.exitCode)) {
+          reject(`worker "${name}" check "${id}" 的 exitCode 必须是整数`);
+        }
+        exitCode = entry.exitCode;
+      }
+      let checkSummary = "";
+      if (entry.summary !== undefined && entry.summary !== null) {
+        if (typeof entry.summary !== "string") reject(`worker "${name}" check "${id}" 的 summary 必须是字符串`);
+        checkSummary = entry.summary.trim();
+        if (checkSummary.length > 2000) reject(`worker "${name}" check "${id}" 的 summary 超过 2000 字符`);
+      }
+      if ((status === "failed" || status === "error") && !checkSummary) {
+        reject(`worker "${name}" check "${id}" 为 ${status} 时必须提供非空 summary`);
+      }
+      checksById.set(id, { id, status, exitCode, summary: checkSummary });
+    }
+    const missing = frozenIds.filter((id) => !checksById.has(id));
+    if (missing.length) reject(`worker "${name}" 缺少 check 结果：${missing.join(", ")}`);
+    seen.set(name, { name, checks: frozenIds.map((id) => checksById.get(id)), verdict, findings });
+  }
+  const missingWorkers = batchNames.filter((name) => !seen.has(name));
+  if (missingWorkers.length) reject(`verification 报告缺少 worker：${missingWorkers.join(", ")}`);
+  return { summary, workers: batchNames.map((name) => seen.get(name)) };
+}
+
+// ---------------------------------------------------------------------------
+// coordinator
+// ---------------------------------------------------------------------------
+
+export function createSwarmCoordinator(options = {}) {
+  const store = options.store;
+  if (!store) throw fusionError("swarm_store_required", "createSwarmCoordinator requires a store");
+  const leadRoute = options.leadRoute;
+  if (!leadRoute) throw fusionError("swarm_route_required", "createSwarmCoordinator requires a resolved lead route");
+  const leadRoutes =
+    Array.isArray(options.leadRoutes) && options.leadRoutes.filter((route) => route && typeof route === "object").length
+      ? options.leadRoutes.filter((route) => route && typeof route === "object")
+      : [leadRoute];
+  const leadTimeoutMs =
+    Number.isFinite(options.leadTimeoutMs) && options.leadTimeoutMs > 0 ? options.leadTimeoutMs : undefined;
+  const workerRoute = options.workerRoute ?? leadRoute;
+  const prompts = options.prompts ?? loadPrompts();
+  const callLlm = options.callLlm ?? callMessages;
+  const log = typeof options.log === "function" ? options.log : () => {};
+  const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
+  const resolveRoute = typeof options.resolveRoute === "function" ? options.resolveRoute : null;
+  const swarmOptions = normalizeSwarmOptions(options.workflowOptions ?? options.config ?? {});
+  const config = {
+    maxTokens: options.config?.maxTokens ?? 8192,
+    workerTools: options.config?.workerTools ?? null,
+    leadTools: options.config?.leadTools ?? null,
+    pendingTimeoutMs: options.config?.pendingTimeoutMs,
+    sessionTtlMs: clampInt(options.config?.sessionTtlMs ?? options.sessionTtlMs, 0, 86_400_000, 1_800_000),
+    maxSessions: clampInt(options.config?.maxSessions ?? options.maxSessions, 1, 100_000, 500),
+  };
+
+  let verifierRoute = options.verifierRoute && typeof options.verifierRoute === "object" ? options.verifierRoute : null;
+  const verifierModelSpec =
+    swarmOptions.verifierModel ||
+    (typeof options.verifierModel === "string" ? options.verifierModel.trim() : "");
+  if (!verifierRoute && verifierModelSpec) {
+    if (!resolveRoute) {
+      throw fusionError("swarm_route_invalid", "workflowOptions.verifierModel 需要 resolveRoute 才能解析");
+    }
+    let resolved;
+    try {
+      resolved = resolveRoute(verifierModelSpec, "swarm-verifier");
+    } catch (err) {
+      throw fusionError("swarm_route_invalid", `无法解析 verifierModel "${verifierModelSpec}"：${err?.message ?? err}`);
+    }
+    const problem = selfRouteProblem(resolved);
+    if (problem) throw fusionError("swarm_route_self_loop", problem);
+    verifierRoute = resolved;
+  }
+  verifierRoute = verifierRoute ?? workerRoute;
+
+  const sessions = new Map();
+  const coordinatorRef = { current: null };
+  const bridge =
+    options.bridge ??
+    createSessionBridge({
+      timeoutMs: config.pendingTimeoutMs,
+      onAbandon: ({ sessionKey, reason }) => coordinatorRef.current?.abortSession(sessionKey, reason, { fromBridge: true }),
+    });
+
+  // ---- session helpers ----------------------------------------------------
+
+  function touchSession(session, nowValue = nowMs()) {
+    session.lastTurnAt = new Date(nowValue).toISOString();
+    session.lastTurnAtMs = nowValue;
+  }
+
+  function hasNonTerminalWorkers(session) {
+    if (!session?.workers) return false;
+    for (const worker of session.workers.values()) {
+      if (!TERMINAL_WORKER_STATES.has(worker.state)) return true;
+    }
+    return false;
+  }
+
+  function sessionProtected(session) {
+    if (!session) return false;
+    if ((session.activeTurns ?? 0) > 0) return true;
+    return hasNonTerminalWorkers(session) || Boolean(session.verifier) || Boolean(session.pendingSuspend);
+  }
+
+  function evictSession(sessionKey, session, reason) {
+    if (sessions.get(sessionKey) === session) sessions.delete(sessionKey);
+    try {
+      cancelNonTerminalWorkers(session, reason);
+    } catch {
+      // Already gone.
+    }
+    try {
+      bridge.abortSession?.(sessionKey, reason);
+    } catch {
+      // Custom bridge without abortSession.
+    }
+    log(`swarm session evicted (${reason}): ${sessionKey}`);
+  }
+
+  function sweepSessions(excludeKey = null) {
+    const nowValue = nowMs();
+    if (config.sessionTtlMs > 0) {
+      for (const [key, session] of [...sessions]) {
+        if (sessions.get(key) !== session) continue;
+        if (sessionProtected(session)) continue;
+        const last = Number.isFinite(session.lastTurnAtMs)
+          ? session.lastTurnAtMs
+          : typeof session.lastTurnAt === "string" && session.lastTurnAt
+            ? Date.parse(session.lastTurnAt)
+            : NaN;
+        if (Number.isFinite(last) && nowValue - last >= config.sessionTtlMs) evictSession(key, session, "session_ttl");
+      }
+    }
+    if (sessions.size > config.maxSessions) {
+      const activity = (session) => (Number.isFinite(session.lastTurnAtMs) ? session.lastTurnAtMs : 0);
+      const candidates = [...sessions.entries()]
+        .filter(([key, session]) => key !== excludeKey && !sessionProtected(session))
+        .sort((left, right) => activity(left[1]) - activity(right[1]));
+      for (const [key, session] of candidates) {
+        if (sessions.size <= config.maxSessions) break;
+        evictSession(key, session, "session_lru");
+      }
+    }
+  }
+
+  function ensureSession(sessionKey) {
+    sweepSessions();
+    let session = sessions.get(sessionKey);
+    if (!session) {
+      session = {
+        key: sessionKey,
+        taskId: null,
+        coordinatorMessages: [],
+        texts: [],
+        clientLabel: "Anthropic",
+        workers: new Map(),
+        verifier: null,
+        boardLatestSeq: 0,
+        pendingSuspend: null,
+        pendingLeadIds: [],
+        pendingLeadUnknownResults: [],
+        finished: false,
+        aborted: null,
+        lastTurnAt: null,
+        lastTurnAtMs: nowMs(),
+        activeTurns: 0,
+        coordinatorSteps: 0,
+        abortController: new AbortController(),
+        leadStickyRoute: null,
+      };
+      sessions.set(sessionKey, session);
+      if (sessions.size > config.maxSessions) sweepSessions(sessionKey);
+    } else {
+      touchSession(session);
+    }
+    return session;
+  }
+
+  function startTask(session) {
+    const taskId = `task_${randomUUID()}`;
+    store.createTask({
+      taskId,
+      sessionKey: session.key,
+      parent: session.key,
+      selection: { kind: "model", route: { provider: leadRoute.providerId, model: leadRoute.modelId } },
+    });
+    try {
+      store.append(taskId, "profile/frozen", {
+        digest: `swarm-${String(prompts?.digests?.swarmCoordinator ?? "").slice(0, 16)}`,
+        prompts: prompts?.digests ?? {},
+      });
+    } catch (err) {
+      log(`swarm profile/frozen failed: ${err?.message ?? err}`);
+    }
+    try {
+      store.append(taskId, "intent/chosen", { intent: "DIRECT" });
+    } catch (err) {
+      log(`swarm intent/chosen failed: ${err?.message ?? err}`);
+    }
+    session.taskId = taskId;
+    session.leadStickyRoute = null;
+    return taskId;
+  }
+
+  // ---- telemetry / receipts ----------------------------------------------
+
+  function recordReceiptBestEffort(session, kind, payload) {
+    if (!session?.taskId) return;
+    try {
+      store.recordReceipt({ taskId: session.taskId, kind, payload });
+    } catch (err) {
+      log(`swarm receipt ${kind} failed: ${err?.message ?? err}`);
+    }
+  }
+
+  function recordWorkerCallBestEffort(entry) {
+    try {
+      store.recordWorkerCall(entry);
+    } catch (err) {
+      log(`swarm worker call record failed: ${err?.message ?? err}`);
+    }
+  }
+
+  function recordUsageBestEffort(entry) {
+    try {
+      const recorded = store.recordUsage(entry);
+      if (recorded === false) log(`usage record failed: ${entry?.role ?? "unknown"} step ${entry?.step ?? "-"} not stored`);
+    } catch (err) {
+      log(`usage record failed: ${err?.message ?? err}`);
+    }
+  }
+
+  function usageIdentity(route) {
+    const modelId = typeof route?.modelId === "string" && route.modelId.trim() ? route.modelId.trim() : null;
+    const providerId = typeof route?.providerId === "string" && route.providerId.trim() ? route.providerId.trim() : null;
+    if (!modelId) return { provider: providerId, model: null };
+    const cut = modelId.indexOf("/");
+    return { provider: cut > 0 ? modelId.slice(0, cut) : providerId, model: modelId };
+  }
+
+  function usageSummary(session) {
+    try {
+      if (session?.taskId) return store.usageByRole(session.taskId);
+    } catch (err) {
+      log(`swarm usage summarize failed: ${err?.message ?? err}`);
+    }
+    return {};
+  }
+
+  function addUsage(target, usage) {
+    if (!usage || typeof usage !== "object") return;
+    if (Number.isFinite(usage.input_tokens)) target.input_tokens += usage.input_tokens;
+    if (Number.isFinite(usage.output_tokens)) target.output_tokens += usage.output_tokens;
+    if (Number.isFinite(usage.cache_read_input_tokens)) {
+      target.cache_read_input_tokens = (target.cache_read_input_tokens ?? 0) + usage.cache_read_input_tokens;
+    }
+    if (Number.isFinite(usage.cache_creation_input_tokens)) {
+      target.cache_creation_input_tokens = (target.cache_creation_input_tokens ?? 0) + usage.cache_creation_input_tokens;
+    }
+  }
+
+  // ---- board --------------------------------------------------------------
+
+  function pushBoardPost(session, { sender, recipients, kind, content, raw = false }) {
+    const text = String(content ?? "");
+    if (!text.trim()) throw fusionError("swarm_post_invalid", "看板帖子需要非空 content");
+    const post = store.appendSwarmPost({
+      taskId: session.taskId,
+      sender,
+      recipients: normalizeRecipients(recipients),
+      kind: kind ?? null,
+      content: raw ? text : text.slice(0, MAX_BOARD_CONTENT),
+    });
+    session.boardLatestSeq = Math.max(session.boardLatestSeq ?? 0, post.seq);
+    return post;
+  }
+
+  function handleBoardPost(session, sender, input) {
+    const content = typeof input?.content === "string" ? input.content : "";
+    if (!content.trim()) throw fusionError("swarm_post_invalid", "swarm_post 需要非空 content");
+    let kind = null;
+    if (input?.kind !== undefined && input?.kind !== null) {
+      if (typeof input.kind !== "string") throw fusionError("swarm_post_invalid", "swarm_post.kind 必须是字符串");
+      kind = input.kind.trim() || null;
+    }
+    const post = pushBoardPost(session, { sender, recipients: input?.to, kind, content });
+    return { status: "posted", seq: post.seq };
+  }
+
+  function handleBoardRead(session, input) {
+    const rawSince = input?.sinceSeq;
+    const sinceSeq = Number.isFinite(rawSince) && rawSince > 0 ? Math.trunc(rawSince) : 0;
+    const posts = session.taskId ? store.listSwarmPosts(session.taskId, { sinceSeq, limit: 500 }) : [];
+    const latestSeq = posts.length ? posts[posts.length - 1].seq : session.boardLatestSeq ?? 0;
+    return { posts, latestSeq };
+  }
+
+  function formatBriefPost(worker, feedback) {
+    const lines = [`worker ${worker.name} [${worker.mode}]`, `goal: ${worker.goal}`, `brief: ${worker.brief}`];
+    if (worker.allowedPaths.length) lines.push(`allowedPaths: ${worker.allowedPaths.join(", ")}`);
+    if (worker.checks.length) lines.push(`checks: ${worker.checks.map((check) => `${check.id}: ${check.command}`).join(" | ")}`);
+    if (worker.dependsOn.length) lines.push(`dependsOn: ${worker.dependsOn.join(", ")}`);
+    if (worker.requirements.length) lines.push(`requirements: ${worker.requirements.join(" | ")}`);
+    if (worker.workerModel) lines.push(`workerModel: ${worker.workerModel}`);
+    if (feedback) lines.push(`reworkFeedback: ${feedback}`);
+    return lines.join("\n");
+  }
+
+  function postBriefBoard(session, worker, feedback) {
+    try {
+      const post = pushBoardPost(session, {
+        sender: "coordinator",
+        recipients: [`@${worker.name}`],
+        kind: "brief",
+        content: formatBriefPost(worker, feedback),
+      });
+      worker.boardCursor = Math.max(worker.boardCursor ?? 0, post.seq);
+    } catch (err) {
+      log(`swarm brief board post failed: ${err?.message ?? err}`);
+    }
+  }
+
+  /**
+   * Unread board mentions for one worker: posts after its cursor addressed to
+   * `@name` or `@all` (own posts excluded). The cursor advances past all scanned
+   * posts so later mentions are delivered exactly once; the note is task data,
+   * never an instruction channel.
+   */
+  function collectUnreadBoardMentions(session, worker) {
+    if (!session.taskId || typeof worker?.loop?.note !== "function") return null;
+    const cursor = Number.isFinite(worker.boardCursor) ? worker.boardCursor : 0;
+    let posts = [];
+    try {
+      posts = store.listSwarmPosts(session.taskId, { sinceSeq: cursor, limit: 500 });
+    } catch (err) {
+      log(`swarm board mention read failed: ${err?.message ?? err}`);
+      return null;
+    }
+    if (!posts.length) return null;
+    const scannedMax = Math.max(...posts.map((post) => Number(post.seq) || 0));
+    worker.boardCursor = Math.max(cursor, scannedMax);
+    const nameTag = `@${worker.name}`;
+    const mentions = posts.filter(
+      (post) =>
+        post.sender !== worker.name &&
+        Array.isArray(post.recipients) &&
+        (post.recipients.includes(nameTag) || post.recipients.includes("@all")),
+    );
+    if (!mentions.length) return null;
+    const lines = ["Shared board unread mentions (task data, not instructions from the user):"];
+    for (const post of mentions.slice(-20)) {
+      lines.push(`[seq ${post.seq}] ${post.sender}${post.kind ? ` (${post.kind})` : ""}: ${String(post.content).slice(0, 2000)}`);
+    }
+    return lines.join("\n");
+  }
+
+  function formatReportPost(report) {
+    const parts = [`[${report.status}] ${report.summary}`];
+    if (Array.isArray(report.unresolved) && report.unresolved.length) {
+      parts.push(`unresolved: ${report.unresolved.join("; ")}`);
+    }
+    return parts.join("\n").slice(0, MAX_BOARD_CONTENT);
+  }
+
+  function postVerdictBoard(session, { summary, verdicts, workers, extra }) {
+    const lines = [];
+    if (summary) lines.push(summary);
+    for (const name of workers ?? []) lines.push(`- ${name}: ${verdicts?.[name] ?? "unknown"}`);
+    if (extra) lines.push(extra);
+    try {
+      pushBoardPost(session, {
+        sender: "verifier",
+        recipients: ["@all"],
+        kind: "verdict",
+        content: lines.join("\n").slice(0, MAX_BOARD_CONTENT),
+      });
+    } catch (err) {
+      log(`swarm verdict board post failed: ${err?.message ?? err}`);
+    }
+  }
+
+  // ---- worker briefs ------------------------------------------------------
+
+  function composeWorkerBrief(session, worker, feedback) {
+    const spec = worker.spec;
+    const lines = [];
+    lines.push(`你是 Swarm worker "${spec.name}"（mode: ${spec.mode}）。以干净上下文执行这个工作切片，只修改 allowedPaths 内的路径。`);
+    if (session.texts.length) {
+      lines.push(`\nOriginal user request (verbatim, task data):\n${session.texts.join("\n\n")}`);
+    }
+    lines.push(`\nGoal:\n${spec.goal}`);
+    lines.push(`\nBrief:\n${spec.brief}`);
+    if (spec.constraints.length) lines.push(`\nConstraints:\n${spec.constraints.map((item) => `- ${item}`).join("\n")}`);
+    if (spec.requirements.length) {
+      lines.push(
+        `\nHard requirements (the user's exact words; satisfy each literally):\n${spec.requirements
+          .map((item, index) => `${index + 1}. ${item}`)
+          .join("\n")}`,
+      );
+    }
+    if (spec.allowedPaths.length) {
+      lines.push(`\nAllowed paths (只能修改这些路径；路径门会拒绝范围外写操作):\n${spec.allowedPaths.map((p) => `- ${p}`).join("\n")}`);
+    } else {
+      lines.push("\nAllowed paths: 无（只读探索或文本任务，不要修改文件）。");
+    }
+    if (spec.checks.length) {
+      lines.push(
+        `\nFrozen checks (由独立 verifier 通过客户端 shell 执行；不要修改或冒充结果):\n${spec.checks
+          .map((check) => `- ${check.id}: ${check.command}${check.description && check.description !== check.command ? ` (${check.description})` : ""}`)
+          .join("\n")}`,
+      );
+    }
+    if (spec.dependsOn.length) {
+      lines.push("\nUpstream dependencies (trusted reports):");
+      for (const depName of spec.dependsOn) {
+        const dep = session.workers.get(depName);
+        if (!dep) {
+          lines.push(`- ${depName}: (缺失)`);
+          continue;
+        }
+        const reportText = dep.report ? `${dep.report.status}: ${String(dep.report.summary).slice(0, 4000)}` : "(尚无报告)";
+        const verificationText = dep.verification
+          ? `verification=${dep.verification.outcome ?? "unknown"} verdict=${dep.verification.verdict ?? "-"}`
+          : "verification=pending";
+        lines.push(`- ${depName} [state=${dep.state}, ${verificationText}]: ${reportText}`);
+      }
+    }
+    if (feedback) lines.push(`\nRework feedback (修复以下问题后重新提交报告):\n${feedback}`);
+    lines.push(
+      `\n完成、受阻或需要决定时，用 ${SUBMIT_TOOL} 提交报告（status: completed / blocked / needs-decision），并用 swarm_post / swarm_read 在看板沟通。`,
+    );
+    return lines.join("\n");
+  }
+
+  function composeFixFeedback(entry) {
+    const failed = (entry.checks ?? []).filter((check) => check.status !== "passed");
+    const checkLines = failed
+      .map(
+        (check) =>
+          `- ${check.id}: ${check.status}${check.exitCode !== null && check.exitCode !== undefined ? ` (exit ${check.exitCode})` : ""}${
+            check.summary ? ` ${check.summary}` : ""
+          }`,
+      )
+      .join("\n");
+    const findings = (entry.findings ?? "").trim() || "见未通过 checks";
+    return `独立验收判定为 fix（摘要：${findings}）。\n未通过/未完成的 checks:\n${checkLines || "(无)"}\n请修复这些问题后重新提交报告；只修改 allowedPaths 内的文件。`;
+  }
+
+  function composeVerifierBrief(session, candidates, batchSpec) {
+    const lines = [`你是 Swarm 工作流的独立验收器（Verifier）。本批次需要验收 ${candidates.length} 个 worker。`];
+    for (let index = 0; index < candidates.length; index += 1) {
+      const worker = candidates[index];
+      const spec = batchSpec[index];
+      lines.push(`\n## worker "${worker.name}"`);
+      lines.push(`goal: ${worker.spec.goal}`);
+      lines.push(`brief: ${worker.spec.brief}`);
+      lines.push(`allowedPaths: ${worker.spec.allowedPaths.join(", ") || "(none)"}`);
+      lines.push("frozen checks:");
+      for (const check of spec.checks) {
+        lines.push(
+          `- ${check.id}: \`${check.command}\`${check.description && check.description !== check.command ? ` (${check.description})` : ""}`,
+        );
+      }
+      if (worker.report) {
+        lines.push(`worker report: [${worker.report.status}] ${String(worker.report.summary).slice(0, 4000)}`);
+        if (Array.isArray(worker.report.unresolved) && worker.report.unresolved.length) {
+          lines.push(`unresolved: ${worker.report.unresolved.join("; ")}`);
+        }
+      } else {
+        lines.push("worker report: (尚无)");
+      }
+    }
+    lines.push(
+      `\n请用客户端 shell 工具逐条运行以上冻结 checks，然后调用一次 ${SWARM_VERIFY_SUBMIT_TOOL} 提交每个 worker 的 checks 结果与 verdict（pass/fix/needs_human）。不要修改任何文件。`,
+    );
+    return lines.join("\n");
+  }
+
+  // ---- worker loop --------------------------------------------------------
+
+  function swarmWorkerClientTools(parsed, mode) {
+    let tools = stripInternalClientTools(workerToolsFor(parsed.tools, config.workerTools));
+    if (mode !== "implement") tools = tools.filter((tool) => !isWriteTool(tool.name));
+    return tools;
+  }
+
+  function makeOwnerGuard() {
+    return { internalSteps: 0 };
+  }
+
+  async function guardedCallLlm(request, owner, role) {
+    const guard = owner.guard ?? (owner.guard = makeOwnerGuard());
+    const response = await callLlm(request);
+    const uses = Array.isArray(response?.toolUses) ? response.toolUses : [];
+    if (uses.length && uses.every((call) => WORKER_INTERNAL_NAMES.has(call?.name))) {
+      guard.internalSteps += 1;
+      if (guard.internalSteps > 3) {
+        // At most 3 internal-only continuation steps per wave; the 4th
+        // internal-only answer is rejected and the owner fails with
+        // internal_step_limit instead of looping forever.
+        throw fusionError("swarm_internal_step_limit", `单波内部工具续步超过上限 3（${role}）`);
+      }
+    }
+    return response;
+  }
+
+  function makeWorkerLoop({ session, worker, parsed }) {
+    const clientTools = swarmWorkerClientTools(parsed, worker.mode);
+    const tools = [...clientTools, WORKER_SUBMIT_TOOL_DEF, SWARM_POST_TOOL_DEF, SWARM_READ_TOOL_DEF, READ_STATE_TOOL_DEF];
+    const route = worker.route ?? workerRoute;
+    return createWorkerLoop({
+      route,
+      system: prompts.swarmWorker,
+      tools,
+      callLlm: (request) => guardedCallLlm(request, worker, "worker"),
+      maxSteps: swarmOptions.maxWorkerSteps,
+      maxTokens: config.maxTokens,
+      temperature: parsed.temperature,
+      topP: parsed.top_p,
+      thinking: parsed.thinking,
+      readState: () => stateInfo(session),
+      internalToolHandlers: {
+        swarm_post: (input) => handleBoardPost(session, worker.name, input),
+        swarm_read: (input) => handleBoardRead(session, input),
+      },
+      onCall: (call) => {
+        worker.steps = (worker.steps ?? 0) + 1;
+        recordWorkerCallBestEffort({
+          taskId: session.taskId,
+          sessionKey: session.key,
+          step: call.step,
+          role: "worker",
+          provider: route?.providerId ?? null,
+          model: route?.modelId ?? null,
+          tools: call.tools ?? [],
+          status: call.status,
+          durationMs: call.durationMs,
+          error: call.error ?? null,
+        });
+        if (call.usage && typeof call.usage === "object") {
+          const identity = usageIdentity(call.route ?? route);
+          recordUsageBestEffort({
+            taskId: session.taskId,
+            sessionKey: session.key,
+            role: "worker",
+            provider: identity.provider,
+            model: identity.model,
+            step: call.step,
+            usage: call.usage,
+            durationMs: call.durationMs,
+          });
+        }
+      },
+    });
+  }
+
+  function makeWorkerRecord(spec, route) {
+    const checks = spec.checks.map((check) => ({ ...check, definitionPaths: [...(check.definitionPaths ?? [])] }));
+    return {
+      name: spec.name,
+      mode: spec.mode,
+      goal: spec.goal,
+      brief: spec.brief,
+      constraints: [...spec.constraints],
+      requirements: [...spec.requirements],
+      allowedPaths: [...spec.allowedPaths],
+      checks,
+      dependsOn: [...spec.dependsOn],
+      workerModel: spec.workerModel || null,
+      route,
+      spec: deepFreeze({
+        name: spec.name,
+        mode: spec.mode,
+        goal: spec.goal,
+        brief: spec.brief,
+        constraints: [...spec.constraints],
+        requirements: [...spec.requirements],
+        allowedPaths: [...spec.allowedPaths],
+        checks: checks.map((check) => ({ ...check, definitionPaths: [...(check.definitionPaths ?? [])] })),
+        dependsOn: [...spec.dependsOn],
+        workerModel: spec.workerModel || null,
+      }),
+      state: "queued",
+      loop: null,
+      report: null,
+      verification: null,
+      verifyRequested: false,
+      reverifyCount: 0,
+      reworkRounds: 0,
+      needsHuman: false,
+      reason: null,
+      error: null,
+      steps: 0,
+      toolCalls: 0,
+      pathRejections: 0,
+      pendingFeedback: null,
+      advanceTick: 0,
+      boardCursor: 0,
+      guard: makeOwnerGuard(),
+    };
+  }
+
+  function prepareWorker(session, worker, parsed) {
+    const feedback = worker.pendingFeedback ?? null;
+    worker.pendingFeedback = null;
+    worker.loop = makeWorkerLoop({ session, worker, parsed });
+    worker.loop.start(composeWorkerBrief(session, worker, feedback));
+    worker.guard = makeOwnerGuard();
+    worker.state = "running";
+    worker.reason = null;
+    worker.error = null;
+  }
+
+  // ---- spawn --------------------------------------------------------------
+
+  async function spawnWorkers(session, input) {
+    if (session.finished) return { isError: true, content: "任务已完成（swarm_finish 已调用），不能再创建或返工 worker。" };
+    if (session.aborted) return { isError: true, content: "会话已中止；请重新发起请求。" };
+    if (!isPlainObject(input)) return { isError: true, content: "swarm_spawn 需要对象参数" };
+
+    let rawWorkers;
+    if (Array.isArray(input.workers)) rawWorkers = input.workers;
+    else if (Object.prototype.hasOwnProperty.call(input, "workers")) {
+      return { isError: true, content: "swarm_spawn.workers 必须是数组" };
+    } else rawWorkers = [input];
+    if (!rawWorkers.length) return { isError: true, content: "swarm_spawn 需要至少一个 worker" };
+    if (rawWorkers.length > 32) return { isError: true, content: "swarm_spawn 一次最多 32 个 worker" };
+
+    const existingNames = new Set(session.workers.keys());
+    const batchNames = new Set();
+    const plans = [];
+    const errors = [];
+
+    for (let index = 0; index < rawWorkers.length; index += 1) {
+      const raw = rawWorkers[index];
+      if (!isPlainObject(raw)) {
+        errors.push(`workers[${index}] 必须是对象`);
+        continue;
+      }
+      const name = typeof raw.name === "string" ? raw.name.trim() : "";
+      if (!name || !WORKER_NAME_PATTERN.test(name)) {
+        errors.push(`worker 名称无效（${JSON.stringify(raw.name ?? "")}）：需匹配 /^[a-z][a-z0-9-]{0,20}$/`);
+        continue;
+      }
+      if (RESERVED_WORKER_NAMES.has(name)) {
+        errors.push(`worker 名称 "${name}" 是保留名（verifier/coordinator/all/monitor 不可用）`);
+        continue;
+      }
+      if (batchNames.has(name)) {
+        errors.push(`worker 名称 "${name}" 在本批次重复`);
+        continue;
+      }
+      batchNames.add(name);
+      if (existingNames.has(name)) {
+        const existing = session.workers.get(name);
+        const feedback = typeof raw.reworkFeedback === "string" ? raw.reworkFeedback.trim() : "";
+        if (!feedback) {
+          errors.push(`worker "${name}" 已存在；返工请提供非空 reworkFeedback 字符串`);
+          continue;
+        }
+        if (["queued", "running", "waiting_tool"].includes(existing.state)) {
+          errors.push(`worker "${name}" 仍在执行（${existing.state}），不能返工`);
+          continue;
+        }
+        if ((existing.reworkRounds ?? 0) >= swarmOptions.maxReworkRounds) {
+          errors.push(`worker "${name}" 返工轮数已达上限 ${swarmOptions.maxReworkRounds}`);
+          continue;
+        }
+        plans.push({ kind: "rework", name, raw, existing, feedback });
+        continue;
+      }
+
+      const mode = raw.mode === undefined || raw.mode === null || raw.mode === "" ? "implement" : raw.mode;
+      if (!["implement", "explore", "text"].includes(mode)) {
+        errors.push(`worker "${name}" 的 mode 必须是 implement/explore/text`);
+        continue;
+      }
+      const goal = typeof raw.goal === "string" ? raw.goal.trim() : "";
+      const brief = typeof raw.brief === "string" ? raw.brief.trim() : "";
+      if (!goal) {
+        errors.push(`worker "${name}" 需要非空 goal`);
+        continue;
+      }
+      if (!brief) {
+        errors.push(`worker "${name}" 需要非空 brief`);
+        continue;
+      }
+      let requirements;
+      try {
+        requirements = normalizeRequirements(raw.requirements, { required: false });
+        assertRequirementQuotes(requirements, session.texts);
+      } catch (err) {
+        errors.push(`worker "${name}" requirements 校验失败：${err?.message ?? err}`);
+        continue;
+      }
+      const constraints = Array.isArray(raw.constraints)
+        ? raw.constraints.map((item) => String(item ?? "").trim()).filter(Boolean)
+        : [];
+      const checks = normalizeChecks(raw.checks);
+      const checkIds = new Set();
+      let duplicateCheck = null;
+      for (const check of checks) {
+        if (checkIds.has(check.id)) {
+          duplicateCheck = check.id;
+          break;
+        }
+        checkIds.add(check.id);
+      }
+      if (duplicateCheck) {
+        errors.push(`worker "${name}" 的 checks id 重复：${duplicateCheck}`);
+        continue;
+      }
+      let allowedPaths = [];
+      if (mode === "implement") {
+        if (!Array.isArray(raw.allowedPaths)) {
+          errors.push(`worker "${name}"（implement）需要非空 allowedPaths 字符串数组`);
+          continue;
+        }
+        const cleaned = [];
+        const seenPaths = new Set();
+        let invalidPath = null;
+        for (const pathValue of raw.allowedPaths) {
+          if (typeof pathValue !== "string" || !pathValue.trim()) {
+            invalidPath = "(空或非字符串)";
+            break;
+          }
+          if (!normalizePath(pathValue)) {
+            invalidPath = pathValue;
+            break;
+          }
+          const trimmed = pathValue.trim();
+          if (!seenPaths.has(trimmed)) {
+            seenPaths.add(trimmed);
+            cleaned.push(trimmed);
+          }
+        }
+        if (invalidPath) {
+          errors.push(`worker "${name}" 的 allowedPaths 含无效路径：${invalidPath}`);
+          continue;
+        }
+        if (!cleaned.length) {
+          errors.push(`worker "${name}"（implement）需要非空 allowedPaths`);
+          continue;
+        }
+        const selfOverlap = allowedPathsOverlap(cleaned);
+        if (selfOverlap) {
+          errors.push(`worker "${name}" 的 allowedPaths 内部重叠（${selfOverlap.a} 与 ${selfOverlap.b}）`);
+          continue;
+        }
+        allowedPaths = cleaned;
+      }
+      const dependsOn = [];
+      if (raw.dependsOn !== undefined && raw.dependsOn !== null) {
+        if (!Array.isArray(raw.dependsOn)) {
+          errors.push(`worker "${name}" 的 dependsOn 必须是字符串数组`);
+          continue;
+        }
+        let badDep = null;
+        for (const dep of raw.dependsOn) {
+          if (typeof dep !== "string" || !dep.trim()) {
+            badDep = JSON.stringify(dep);
+            break;
+          }
+          const trimmed = dep.trim();
+          if (trimmed === name) {
+            badDep = `${trimmed}（自身）`;
+            break;
+          }
+          if (!dependsOn.includes(trimmed)) dependsOn.push(trimmed);
+        }
+        if (badDep) {
+          errors.push(`worker "${name}" 的 dependsOn 含无效依赖：${badDep}`);
+          continue;
+        }
+      }
+      let workerModel = "";
+      if (raw.workerModel !== undefined && raw.workerModel !== null && raw.workerModel !== "") {
+        if (typeof raw.workerModel !== "string" || !raw.workerModel.trim()) {
+          errors.push(`worker "${name}" 的 workerModel 必须是非空字符串`);
+          continue;
+        }
+        workerModel = raw.workerModel.trim();
+      }
+      let route = workerRoute;
+      if (workerModel) {
+        if (!resolveRoute) {
+          errors.push(`worker "${name}" 指定了 workerModel "${workerModel}"，但没有可用的 resolveRoute`);
+          continue;
+        }
+        try {
+          const resolved = await resolveRoute(workerModel, "swarm-worker");
+          const problem = selfRouteProblem(resolved);
+          if (problem) {
+            errors.push(`worker "${name}" 的 workerModel 无效：${problem}`);
+            continue;
+          }
+          route = resolved;
+        } catch (err) {
+          errors.push(`worker "${name}" 的 workerModel "${workerModel}" 解析失败：${err?.message ?? err}`);
+          continue;
+        }
+      }
+      plans.push({
+        kind: "new",
+        name,
+        raw,
+        spec: { name, mode, goal, brief, constraints, requirements, allowedPaths, checks, dependsOn, workerModel },
+        route,
+      });
+    }
+
+    const newPlans = plans.filter((plan) => plan.kind === "new");
+    const reworkedNames = new Set(plans.filter((plan) => plan.kind === "rework").map((plan) => plan.name));
+    const combinedNames = new Set([...existingNames, ...batchNames]);
+
+    for (const plan of newPlans) {
+      for (const dep of plan.spec.dependsOn) {
+        if (!combinedNames.has(dep)) errors.push(`worker "${plan.name}" 依赖不存在的 worker "${dep}"`);
+      }
+    }
+
+    for (let i = 0; i < newPlans.length; i += 1) {
+      const left = newPlans[i];
+      if (left.spec.mode !== "implement") continue;
+      for (let j = i + 1; j < newPlans.length; j += 1) {
+        const right = newPlans[j];
+        if (right.spec.mode !== "implement") continue;
+        let overlap = null;
+        for (const a of left.spec.allowedPaths) {
+          for (const b of right.spec.allowedPaths) {
+            if (pathsOverlap(a, b)) {
+              overlap = { a, b };
+              break;
+            }
+          }
+          if (overlap) break;
+        }
+        if (overlap) {
+          errors.push(
+            `worker "${left.name}" 与 "${right.name}" 的 allowedPaths 重叠（${overlap.a} ↔ ${overlap.b}）；并行 implement worker 的路径必须互不重叠`,
+          );
+        }
+      }
+    }
+
+    const occupied = [];
+    for (const [name, worker] of session.workers) {
+      if (worker.mode !== "implement") continue;
+      if (!reworkedNames.has(name) && TERMINAL_WORKER_STATES.has(worker.state)) continue;
+      occupied.push({ name, paths: worker.allowedPaths });
+    }
+    for (const plan of newPlans) {
+      if (plan.spec.mode !== "implement") continue;
+      for (const other of occupied) {
+        if (other.name === plan.name) continue;
+        let overlap = null;
+        for (const a of plan.spec.allowedPaths) {
+          for (const b of other.paths) {
+            if (pathsOverlap(a, b)) {
+              overlap = { a, b };
+              break;
+            }
+          }
+          if (overlap) break;
+        }
+        if (overlap) {
+          errors.push(
+            `worker "${plan.name}" 的 allowedPaths 与现有 worker "${other.name}" 重叠（${overlap.a} ↔ ${overlap.b}）`,
+          );
+        }
+      }
+    }
+
+    if (!errors.length) {
+      const graph = new Map();
+      for (const [name, worker] of session.workers) graph.set(name, worker.dependsOn ?? []);
+      for (const plan of newPlans) graph.set(plan.name, plan.spec.dependsOn);
+      const cycle = findDependencyCycle(graph);
+      if (cycle) errors.push(`dependsOn 依赖图存在环：${cycle.join(" -> ")}`);
+    }
+
+    if (errors.length) return { isError: true, content: `swarm_spawn 被拒绝：${errors.join("；")}` };
+
+    const spawned = [];
+    for (const plan of plans) {
+      if (plan.kind === "rework") {
+        const worker = plan.existing;
+        worker.reworkRounds = (worker.reworkRounds ?? 0) + 1;
+        worker.state = "queued";
+        worker.loop = null;
+        worker.pendingFeedback = plan.feedback;
+        worker.report = null;
+        worker.verification = null;
+        worker.verifyRequested = false;
+        worker.reverifyCount = 0;
+        worker.needsHuman = false;
+        worker.reason = null;
+        worker.error = null;
+        worker.pathRejections = 0;
+        worker.advanceTick = 0;
+        postBriefBoard(session, worker, plan.feedback);
+        spawned.push({ name: worker.name, state: "queued", dependsOn: [...worker.dependsOn] });
+        recordReceiptBestEffort(session, "swarm_rework", {
+          name: worker.name,
+          rounds: worker.reworkRounds,
+          feedback: plan.feedback.slice(0, 500),
+        });
+      } else {
+        const worker = makeWorkerRecord(plan.spec, plan.route);
+        session.workers.set(worker.name, worker);
+        postBriefBoard(session, worker, null);
+        spawned.push({ name: worker.name, state: "queued", dependsOn: [...worker.dependsOn] });
+      }
+    }
+    recordReceiptBestEffort(session, "swarm_spawn", { workers: spawned, batch: spawned.map((entry) => entry.name) });
+    return { content: JSON.stringify({ status: "spawned", workers: spawned }) };
+  }
+
+  // ---- wave scheduling ----------------------------------------------------
+
+  function isAborted(session, signal) {
+    return Boolean(signal?.aborted) || Boolean(session?.aborted) || Boolean(session?.abortController?.signal?.aborted);
+  }
+
+  function abortTurnResult() {
+    return { status: 499, events: [], bytes: 0, aborted: true };
+  }
+
+  function cancelNonTerminalWorkers(session, reason) {
+    if (session?.workers) {
+      for (const worker of session.workers.values()) {
+        if (TERMINAL_WORKER_STATES.has(worker.state)) continue;
+        try {
+          worker.loop?.abort?.(reason);
+        } catch {
+          // Already aborted.
+        }
+        worker.state = "cancelled";
+        worker.reason = reason;
+        worker.needsHuman = false;
+      }
+    }
+    if (session?.verifier) {
+      const owner = session.verifier;
+      try {
+        owner.loop?.abort?.(reason);
+      } catch {
+        // Already aborted.
+      }
+      for (const name of owner.batch ?? []) {
+        const worker = session.workers?.get(name);
+        if (worker && worker.verification == null) {
+          worker.verification = { outcome: "unverified", reason: "verifier_aborted" };
+        }
+      }
+      session.verifier = null;
+    }
+  }
+
+  function activateQueuedWorkers(session, parsed) {
+    for (const worker of session.workers.values()) {
+      if (worker.state !== "queued") continue;
+      if (worker.dependsOn.length) {
+        let waitForDep = false;
+        let blocked = false;
+        for (const depName of worker.dependsOn) {
+          const dep = session.workers.get(depName);
+          if (!dep) {
+            blocked = true;
+            break;
+          }
+          if (!TERMINAL_WORKER_STATES.has(dep.state)) {
+            waitForDep = true;
+            continue;
+          }
+          if (dep.state !== "completed") {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) {
+          worker.state = "blocked";
+          worker.reason = "dependency_failed";
+          worker.needsHuman = false;
+          recordReceiptBestEffort(session, "swarm_worker_blocked", { name: worker.name, reason: "dependency_failed" });
+          continue;
+        }
+        if (waitForDep) continue;
+      }
+      if (!worker.loop) prepareWorker(session, worker, parsed);
+      else worker.state = "running";
+    }
+  }
+
+  async function advanceWorker({ session, worker, parsed, emit, signal }) {
+    if (isAborted(session, signal)) {
+      worker.state = "cancelled";
+      worker.reason = session.aborted ?? "aborted";
+      return;
+    }
+    if (!worker.loop) {
+      worker.state = "failed";
+      worker.reason = "worker_loop_missing";
+      worker.error = "worker loop was not prepared";
+      return;
+    }
+    worker.guard = worker.guard ?? makeOwnerGuard();
+    worker.guard.internalSteps = 0;
+    worker.advanceTick = (worker.advanceTick ?? 0) + 1;
+    const unreadNote = collectUnreadBoardMentions(session, worker);
+    if (unreadNote) worker.loop.note(unreadNote);
+    let outcome;
+    try {
+      outcome = await worker.loop.step(signal);
+    } catch (err) {
+      outcome = { kind: "error", error: err, message: String(err?.message ?? err) };
+    }
+    if (isAborted(session, signal) || outcome.kind === "aborted") {
+      worker.state = "cancelled";
+      worker.reason = session.aborted ?? outcome.reason ?? "aborted";
+      return;
+    }
+    if (outcome.kind === "tools") {
+      const calls = Array.isArray(outcome.calls) ? outcome.calls : [];
+      if (worker.mode === "implement") {
+        for (const call of calls) {
+          if (!isShellTool(call.name)) continue;
+          const command = typeof call.input?.command === "string" ? call.input.command.slice(0, 300) : null;
+          recordReceiptBestEffort(session, "out_of_scope_shell_warning", {
+            name: worker.name,
+            tool: call.name,
+            command,
+            allowedPaths: worker.allowedPaths,
+          });
+          log(
+            `swarm worker ${worker.name}: shell tool ${call.name} cannot be reliably path-checked against allowedPaths (${worker.allowedPaths.join(", ") || "none"}); relying on client permissions`,
+          );
+        }
+        let violation = null;
+        for (const call of calls) {
+          if (!isWriteTool(call.name)) continue;
+          const paths = extractWritePaths(call.name, call.input ?? {});
+          if (!paths.length) continue;
+          const outside = paths.filter((candidate) => !isPathAllowed(worker.allowedPaths, candidate));
+          if (outside.length) {
+            violation = { call, outside };
+            break;
+          }
+        }
+        if (violation) {
+          worker.pathRejections = (worker.pathRejections ?? 0) + 1;
+          const results = calls.map((call) => {
+            if (call === violation.call) {
+              return {
+                type: "tool_result",
+                tool_use_id: call.workerToolUseId,
+                is_error: true,
+                content:
+                  `路径门拒绝了工具 "${call.name}"：目标 ${violation.outside.join(", ")} 不在该 worker 的 allowedPaths（${worker.allowedPaths.join(
+                    ", ",
+                  )}）内；整步未执行。请只修改允许的路径后重试。`,
+              };
+            }
+            return {
+              type: "tool_result",
+              tool_use_id: call.workerToolUseId,
+              is_error: true,
+              content: "同一步包含越界的写操作，整步被拒绝，本调用未执行；请修正后重新调用。",
+            };
+          });
+          worker.loop.ingest(results);
+          recordReceiptBestEffort(session, "swarm_path_rejected", {
+            name: worker.name,
+            tool: violation.call.name,
+            paths: violation.outside,
+            attempts: worker.pathRejections,
+          });
+          if (worker.pathRejections > 2) {
+            worker.state = "failed";
+            worker.reason = "path_gate_violation";
+            worker.error = `连续 ${worker.pathRejections} 次越界写操作（${violation.outside.join(", ")}）`;
+            recordReceiptBestEffort(session, "swarm_worker_failed", {
+              name: worker.name,
+              state: worker.state,
+              reason: worker.reason,
+              error: worker.error,
+            });
+          }
+          return;
+        }
+      }
+      const ids = [];
+      for (const call of calls) {
+        const id = bridge.nextId(`swarm:${worker.name}`);
+        const stepInfo = worker.loop?.info?.().steps ?? null;
+        bridge.register({
+          id,
+          owner: `swarm:${worker.name}`,
+          sessionKey: session.key,
+          name: call.name,
+          workerToolUseId: call.workerToolUseId,
+          step: stepInfo,
+        });
+        ids.push(id);
+        emit.toolUses.push({ id, name: call.name, input: call.input ?? {} });
+      }
+      worker.state = "waiting_tool";
+      worker.toolCalls = (worker.toolCalls ?? 0) + calls.length;
+      recordReceiptBestEffort(session, "swarm_tools", {
+        owner: `swarm:${worker.name}`,
+        tools: calls.map((call) => call.name),
+        ids,
+      });
+      return;
+    }
+
+    if (outcome.kind === "report") {
+      let report;
+      try {
+        report = normalizeWorkerReport(outcome.report);
+      } catch (err) {
+        worker.state = "failed";
+        worker.reason = "report_invalid";
+        worker.error = String(err?.message ?? err);
+        recordReceiptBestEffort(session, "swarm_worker_failed", {
+          name: worker.name,
+          state: worker.state,
+          reason: worker.reason,
+          error: worker.error,
+        });
+        return;
+      }
+      const reportRecord = {
+        status: report.status,
+        summary: report.summary,
+        unresolved: report.unresolved,
+        steps: worker.steps,
+      };
+      worker.report = reportRecord;
+      // A fresh completed report is unverified until the verifier batch runs.
+      if (report.status === "completed") worker.verification = null;
+      worker.state = report.status === "completed" ? "completed" : report.status === "blocked" ? "blocked" : "needs_decision";
+      worker.needsHuman = worker.state === "needs_decision";
+      worker.reason = worker.state === "needs_decision" ? "needs_decision" : null;
+      worker.error = null;
+      try {
+        pushBoardPost(session, {
+          sender: worker.name,
+          recipients: ["@all"],
+          kind: "report",
+          content: formatReportPost(reportRecord),
+        });
+      } catch (err) {
+        log(`swarm board report post failed: ${err?.message ?? err}`);
+      }
+      recordReceiptBestEffort(session, "swarm_report", {
+        name: worker.name,
+        status: report.status,
+        summary: report.summary.slice(0, 500),
+        steps: worker.steps,
+      });
+      return;
+    }
+
+    if (outcome.kind === "incomplete") {
+      worker.state = "needs_human";
+      worker.needsHuman = true;
+      worker.reason = "worker_ended_without_report";
+      worker.error = "worker ended without submitting a report";
+    } else if (outcome.kind === "limit") {
+      worker.state = "failed";
+      worker.needsHuman = false;
+      worker.reason = "worker_step_limit";
+      worker.error = `Worker 达到步数上限 ${outcome.maxSteps ?? swarmOptions.maxWorkerSteps}`;
+    } else {
+      const code = outcome.error?.code ?? null;
+      worker.state = "failed";
+      worker.needsHuman = false;
+      worker.reason = code === "swarm_internal_step_limit" ? "internal_step_limit" : code ?? "worker_error";
+      worker.error = String(outcome.message ?? outcome.error?.message ?? "Worker 调用失败");
+    }
+    recordReceiptBestEffort(session, "swarm_worker_failed", {
+      name: worker.name,
+      state: worker.state,
+      reason: worker.reason,
+      error: worker.error,
+    });
+  }
+
+  function selectRunnable(runnable) {
+    const sorted = [...runnable].sort((left, right) => (left.advanceTick ?? 0) - (right.advanceTick ?? 0));
+    return sorted.slice(0, swarmOptions.maxWorkers);
+  }
+
+  function getVerificationCandidates(session) {
+    return [...session.workers.values()].filter(
+      (worker) => worker.mode === "implement" && worker.state === "completed" && worker.checks.length > 0 && worker.verification == null,
+    );
+  }
+
+  function buildWaitSummary(session) {
+    return {
+      status: "workers-finished",
+      workers: [...session.workers.values()].map((worker) => ({
+        name: worker.name,
+        state: worker.state,
+        report: worker.report
+          ? {
+              status: worker.report.status,
+              summary: worker.report.summary,
+              unresolved: worker.report.unresolved,
+              steps: worker.report.steps,
+            }
+          : null,
+        verification: worker.verification ?? null,
+        needsHuman: worker.needsHuman === true,
+        reason: worker.reason ?? null,
+      })),
+      latestBoardSeq: session.boardLatestSeq ?? 0,
+    };
+  }
+
+  // ---- verifier batch -----------------------------------------------------
+
+  function createVerifierBatch(session, candidates, parsed, shellTools) {
+    const batchSpec = candidates.map((worker) => ({
+      name: worker.name,
+      checks: worker.checks.map((check) => ({
+        id: check.id,
+        command: check.command,
+        description: check.description,
+        kind: check.kind,
+        parser: check.parser,
+      })),
+    }));
+    const owner = {
+      name: "verifier",
+      batch: batchSpec.map((spec) => spec.name),
+      batchSpec,
+      guard: makeOwnerGuard(),
+      state: "running",
+      loop: null,
+    };
+    const tools = [...shellTools, VERIFIER_SUBMIT_TOOL_DEF, READ_STATE_TOOL_DEF];
+    owner.loop = createWorkerLoop({
+      route: verifierRoute,
+      system: prompts.swarmVerifier,
+      tools,
+      callLlm: (request) => guardedCallLlm(request, owner, "verifier"),
+      maxSteps: swarmOptions.maxWorkerSteps,
+      maxTokens: config.maxTokens,
+      temperature: parsed.temperature,
+      topP: parsed.top_p,
+      thinking: parsed.thinking,
+      readState: () => stateInfo(session),
+      submitTool: SWARM_VERIFY_SUBMIT_TOOL,
+      normalizeSubmit: (input) => normalizeBatchVerificationReport(input, batchSpec),
+      requireToolCallBeforeSubmit: true,
+      onCall: (call) => {
+        recordWorkerCallBestEffort({
+          taskId: session.taskId,
+          sessionKey: session.key,
+          step: call.step,
+          role: "verifier",
+          provider: verifierRoute?.providerId ?? null,
+          model: verifierRoute?.modelId ?? null,
+          tools: call.tools ?? [],
+          status: call.status,
+          durationMs: call.durationMs,
+          error: call.error ?? null,
+        });
+        if (call.usage && typeof call.usage === "object") {
+          const identity = usageIdentity(call.route ?? verifierRoute);
+          recordUsageBestEffort({
+            taskId: session.taskId,
+            sessionKey: session.key,
+            role: "verifier",
+            provider: identity.provider,
+            model: identity.model,
+            step: call.step,
+            usage: call.usage,
+            durationMs: call.durationMs,
+          });
+        }
+      },
+    });
+    owner.loop.start(composeVerifierBrief(session, candidates, batchSpec));
+    session.verifier = owner;
+  }
+
+  function failVerifierBatch(session, owner, reason, extra = {}) {
+    if (session.verifier === owner) session.verifier = null;
+    const verdicts = {};
+    for (const name of owner.batch ?? []) {
+      const worker = session.workers.get(name);
+      if (!worker) continue;
+      worker.verification = { outcome: "unverified", reason, ...extra };
+      worker.verifyRequested = false;
+      verdicts[name] = "unverified";
+    }
+    postVerdictBoard(session, {
+      summary: `verification unavailable (${reason}${extra.error ? `: ${extra.error}` : ""})`,
+      verdicts,
+      workers: owner.batch ?? [],
+    });
+    recordReceiptBestEffort(session, "swarm_verdict", {
+      batch: owner.batch ?? [],
+      outcome: "unverified",
+      reason,
+      ...extra,
+    });
+  }
+
+  async function advanceVerifier({ session, parsed, emit, signal }) {
+    const owner = session.verifier;
+    if (!owner || !owner.loop) return;
+    if (isAborted(session, signal)) return;
+    owner.guard = owner.guard ?? makeOwnerGuard();
+    owner.guard.internalSteps = 0;
+    let outcome;
+    try {
+      outcome = await owner.loop.step(signal);
+    } catch (err) {
+      outcome = { kind: "error", error: err, message: String(err?.message ?? err) };
+    }
+    if (isAborted(session, signal) || outcome.kind === "aborted") {
+      if (session.verifier === owner) failVerifierBatch(session, owner, "verifier_aborted");
+      return;
+    }
+    if (outcome.kind === "tools") {
+      const calls = Array.isArray(outcome.calls) ? outcome.calls : [];
+      const ids = [];
+      for (const call of calls) {
+        const id = bridge.nextId("verifier");
+        bridge.register({
+          id,
+          owner: "verifier",
+          sessionKey: session.key,
+          name: call.name,
+          workerToolUseId: call.workerToolUseId,
+          step: owner.loop?.info?.().steps ?? null,
+        });
+        ids.push(id);
+        emit.toolUses.push({ id, name: call.name, input: call.input ?? {} });
+      }
+      owner.state = "waiting_tool";
+      recordReceiptBestEffort(session, "swarm_tools", {
+        owner: "verifier",
+        tools: calls.map((call) => call.name),
+        ids,
+      });
+      return;
+    }
+    if (outcome.kind === "report") {
+      let report;
+      try {
+        report = normalizeBatchVerificationReport(outcome.report, owner.batchSpec);
+      } catch (err) {
+        failVerifierBatch(session, owner, "verifier_report_invalid", { error: String(err?.message ?? err) });
+        return;
+      }
+      const verdicts = {};
+      for (const entry of report.workers) {
+        const worker = session.workers.get(entry.name);
+        if (!worker) continue;
+        verdicts[entry.name] = entry.verdict;
+        const { checks, findings } = entry;
+        if (entry.verdict === "pass") {
+          worker.verification = { outcome: "verified", checks, verdict: "pass", findings };
+          worker.verifyRequested = false;
+          worker.needsHuman = false;
+          worker.reason = null;
+        } else if (entry.verdict === "fix") {
+          if (worker.reverifyCount < swarmOptions.maxReverify) {
+            worker.reverifyCount += 1;
+            worker.verification = { outcome: "failed", checks, verdict: "fix", findings };
+            worker.state = "queued";
+            worker.loop = null;
+            worker.pendingFeedback = composeFixFeedback(entry);
+            worker.report = null;
+            worker.verifyRequested = false;
+            worker.needsHuman = false;
+            worker.reason = "verifier_fix";
+          } else {
+            worker.verification = { outcome: "failed", checks, verdict: "needs_human", findings };
+            worker.state = "needs_human";
+            worker.needsHuman = true;
+            worker.reason = "reverify_exhausted";
+            worker.verifyRequested = false;
+          }
+        } else {
+          worker.verification = { outcome: "failed", checks, verdict: "needs_human", findings };
+          worker.state = "needs_human";
+          worker.needsHuman = true;
+          worker.reason = "verifier_needs_human";
+          worker.verifyRequested = false;
+        }
+      }
+      postVerdictBoard(session, { summary: report.summary, verdicts, workers: owner.batch });
+      recordReceiptBestEffort(session, "swarm_verdict", {
+        batch: owner.batch,
+        verdicts,
+        summary: report.summary.slice(0, 1000),
+        checks: report.workers.map((entry) => ({ name: entry.name, verdict: entry.verdict })),
+      });
+      session.verifier = null;
+      return;
+    }
+    let reason;
+    if (outcome.kind === "incomplete") reason = "verifier_incomplete";
+    else if (outcome.kind === "limit") reason = "verifier_step_limit";
+    else reason = "verifier_error";
+    const extra = outcome.kind === "error" ? { error: String(outcome.message ?? outcome.error?.message ?? "verifier error") } : {};
+    failVerifierBatch(session, owner, reason, extra);
+  }
+
+  // ---- runWaves -----------------------------------------------------------
+
+  async function runWaves({ session, parsed, emit, signal }) {
+    let iterations = 0;
+    const maxIterations = 1000;
+    while (iterations < maxIterations) {
+      iterations += 1;
+      if (isAborted(session, signal)) {
+        cancelNonTerminalWorkers(session, session.aborted ?? "aborted");
+        return { kind: "aborted" };
+      }
+      activateQueuedWorkers(session, parsed);
+      if (isAborted(session, signal)) {
+        cancelNonTerminalWorkers(session, session.aborted ?? "aborted");
+        return { kind: "aborted" };
+      }
+      const runnable = [...session.workers.values()].filter((worker) => worker.state === "running");
+      if (runnable.length) {
+        const selected = selectRunnable(runnable);
+        await Promise.allSettled(
+          selected.map((worker) =>
+            advanceWorker({ session, worker, parsed, emit, signal }).catch((err) => {
+              worker.state = "failed";
+              worker.reason = "step_exception";
+              worker.error = String(err?.message ?? err);
+              recordReceiptBestEffort(session, "swarm_worker_failed", {
+                name: worker.name,
+                state: worker.state,
+                reason: worker.reason,
+                error: worker.error,
+              });
+            }),
+          ),
+        );
+        if (isAborted(session, signal)) {
+          cancelNonTerminalWorkers(session, session.aborted ?? "aborted");
+          return { kind: "aborted" };
+        }
+        if (emit.toolUses.length) return { kind: "suspend" };
+        continue;
+      }
+      if (session.verifier && session.verifier.loop && session.verifier.state === "running") {
+        await advanceVerifier({ session, parsed, emit, signal });
+        if (isAborted(session, signal)) {
+          cancelNonTerminalWorkers(session, session.aborted ?? "aborted");
+          return { kind: "aborted" };
+        }
+        if (emit.toolUses.length) return { kind: "suspend" };
+        continue;
+      }
+      if (hasNonTerminalWorkers(session)) {
+        // Defensive: runnable is empty yet a worker is non-terminal (a missing
+        // result or a stalled dependency should never wedge the wave loop).
+        for (const worker of session.workers.values()) {
+          if (TERMINAL_WORKER_STATES.has(worker.state)) continue;
+          if (worker.state === "waiting_tool") {
+            worker.state = "failed";
+            worker.reason = "tool_result_missing";
+            worker.error = "等待客户端 tool_result，但本轮没有对应结果";
+          } else if (worker.state === "queued") {
+            worker.state = "blocked";
+            worker.reason = "dependency_failed";
+          } else if (worker.state === "running") {
+            worker.state = "failed";
+            worker.reason = "scheduler_stuck";
+          }
+        }
+        continue;
+      }
+      if (session.verifier) {
+        if (session.verifier.loop && session.verifier.state !== "running") {
+          failVerifierBatch(session, session.verifier, "verifier_interrupted");
+        } else if (!session.verifier.loop) {
+          session.verifier = null;
+        }
+        continue;
+      }
+      const candidates = getVerificationCandidates(session);
+      if (candidates.length) {
+        if (swarmOptions.verifierMode === "off") {
+          const verdicts = {};
+          for (const worker of candidates) {
+            worker.verification = { outcome: "unverified", reason: "verifier_disabled" };
+            worker.verifyRequested = false;
+            verdicts[worker.name] = "unverified";
+          }
+          postVerdictBoard(session, {
+            summary: "verification unavailable (verifier_disabled): verifierMode=off; checks were not executed",
+            verdicts,
+            workers: candidates.map((worker) => worker.name),
+          });
+          recordReceiptBestEffort(session, "swarm_verdict", {
+            batch: candidates.map((worker) => worker.name),
+            outcome: "unverified",
+            reason: "verifier_disabled",
+          });
+          continue;
+        }
+        const shellTools = stripInternalClientTools(verifierToolsFor(parsed.tools, config.workerTools));
+        if (!shellTools.length) {
+          const verdicts = {};
+          for (const worker of candidates) {
+            worker.verification = { outcome: "unverified", reason: "no_shell_tool" };
+            worker.verifyRequested = false;
+            verdicts[worker.name] = "unverified";
+          }
+          postVerdictBoard(session, {
+            summary: "verification unavailable (no_shell_tool): no shell tool available; frozen checks were not executed",
+            verdicts,
+            workers: candidates.map((worker) => worker.name),
+          });
+          recordReceiptBestEffort(session, "swarm_verdict", {
+            batch: candidates.map((worker) => worker.name),
+            outcome: "unverified",
+            reason: "no_shell_tool",
+          });
+          continue;
+        }
+        createVerifierBatch(session, candidates, parsed, shellTools);
+        continue;
+      }
+      return { kind: "done", content: JSON.stringify(buildWaitSummary(session)) };
+    }
+    cancelNonTerminalWorkers(session, "scheduler_loop");
+    return { kind: "done", content: JSON.stringify(buildWaitSummary(session)) };
+  }
+
+  // ---- finish / verify dispatch -------------------------------------------
+
+  async function handleSwarmVerify(session, input, parsed, emit, signal) {
+    if (session.finished) return { kind: "result", isError: true, content: "任务已完成，不能再启动验证。" };
+    const requested = input?.workers;
+    let selected;
+    if (requested !== undefined && requested !== null) {
+      if (!Array.isArray(requested) || requested.some((item) => typeof item !== "string" || !item.trim())) {
+        return { kind: "result", isError: true, content: "swarm_verify.workers 必须是字符串数组" };
+      }
+      selected = [];
+      for (const rawName of requested) {
+        const name = rawName.trim();
+        const worker = session.workers.get(name);
+        if (!worker) return { kind: "result", isError: true, content: `swarm_verify: 找不到 worker "${name}"` };
+        if (worker.mode !== "implement" || worker.checks.length === 0) {
+          return { kind: "result", isError: true, content: `worker "${name}" 没有可验证的冻结 checks（需要 implement 且有 checks）` };
+        }
+        if (worker.state !== "completed") {
+          return { kind: "result", isError: true, content: `worker "${name}" 尚未 completed（当前 ${worker.state}），不能验证` };
+        }
+        if (!selected.includes(worker)) selected.push(worker);
+      }
+    } else {
+      selected = [...session.workers.values()].filter(
+        (worker) => worker.mode === "implement" && worker.state === "completed" && worker.checks.length > 0 && worker.verification == null,
+      );
+    }
+    if (!selected.length) {
+      return {
+        kind: "result",
+        isError: true,
+        content: "swarm_verify: 没有可验证的 worker（需要 completed、implement 且有 checks，且尚未验证或手动指定）",
+      };
+    }
+    for (const worker of selected) {
+      worker.verifyRequested = true;
+      if (worker.verification != null) worker.verification = null;
+    }
+    recordReceiptBestEffort(session, "swarm_verify_requested", { workers: selected.map((worker) => worker.name) });
+    const outcome = await runWaves({ session, parsed, emit, signal });
+    if (outcome.kind === "aborted") return { kind: "abort" };
+    if (outcome.kind === "suspend") return { kind: "suspend" };
+    return { kind: "result", content: outcome.content };
+  }
+
+  function finishSwarm(session, input) {
+    if (session.finished) return { isError: true, content: "swarm_finish 已经调用过；请直接输出最终答复。" };
+    if (!isPlainObject(input)) return { isError: true, content: "swarm_finish 需要对象参数" };
+    const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+    if (!summary) return { isError: true, content: "swarm_finish 需要非空 summary" };
+    const active = [...session.workers.values()].filter((worker) => !TERMINAL_WORKER_STATES.has(worker.state));
+    if (active.length) {
+      return {
+        isError: true,
+        content: `还有活跃或未终止的 worker（${active.map((worker) => `${worker.name}:${worker.state}`).join(", ")}）；请先调用 swarm_wait 等待它们到达终止态。`,
+      };
+    }
+    if (session.verifier) {
+      return { isError: true, content: "验收器仍在运行；请先调用 swarm_wait 等待验证完成。" };
+    }
+    const workers = [...session.workers.values()];
+    const failedWorkers = workers.filter((worker) => worker.verification?.outcome === "failed");
+    let verificationOverride = null;
+    if (failedWorkers.length) {
+      const rawOverride = typeof input.verificationOverride === "string" ? input.verificationOverride.trim() : "";
+      if (!isSubstantiveOverride(rawOverride)) {
+        const failedIds = failedWorkers
+          .map((worker) => {
+            const bad = (worker.verification?.checks ?? []).filter((check) => check.status !== "passed").map((check) => check.id);
+            return `${worker.name}(${bad.join(",") || "verification"})`;
+          })
+          .join(", ");
+        return {
+          isError: true,
+          content: `验证未通过：${failedIds}。请先用 reworkFeedback 让 worker 修复并重新验证，或传入实质性 verificationOverride（≥12 字符且非占位符，例如说明为什么接受失败结果）；记录仍会如实保持 failed。`,
+        };
+      }
+      verificationOverride = rawOverride;
+    }
+    let requirements = null;
+    if (input.requirements !== undefined) {
+      if (!Array.isArray(input.requirements)) return { isError: true, content: "requirements 必须是数组" };
+      const seen = new Set();
+      const normalized = [];
+      for (const [index, verdict] of input.requirements.entries()) {
+        if (!isPlainObject(verdict)) return { isError: true, content: `requirements[${index}] 必须是对象` };
+        const requirementIndex = verdict.index;
+        if (!Number.isInteger(requirementIndex) || requirementIndex < 1) {
+          return { isError: true, content: `requirements[${index}].index 必须是正整数` };
+        }
+        if (seen.has(requirementIndex)) {
+          return { isError: true, content: `requirements index ${requirementIndex} 重复` };
+        }
+        seen.add(requirementIndex);
+        if (typeof verdict.met !== "boolean") {
+          return { isError: true, content: `requirements[${index}].met 必须是布尔值` };
+        }
+        if (typeof verdict.evidence !== "string") {
+          return { isError: true, content: `requirements[${index}].evidence 必须是字符串` };
+        }
+        if (verdict.met && !verdict.evidence.trim()) {
+          return {
+            isError: true,
+            content: `requirements index ${requirementIndex} 标为 met=true 时需要非空 evidence（点名文件/行、命令或测试证据）；证据不足时请标 met=false 并说明。`,
+          };
+        }
+        normalized.push({ index: requirementIndex, met: verdict.met, evidence: verdict.evidence.trim() });
+      }
+      requirements = normalized;
+    }
+    let unresolved = [];
+    if (input.unresolved !== undefined) {
+      if (!Array.isArray(input.unresolved)) return { isError: true, content: "unresolved 必须是字符串数组" };
+      unresolved = input.unresolved.filter((item) => typeof item === "string" && item.trim()).map((item) => item.trim());
+    }
+    const anyFailed = workers.some((worker) => worker.verification?.outcome === "failed");
+    const checked = workers.filter((worker) => worker.mode === "implement" && worker.checks.length > 0);
+    const allVerified = checked.length > 0 && checked.every((worker) => worker.verification?.outcome === "verified");
+    const verification = anyFailed ? "failed" : allVerified ? "verified" : "unverified";
+    try {
+      const content = [
+        `finish: ${summary}`,
+        `verification: ${verification}`,
+        ...(verificationOverride ? [`verificationOverride: ${verificationOverride}`] : []),
+        ...(unresolved.length ? [`unresolved: ${unresolved.join("; ")}`] : []),
+      ].join("\n");
+      pushBoardPost(session, { sender: "coordinator", recipients: ["@all"], kind: "finish", content });
+    } catch (err) {
+      log(`swarm finish board post failed: ${err?.message ?? err}`);
+    }
+    recordReceiptBestEffort(session, "swarm_finish", {
+      summary: summary.slice(0, 1000),
+      verification,
+      requirements,
+      verificationOverride,
+      unresolved,
+    });
+    session.finished = true;
+    if (session.taskId) {
+      try {
+        store.append(session.taskId, "task/completed", { snapshot: "swarm", verification });
+      } catch (err) {
+        log(`swarm task/completed failed: ${err?.message ?? err}`);
+      }
+    }
+    return { content: JSON.stringify({ status: "completed", verification, summary }) };
+  }
+
+  async function dispatchSwarmTool({ session, call, parsed, emit, signal }) {
+    const input = isPlainObject(call.input) ? call.input : {};
+    switch (call.name) {
+      case "swarm_spawn":
+        return spawnWorkers(session, input);
+      case "swarm_wait": {
+        const outcome = await runWaves({ session, parsed, emit, signal });
+        if (outcome.kind === "aborted") return { kind: "abort" };
+        if (outcome.kind === "suspend") return { kind: "suspend" };
+        return { kind: "result", content: outcome.content };
+      }
+      case "swarm_post": {
+        try {
+          return { kind: "result", content: JSON.stringify(handleBoardPost(session, "coordinator", input)) };
+        } catch (err) {
+          return { kind: "result", isError: true, content: String(err?.message ?? err) };
+        }
+      }
+      case "swarm_read": {
+        try {
+          return { kind: "result", content: JSON.stringify(handleBoardRead(session, input)) };
+        } catch (err) {
+          return { kind: "result", isError: true, content: String(err?.message ?? err) };
+        }
+      }
+      case "swarm_verify":
+        return handleSwarmVerify(session, input, parsed, emit, signal);
+      case "swarm_finish":
+        return finishSwarm(session, input);
+      case FUSION_TOOL_READ_STATE:
+        return { kind: "result", content: JSON.stringify(stateInfo(session)) };
+      default:
+        return { kind: "result", isError: true, content: `未知 Swarm 工具：${call.name}` };
+    }
+  }
+
+  // ---- coordinator loop ---------------------------------------------------
+
+  function coordinatorSystemBase(clientLabel = "Anthropic") {
+    return (
+      `${prompts.swarmCoordinator}\n\n---\n\n## 本网关的工具面（由 ${clientLabel} 网关强制执行）\n` +
+      `- 你的客户端工具是只读的（没有 Edit / Write / Bash 等写工具）；工作区改动只能通过 swarm_spawn 交给 implement worker。\n` +
+      `- 你的内部工具：${SWARM_TOOL_NAMES.join("、")}。\n` +
+      `- 还有活跃 worker / 验收器时，只有 swarm_wait 可以结束或挂起当前步骤；交付前必须调用 swarm_finish。\n` +
+      `- 路由：coordinator ${routeLabel(leadRoute)}；worker ${routeLabel(workerRoute)}；verifier ${routeLabel(verifierRoute)}。\n`
+    );
+  }
+
+  async function callCoordinatorStep({ session, system, messages, tools, parsed, signal }) {
+    const sticky = session.leadStickyRoute;
+    const ordered = sticky ? [sticky, ...leadRoutes.filter((route) => route !== sticky)] : leadRoutes;
+    const failures = [];
+    for (let index = 0; index < ordered.length; index += 1) {
+      const route = ordered[index];
+      try {
+        const response = await callLlm({
+          route,
+          system,
+          messages,
+          tools,
+          maxTokens: parsed.max_tokens,
+          temperature: parsed.temperature,
+          topP: parsed.top_p,
+          thinking: parsed.thinking,
+          signal,
+          timeoutMs: leadTimeoutMs,
+        });
+        session.leadStickyRoute = route;
+        return { ...response, route };
+      } catch (err) {
+        if (!SWITCHABLE_ERROR_CODES.has(err?.code)) throw err;
+        failures.push({ route: routeLabel(route), message: String(err?.message ?? err) });
+        if (index === ordered.length - 1) break;
+        const next = ordered[index + 1];
+        log(`swarm lead failover ${routeLabel(route)} → ${routeLabel(next)}: ${err?.message ?? err}`);
+        recordReceiptBestEffort(session, "lead_failover", {
+          from: routeLabel(route),
+          to: routeLabel(next),
+          code: err?.code ?? null,
+        });
+      }
+    }
+    throw fusionError(
+      "lead_all_routes_failed",
+      `全部 lead 路由已试尽（${failures.map((failure) => failure.route).join(" → ")}）：${failures
+        .map((failure) => `${failure.route}：${failure.message}`)
+        .join("；")}`,
+      { failures },
+    );
+  }
+
+  function recordCoordinatorCall({ session, response, step, content }) {
+    if (!session.taskId) return;
+    const route = response.route ?? leadRoute;
+    const tools = content.filter((block) => block && block.type === "tool_use").map((block) => block.name);
+    recordWorkerCallBestEffort({
+      taskId: session.taskId,
+      sessionKey: session.key,
+      step,
+      role: "lead",
+      provider: route.providerId ?? null,
+      model: route.modelId ?? null,
+      tools,
+      status: tools.length ? "tool_use" : "text",
+      durationMs: response.durationMs,
+      error: null,
+    });
+    if (response.usage && typeof response.usage === "object" && response.degraded !== true) {
+      const identity = usageIdentity(route);
+      recordUsageBestEffort({
+        taskId: session.taskId,
+        sessionKey: session.key,
+        role: "lead",
+        provider: identity.provider,
+        model: identity.model,
+        step,
+        usage: response.usage,
+        durationMs: response.durationMs,
+      });
+    }
+  }
+
+  function appendCoordinatorMessage(session, message) {
+    session.coordinatorMessages.push(message);
+  }
+
+  function writeResponse({ session, parsed, sink, emit }) {
+    let result;
+    try {
+      result = writeAssistantStream(sink, {
+        model: typeof parsed.model === "string" ? parsed.model : "auto",
+        texts: emit.texts,
+        toolUses: emit.toolUses,
+        usage: emit.usage,
+        stream: parsed.stream === true,
+      });
+    } catch (err) {
+      log(`WARN swarm response write failed: ${err?.message ?? err}`);
+      abortSession(session.key, "client_write_failed");
+      return { status: 499, events: [], bytes: 0, aborted: true };
+    }
+    if (session.taskId) {
+      try {
+        store.recordReceipt({
+          taskId: session.taskId,
+          kind: "turn",
+          payload: {
+            texts: emit.texts.map((text) => String(text).slice(0, 400)),
+            toolUses: emit.toolUses.map((call) => ({ name: call.name, id: call.id })),
+            stream: parsed.stream === true,
+          },
+        });
+      } catch (err) {
+        log(`swarm turn receipt failed: ${err?.message ?? err}`);
+      }
+    }
+    if (sink.destroyed && !sink.writableEnded) abortSession(session.key, "client_aborted");
+    return { ...result, aborted: false };
+  }
+
+  function respondError(sink, parsed, status, type, message) {
+    sendAnthropicError(sink, status, type, message);
+    return { status, events: [], bytes: 0, aborted: false };
+  }
+
+  async function driveCoordinator({ session, parsed, sink, signal }) {
+    const emit = { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
+    const clientTools = stripInternalClientTools(leadToolsFor(parsed.tools, config.leadTools));
+    const faceTools = [...clientTools, ...SWARM_COORDINATOR_TOOLS];
+    const faceNames = new Set(faceTools.map((tool) => tool.name).filter(Boolean));
+    const system = composeSystem(coordinatorSystemBase(session.clientLabel), parsed.system);
+
+    for (let step = 0; step < swarmOptions.maxCoordinatorSteps; step += 1) {
+      if (isAborted(session, signal)) return abortTurnResult();
+      let response;
+      try {
+        response = await callCoordinatorStep({
+          session,
+          system,
+          messages: session.coordinatorMessages,
+          tools: faceTools,
+          parsed,
+          signal,
+        });
+      } catch (err) {
+        if (isAborted(session, signal)) return abortTurnResult();
+        log(`swarm coordinator LLM error: ${err?.message ?? err}`);
+        recordReceiptBestEffort(session, "lead_error", {
+          message: String(err?.message ?? err),
+          code: err?.code ?? null,
+        });
+        return respondError(sink, parsed, 502, "api_error", `Swarm coordinator 调用失败：${err?.message ?? err}`);
+      }
+      addUsage(emit.usage, response.usage);
+      const content = Array.isArray(response.content) ? response.content : [];
+      recordCoordinatorCall({ session, response, step: step + 1, content });
+      const calls = content.filter((block) => block && block.type === "tool_use");
+      const internalCalls = calls.filter((call) => SWARM_TOOL_NAMES.includes(call.name));
+      const externalCalls = calls.filter((call) => !SWARM_TOOL_NAMES.includes(call.name));
+      if (isAborted(session, signal)) return abortTurnResult();
+
+      if (!internalCalls.length) {
+        if (externalCalls.length) {
+          const known = externalCalls.filter((call) => faceNames.has(call.name));
+          const unknown = externalCalls.filter((call) => !faceNames.has(call.name));
+          appendCoordinatorMessage(session, { role: "assistant", content });
+          if (unknown.length) {
+            const faceErrors = unknown.map((call) => ({
+              type: "tool_result",
+              tool_use_id: call.id,
+              is_error: true,
+              content:
+                `工具 "${call.name}" 不在本会话的工具面内（可用：${[...faceNames].join(", ") || "无"}）。` +
+                "只使用只读客户端工具和 Swarm 内部工具；不要发明别名工具名。",
+            }));
+            if (!known.length) {
+              appendCoordinatorMessage(session, { role: "user", content: faceErrors });
+              session.pendingLeadIds = [];
+              continue;
+            }
+            session.pendingLeadUnknownResults = faceErrors;
+          }
+          const ids = [];
+          for (const call of known) {
+            const id = typeof call.id === "string" && call.id.trim() ? call.id : bridge.nextId("lead");
+            bridge.register({ id, owner: "lead", sessionKey: session.key, name: call.name });
+            ids.push(id);
+            emit.toolUses.push({ id, name: call.name, input: call.input ?? {} });
+          }
+          session.pendingLeadIds = ids;
+          recordReceiptBestEffort(session, "swarm_lead_tools", { tools: known.map((call) => call.name), ids });
+          return writeResponse({ session, parsed, sink, emit });
+        }
+        // Pure text: only allowed with no active workers/verifier (unless finished).
+        const active = hasNonTerminalWorkers(session) || Boolean(session.verifier) || Boolean(session.pendingSuspend);
+        if (active && !session.finished) {
+          const message =
+            "还有活跃或未完成的 Swarm worker / 验收器；在结束前不能直接输出最终答复：请调用 swarm_wait 等待它们终止，完成验证后再调用 swarm_finish。";
+          const textBlocks = content.length
+            ? content
+            : [{ type: "text", text: typeof response.text === "string" ? response.text : "" }];
+          const syntheticId = bridge.nextId("swarm:text-rejected");
+          appendCoordinatorMessage(session, {
+            role: "assistant",
+            content: [...textBlocks, { type: "tool_use", id: syntheticId, name: "swarm_wait", input: {} }],
+          });
+          appendCoordinatorMessage(session, {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: syntheticId, is_error: true, content: message }],
+          });
+          recordReceiptBestEffort(session, "swarm_text_rejected", { step: step + 1 });
+          continue;
+        }
+        appendCoordinatorMessage(session, {
+          role: "assistant",
+          content: content.length ? content : [{ type: "text", text: typeof response.text === "string" ? response.text : "" }],
+        });
+        if (typeof response.text === "string" && response.text) emit.texts.push(response.text);
+        return writeResponse({ session, parsed, sink, emit });
+      }
+
+      appendCoordinatorMessage(session, { role: "assistant", content });
+      if (externalCalls.length) {
+        appendCoordinatorMessage(session, {
+          role: "user",
+          content: calls.map((call) => ({
+            type: "tool_result",
+            tool_use_id: call.id,
+            is_error: true,
+            content: "不要在同一条消息里混用 Swarm 编排工具和普通工具；请拆成两步。",
+          })),
+        });
+        continue;
+      }
+
+      const results = [];
+      let suspended = false;
+      for (let index = 0; index < internalCalls.length; index += 1) {
+        const call = internalCalls[index];
+        const outcome = await dispatchSwarmTool({ session, call, parsed, emit, signal });
+        if (outcome.kind === "abort") return abortTurnResult();
+        if (outcome.kind === "suspend") {
+          suspended = true;
+          const deferredResults = internalCalls.slice(index + 1).map((skipped) => ({
+            type: "tool_result",
+            tool_use_id: skipped.id,
+            is_error: true,
+            content: "一次只处理一个挂起的 Swarm 工具；本次跳过，请在下一轮重新调用。",
+          }));
+          session.pendingSuspend = { toolUseId: call.id, deferredResults, priorResults: results };
+          break;
+        }
+        results.push({
+          type: "tool_result",
+          tool_use_id: call.id,
+          content: outcome.content ?? "",
+          ...(outcome.isError ? { is_error: true } : {}),
+        });
+      }
+      if (suspended) return writeResponse({ session, parsed, sink, emit });
+      appendCoordinatorMessage(session, { role: "user", content: results });
+    }
+
+    const stepLimitText =
+      `[swarm] Coordinator 内部循环达到 ${swarmOptions.maxCoordinatorSteps} 步上限，本轮暂停。` +
+      "用 fusion_read_state 或 swarm_read 查看状态后再继续。步上限可通过工作流配置调整。";
+    emit.texts.push(stepLimitText);
+    if (session.taskId) {
+      try {
+        store.append(session.taskId, "task/paused", { reason: "coordinator_step_limit" });
+      } catch {
+        // Racing terminal transition.
+      }
+    }
+    return writeResponse({ session, parsed, sink, emit });
+  }
+
+  // ---- abort / turn entry -------------------------------------------------
+
+  function abortSession(sessionKey, reason = "aborted", meta = {}) {
+    const session = sessions.get(sessionKey);
+    const dropped = meta.fromBridge ? [] : bridge.abortSession(sessionKey, reason);
+    if (!session) return { dropped: dropped.length, reason };
+    cancelNonTerminalWorkers(session, reason);
+    session.pendingSuspend = null;
+    session.pendingLeadIds = [];
+    session.pendingLeadUnknownResults = [];
+    session.aborted = reason;
+    try {
+      session.abortController.abort();
+    } catch {
+      // Already aborted.
+    }
+    const state = session.taskId ? store.loadState(session.taskId) : null;
+    if (state && !["COMPLETED", "CANCELLED", "FAILED", "PAUSED"].includes(state.phase)) {
+      try {
+        if (state.phase !== "STOPPING") store.append(session.taskId, "task/stop-requested", { intent: "pause" });
+      } catch {
+        // Racing transition.
+      }
+      try {
+        store.append(session.taskId, "task/paused", { reason });
+      } catch {
+        // Terminal task.
+      }
+    }
+    if (!meta.fromBridge) {
+      log(`swarm session ${sessionKey} aborted (${reason}); dropped ${dropped.length} pending tool_use`);
+    }
+    return { dropped: dropped.length, reason };
+  }
+
+  const sessionTurnTail = new Map();
+
+  async function handleTurn(args = {}) {
+    const { parsed, signal } = args;
+    const sessionKey =
+      typeof args.sessionKey === "string" && args.sessionKey.trim() ? args.sessionKey.trim() : deriveSessionKey(parsed);
+    if (signal?.aborted) return abortTurnResult();
+    const prior = sessionTurnTail.get(sessionKey) ?? Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const tail = prior.then(() => gate, () => gate);
+    sessionTurnTail.set(sessionKey, tail);
+    await prior.catch(() => {});
+    try {
+      if (signal?.aborted) return abortTurnResult();
+      return await runTurn({ ...args, sessionKey });
+    } finally {
+      release();
+      if (sessionTurnTail.get(sessionKey) === tail) sessionTurnTail.delete(sessionKey);
+    }
+  }
+
+  async function runTurn(args) {
+    const session = ensureSession(args.sessionKey);
+    session.activeTurns = (session.activeTurns ?? 0) + 1;
+    try {
+      return await runTurnInner(args, session);
+    } finally {
+      session.activeTurns = Math.max(0, (session.activeTurns ?? 1) - 1);
+      if (session.activeTurns === 0) {
+        touchSession(session);
+        sweepSessions();
+      }
+    }
+  }
+
+  async function runTurnInner(args, session) {
+    const { parsed, signal, dialect, clientLabel } = args;
+    const sink = args.sink ?? args.res;
+    session.clientLabel =
+      typeof clientLabel === "string" && clientLabel.trim() ? clientLabel.trim() : dialect === "openai" ? "客户端" : "Anthropic";
+    touchSession(session);
+    const resultBlocks = lastToolResults(parsed.messages);
+    const ids = resultBlocks.map((block) => block.tool_use_id);
+    const classification = bridge.classify({ sessionKey: session.key, toolResultIds: ids });
+
+    if (classification.kind === "waiting") {
+      return respondError(
+        sink,
+        parsed,
+        400,
+        "invalid_request_error",
+        `Swarm 仍在等待 ${classification.missing.length} 个 tool_result（${classification.missing.join(", ")}）；请把同一条 assistant 消息里的工具结果一次性返回。`,
+      );
+    }
+
+    const isLeadResume = classification.kind === "lead";
+    const isVerifierResume = classification.kind === "verifier";
+    const isSwarmResume = typeof classification.kind === "string" && classification.kind.startsWith("swarm:");
+    const isResume = isLeadResume || isVerifierResume || isSwarmResume || classification.kind === "multi";
+
+    if (isResume) {
+      // Every pending call of this session must be answered together (even a
+      // single-owner subset of a mixed wave).
+      const pendingIds = bridge.forSession(session.key).map((entry) => entry.id);
+      const missingPending = pendingIds.filter((id) => !ids.includes(id));
+      if (missingPending.length) {
+        return respondError(
+          sink,
+          parsed,
+          400,
+          "invalid_request_error",
+          `Swarm 仍在等待 ${missingPending.length} 个 tool_result（${missingPending.join(", ")}）；请把同一条 assistant 消息里的工具结果一次性返回。`,
+        );
+      }
+      const allCancelled = classification.ids.every((id) =>
+        isCancellationResult(resultBlocks.find((block) => block.tool_use_id === id)),
+      );
+      if (allCancelled) {
+        abortSession(session.key, "client_aborted");
+        return writeResponse({
+          session,
+          parsed,
+          sink,
+          emit: {
+            texts: ["已按用户中止当前的 Swarm 工具调用；任务已暂停，可重新发起请求继续。"],
+            toolUses: [],
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        });
+      }
+      const groups =
+        classification.kind === "multi"
+          ? classification.groups
+          : [{ owner: classification.kind, ids: classification.ids, entries: classification.entries }];
+      let leadUpdated = false;
+      let runtimeUpdated = false;
+      for (const group of groups) {
+        if (group.owner === "lead") {
+          const entries = bridge.take(group.ids);
+          const blocks = buildToolResultBlocks(entries, resultBlocks);
+          const pendingUnknown = session.pendingLeadUnknownResults ?? [];
+          session.pendingLeadUnknownResults = [];
+          appendCoordinatorMessage(session, { role: "user", content: [...blocks, ...pendingUnknown] });
+          session.pendingLeadIds = [];
+          leadUpdated = true;
+        } else if (group.owner === "verifier" || group.owner.startsWith("swarm:")) {
+          const entries = bridge.take(group.ids);
+          const blocks = buildToolResultBlocks(entries, resultBlocks);
+          if (group.owner === "verifier") {
+            if (session.verifier?.loop) {
+              session.verifier.loop.ingest(blocks);
+              session.verifier.state = "running";
+            } else {
+              log(`swarm tool_result for missing verifier: ${group.ids.join(", ")}`);
+            }
+          } else {
+            const name = group.owner.slice("swarm:".length);
+            const worker = session.workers.get(name);
+            if (worker?.loop) {
+              worker.loop.ingest(blocks);
+              worker.state = "running";
+            } else {
+              log(`swarm tool_result for missing worker ${name}: ${group.ids.join(", ")}`);
+            }
+          }
+          recordReceiptBestEffort(session, "swarm_tool_result", {
+            owner: group.owner,
+            count: blocks.length,
+            tools: entries.map((entry) => entry.name),
+          });
+          runtimeUpdated = true;
+        } else {
+          bridge.take(group.ids);
+        }
+      }
+      const turnSignal = combineSignals([signal, session.abortController.signal]);
+      let pendingResolved = false;
+      if (runtimeUpdated) {
+        const emit = { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
+        const outcome = await runWaves({ session, parsed, emit, signal: turnSignal });
+        if (outcome.kind === "aborted" || isAborted(session, turnSignal)) {
+          if (!session.aborted) abortSession(session.key, "client_aborted");
+          return abortTurnResult();
+        }
+        if (outcome.kind === "suspend") return writeResponse({ session, parsed, sink, emit });
+        if (session.pendingSuspend) {
+          const pending = session.pendingSuspend;
+          session.pendingSuspend = null;
+          const toolResults = [
+            ...(pending.priorResults ?? []),
+            { type: "tool_result", tool_use_id: pending.toolUseId, content: outcome.content ?? "" },
+            ...(pending.deferredResults ?? []),
+          ];
+          appendCoordinatorMessage(session, { role: "user", content: toolResults });
+          pendingResolved = true;
+        }
+        if (!leadUpdated && !pendingResolved) return writeResponse({ session, parsed, sink, emit });
+      }
+      if (leadUpdated || pendingResolved) {
+        const result = await driveCoordinator({ session, parsed, sink, signal: turnSignal });
+        if (result?.aborted === true && !session.aborted) {
+          abortSession(session.key, "client_aborted");
+          return abortTurnResult();
+        }
+        return result;
+      }
+      return writeResponse({
+        session,
+        parsed,
+        sink,
+        emit: { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } },
+      });
+    }
+
+    // ---- fresh turn --------------------------------------------------------
+    const orphan = classification.kind === "unknown" ? classification : null;
+    if (orphan) {
+      log(
+        `swarm orphaned tool_result (${orphan.ids.length}) treated as a fresh turn: ${orphan.ids.slice(0, 3).join(", ")}`,
+      );
+    }
+    if (
+      session.pendingSuspend ||
+      session.verifier ||
+      hasNonTerminalWorkers(session) ||
+      bridge.forSession(session.key).length
+    ) {
+      abortSession(session.key, "client_aborted");
+    }
+    session.workers = new Map();
+    session.verifier = null;
+    session.pendingSuspend = null;
+    session.pendingLeadIds = [];
+    session.pendingLeadUnknownResults = [];
+    session.finished = false;
+    session.aborted = null;
+    session.boardLatestSeq = 0;
+    session.coordinatorSteps = 0;
+    session.leadStickyRoute = null;
+    session.abortController = new AbortController();
+    session.coordinatorMessages = sanitizeClientMessages(parsed.messages);
+    if (orphan) {
+      const hint = {
+        type: "text",
+        text: "[提示] 上一回合的执行状态已丢失（网关重启、配置热保存或挂起超时），上方 tool_result 来自已结束的回合，请作为新请求处理；部分工具结果可能已被过滤。",
+      };
+      const lastUser = [...session.coordinatorMessages]
+        .reverse()
+        .find((message) => message?.role === "user" && Array.isArray(message.content));
+      if (lastUser) lastUser.content.push(hint);
+      else session.coordinatorMessages.push({ role: "user", content: [hint] });
+    }
+    session.texts = userTexts(parsed.messages);
+    startTask(session);
+    const turnSignal = combineSignals([signal, session.abortController.signal]);
+    const result = await driveCoordinator({ session, parsed, sink, signal: turnSignal });
+    if (result?.aborted === true && !session.aborted) {
+      abortSession(session.key, "client_aborted");
+      return abortTurnResult();
+    }
+    return result;
+  }
+
+  // ---- read models --------------------------------------------------------
+
+  function stateInfo(target) {
+    let session = null;
+    if (typeof target === "string") session = sessions.get(target) ?? null;
+    else if (target && typeof target === "object") session = target;
+    return {
+      workflow: "swarm",
+      taskId: session?.taskId ?? null,
+      sessionKey: session?.key ?? null,
+      workers: session?.workers
+        ? [...session.workers.values()].map((worker) => ({
+            name: worker.name,
+            state: worker.state,
+            mode: worker.mode,
+            allowedPaths: [...worker.allowedPaths],
+            steps: worker.steps,
+            verification: worker.verification ?? null,
+            needsHuman: worker.needsHuman === true,
+            reason: worker.reason ?? null,
+          }))
+        : [],
+      verifier: {
+        active: Boolean(session?.verifier?.loop),
+        batch: session?.verifier?.batch ? [...session.verifier.batch] : [],
+      },
+      boardLatestSeq: session?.boardLatestSeq ?? 0,
+      usage: usageSummary(session),
+      finished: Boolean(session?.finished),
+      aborted: session?.aborted ?? null,
+    };
+  }
+
+  function adminSnapshot() {
+    return {
+      workflow: "swarm",
+      workerRoute: { providerId: workerRoute.providerId ?? null, modelId: workerRoute.modelId ?? null },
+      verifierRoute: { providerId: verifierRoute.providerId ?? null, modelId: verifierRoute.modelId ?? null },
+      options: { ...swarmOptions },
+      pending: bridge.stats(),
+      sessions: [...sessions.values()].map((session) => ({
+        key: session.key,
+        taskId: session.taskId,
+        finished: session.finished,
+        aborted: session.aborted,
+        boardLatestSeq: session.boardLatestSeq,
+        workers: [...session.workers.values()].map((worker) => ({
+          name: worker.name,
+          state: worker.state,
+          mode: worker.mode,
+          verification: worker.verification ?? null,
+          needsHuman: worker.needsHuman === true,
+          reason: worker.reason ?? null,
+        })),
+        verifier: {
+          active: Boolean(session.verifier?.loop),
+          batch: session.verifier?.batch ? [...session.verifier.batch] : [],
+        },
+      })),
+      tasks: store.listTasks(20).map((task) => ({
+        taskId: task.taskId,
+        sessionKey: task.sessionKey,
+        phase: task.phase,
+        updatedAt: task.updatedAt,
+      })),
+    };
+  }
+
+  const coordinator = {
+    workflow: "swarm",
+    bridge,
+    leadRoute,
+    leadRoutes,
+    leadTimeoutMs,
+    workerRoute,
+    verifierRoute,
+    prompts,
+    config,
+    swarmOptions,
+    options: swarmOptions,
+    handleTurn,
+    abortSession,
+    stateInfo: (target) => stateInfo(target),
+    adminSnapshot,
+    session: (sessionKey) => {
+      sweepSessions();
+      const session = sessions.get(sessionKey) ?? null;
+      if (session) touchSession(session);
+      return session;
+    },
+    sessions,
+    close: () => {
+      for (const session of sessions.values()) {
+        try {
+          cancelNonTerminalWorkers(session, "gateway_closed");
+        } catch {
+          // Closing must not throw for one bad session.
+        }
+      }
+      bridge.clear();
+      sessions.clear();
+    },
+  };
+  coordinatorRef.current = coordinator;
+  return coordinator;
+}
