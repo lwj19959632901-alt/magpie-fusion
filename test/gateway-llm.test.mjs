@@ -151,3 +151,687 @@ test("a thinking object with an unknown type is dropped, not forwarded", async (
   });
   assert.equal("thinking" in seen[0], false);
 });
+
+// ---- body read: the fuse stays armed, read failures are not parse failures --
+
+test("a body that never arrives after the headers still trips the fuse (llm_timeout)", async () => {
+  const promise = callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    timeoutMs: 30,
+    // Headers-first transport: the response resolves, the body stalls forever.
+    fetchImpl: async () => ({ ok: true, status: 200, text: () => new Promise(() => {}) }),
+  });
+  const expectation = assert.rejects(promise, (err) => err.code === "llm_timeout" && err.message === "upstream did not answer within 30 ms");
+  await keepAliveWhile(promise);
+  await expectation;
+});
+
+test("a client abort during the body read surfaces llm_aborted, not a parse error", async () => {
+  const controller = new AbortController();
+  const promise = callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    signal: controller.signal,
+    timeoutMs: 5_000,
+    fetchImpl: async () => ({ ok: true, status: 200, text: () => new Promise(() => {}) }),
+  });
+  const expectation = assert.rejects(promise, (err) => err.code === "llm_aborted");
+  setTimeout(() => controller.abort(), 20);
+  await keepAliveWhile(promise);
+  await expectation;
+});
+
+test("a rejected body read is llm_upstream_unreachable; an unparsable body is llm_upstream_invalid_json", async () => {
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => {
+          throw new Error("ECONNRESET while reading the body");
+        },
+      }),
+    }),
+    (err) => err.code === "llm_upstream_unreachable" && /ECONNRESET/.test(err.message),
+    "a transport failure while reading the body is not 'the upstream answered garbage'",
+  );
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => "not json" }),
+    }),
+    (err) => err.code === "llm_upstream_invalid_json",
+    "a body that was read fine but is not JSON stays a parse failure",
+  );
+});
+
+test("a non-2xx answer stays llm_upstream_status even when its body cannot be read", async () => {
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 500,
+        text: async () => {
+          throw new Error("socket hang up");
+        },
+      }),
+    }),
+    (err) => err.code === "llm_upstream_status" && /HTTP 500/.test(err.message),
+  );
+});
+
+// ---- streaming (contract §1 + §9) ------------------------------------------
+
+/** One SSE frame, `event:` line first (the shape every real upstream sends). */
+function frame(name, data) {
+  return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/** A complete anthropic SSE body for a text + tool_use answer. */
+function streamBody() {
+  return [
+    frame("message_start", {
+      type: "message_start",
+      message: { id: "msg_1", type: "message", role: "assistant", model: "lead-model", content: [], stop_reason: null, usage: { input_tokens: 3, output_tokens: 0 } },
+    }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "先" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "读文件" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "Read", input: {} } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"path":' } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '"a.mjs"}' } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 1 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { input_tokens: 90, output_tokens: 24 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+}
+
+/** A fetch that answers with the given SSE body, capturing the request. */
+function sseFetch(body, { withBody = false } = {}) {
+  const seen = [];
+  const fn = async (url, init) => {
+    seen.push({ url, body: JSON.parse(init.body), headers: init.headers, stream: init.stream });
+    if (!withBody) return { ok: true, status: 200, text: async () => body };
+    const encoded = new TextEncoder().encode(body);
+    return {
+      ok: true,
+      status: 200,
+      text: async () => body,
+      body: new ReadableStream({
+        start(controller) {
+          // Byte by byte: every frame crosses a chunk boundary.
+          for (const byte of encoded) controller.enqueue(new Uint8Array([byte]));
+          controller.close();
+        },
+      }),
+    };
+  };
+  fn.seen = seen;
+  return fn;
+}
+
+test("stream: text deltas fire in order and the aggregate is the same shape as the buffered call", async () => {
+  const deltas = [];
+  const fetchImpl = sseFetch(streamBody());
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl,
+  });
+  assert.equal(fetchImpl.seen[0].body.stream, true, "the upstream request asks for a stream");
+  assert.equal(fetchImpl.seen[0].headers.accept, "text/event-stream");
+  assert.deepEqual(deltas, ["先", "读文件"], "one call per non-empty text_delta, in order");
+  assert.deepEqual(Object.keys(result).sort(), ["content", "degraded", "durationMs", "message", "request", "stopReason", "text", "toolUses", "usage"]);
+  assert.equal(result.text, "先读文件");
+  assert.equal(result.stopReason, "tool_use");
+  assert.equal(result.degraded, false);
+  assert.deepEqual(result.content, [
+    { type: "text", text: "先读文件" },
+    { type: "tool_use", id: "toolu_1", name: "Read", input: { path: "a.mjs" } },
+  ]);
+  assert.deepEqual(result.toolUses, [{ type: "tool_use", id: "toolu_1", name: "Read", input: { path: "a.mjs" } }]);
+  assert.equal(result.message.id, "msg_1");
+  assert.equal(result.message.role, "assistant");
+  assert.equal(result.message.type, "message");
+  assert.deepEqual(result.request, { provider: "p-lead", model: "lead-model", url: "http://127.0.0.1:1/v1/messages" });
+});
+
+test("stream: input_json_delta never fires onTextDelta and is parsed at block stop", async () => {
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: sseFetch(streamBody()),
+  });
+  assert.deepEqual(deltas, ["先", "读文件"], "tool arguments are not client-visible text");
+  assert.deepEqual(result.content[1].input, { path: "a.mjs" }, "the concatenated partial_json is parsed once, at block stop");
+});
+
+test("stream: a response body stream is read incrementally, across chunk boundaries", async () => {
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: sseFetch(streamBody(), { withBody: true }),
+  });
+  assert.deepEqual(deltas, ["先", "读文件"], "frames split across chunks are still dispatched once each");
+  assert.deepEqual(result.content[1].input, { path: "a.mjs" });
+});
+
+test("stream: a frame split mid-JSON across chunks is still parsed", async () => {
+  const body = streamBody();
+  const half = Math.floor(body.length / 2);
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => body,
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(body.slice(0, half)));
+          controller.enqueue(new TextEncoder().encode(body.slice(half)));
+          controller.close();
+        },
+      }),
+    }),
+  });
+  assert.equal(result.text, "先读文件");
+  assert.equal(result.stopReason, "tool_use");
+});
+
+test("stream: the event: line decides the type; data.type is only the fallback (§9.1)", async () => {
+  const body = [
+    // dumate / opencode-go / minimax-code shape: no top-level type at all.
+    "event: message_start\ndata: " + JSON.stringify({ message: { id: "msg_no_type", role: "assistant", model: "m", usage: { input_tokens: 3, output_tokens: 0 } } }) + "\n\n",
+    "event: content_block_start\ndata: " + JSON.stringify({ index: 0, content_block: { type: "text", text: "" } }) + "\n\n",
+    "event: content_block_delta\ndata: " + JSON.stringify({ index: 0, delta: { type: "text_delta", text: "无 type" } }) + "\n\n",
+    "event: content_block_stop\ndata: " + JSON.stringify({ index: 0 }) + "\n\n",
+    "event: message_delta\ndata: " + JSON.stringify({ delta: { stop_reason: "end_turn" }, usage: { input_tokens: 90, output_tokens: 24 } }) + "\n\n",
+    "event: message_stop\ndata: " + JSON.stringify({}) + "\n\n",
+  ].join("");
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: sseFetch(body),
+  });
+  assert.deepEqual(deltas, ["无 type"]);
+  assert.equal(result.message.id, "msg_no_type");
+  assert.equal(result.stopReason, "end_turn");
+});
+
+test("stream: a payload with neither event: line nor type is read by its message envelope", async () => {
+  const body = [
+    "data: " + JSON.stringify({ message: { id: "msg_bare", role: "assistant", model: "m", usage: { input_tokens: 7 } } }) + "\n\n",
+    "data: " + JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) + "\n\n",
+    "data: " + JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "bare" } }) + "\n\n",
+    "data: " + JSON.stringify({ type: "content_block_stop", index: 0 }) + "\n\n",
+    "data: " + JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + "\n\n",
+    "data: " + JSON.stringify({ type: "message_stop" }) + "\n\n",
+  ].join("");
+  const result = await callMessages({ route: ROUTE, messages: MESSAGES, stream: true, fetchImpl: sseFetch(body) });
+  assert.equal(result.message.id, "msg_bare");
+  assert.equal(result.text, "bare");
+  assert.deepEqual(result.usage, { input_tokens: 7, output_tokens: 2 });
+});
+
+test("stream: a whole turn with no event: lines and no type fields is read by shape", async () => {
+  const body = [
+    "data: " + JSON.stringify({ message: { id: "msg_shape", role: "assistant", model: "m", usage: { input_tokens: 3, output_tokens: 0 } } }) + "\n\n",
+    "data: " + JSON.stringify({ index: 0, content_block: { type: "text", text: "" } }) + "\n\n",
+    "data: " + JSON.stringify({ index: 0, delta: { type: "text_delta", text: "靠形状" } }) + "\n\n",
+    "data: " + JSON.stringify({ index: 0 }) + "\n\n",
+    "data: " + JSON.stringify({ delta: { stop_reason: "end_turn" }, usage: { input_tokens: 90, output_tokens: 24 } }) + "\n\n",
+    "data: " + JSON.stringify({ type: "message_stop" }) + "\n\n",
+  ].join("");
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: sseFetch(body),
+  });
+  assert.deepEqual(deltas, ["靠形状"]);
+  assert.equal(result.text, "靠形状");
+  assert.equal(result.stopReason, "end_turn");
+  assert.deepEqual(result.usage, { input_tokens: 90, output_tokens: 24 });
+});
+
+test("stream: an unnamed block delta with a malformed index fails loudly", async () => {
+  const body = [
+    "data: " + JSON.stringify({ message: { id: "msg_bad_index", role: "assistant", model: "m" } }) + "\n\n",
+    "data: " + JSON.stringify({ index: 0, content_block: { type: "text", text: "" } }) + "\n\n",
+    "data: " + JSON.stringify({ index: "0", delta: { type: "text_delta", text: "x" } }) + "\n\n",
+    "data: " + JSON.stringify({ type: "message_stop" }) + "\n\n",
+  ].join("");
+  await assert.rejects(
+    callMessages({ route: ROUTE, messages: MESSAGES, stream: true, fetchImpl: sseFetch(body) }),
+    (err) => err.code === "llm_upstream_stream_error" && /index/.test(err.message),
+    "a frame that carries an index key is never quietly re-read as a message delta",
+  );
+});
+
+test("stream: keepalive comments and ping frames are skipped, never errors (§9.2)", async () => {
+  const body = [
+    ": keepalive\n\n",
+    frame("ping", { type: "ping" }),
+    frame("message_start", { type: "message_start", message: { id: "msg_p", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    ": opencode keepalive\n\n",
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    frame("ping", { type: "ping" }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } }),
+    frame("message_stop", { type: "message_stop" }),
+    ": trailing comment\n\n",
+  ].join("");
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: sseFetch(body),
+  });
+  assert.deepEqual(deltas, ["ok"]);
+  assert.equal(result.text, "ok");
+  assert.equal(result.stopReason, "end_turn");
+});
+
+test("stream: thinking and signature deltas rebuild the block and never fire onTextDelta (§9.3)", async () => {
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_t", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "先想" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "一步" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig-" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "tail" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "redacted_thinking", data: "opaque" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 1 }),
+    frame("content_block_start", { type: "content_block_start", index: 2, content_block: { type: "text", text: "" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "答案" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 2 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: sseFetch(body),
+  });
+  assert.deepEqual(deltas, ["答案"], "only text_delta reaches the client");
+  assert.deepEqual(result.content[0], { type: "thinking", thinking: "先想一步", signature: "sig-tail" });
+  assert.deepEqual(result.content[1], { type: "redacted_thinking", data: "opaque" }, "redacted_thinking rides through verbatim");
+  assert.equal(result.text, "答案", "textOf still collects text blocks only");
+  assert.equal(result.degraded, false);
+});
+
+test("stream: message_delta usage overrides the message_start placeholder and keeps extension fields (§9.4)", async () => {
+  const body = [
+    frame("message_start", {
+      type: "message_start",
+      message: { id: "msg_u", role: "assistant", model: "m", usage: { input_tokens: 3, output_tokens: 0, cache_read_input_tokens: 1 } },
+    }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn" },
+      usage: {
+        input_tokens: 90,
+        output_tokens: 24,
+        cache_read_input_tokens: 60,
+        cache_creation_input_tokens: 12,
+        cost: 0.0123,
+        credit: 4,
+        service_tier: "standard",
+        output_tokens_details: { reasoning_tokens: 7 },
+        opencode: { provider: "dumate" },
+      },
+    }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  const result = await callMessages({ route: ROUTE, messages: MESSAGES, stream: true, fetchImpl: sseFetch(body) });
+  assert.deepEqual(result.usage, {
+    input_tokens: 90,
+    output_tokens: 24,
+    cache_read_input_tokens: 60,
+    cache_creation_input_tokens: 12,
+    cost: 0.0123,
+    credit: 4,
+    service_tier: "standard",
+    output_tokens_details: { reasoning_tokens: 7 },
+    opencode: { provider: "dumate" },
+  });
+  assert.deepEqual(result.message.usage, result.usage, "the aggregated message carries the same usage");
+});
+
+test("stream: a turn with no content block at all returns empty content, not an error (§9.5)", async () => {
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_empty", role: "assistant", model: "m", content: [], usage: { input_tokens: 3, output_tokens: 0 } } }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 90, output_tokens: 0 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: sseFetch(body),
+  });
+  assert.deepEqual(deltas, []);
+  assert.deepEqual(result.content, []);
+  assert.deepEqual(result.toolUses, []);
+  assert.equal(result.text, "");
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(result.degraded, true, "an empty answer is reported as degraded, exactly like the buffered path");
+});
+
+test("stream: a mid-stream event: error raises llm_upstream_stream_error (§9.6)", async () => {
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_e", role: "assistant", model: "m", usage: { input_tokens: 1 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "半句" } }),
+    frame("error", { type: "error", error: { type: "overloaded_error", message: "上游过载" } }),
+  ].join("");
+  const deltas = [];
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      onTextDelta: (text) => deltas.push(text),
+      fetchImpl: sseFetch(body),
+    }),
+    (err) => err.code === "llm_upstream_stream_error" && /上游过载/.test(err.message) && err.details?.upstreamError?.type === "overloaded_error",
+  );
+  assert.deepEqual(deltas, ["半句"], "what was already streamed stays streamed");
+});
+
+test("stream: EOF without message_stop is llm_upstream_stream_error", async () => {
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_cut", role: "assistant", model: "m", usage: { input_tokens: 1 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "截断" } }),
+  ].join("");
+  await assert.rejects(
+    callMessages({ route: ROUTE, messages: MESSAGES, stream: true, fetchImpl: sseFetch(body) }),
+    (err) => err.code === "llm_upstream_stream_error" && /message_stop/.test(err.message),
+  );
+});
+
+test("stream: an unparsable event payload is llm_upstream_stream_error, never a silent skip", async () => {
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_bad", role: "assistant", model: "m", usage: { input_tokens: 1 } } }),
+    "event: content_block_delta\ndata: {\"index\":0,\"delta\":\n\n",
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  await assert.rejects(
+    callMessages({ route: ROUTE, messages: MESSAGES, stream: true, fetchImpl: sseFetch(body) }),
+    (err) => err.code === "llm_upstream_stream_error" && /JSON/.test(err.message),
+  );
+});
+
+test("stream: an upstream that ignored stream:true and answered one buffered message still works", async () => {
+  // A route whose gateway does not stream answers a stream request with the
+  // plain JSON message. Refusing it would turn a working upstream into a
+  // non-retryable mid-stream failure; the aggregate is the same either way.
+  const message = {
+    id: "msg_buffered_answer",
+    type: "message",
+    role: "assistant",
+    model: "m",
+    content: [
+      { type: "text", text: "整段回答" },
+      { type: "tool_use", id: "toolu_x", name: "Read", input: { path: "a" } },
+    ],
+    stop_reason: "tool_use",
+    stop_sequence: null,
+    usage: { input_tokens: 7, output_tokens: 9 },
+  };
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(message) }),
+  });
+  assert.deepEqual(deltas, [], "a buffered answer has no deltas to hand out");
+  assert.deepEqual(result.content, message.content);
+  assert.deepEqual(result.toolUses, [message.content[1]]);
+  assert.equal(result.text, "整段回答");
+  assert.equal(result.stopReason, "tool_use");
+  assert.deepEqual(result.usage, { input_tokens: 7, output_tokens: 9 });
+});
+
+test("stream: a body that is neither an event stream nor a message is still a stream error", async () => {
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => "not a stream and not a message" }),
+    }),
+    (err) => err.code === "llm_upstream_stream_error" && /message_start/.test(err.message),
+  );
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ error: { message: "nope" } }) }),
+    }),
+    (err) => err.code === "llm_upstream_stream_error",
+    "a JSON error object is not a message and must not be accepted as one",
+  );
+});
+
+test("stream: a connection drop mid-body is llm_upstream_stream_error", async () => {
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => {
+          throw new Error("ECONNRESET mid-stream");
+        },
+      }),
+    }),
+    (err) => err.code === "llm_upstream_stream_error" && /ECONNRESET/.test(err.message),
+    "a mid-stream read failure is not a retryable transport failure: text was already handed out",
+  );
+});
+
+test("stream: an async-iterable body that breaks mid-stream is llm_upstream_stream_error", async () => {
+  const body = {
+    async *[Symbol.asyncIterator]() {
+      const encoder = new TextEncoder();
+      yield encoder.encode(frame("message_start", { type: "message_start", message: { id: "msg_it", role: "assistant", model: "m" } }));
+      yield encoder.encode(frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
+      yield encoder.encode(frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "半" } }));
+      throw new Error("socket hang up");
+    },
+  };
+  const deltas = [];
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      onTextDelta: (text) => deltas.push(text),
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => "", body }),
+    }),
+    (err) => err.code === "llm_upstream_stream_error" && /socket hang up/.test(err.message),
+  );
+  assert.deepEqual(deltas, ["半"], "the deltas before the drop were delivered");
+});
+
+test("stream: a non-2xx answer is still llm_upstream_status, not a stream error", async () => {
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      fetchImpl: async () => ({ ok: false, status: 429, text: async () => "rate limited" }),
+    }),
+    (err) => err.code === "llm_upstream_status" && /HTTP 429/.test(err.message),
+  );
+});
+
+test("stream: a stalling stream body trips the fuse (llm_timeout), never a hang", async () => {
+  const promise = callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    timeoutMs: 30,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => "",
+      body: {
+        async *[Symbol.asyncIterator]() {
+          yield new TextEncoder().encode(frame("message_start", { type: "message_start", message: { id: "msg_s", role: "assistant", model: "m" } }));
+          await new Promise(() => {}); // the upstream stalls after the first frame
+        },
+      },
+    }),
+  });
+  const expectation = assert.rejects(promise, (err) => err.code === "llm_timeout");
+  await keepAliveWhile(promise);
+  await expectation;
+});
+
+test("stream: no text delta reaches the caller after the call has already failed", async () => {
+  // A transport that ignores the teardown and keeps pushing frames after the
+  // read failed must not hand the caller text for a turn it already reported
+  // as broken.
+  const deltas = [];
+  let push = null;
+  const body = {
+    async *[Symbol.asyncIterator]() {
+      const encoder = new TextEncoder();
+      yield encoder.encode(frame("message_start", { type: "message_start", message: { id: "msg_late", role: "assistant", model: "m" } }));
+      yield encoder.encode(frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }));
+      yield encoder.encode(frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "早" } }));
+      push = encoder.encode(frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "晚" } }));
+      throw new Error("socket hang up");
+    },
+  };
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      onTextDelta: (text) => deltas.push(text),
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => "", body }),
+    }),
+    (err) => err.code === "llm_upstream_stream_error",
+  );
+  assert.deepEqual(deltas, ["早"], "the delta after the failure never fires");
+  assert.ok(push, "the late frame really was queued by the transport");
+});
+
+test("stream: a block frame without an index is a stream error, never a merged block", async () => {
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_no_index", role: "assistant", model: "m" } }),
+    frame("content_block_start", { type: "content_block_start", content_block: { type: "text", text: "" } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  await assert.rejects(
+    callMessages({ route: ROUTE, messages: MESSAGES, stream: true, fetchImpl: sseFetch(body) }),
+    (err) => err.code === "llm_upstream_stream_error" && /index/.test(err.message),
+  );
+});
+
+test("stream: a throwing onTextDelta is the caller's own error, not an upstream failure", async () => {
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      onTextDelta: () => {
+        throw new Error("client sink is gone");
+      },
+      fetchImpl: sseFetch(streamBody()),
+    }),
+    (err) => err.message === "client sink is gone" && err.code === undefined,
+  );
+});
+
+test("non-stream: nothing about the buffered path changed (byte-identical request and result)", async () => {
+  const seen = [];
+  const message = {
+    id: "msg_buffered",
+    type: "message",
+    role: "assistant",
+    model: "lead-model",
+    content: [
+      { type: "text", text: "缓冲" },
+      { type: "tool_use", id: "toolu_b", name: "Read", input: { path: "b" } },
+    ],
+    stop_reason: "tool_use",
+    stop_sequence: null,
+    usage: { input_tokens: 4, output_tokens: 5 },
+  };
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    system: "sys",
+    tools: [{ name: "Read", input_schema: { type: "object" } }],
+    maxTokens: 64,
+    temperature: 0.2,
+    topP: 0.9,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init });
+      return { ok: true, status: 200, text: async () => JSON.stringify(message) };
+    },
+  });
+  assert.equal(seen[0].init.body, JSON.stringify({
+    model: "lead-model",
+    messages: MESSAGES,
+    max_tokens: 64,
+    stream: false,
+    system: "sys",
+    tools: [{ name: "Read", input_schema: { type: "object" } }],
+    temperature: 0.2,
+    top_p: 0.9,
+  }), "the buffered request body is unchanged");
+  assert.equal(seen[0].init.headers.accept, "application/json");
+  assert.equal("stream" in seen[0].init, false, "the buffered path does not ask the transport for a stream");
+  assert.deepEqual(result.message, message);
+  assert.deepEqual(result.content, message.content);
+  assert.equal(result.text, "缓冲");
+  assert.deepEqual(result.toolUses, [message.content[1]]);
+  assert.deepEqual(result.usage, { input_tokens: 4, output_tokens: 5 });
+  assert.equal(result.stopReason, "tool_use");
+  assert.equal(result.degraded, false);
+});

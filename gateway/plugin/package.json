@@ -1,6 +1,6 @@
 {
   "name": "magpie-fusion",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Fusion (Lead + Worker) as a Magpie provider: one model id per preset lead/worker pair (fusion/auto is built in from the plugin options), all routed through the local Magpie gateway",
   "type": "module",
   "main": "./index.mjs",

@@ -30,6 +30,12 @@ body { margin: 0; padding: 16px 4px 8px; }
 .pair-id { color: var(--magpie-muted, GrayText); font-size: 12px; }
 .pair-delete { margin-left: auto; padding: 2px 10px; border-radius: 6px; font-size: 12px; }
 .pair-error { margin: 0; font-size: 12px; color: var(--magpie-danger, #c0392b); }
+/* The message text itself carries the cue (panel.js prefixes it with ⚠) and
+   is bold: the red is decoration, never the only signal. An invalid control
+   gets a thick border, so it is marked without relying on hue either. */
+.pair-error { font-weight: 600; }
+.pair-row select[aria-invalid="true"],
+.pair-row input[aria-invalid="true"] { border: 2px solid currentColor; }
 .pair-row select, .pair-row input[type="text"] { width: 100%; box-sizing: border-box;
   padding: 6px 8px; border-radius: 8px; }
 .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }

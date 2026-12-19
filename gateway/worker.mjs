@@ -36,6 +36,74 @@ export const REPORT_STATUSES = Object.freeze(["completed", "blocked", "needs-dec
 const MAX_SUMMARY_CHARS = 16_000;
 const MAX_UNRESOLVED = 30;
 
+/** Default transport retry budget per Worker step: 1 retry = 2 attempts. */
+export const DEFAULT_MAX_TRANSPORT_RETRIES = 1;
+/** Default base backoff for a transient transport retry (jittered 100-300 ms). */
+export const DEFAULT_RETRY_DELAY_MS = 200;
+
+/**
+ * Is this a transient transport failure the Worker should retry once? Only
+ * network unreachable, the per-call fuse timing out, and an HTTP status >= 500
+ * qualify. Client aborts, malformed bodies, stream-protocol failures and 4xx
+ * answers are deterministic and must never be retried (a 429 in particular
+ * would just burn the rate limit again). Conservative by design: a
+ * llm_upstream_status without a numeric status is not retried.
+ */
+function isTransientTransportError(err, signal) {
+  if (signal?.aborted) return false;
+  const code = err?.code;
+  if (code === "AbortError" || code === "llm_aborted" || err?.name === "AbortError") return false;
+  if (code === "llm_upstream_unreachable" || code === "llm_timeout") return true;
+  if (code === "llm_upstream_status") {
+    const status = err?.details?.status ?? err?.status ?? null;
+    return typeof status === "number" && status >= 500;
+  }
+  return false;
+}
+
+/** Jittered retry delay: base * [0.5, 1.5], never negative; 0 stays 0 (tests). */
+function retryDelayFor(baseMs) {
+  if (!(baseMs > 0)) return 0;
+  return Math.max(1, Math.round(baseMs * (0.5 + Math.random())));
+}
+
+/**
+ * Wait `delayMs`, but resolve "aborted" immediately when `signal` aborts or a
+ * registered internal cancel (loop.abort()) fires — clearing the timer so
+ * neither the timer nor the listener outlives a turn.
+ */
+function waitForRetryDelay(delayMs, signal, registerCancel) {
+  if (!(delayMs > 0)) return Promise.resolve(signal?.aborted === true ? "aborted" : "elapsed");
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let unsubscribe = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onAbort);
+      if (typeof unsubscribe === "function") {
+        try {
+          unsubscribe();
+        } catch {
+          // Already unregistered.
+        }
+      }
+      resolve(result);
+    };
+    const onAbort = () => finish("aborted");
+    if (signal?.aborted) {
+      finish("aborted");
+      return;
+    }
+    timer = setTimeout(() => finish("elapsed"), delayMs);
+    timer.unref?.();
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    if (typeof registerCancel === "function") unsubscribe = registerCancel(onAbort);
+  });
+}
+
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -113,6 +181,10 @@ export function normalizeWorkerReport(input) {
  *   onCall           ({step, status, tools, durationMs, usage, error}) => void
  *   readState        () => object (fusion_read_state payload)
  *   internalToolNames Set of gateway-internal tool names (submit/read_state)
+ *   maxTransportRetries  bounded retry count for transient transport errors
+ *                    (default 1 = 2 attempts; 0 disables)
+ *   retryDelayMs     base backoff for that retry (default 200, jittered
+ *                    [0.5, 1.5]; 0 = immediate, test-friendly)
  */
 export function createWorkerLoop(options = {}) {
   const route = options.route ?? null;
@@ -128,6 +200,14 @@ export function createWorkerLoop(options = {}) {
   const temperature = options.temperature;
   const topP = options.topP;
   const thinking = options.thinking;
+  // Bounded transport retry (0.13.0): one retry by default for transient
+  // errors only; tests can set retryDelayMs: 0 to run without backoff.
+  const maxTransportRetries = Number.isFinite(options.maxTransportRetries)
+    ? Math.min(10, Math.max(0, Math.floor(options.maxTransportRetries)))
+    : DEFAULT_MAX_TRANSPORT_RETRIES;
+  const retryDelayMs = Number.isFinite(options.retryDelayMs)
+    ? Math.max(0, Math.floor(options.retryDelayMs))
+    : DEFAULT_RETRY_DELAY_MS;
   let tools = Array.isArray(options.tools) ? options.tools : [];
   const allowed = new Set(tools.map((tool) => tool.name).filter(Boolean));
 
@@ -135,6 +215,8 @@ export function createWorkerLoop(options = {}) {
   let steps = 0;
   let aborted = null;
   let finished = false;
+  // Cancels a pending retry backoff when abort() is called mid-wait.
+  const abortWaiters = new Set();
 
   function record(entry) {
     onCall({ step: steps, route, ...entry });
@@ -157,11 +239,29 @@ export function createWorkerLoop(options = {}) {
       if (steps >= maxSteps) return { kind: "limit", maxSteps };
       steps += 1;
       let response;
-      try {
-        response = await callLlm({ route, system, messages, tools, maxTokens, signal, temperature, topP, thinking });
-      } catch (err) {
-        record({ status: "error", tools: [], error: String(err?.message ?? err) });
-        return { kind: "error", error: err, message: String(err?.message ?? err) };
+      let transportRetries = 0;
+      for (;;) {
+        try {
+          response = await callLlm({ route, system, messages, tools, maxTokens, signal, temperature, topP, thinking });
+          break;
+        } catch (err) {
+          record({ status: "error", tools: [], error: String(err?.message ?? err) });
+          const canRetry =
+            transportRetries < maxTransportRetries &&
+            !aborted &&
+            !signal?.aborted &&
+            isTransientTransportError(err, signal);
+          if (!canRetry) return { kind: "error", error: err, message: String(err?.message ?? err) };
+          transportRetries += 1;
+          const waited = await waitForRetryDelay(retryDelayFor(retryDelayMs), signal, (cancel) => {
+            abortWaiters.add(cancel);
+            return () => abortWaiters.delete(cancel);
+          });
+          if (aborted) return { kind: "aborted", reason: aborted };
+          if (waited === "aborted" || signal?.aborted) {
+            return { kind: "error", error: err, message: String(err?.message ?? err) };
+          }
+        }
       }
       const content = Array.isArray(response.content) ? response.content : [];
       const text = typeof response.text === "string" ? response.text : "";
@@ -288,6 +388,7 @@ export function createWorkerLoop(options = {}) {
       steps = 0;
       aborted = null;
       finished = false;
+      abortWaiters.clear();
     },
 
     step: stepWithRetries,
@@ -301,6 +402,16 @@ export function createWorkerLoop(options = {}) {
 
     abort(reason) {
       aborted = typeof reason === "string" && reason ? reason : "aborted";
+      // Wake a retry backoff immediately: an aborted Worker never waits out
+      // the delay or tries the upstream again.
+      for (const cancel of [...abortWaiters]) {
+        try {
+          cancel();
+        } catch {
+          // A waiter that already settled unregistered itself.
+        }
+      }
+      abortWaiters.clear();
     },
 
     setTools(nextTools) {

@@ -99,8 +99,11 @@ export function resolveMagpieRoute(modelId, { role = "lead" } = {}) {
 }
 
 /**
- * Runtime assertion, executed immediately before an outbound HTTP write.
- * A route built by hand (tests, future refactors) cannot skip the sentinel.
+ * 🔴 The self-loop sentinel. Called immediately before an outbound HTTP write:
+ * `createMagpieCallLlm` wraps the transport in a closure that re-runs this on
+ * EVERY fetchImpl call, so the buffered path and the `stream: true` path — which
+ * both go through the same callMessages → fetchImpl chain — are covered by the
+ * same assertion and neither can skip it.
  */
 export function assertOutboundRoute(route, { role } = {}) {
   if (!route || typeof route !== "object") {
@@ -111,7 +114,14 @@ export function assertOutboundRoute(route, { role } = {}) {
 
 /**
  * A minimal fetch() replacement over node:http. callMessages (gateway/llm.mjs)
- * only consumes ok/status/text(), so that is all this returns.
+ * only consumes ok/status/text(), so that is all this returns by default.
+ *
+ * `init.stream === true` (contract §2) resolves as soon as the RESPONSE HEADERS
+ * arrive and adds `body`, the node:http IncomingMessage itself: an async
+ * iterable of Buffers, so callMessages can dispatch each SSE frame the moment
+ * it lands. `text()` stays available and still buffers the whole body (the
+ * caller may not need it, and a response nobody reads must not leak a socket).
+ * Every other init behaves exactly as before — no `body` field at all.
  */
 export function httpJsonFetch(url, init = {}) {
   return new Promise((resolve, reject) => {
@@ -143,13 +153,39 @@ export function httpJsonFetch(url, init = {}) {
         headers,
       },
       (res) => {
+        const status = res.statusCode ?? 0;
+        const ok = status >= 200 && status < 300;
+        if (init.stream === true) {
+          // Headers-first: the promise settles now, the body stays a stream.
+          // The response's own error/end/close events only release this call's
+          // abort listener and keep an UNREAD body's failure from taking the
+          // process down; a reader still sees the failure through the async
+          // iterator (adding an 'error' listener does not swallow it).
+          const settle = () => cleanup();
+          res.on("error", settle);
+          res.on("end", settle);
+          res.on("close", settle);
+          const text = async () => {
+            const chunks = [];
+            try {
+              for await (const chunk of res) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              return Buffer.concat(chunks).toString("utf8");
+            } catch (err) {
+              // A body read that fails because the caller's signal fired is
+              // that abort, not a transport fault to report as a second error.
+              if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : err;
+              throw err;
+            }
+          };
+          resolve({ ok, status, text, body: res });
+          return;
+        }
         const chunks = [];
         res.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
         res.on("end", () => {
           cleanup();
           const text = Buffer.concat(chunks).toString("utf8");
-          const status = res.statusCode ?? 0;
-          resolve({ ok: status >= 200 && status < 300, status, text: async () => text });
+          resolve({ ok, status, text: async () => text });
         });
         res.on("error", (err) => {
           cleanup();
@@ -177,12 +213,22 @@ export function httpJsonFetch(url, init = {}) {
  * Build the callLlm the coordinator/worker loops use: assert the sentinel,
  * then run the unchanged non-streaming anthropic-messages semantics of
  * gateway/llm.mjs over node:http.
+ *
+ * 🔴 The sentinel runs TWICE per outbound call, on purpose: once when the
+ * route is handed in, and once inside the transport wrapper immediately before
+ * the HTTP write. The second one is what "before every HTTP write" means for
+ * BOTH paths — the buffered body and the `stream: true` headers-first body go
+ * through the same wrapper, so a streaming call can never skip it.
  */
 export function createMagpieCallLlm(options = {}) {
   const call = options.callMessages ?? callMessages;
-  const fetchImpl = options.fetchImpl ?? httpJsonFetch;
+  const transport = options.fetchImpl ?? httpJsonFetch;
   return async function magpieCallLlm(request = {}) {
     assertOutboundRoute(request.route, { role: request.route?.role });
+    const fetchImpl = (url, init = {}) => {
+      assertOutboundRoute(request.route, { role: request.route?.role });
+      return transport(url, init);
+    };
     return call({ ...request, fetchImpl });
   };
 }

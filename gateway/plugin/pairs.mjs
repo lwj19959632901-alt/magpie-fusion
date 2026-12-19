@@ -230,6 +230,15 @@ export function pairsRevision(bytes) {
   return crypto.createHash("sha256").update(bytes ?? "").digest("hex");
 }
 
+function readPairBytesWith(fsImpl, target) {
+  try {
+    return fsImpl.readFileSync(target);
+  } catch (err) {
+    if (err?.code === "ENOENT") return Buffer.alloc(0);
+    throw err;
+  }
+}
+
 export function readPairsBytes(file) {
   const target = path.resolve(file);
   try {
@@ -240,8 +249,75 @@ export function readPairsBytes(file) {
   }
 }
 
-export function readPairsRevision(file) {
-  return pairsRevision(readPairsBytes(file).bytes);
+/** Per-fsImpl revision cache keyed by resolved path: { stamp, revision }. */
+const revisionCaches = new WeakMap();
+
+/**
+ * The stat identity tuple: a same-size in-place write changes mtimeMs/ctimeMs;
+ * an atomic rename (temp file -> target) changes ino/ctime; Windows ino can be
+ * 0 on some volumes so it is one component of the tuple, never the sole key.
+ * Node reports sub-millisecond mtimeMs/ctimeMs on NTFS and ext4; birthtimeMs is
+ * carried as belt-and-braces for coarse-clock filesystems.
+ */
+function revisionStamp(stat) {
+  return `${stat.mtimeMs}\n${stat.ctimeMs}\n${stat.birthtimeMs}\n${stat.size}\n${stat.ino}\n${stat.dev}`;
+}
+
+function revisionCacheFor(fsImpl) {
+  if (!fsImpl || (typeof fsImpl !== "object" && typeof fsImpl !== "function")) return null;
+  let cache = revisionCaches.get(fsImpl);
+  if (!cache) {
+    cache = new Map();
+    revisionCaches.set(fsImpl, cache);
+  }
+  return cache;
+}
+
+/**
+ * SHA-256 revision of the pairs file, stat-gated: the file bytes are read and
+ * hashed only when the stat tuple changes. The per-request revision check in
+ * index.mjs therefore costs one statSync in steady state. Signatures and the
+ * missing-file (empty-byte) behavior are unchanged; fsImpl is an optional test
+ * seam defaulting to node:fs.
+ */
+export function readPairsRevision(file, { fsImpl = fs } = {}) {
+  const target = path.resolve(file);
+  const cache = revisionCacheFor(fsImpl);
+  if (!cache || typeof fsImpl?.statSync !== "function") {
+    return pairsRevision(readPairBytesWith(fsImpl, target));
+  }
+  let stamp = null;
+  try {
+    const stat = fsImpl.statSync(target);
+    if (!stat || (typeof stat.isFile === "function" && !stat.isFile())) {
+      // Directory or special file: let the historical read path surface its error.
+      cache.delete(target);
+      return pairsRevision(readPairBytesWith(fsImpl, target));
+    }
+    stamp = revisionStamp(stat);
+    const hit = cache.get(target);
+    if (hit && hit.stamp === stamp) return hit.revision;
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      cache.delete(target);
+      return pairsRevision(Buffer.alloc(0));
+    }
+    // Stat failed for another reason: fall back to the direct read so the
+    // historical success/error behavior is preserved.
+    cache.delete(target);
+    return pairsRevision(readPairBytesWith(fsImpl, target));
+  }
+  let bytes;
+  try {
+    bytes = fsImpl.readFileSync(target);
+  } catch (err) {
+    cache.delete(target);
+    if (err?.code === "ENOENT") return pairsRevision(Buffer.alloc(0));
+    throw err;
+  }
+  const revision = pairsRevision(bytes);
+  cache.set(target, { stamp, revision });
+  return revision;
 }
 
 /**

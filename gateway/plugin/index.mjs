@@ -108,6 +108,12 @@ export const PROVIDER_ID = "fusion";
 export const PROVIDER_NAME = "Fusion";
 /** Never connected to: loader.fetch produces every response in-process. */
 export const SENTINEL_BASE_URL = "http://127.0.0.1:1/fusion";
+/**
+ * Minimum gap between unknown-model forced pairs reloads (ms). A real file
+ * change is still picked up immediately by the stat-gated revision check in
+ * refreshPairsState(); only the options-only forced reload is rate-limited.
+ */
+export const UNKNOWN_REFRESH_MIN_INTERVAL_MS = 500;
 
 export const AUTO_MODEL = Object.freeze({
   name: "Fusion (Lead+Worker)",
@@ -141,6 +147,7 @@ function dialectError(status, message, dialect) {
 export const FusionPlugin = async (input = {}, options = {}) => {
   const magpie = input?.magpie ?? input ?? {};
   const log = typeof magpie?.log === "function" ? (message) => magpie.log(`[fusion] ${message}`) : (message) => console.log(`[fusion-plugin] ${message}`);
+  const now = typeof input?.now === "function" ? input.now : () => Date.now();
 
   // One-time migration: the runtime artifacts moved into .generated/ — delete
   // the legacy models.js/pairs.js at the plugin root. Only when NEITHER file
@@ -219,6 +226,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   // stays an explicit error instead of reviving stale options.
   let pairsState = null;
   let pairsStamp = null;
+  let lastUnknownRefreshAt = -Infinity;
   const loadPairState = () => {
     const loaded = loadPairs({
       file: pairsFile,
@@ -302,13 +310,25 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     const pair = resolvePair(readPairs().pairs, wanted);
     if (pair && pair.id === wanted) return pair;
     // Unknown (or renamed) id: options may have changed without a file edit.
-    refreshPairsState(true);
+    // The forced reload is a full read + hash; rate-limit it so repeated bad
+    // ids cannot amplify IO. A real file change has already been picked up by
+    // refreshPairsState() above, independent of this window.
+    const stamp = now();
+    if (stamp < lastUnknownRefreshAt || stamp - lastUnknownRefreshAt >= UNKNOWN_REFRESH_MIN_INTERVAL_MS) {
+      lastUnknownRefreshAt = stamp;
+      refreshPairsState(true);
+    }
     return resolvePair(pairsState.pairs, wanted);
   };
 
   /** Map<pair id, engine record>; retired records stay alive for in-flight bodies. */
   const engines = new Map();
+  /** Every engine record not yet closed (current or retired-with-drain), for dispose. */
+  const liveRecords = new Set();
   const closeRecord = (record) => {
+    if (!record || record.closed) return;
+    record.closed = true;
+    liveRecords.delete(record);
     try {
       record.engine.close?.();
     } catch (err) {
@@ -419,8 +439,9 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         ...(input?.engineOptions ?? {}),
         log,
       });
-      record = { engine, key, activeRequests: 0, retired: false };
+      record = { engine, key, activeRequests: 0, retired: false, closed: false };
       engines.set(id, record);
+      liveRecords.add(record);
     }
     return record;
   };
@@ -789,6 +810,21 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         process.removeListener("exit", exitHandler);
         exitHandler = null;
       }
+      // Drop the catalog refresher's pending timer (it is fire-and-forget, but
+      // a disposed plugin must leave no scheduled fetch behind).
+      catalog.close();
+      // Close every engine we ever constructed, including retired records that
+      // are still draining after being replaced in the cache (they are no
+      // longer in `engines` once a new generation overwrote the id). Close is
+      // guarded per record so one failure never strands the others, and
+      // closeRecord marks the record closed so a later lease release is a
+      // no-op and a second dispose() is safe.
+      for (const record of [...liveRecords]) {
+        record.retired = true;
+        closeRecord(record);
+      }
+      engines.clear();
+      liveRecords.clear();
       const service = controlService;
       if (service) {
         try {

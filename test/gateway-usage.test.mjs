@@ -7,9 +7,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { createCoordinator } from "../gateway/coordinator.mjs";
-import { GATEWAY_SCHEMA_VERSION, createGatewayStore } from "../gateway/store.mjs";
+import {
+  DEFAULT_RETENTION_DAYS,
+  GATEWAY_SCHEMA_VERSION,
+  createGatewayStore,
+  reduce,
+  resolveRetentionDays,
+} from "../gateway/store.mjs";
 import { loadPrompts } from "../gateway/prompts.mjs";
 
 const LEAD_ROUTE = { providerId: "magpie", modelId: "opendesign/deepseek-v4.1-flash", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k" };
@@ -243,6 +250,335 @@ test("store: an existing schema_version is kept (with one warning), never overwr
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---- retention (pruneOldTasks) ----------------------------------------------
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const PRUNE_BASE = Date.parse("2026-12-19T12:00:00.000Z");
+const iso = (ms) => new Date(ms).toISOString();
+
+function countRows(store, table) {
+  return Number(store.db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c);
+}
+
+/**
+ * One task of each kind the prune must treat differently, all with their
+ * child rows: an OLD terminal one (must go), a RECENT terminal one (must
+ * stay) and an OLD NON-terminal one (must stay).
+ */
+function seedRetentionFixture(store) {
+  const complete = (taskId) => {
+    store.append(taskId, "intent/chosen", { intent: "DIRECT" });
+    store.append(taskId, "task/completed", { snapshot: "s", verification: "unverified" });
+  };
+  const children = (taskId) => {
+    store.recordReceipt({ taskId, kind: "worker_report", payload: { summary: "ok" } });
+    store.recordWorkerCall({ taskId, sessionKey: `sess-${taskId}`, role: "worker", step: 1 });
+    store.recordUsage({ taskId, sessionKey: `sess-${taskId}`, role: "worker", usage: { input_tokens: 7, output_tokens: 3 } });
+    store.recordWorkOrder({ id: `wo-${taskId}`, taskId, mode: "implement", goal: "g", revision: 1, allowedPaths: ["src"] });
+  };
+
+  store.createTask({ taskId: "old-terminal", sessionKey: "sess-old" });
+  complete("old-terminal");
+  children("old-terminal");
+
+  store.createTask({ taskId: "recent-terminal", sessionKey: "sess-recent" });
+  complete("recent-terminal");
+  children("recent-terminal");
+
+  store.createTask({ taskId: "old-live", sessionKey: "sess-live" });
+  store.append("old-live", "intent/chosen", { intent: "DELEGATE" });
+  children("old-live");
+
+  store.createTask({ taskId: "old-paused", sessionKey: "sess-paused" });
+  store.append("old-paused", "intent/chosen", { intent: "DIRECT" });
+  store.append("old-paused", "task/paused", { reason: "user" });
+  children("old-paused");
+
+  // Age everything except the recent terminal task by 60 days.
+  store.db
+    .prepare("UPDATE gateway_tasks SET updated_at = ? WHERE task_id != 'recent-terminal'")
+    .run(iso(PRUNE_BASE - 60 * DAY_MS));
+}
+
+function retentionStore() {
+  return createGatewayStore({ file: ":memory:", pruneOnOpen: false, now: () => iso(PRUNE_BASE) });
+}
+
+test("retention: an old TERMINAL task is pruned with every child row; a recent one and non-terminal ones survive", () => {
+  const store = retentionStore();
+  try {
+    seedRetentionFixture(store);
+    assert.equal(countRows(store, "gateway_tasks"), 4);
+
+    const result = store.pruneOldTasks({ olderThanDays: 30, now: () => iso(PRUNE_BASE) });
+    assert.equal(result.enabled, true);
+    assert.equal(result.cutoff, iso(PRUNE_BASE - 30 * DAY_MS));
+    assert.equal(result.tasks, 1, "exactly the one old terminal task is deleted");
+
+    // The old terminal task is gone from EVERY table.
+    for (const table of ["gateway_tasks", "gateway_events", "gateway_receipts", "gateway_worker_calls", "gateway_work_orders", "gateway_usage"]) {
+      const left = store.db.prepare(`SELECT COUNT(*) AS c FROM ${table} WHERE task_id = 'old-terminal'`).get().c;
+      assert.equal(Number(left), 0, `${table} still holds rows of the pruned task`);
+    }
+    assert.equal(store.getTask("old-terminal"), null);
+    assert.equal(store.listEvents("old-terminal", 10).length, 0);
+    assert.equal(store.usageForTask("old-terminal").total.calls, 0);
+
+    // A RECENT terminal task survives whole (the cutoff is enforced).
+    const recent = store.getTask("recent-terminal");
+    assert.equal(recent.phase, "COMPLETED");
+    assert.equal(store.listEvents("recent-terminal", 50).length, 3);
+    assert.equal(store.listReceipts("recent-terminal", 50).length, 1);
+    assert.equal(store.listWorkerCalls("recent-terminal", 50).length, 1);
+    assert.equal(store.workOrders("recent-terminal", 10).length, 1);
+    assert.equal(store.usageForTask("recent-terminal").total.calls, 1);
+
+    // Non-terminal tasks survive even when they are older than the cutoff.
+    assert.equal(store.getTask("old-live").phase, "PLANNING");
+    assert.equal(store.getTask("old-paused").phase, "PAUSED");
+    assert.equal(store.listEvents("old-live", 50).length, 2);
+    assert.equal(store.listReceipts("old-paused", 50).length, 1);
+    assert.equal(store.listWorkerCalls("old-live", 50).length, 1);
+    assert.equal(store.workOrders("old-paused", 10).length, 1);
+    assert.equal(store.usageForTask("old-live").total.calls, 1);
+
+    // Sessions: only the pruned task's session row goes.
+    assert.equal(store.taskForSession("sess-old"), null);
+    assert.equal(store.taskForSession("sess-recent"), "recent-terminal");
+    assert.equal(store.taskForSession("sess-live"), "old-live");
+    assert.equal(store.taskForSession("sess-paused"), "old-paused");
+  } finally {
+    store.close();
+  }
+});
+
+test("retention: the cutoff is strict — a task exactly AT the cutoff is kept", () => {
+  const store = retentionStore();
+  try {
+    store.createTask({ taskId: "at-cutoff", sessionKey: "s-at" });
+    store.append("at-cutoff", "intent/chosen", { intent: "DIRECT" });
+    store.append("at-cutoff", "task/completed", { snapshot: "s", verification: "unverified" });
+    const cutoff = iso(PRUNE_BASE - 30 * DAY_MS);
+    store.db.prepare("UPDATE gateway_tasks SET updated_at = ? WHERE task_id = 'at-cutoff'").run(cutoff);
+    const result = store.pruneOldTasks({ olderThanDays: 30, now: () => iso(PRUNE_BASE) });
+    assert.equal(result.tasks, 0, "updated_at == cutoff is not older than the cutoff");
+    assert.equal(store.getTask("at-cutoff").phase, "COMPLETED");
+
+    // One millisecond older and it goes.
+    store.db.prepare("UPDATE gateway_tasks SET updated_at = ? WHERE task_id = 'at-cutoff'").run(iso(PRUNE_BASE - 30 * DAY_MS - 1));
+    assert.equal(store.pruneOldTasks({ olderThanDays: 30, now: () => iso(PRUNE_BASE) }).tasks, 1);
+    assert.equal(store.getTask("at-cutoff"), null);
+  } finally {
+    store.close();
+  }
+});
+
+test("retention: a session key still used by a SURVIVING task keeps its session row", () => {
+  const store = retentionStore();
+  try {
+    // The same session key, one old terminal task and one live task.
+    store.createTask({ taskId: "shared-old", sessionKey: "shared" });
+    store.append("shared-old", "intent/chosen", { intent: "DIRECT" });
+    store.append("shared-old", "task/completed", { snapshot: "s", verification: "unverified" });
+    store.createTask({ taskId: "shared-live", sessionKey: "shared" });
+    store.append("shared-live", "intent/chosen", { intent: "DIRECT" });
+    // The session row currently points at the OLD task (bindSession overwrites).
+    assert.equal(store.taskForSession("shared"), "shared-live");
+    store.db.prepare("UPDATE gateway_tasks SET updated_at = ? WHERE task_id = 'shared-old'").run(iso(PRUNE_BASE - 90 * DAY_MS));
+    store.pruneOldTasks({ olderThanDays: 30, now: () => iso(PRUNE_BASE) });
+    assert.equal(store.getTask("shared-old"), null, "the old terminal task is pruned");
+    assert.equal(store.getTask("shared-live").phase, "DIRECT", "the live task survives");
+    assert.equal(store.taskForSession("shared"), "shared-live", "its session row survives too");
+  } finally {
+    store.close();
+  }
+});
+
+test("retention: a CANCELLED and a FAILED task are terminal too; a WAITING one is not", () => {
+  const store = retentionStore();
+  try {
+    store.createTask({ taskId: "old-cancelled" });
+    store.append("old-cancelled", "task/cancelled", { reason: "user" });
+    store.createTask({ taskId: "old-waiting" });
+    store.append("old-waiting", "task/stop-requested", { intent: "pause" });
+    store.db.prepare("UPDATE gateway_tasks SET updated_at = ?").run(iso(PRUNE_BASE - 90 * DAY_MS));
+    const result = store.pruneOldTasks({ olderThanDays: 30, now: () => iso(PRUNE_BASE) });
+    assert.equal(result.tasks, 1);
+    assert.equal(store.getTask("old-cancelled"), null);
+    assert.equal(store.getTask("old-waiting").phase, "STOPPING");
+  } finally {
+    store.close();
+  }
+});
+
+test("retention: resolveRetentionDays — 30 by default, env override, and every invalid value DISABLES", () => {
+  assert.equal(DEFAULT_RETENTION_DAYS, 30);
+  assert.equal(resolveRetentionDays({ env: {} }), 30, "an unset env keeps the 30-day default");
+  assert.equal(resolveRetentionDays({ env: { FUSION_RETENTION_DAYS: "7" } }), 7);
+  assert.equal(resolveRetentionDays({ env: { FUSION_RETENTION_DAYS: " 14 " } }), 14);
+  // "0" is the documented kill switch; so is anything that is not a positive
+  // number. An EMPTY value keeps the default (an unset variable is not a
+  // disable — `FUSION_RETENTION_DAYS=` in a shell is treated as unset).
+  for (const raw of ["0", "-1", "abc", "NaN", "Infinity", "0.0", "-0.5"]) {
+    assert.equal(resolveRetentionDays({ env: { FUSION_RETENTION_DAYS: raw } }), null, `${JSON.stringify(raw)} must disable pruning`);
+  }
+  assert.equal(resolveRetentionDays({ env: { FUSION_RETENTION_DAYS: "" } }), 30, "an empty value is unset, not a disable");
+  // An explicit argument wins over the env; a non-positive one disables.
+  assert.equal(resolveRetentionDays({ days: 3, env: { FUSION_RETENTION_DAYS: "90" } }), 3);
+  assert.equal(resolveRetentionDays({ days: 0 }), null);
+  assert.equal(resolveRetentionDays({ days: -5 }), null);
+  assert.equal(resolveRetentionDays({ days: false }), null);
+  assert.equal(resolveRetentionDays({ days: "x" }), null);
+});
+
+test("retention: a disabled window deletes NOTHING (FUSION_RETENTION_DAYS=0)", () => {
+  const store = createGatewayStore({ file: ":memory:", pruneOnOpen: false, now: () => iso(PRUNE_BASE), env: { FUSION_RETENTION_DAYS: "0" } });
+  try {
+    seedRetentionFixture(store);
+    const before = ["gateway_tasks", "gateway_events", "gateway_receipts", "gateway_worker_calls", "gateway_work_orders", "gateway_usage"].map((t) => countRows(store, t));
+    const result = store.pruneOldTasks({ env: { FUSION_RETENTION_DAYS: "0" } });
+    assert.equal(result.enabled, false);
+    assert.equal(result.tasks, 0);
+    const after = ["gateway_tasks", "gateway_events", "gateway_receipts", "gateway_worker_calls", "gateway_work_orders", "gateway_usage"].map((t) => countRows(store, t));
+    assert.deepEqual(after, before, "a disabled prune is a complete no-op");
+    assert.equal(store.getTask("old-terminal").phase, "COMPLETED");
+  } finally {
+    store.close();
+  }
+});
+
+test("retention: opening the store prunes once; a successful prune logs nothing", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-gateway-prune-"));
+  const file = path.join(dir, "gateway.db");
+  const logs = [];
+  try {
+    const first = createGatewayStore({ file, pruneOnOpen: false, now: () => iso(PRUNE_BASE) });
+    seedRetentionFixture(first);
+    first.close();
+
+    // Reopening prunes the old terminal task (the default 30-day window).
+    const second = createGatewayStore({ file, now: () => iso(PRUNE_BASE), log: (line) => logs.push(String(line)) });
+    try {
+      assert.equal(second.getTask("old-terminal"), null, "the reopen pruned it");
+      assert.equal(second.getTask("recent-terminal").phase, "COMPLETED");
+      assert.equal(second.getTask("old-live").phase, "PLANNING");
+      assert.equal(second.getTask("old-paused").phase, "PAUSED");
+    } finally {
+      second.close();
+    }
+    assert.deepEqual(logs, [], "a successful prune logs nothing");
+
+    // A second open is a no-op: nothing is left to prune.
+    const third = createGatewayStore({ file, now: () => iso(PRUNE_BASE), log: (line) => logs.push(String(line)) });
+    try {
+      assert.equal(third.getTask("recent-terminal").phase, "COMPLETED");
+    } finally {
+      third.close();
+    }
+    assert.deepEqual(logs, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("retention: a prune failure on open is logged and the store still works", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-gateway-prune-fail-"));
+  const file = path.join(dir, "gateway.db");
+  const logs = [];
+  try {
+    const first = createGatewayStore({ file, pruneOnOpen: false, now: () => iso(PRUNE_BASE) });
+    seedRetentionFixture(first);
+    first.close();
+    // Make the prune's own DELETE impossible: a BEFORE DELETE trigger that
+    // aborts. It is not part of the additive DDL, so it survives the reopen.
+    const raw = new DatabaseSync(file);
+    raw.exec("CREATE TRIGGER fusion_prune_boom BEFORE DELETE ON gateway_events BEGIN SELECT RAISE(ABORT, 'prune blocked'); END");
+    raw.close();
+
+    const store = createGatewayStore({ file, now: () => iso(PRUNE_BASE), log: (line) => logs.push(String(line)) });
+    try {
+      assert.equal(typeof store.append, "function");
+      assert.equal(store.getTask("old-terminal").phase, "COMPLETED", "the failed transaction deleted nothing");
+      assert.equal(logs.length, 1, "exactly one log line");
+      assert.match(logs[0], /保留清理失败/);
+      // The store keeps serving: a new task can still be created.
+      const created = store.createTask({ taskId: "after-failure", sessionKey: "s-after" });
+      assert.equal(created.phase, "READY");
+    } finally {
+      store.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- reducer idempotency -----------------------------------------------------
+
+test("reducer: a replayed event is a no-op (O(1) index) and appliedEventIds stays an array", () => {
+  const event = (seq, id, type, payload = {}) => ({
+    schemaVersion: GATEWAY_SCHEMA_VERSION,
+    id,
+    taskId: "t-idem",
+    seq,
+    revision: 1,
+    type,
+    createdAt: iso(PRUNE_BASE),
+    payload,
+  });
+  let state = reduce(undefined, event(1, "e1", "task/created", { parent: "p", selection: null }));
+  state = reduce(state, event(2, "e2", "intent/chosen", { intent: "DIRECT" }));
+  assert.deepEqual(state.appliedEventIds, ["e1", "e2"]);
+  assert.equal(Array.isArray(state.appliedEventIds), true, "the persisted shape is unchanged");
+
+  // Replaying the last event returns the SAME state (no seq advance, no throw).
+  const replayed = reduce(state, event(2, "e2", "intent/chosen", { intent: "DIRECT" }));
+  assert.equal(replayed, state);
+  assert.equal(replayed.seq, 2);
+
+  // The index survives a JSON round trip of the persisted projection.
+  const roundTripped = JSON.parse(JSON.stringify(state));
+  assert.equal(reduce(roundTripped, event(2, "e2", "intent/chosen", { intent: "DIRECT" })), roundTripped);
+  // …and an OLD state_json without appliedEventIds does not crash the reducer.
+  const legacy = { ...roundTripped };
+  delete legacy.appliedEventIds;
+  const next = reduce(legacy, event(3, "e3", "profile/frozen", { digest: "d" }));
+  assert.deepEqual(next.appliedEventIds, ["e3"]);
+  assert.equal(next.seq, 3);
+
+  // A NEW event id is still applied (the guard is membership, not "any event").
+  const advanced = reduce(state, event(3, "e3", "profile/frozen", { digest: "d" }));
+  assert.equal(advanced.seq, 3);
+  assert.deepEqual(advanced.appliedEventIds, ["e1", "e2", "e3"]);
+
+  // The index must not leak between a state and a state DERIVED from it: the
+  // parent never learned the child's event id, so the parent still applies it.
+  const parentAgain = reduce(state, event(3, "e3", "profile/frozen", { digest: "d" }));
+  assert.notEqual(parentAgain, state, "a fresh id on the parent is not a no-op");
+  assert.equal(parentAgain.seq, 3);
+  // …while the child (which did apply e3) still treats it as already applied.
+  assert.equal(reduce(advanced, event(3, "e3", "profile/frozen", { digest: "d" })), advanced);
+  // The arrays themselves stay independent.
+  assert.deepEqual(state.appliedEventIds, ["e1", "e2"]);
+  assert.deepEqual(advanced.appliedEventIds, ["e1", "e2", "e3"]);
+});
+
+test("reducer: an out-of-order seq is still rejected (the idempotency index never weakens it)", () => {
+  const base = {
+    schemaVersion: GATEWAY_SCHEMA_VERSION,
+    id: "e1",
+    taskId: "t",
+    seq: 1,
+    revision: 1,
+    type: "task/created",
+    createdAt: iso(PRUNE_BASE),
+    payload: { parent: "s", selection: null },
+  };
+  const state = reduce(undefined, base);
+  assert.throws(() => reduce(state, { ...base, id: "e9", seq: 9, type: "task/paused", payload: {} }), /expected seq 2/);
+  // A brand-new id at the wrong seq is still a conflict, not a silent no-op.
+  assert.throws(() => reduce(state, { ...base, id: "e2", seq: 5, type: "profile/frozen", payload: {} }), /expected seq 2/);
 });
 
 // ---- coordinator: lead ------------------------------------------------------

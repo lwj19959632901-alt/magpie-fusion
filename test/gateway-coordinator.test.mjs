@@ -12,6 +12,7 @@ import {
   assertRequirementQuotes,
   assembleBrief,
   buildWorkOrder,
+  cachedElideOldToolResults,
   createCoordinator,
   isWriteTool,
   leadToolsFor,
@@ -24,7 +25,7 @@ import {
 } from "../gateway/coordinator.mjs";
 import { createGatewayStore, reduce, reduceAll } from "../gateway/store.mjs";
 import { createWorkerLoop } from "../gateway/worker.mjs";
-import { imageStubText, sanitizeClientMessages, toolResultElisionPlaceholder } from "../gateway/session-bridge.mjs";
+import { elideOldToolResults, imageStubText, sanitizeClientMessages, toolResultElisionPlaceholder } from "../gateway/session-bridge.mjs";
 import { loadPrompts } from "../gateway/prompts.mjs";
 
 // ---- fixtures -------------------------------------------------------------
@@ -1536,4 +1537,450 @@ test("lead context aging: the elision log fires once per count change, again on 
     coordinator.close();
     store.close();
   }
+});
+
+// ---- per-session turn serialization (0.13.0) -------------------------------
+
+/** A manually resolved promise gate: await gate.promise, open with gate.open(). */
+function makeGate() {
+  let open;
+  const promise = new Promise((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+
+/** A scripted LLM whose calls can be held open at an injected gate. */
+function gatedLlm(gateFor) {
+  const calls = [];
+  let active = 0;
+  let maxActive = 0;
+  let started = [];
+  const fn = async (request) => {
+    const index = calls.length;
+    calls.push(request);
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    started.push({ index, key: request.route.modelId });
+    try {
+      const gate = gateFor(index, request);
+      if (gate) await gate.promise;
+      const content = [{ type: "text", text: `answer-${index}` }];
+      return {
+        message: { content },
+        content,
+        text: `answer-${index}`,
+        toolUses: [],
+        usage: { input_tokens: 1, output_tokens: 1 },
+        stopReason: "end_turn",
+        durationMs: 1,
+      };
+    } finally {
+      active -= 1;
+    }
+  };
+  fn.calls = calls;
+  fn.started = started;
+  fn.maxActive = () => maxActive;
+  fn.active = () => active;
+  return fn;
+}
+
+const directParsed = (text) => ({
+  model: "auto",
+  stream: true,
+  messages: [{ role: "user", content: [{ type: "text", text }] }],
+  tools: CLIENT_TOOLS,
+});
+
+test("turn serialization: two turns on the same sessionKey never overlap", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const firstGate = makeGate();
+  const llm = gatedLlm((index) => (index === 0 ? firstGate : null));
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const first = coordinator.handleTurn({ parsed: directParsed("第一问"), res: fakeRes(), sessionKey: "serial-same" });
+    // Wait until the first turn actually reached the LLM.
+    for (let i = 0; i < 100 && llm.started.length < 1; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(llm.started.length, 1, "first turn reached the LLM");
+    const second = coordinator.handleTurn({ parsed: directParsed("第二问"), res: fakeRes(), sessionKey: "serial-same" });
+    // The second turn must stay queued while the first is blocked.
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(llm.calls.length, 1, "the second same-session turn waits");
+    assert.equal(llm.maxActive(), 1);
+    firstGate.open();
+    const [r1, r2] = await Promise.all([first, second]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(llm.calls.length, 2);
+    assert.equal(llm.maxActive(), 1, "strictly sequential: no overlap for one session");
+  } finally {
+    firstGate.open();
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("turn serialization: different sessionKeys run concurrently", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const firstGate = makeGate();
+  const llm = gatedLlm((index) => (index === 0 ? firstGate : null));
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const first = coordinator.handleTurn({ parsed: directParsed("A"), res: fakeRes(), sessionKey: "serial-a" });
+    for (let i = 0; i < 100 && llm.started.length < 1; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    const second = coordinator.handleTurn({ parsed: directParsed("B"), res: fakeRes(), sessionKey: "serial-b" });
+    // The different-session turn must reach the LLM while the first is blocked.
+    for (let i = 0; i < 100 && llm.started.length < 2; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(llm.started.length, 2, "different sessions are not serialized");
+    assert.equal(llm.maxActive(), 2);
+    firstGate.open();
+    const [r1, r2] = await Promise.all([first, second]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+  } finally {
+    firstGate.open();
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("turn serialization: a throwing turn does not poison the chain", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = gatedLlm(() => null);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    // Make the very first turn reject before driveLead (task creation throws).
+    const originalCreateTask = store.createTask.bind(store);
+    let failOnce = true;
+    store.createTask = (input) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("boom in first turn");
+      }
+      return originalCreateTask(input);
+    };
+    await assert.rejects(
+      coordinator.handleTurn({ parsed: directParsed("boom"), res: fakeRes(), sessionKey: "serial-throw" }),
+      /boom in first turn/,
+    );
+    const next = await coordinator.handleTurn({ parsed: directParsed("ok"), res: fakeRes(), sessionKey: "serial-throw" });
+    assert.equal(next.status, 200);
+    assert.equal(llm.calls.length, 1, "the queued next turn still runs after a rejected predecessor");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("turn serialization: an aborted-while-queued turn never runs", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const firstGate = makeGate();
+  const llm = gatedLlm((index) => (index === 0 ? firstGate : null));
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const first = coordinator.handleTurn({ parsed: directParsed("first"), res: fakeRes(), sessionKey: "serial-abort" });
+    for (let i = 0; i < 100 && llm.started.length < 1; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    const controller = new AbortController();
+    const res2 = fakeRes();
+    const queued = coordinator.handleTurn({
+      parsed: directParsed("queued"),
+      res: res2,
+      sessionKey: "serial-abort",
+      signal: controller.signal,
+    });
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    controller.abort();
+    firstGate.open();
+    const [r1, r2] = await Promise.all([first, queued]);
+    assert.equal(r1.status, 200);
+    assert.deepEqual(r2, { status: 499, events: [], bytes: 0, aborted: true });
+    assert.equal(llm.calls.length, 1, "the queued aborted turn never called the LLM");
+    assert.equal(res2.headersSent, false, "the aborted queued turn wrote nothing");
+  } finally {
+    firstGate.open();
+    coordinator.close();
+    store.close();
+  }
+});
+
+// ---- session map TTL/LRU eviction (0.13.0) ---------------------------------
+
+const plainAnswerLlm = () => async () => {
+  const content = [{ type: "text", text: "ok" }];
+  return {
+    message: { content },
+    content,
+    text: "ok",
+    toolUses: [],
+    usage: { input_tokens: 1, output_tokens: 1 },
+    stopReason: "end_turn",
+    durationMs: 1,
+  };
+};
+
+test("session map: idle-expired session is evicted on access and drops pending bridge entries", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  let clock = 1000;
+  const llm = scriptedLlm([{ model: "lead-model", content: [toolUse("Read", { file_path: "a" }, "toolu_idle_1")] }]);
+  const lines = [];
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    config: { sessionTtlMs: 5000 },
+    now: () => clock,
+    log: (line) => lines.push(line),
+  });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({ parsed: directParsed("读文件"), res, sessionKey: "idle-key" });
+    assert.equal(turn.status, 200);
+    assert.equal(coordinator.bridge.forSession("idle-key").length, 1, "the emitted Read left a pending entry");
+    assert.ok(coordinator.sessions.has("idle-key"));
+    // Idle past the TTL: the next access evicts the session and its entries.
+    clock += 6000;
+    assert.equal(coordinator.session("idle-key"), null, "idle-expired session evicted on access");
+    assert.equal(coordinator.sessions.has("idle-key"), false);
+    assert.equal(coordinator.bridge.forSession("idle-key").length, 0, "pending bridge entries dropped with the session");
+    assert.ok(lines.some((line) => line.startsWith("session evicted (session_ttl): idle-key")), "eviction is logged");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("session map: idle-expired session is replaced on the next create", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  let clock = 1000;
+  let call = 0;
+  const llm = async (request) => {
+    call += 1;
+    const content =
+      call === 1
+        ? [toolUse("Read", { file_path: "a" }, "toolu_idle_create_1")]
+        : [{ type: "text", text: "new answer" }];
+    return {
+      message: { content },
+      content,
+      text: call === 1 ? "" : "new answer",
+      toolUses: content.filter((block) => block.type === "tool_use"),
+      usage: { input_tokens: 1, output_tokens: 1 },
+      stopReason: "end_turn",
+      durationMs: 1,
+    };
+  };
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    config: { sessionTtlMs: 5000 },
+    now: () => clock,
+  });
+  try {
+    const first = await coordinator.handleTurn({ parsed: directParsed("第一问"), res: fakeRes(), sessionKey: "idle-create" });
+    assert.equal(first.status, 200);
+    const oldTaskId = coordinator.sessions.get("idle-create").taskId;
+    assert.equal(coordinator.bridge.forSession("idle-create").length, 1);
+    clock += 6000;
+    const second = await coordinator.handleTurn({ parsed: directParsed("第二问"), res: fakeRes(), sessionKey: "idle-create" });
+    assert.equal(second.status, 200);
+    const fresh = coordinator.sessions.get("idle-create");
+    assert.ok(fresh);
+    assert.notEqual(fresh.taskId, oldTaskId, "the expired session was replaced by a fresh one");
+    assert.equal(coordinator.bridge.forSession("idle-create").length, 0, "the old pending entry was dropped");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("session map: an in-flight session is never evicted even when over maxSessions", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const gate = makeGate();
+  let callIndex = 0;
+  let firstStarted;
+  const started = new Promise((resolve) => {
+    firstStarted = resolve;
+  });
+  const llm = async () => {
+    const index = callIndex;
+    callIndex += 1;
+    if (index === 0) {
+      firstStarted();
+      await gate.promise;
+    }
+    const content = [{ type: "text", text: `ok-${index}` }];
+    return {
+      message: { content },
+      content,
+      text: `ok-${index}`,
+      toolUses: [],
+      usage: { input_tokens: 1, output_tokens: 1 },
+      stopReason: "end_turn",
+      durationMs: 1,
+    };
+  };
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    config: { maxSessions: 1 },
+  });
+  try {
+    const inflight = coordinator.handleTurn({ parsed: directParsed("慢"), res: fakeRes(), sessionKey: "in-flight" });
+    await started;
+    const other = await coordinator.handleTurn({ parsed: directParsed("快"), res: fakeRes(), sessionKey: "other" });
+    assert.equal(other.status, 200);
+    // Two sessions were created with maxSessions 1: the sweep must keep the
+    // in-flight one and drop the idle one instead.
+    assert.equal(coordinator.sessions.has("in-flight"), true, "in-flight session never evicted");
+    assert.equal(coordinator.sessions.has("other"), false, "the idle session is evicted to stay within the cap");
+    assert.equal(coordinator.sessions.size, 1);
+    gate.open();
+    const done = await inflight;
+    assert.equal(done.status, 200);
+    assert.equal(coordinator.sessions.has("in-flight"), true, "the finished turn's session stays");
+    assert.equal(coordinator.sessions.size, 1);
+  } finally {
+    gate.open();
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("session map: maxSessions evicts the least recently used session by lastTurnAt (access promotes)", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  let clock = 1000;
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: plainAnswerLlm(),
+    prompts: loadPrompts(),
+    config: { maxSessions: 2 },
+    now: () => clock,
+  });
+  try {
+    clock = 1000;
+    assert.equal((await coordinator.handleTurn({ parsed: directParsed("A"), res: fakeRes(), sessionKey: "lru-a" })).status, 200);
+    clock = 2000;
+    assert.equal((await coordinator.handleTurn({ parsed: directParsed("B"), res: fakeRes(), sessionKey: "lru-b" })).status, 200);
+    // Access A later than B: A is promoted, so B is the LRU entry.
+    clock = 2500;
+    assert.ok(coordinator.session("lru-a"));
+    clock = 3000;
+    assert.equal((await coordinator.handleTurn({ parsed: directParsed("C"), res: fakeRes(), sessionKey: "lru-c" })).status, 200);
+    assert.equal(coordinator.sessions.size, 2);
+    assert.equal(coordinator.sessions.has("lru-b"), false, "B (oldest lastTurnAt) was evicted");
+    assert.equal(coordinator.sessions.has("lru-a"), true);
+    assert.equal(coordinator.sessions.has("lru-c"), true);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+// ---- per-step redundant work in driveLead (0.13.0) -------------------------
+
+test("driveLead: the Lead system prompt is composed once per multi-step turn", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const basePrompts = loadPrompts();
+  let leadReads = 0;
+  const prompts = {
+    ...basePrompts,
+    get lead() {
+      leadReads += 1;
+      return basePrompts.lead;
+    },
+  };
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("fusion_read_state", {}, "toolu_sys_step_1")] },
+    { model: "lead-model", content: [{ type: "text", text: "两步完成" }] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts,
+    config: { maxLeadSteps: 4 },
+  });
+  try {
+    const turn = await coordinator.handleTurn({
+      parsed: { ...directParsed("读状态"), system: "客户端系统提示" },
+      res: fakeRes(),
+      sessionKey: "system-once",
+    });
+    assert.equal(turn.status, 200);
+    assert.equal(llm.calls.length, 2, "a two-step Lead turn");
+    assert.equal(leadReads, 1, "leadSystemBase/composeSystem ran once, not once per step");
+    assert.equal(llm.calls[0].system, llm.calls[1].system, "both steps got the same composed system prompt");
+    assert.match(llm.calls[0].system, /客户端系统提示/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("lead context elision: the cached wire copy is reused while unchanged and recomputed after a push", () => {
+  const messages = agedHistory(20, 500);
+  const snapshot = JSON.stringify(messages);
+  const session = { leadMessages: messages, leadMessagesVersion: 0, elisionCache: null };
+  const options = { budgetBytes: 4096, keepRecent: 12, protectedNames: FUSION_TOOL_NAMES };
+  const first = cachedElideOldToolResults(session, options);
+  const fresh = elideOldToolResults(messages, options);
+  assert.deepEqual(first, fresh, "the cached result equals a fresh elideOldToolResults call");
+  assert.ok(first.elided > 0, "the fixture really exceeds the budget");
+  assert.notEqual(first.messages, messages, "the wire copy is a separate array");
+  assert.equal(JSON.stringify(messages), snapshot, "the stored transcript is never mutated by elision");
+  // Unchanged transcript (same array / length / version): the SAME result object
+  // is returned, proving elideOldToolResults was not recomputed.
+  const again = cachedElideOldToolResults(session, options);
+  assert.equal(again, first, "unchanged transcript reuses the cached copy");
+  assert.equal(again.messages, first.messages);
+  // A push changes the transcript: recompute, and the result must equal a fresh call.
+  messages.push({ role: "assistant", content: [toolUse("Read", { file_path: "new.mjs" }, "toolu_new_1")] });
+  messages.push({
+    role: "user",
+    content: [{ type: "tool_result", tool_use_id: "toolu_new_1", content: `new result: ${"y".repeat(500)}` }],
+  });
+  const afterPush = cachedElideOldToolResults(session, options);
+  assert.notEqual(afterPush, first, "a push invalidates the cache");
+  assert.deepEqual(afterPush, elideOldToolResults(messages, options), "after a push the output equals a fresh elide call");
+  // The version stamp (coordinator's touchLeadMessages path) also invalidates.
+  session.leadMessagesVersion += 1;
+  const afterTouch = cachedElideOldToolResults(session, options);
+  assert.notEqual(afterTouch, afterPush);
+  assert.deepEqual(afterTouch, elideOldToolResults(messages, options));
 });

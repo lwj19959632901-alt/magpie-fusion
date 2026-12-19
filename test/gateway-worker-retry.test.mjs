@@ -1,0 +1,180 @@
+// gateway/worker.mjs bounded transport retry tests (0.13.0).
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { createWorkerLoop } from "../gateway/worker.mjs";
+import { fusionError } from "../src/paths.mjs";
+
+const WORKER_ROUTE = { providerId: "p-worker", modelId: "worker-model", baseUrl: "http://127.0.0.1:3/v1", apiKey: "k" };
+
+function textResponse(text = "ok") {
+  return {
+    content: [{ type: "text", text }],
+    text,
+    toolUses: [],
+    usage: { input_tokens: 1, output_tokens: 1 },
+    durationMs: 1,
+  };
+}
+
+/** A loop whose callLlm runs the given scripted outcome list. */
+function makeLoop(outcomes, extra = {}) {
+  const calls = [];
+  const onCallRecords = [];
+  const loop = createWorkerLoop({
+    route: WORKER_ROUTE,
+    system: "worker prompt",
+    tools: [],
+    maxTokens: 100,
+    retryDelayMs: 0,
+    callLlm: async (request) => {
+      calls.push(request);
+      const next = outcomes.shift();
+      if (!next) throw new Error("script exhausted");
+      if (next instanceof Error) throw next;
+      return next;
+    },
+    onCall: (entry) => onCallRecords.push(entry),
+    ...extra,
+  });
+  loop.start("brief");
+  return { loop, calls, onCallRecords };
+}
+
+test("worker retry: transient transport errors recover on the single default retry", async () => {
+  const transient = [
+    ["llm_upstream_unreachable", fusionError("llm_upstream_unreachable", "connect ECONNREFUSED")],
+    ["llm_timeout", fusionError("llm_timeout", "upstream did not answer within 100 ms")],
+    ["llm_upstream_status 503", fusionError("llm_upstream_status", "p-worker/worker-model 返回 HTTP 503", { status: 503 })],
+  ];
+  for (const [label, err] of transient) {
+    const { loop, calls, onCallRecords } = makeLoop([err, textResponse(`recovered after ${label}`)]);
+    const outcome = await loop.step();
+    assert.equal(calls.length, 2, `${label}: one retry => two attempts`);
+    assert.equal(outcome.kind, "incomplete", label);
+    assert.equal(outcome.text, `recovered after ${label}`);
+    assert.deepEqual(
+      onCallRecords.map((entry) => entry.status),
+      ["error", "text"],
+      `${label}: the failed attempt and the successful attempt are both recorded`,
+    );
+  }
+});
+
+test("worker retry: exhausted retries return the final error kind after maxTransportRetries+1 attempts", async () => {
+  const { loop, calls, onCallRecords } = makeLoop([
+    fusionError("llm_timeout", "first timeout"),
+    fusionError("llm_timeout", "second timeout"),
+  ]);
+  const outcome = await loop.step();
+  assert.equal(calls.length, 2, "default maxTransportRetries 1 => 2 attempts");
+  assert.equal(outcome.kind, "error");
+  assert.equal(outcome.error.code, "llm_timeout");
+  assert.match(outcome.message, /second timeout/);
+  assert.equal(onCallRecords.length, 2);
+  assert.ok(onCallRecords.every((entry) => entry.status === "error"));
+
+  // Explicit budget of 2 retries => 3 attempts, final error wins.
+  const explicit = makeLoop(
+    [
+      fusionError("llm_upstream_unreachable", "down 1"),
+      fusionError("llm_upstream_unreachable", "down 2"),
+      fusionError("llm_upstream_unreachable", "down 3"),
+    ],
+    { maxTransportRetries: 2 },
+  );
+  const outcome2 = await explicit.loop.step();
+  assert.equal(explicit.calls.length, 3);
+  assert.equal(outcome2.kind, "error");
+  assert.match(outcome2.message, /down 3/);
+
+  // maxTransportRetries: 0 disables retries entirely.
+  const disabled = makeLoop([fusionError("llm_timeout", "no retry")], { maxTransportRetries: 0 });
+  const outcome3 = await disabled.loop.step();
+  assert.equal(disabled.calls.length, 1);
+  assert.equal(outcome3.kind, "error");
+});
+
+test("worker retry: non-retryable errors are attempted exactly once", async () => {
+  const cases = [
+    ["llm_upstream_invalid_json", fusionError("llm_upstream_invalid_json", "返回的不是 JSON")],
+    ["llm_upstream_stream_error", fusionError("llm_upstream_stream_error", "流中断")],
+    ["llm_aborted", fusionError("llm_aborted", "LLM call aborted")],
+    ["llm_upstream_status 429", fusionError("llm_upstream_status", "返回 HTTP 429", { status: 429 })],
+    ["llm_upstream_status 404", fusionError("llm_upstream_status", "返回 HTTP 404", { status: 404 })],
+    ["AbortError", Object.assign(new Error("aborted"), { name: "AbortError" })],
+    ["generic error", new Error("boom")],
+  ];
+  for (const [label, err] of cases) {
+    const { loop, calls } = makeLoop([err, textResponse("must not be reached")]);
+    const outcome = await loop.step();
+    assert.equal(calls.length, 1, `${label}: never retried`);
+    assert.equal(outcome.kind, "error", label);
+    assert.equal(outcome.message, String(err.message));
+  }
+});
+
+test("worker retry: abort during backoff stops immediately without a second attempt", async () => {
+  const controller = new AbortController();
+  let callCount = 0;
+  const loop = createWorkerLoop({
+    route: WORKER_ROUTE,
+    system: "worker prompt",
+    tools: [],
+    // A long backoff that would make the test time out if abort did not cut it.
+    retryDelayMs: 10_000,
+    maxTransportRetries: 1,
+    callLlm: async () => {
+      callCount += 1;
+      throw fusionError("llm_upstream_unreachable", "connect ECONNREFUSED");
+    },
+  });
+  loop.start("brief");
+  const startedAt = Date.now();
+  const abortTimer = setTimeout(() => controller.abort(), 20);
+  try {
+    const outcome = await loop.step(controller.signal);
+    const elapsed = Date.now() - startedAt;
+    assert.equal(callCount, 1, "no retry call after the abort");
+    assert.equal(outcome.kind, "error");
+    assert.ok(elapsed < 1000, `abort cut the 10s backoff short (elapsed ${elapsed} ms)`);
+  } finally {
+    clearTimeout(abortTimer);
+  }
+});
+
+test("worker retry: no retry when the signal is already aborted", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const { loop, calls } = makeLoop([
+    fusionError("llm_upstream_unreachable", "connect ECONNREFUSED"),
+    textResponse("must not run"),
+  ]);
+  const outcome = await loop.step(controller.signal);
+  assert.equal(calls.length, 1, "a pre-aborted signal disables the retry");
+  assert.equal(outcome.kind, "error");
+});
+
+test("worker retry: loop.abort() during backoff resolves as aborted", async () => {
+  let callCount = 0;
+  const loop = createWorkerLoop({
+    route: WORKER_ROUTE,
+    system: "worker prompt",
+    tools: [],
+    retryDelayMs: 10_000,
+    maxTransportRetries: 1,
+    callLlm: async () => {
+      callCount += 1;
+      throw fusionError("llm_timeout", "slow upstream");
+    },
+  });
+  loop.start("brief");
+  const startedAt = Date.now();
+  setTimeout(() => loop.abort("user stopped"), 20);
+  const outcome = await loop.step();
+  const elapsed = Date.now() - startedAt;
+  assert.equal(callCount, 1, "aborted wait never retries");
+  assert.equal(outcome.kind, "aborted");
+  assert.equal(outcome.reason, "user stopped");
+  assert.ok(elapsed < 1000, `abort cut the backoff short (elapsed ${elapsed} ms)`);
+});

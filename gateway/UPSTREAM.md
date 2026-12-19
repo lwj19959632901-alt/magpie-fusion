@@ -40,12 +40,17 @@ Upstream license: Apache-2.0 (https://github.com/aa2246740/dsh-model-fusion — 
 
 ## Stage 2 deviations from the task book (explicit)
 
-1. **Upstream calls are non-streaming.** `gateway/llm.mjs` calls the lead/worker
-   routes with `stream:false` and `gateway/session-bridge.mjs` synthesizes the
-   client-facing SSE stream from the aggregated message. Reason: the gateway must
-   inspect the complete content block list to separate internal Fusion tools from
-   client tools. Consequence: the client sees the Lead's text as one delta per
-   response, not token by token.
+1. **Upstream calls default to non-streaming** (0.13.0 relaxed for the Lead).
+   `gateway/llm.mjs` calls the worker routes with `stream:false` and buffers the
+   complete message. Reason: the gateway must inspect the complete content block
+   list to separate internal Fusion tools from client tools, and a failover walk
+   cannot replay bytes already handed to the client. 0.13.0 adds an opt-in
+   streaming path for the Lead (`stream:true` + `onTextDelta` in `callMessages`,
+   the injected `createStreamWriter` in the coordinator) used when the client
+   asked for SSE and the engine has exactly one lead route: the Lead's text
+   reaches the client token by token, with no failover — a mid-stream failure
+   closes the SSE via `writer.fail()` instead of switching routes. Worker calls
+   and every multi-route engine stay buffered.
 2. **No `fusion_review_result` / `fusion_rework` / `fusion_wait` tools in v1.**
    The five-tool face is the task book's set; rework is
    `fusion_delegate.reworkFeedback`, wait is the blocking default, and the accept
@@ -89,8 +94,9 @@ Upstream license: Apache-2.0 (https://github.com/aa2246740/dsh-model-fusion — 
   transcript clean, session-key derivation, and the synthesized SSE writer. The
   DSH side has no equivalent: DSH's subagents share a host session log, so this
   file is the port's own core risk point.
-* `gateway/llm.mjs` (original): the non-streaming anthropic-messages caller +
-  the single `upstreamMessagesUrl` implementation now shared with Stage 1.
+* `gateway/llm.mjs` (original): the anthropic-messages caller — non-streaming by
+  default, opt-in SSE streaming since 0.13.0 — plus the single
+  `upstreamMessagesUrl` implementation now shared with Stage 1.
 * `gateway/admin.mjs` (original): the server-rendered `/admin` page; the fusion
   half of `/admin/state` is produced by `coordinator.adminSnapshot()`.
 * `gateway/prompts.mjs` (original loader): files + sha256 digests.

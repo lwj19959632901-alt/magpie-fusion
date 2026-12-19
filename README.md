@@ -5,13 +5,19 @@
 编排——强模型 **Lead** 规划、委派与验收，便宜模型 **Worker** 执行——再自己产出
 Anthropic Messages 响应。
 
-- 版本：`0.12.0`（**0.12.0：彻底的 Magpie 形状**——删除全部 ZCode 插件时代的
-  历史代码（`.zcode-plugin/`、`hostpatch/`、`mcp/`、`hooks/`、`commands/`、
-  `skills/`、`workflow/`、`recon/`、`bench/`、`docs/` 与对应测试），`src/` 只留
-  引擎实际依赖的 `paths.mjs`/`state.mjs`（去掉全部 `ZCODE_*` 环境变量、
-  `~/.zcode-fusion` 回退与旧目录迁移），引擎内残留的 ZCode 字样改为中性客户端表述；
-  根 README 重写为纯 Magpie 插件说明。**0.11.5：移除侧边栏 Fusion 独立页面**，
-  组合配置只保留供应商编辑页里的 Fusion 面板。）
+- 版本：`0.13.0`（**0.13.0：全栈性能优化**——Lead 真流式（单路由引擎按
+  token 流出 `text_delta`，多路由/Worker 保持缓冲）、上游 SSE 解析器适配全部
+  实测过的供应商形状（缺 `data.type`、keepalive 注释、thinking/signature 块、
+  `message_delta` usage 覆盖、空内容流、中途 `error`、跨 chunk 边界）、
+  会话内回合串行化 + 会话 TTL/LRU 淘汰、每请求文件 IO 改为 stat 门控缓存、
+  SSE 15s 保活 ping + 激活后不再滞留缓冲、dispose 关闭全部引擎、Worker 传输
+  错误有界重试、面板 401 死令牌冻结 + 行级 DOM 复用 + 无障碍标注、SQLite 30 天
+  保留清理 + `appliedEventIds` O(1) 查询。**0.12.0：彻底的 Magpie 形状**——
+  删除全部 ZCode 插件时代的历史代码（`.zcode-plugin/`、`hostpatch/`、`mcp/`、
+  `hooks/`、`commands/`、`skills/`、`workflow/`、`recon/`、`bench/`、`docs/`
+  与对应测试），`src/` 只留引擎实际依赖的 `paths.mjs`/`state.mjs`。
+  **0.11.5：移除侧边栏 Fusion 独立页面**，组合配置只保留供应商编辑页里的
+  Fusion 面板。）
 - 运行时：Node.js ≥ 22.5（使用内置 `node:sqlite`，零第三方依赖）
 - 许可证：Apache-2.0
 
@@ -84,8 +90,8 @@ magpie-fusion/
 ## 测试
 
 ```bash
-node --test test/*.test.mjs                  # 引擎层（134 例）
-cd gateway/plugin && node --test test/*.test.mjs   # 插件层（177 例）
+node --test test/*.test.mjs                  # 引擎层（216 例）
+cd gateway/plugin && node --test test/*.test.mjs   # 插件层（213 例）
 ```
 
 ## 状态

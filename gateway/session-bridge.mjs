@@ -651,6 +651,237 @@ export function writeAssistantStream(sink, options = {}) {
   return { status: 200, events, bytes: wireBytes, blocks, stopReason };
 }
 
+/**
+ * The incremental counterpart of writeAssistantStream: a writer the caller
+ * feeds while the upstream answer is still arriving (contract §3).
+ *
+ *   const writer = createStreamWriter(sink, { model, stream: true });
+ *   writer.begin();                      // message_start (idempotent)
+ *   writer.textDelta("先");              // opens the text block, then deltas
+ *   writer.textDelta("读文件");
+ *   writer.endTextSegment();             // content_block_stop; next delta opens a new block
+ *   writer.addToolUse({ id, name, input });   // buffered, emitted by finish()
+ *   writer.finish({ usage, messageId, stopReason });
+ *
+ * Event names, field shapes and ordering are the ones writeAssistantStream
+ * emits — message_start, then each block's content_block_start /
+ * content_block_delta / content_block_stop (text blocks in arrival order, then
+ * the buffered tool_use blocks), then message_delta and message_stop. The
+ * frames are produced by this function, NOT by wrapping writeAssistantStream:
+ * that function stays byte-for-byte unchanged (gateway-client-dialect.test.mjs
+ * pins its sequence and delta text), so the two implementations have to be
+ * kept in step by review, and the writer's tests pin the same shapes.
+ *
+ * `stream !== true` writes no SSE at all: begin/textDelta/addToolUse only
+ * buffer, and finish() emits the same aggregated JSON body as
+ * writeAssistantStream's non-stream branch.
+ *
+ * Two things cannot be known before finish(): the upstream message id and the
+ * final usage. message_start is written when begin() (or the first textDelta)
+ * runs, so it carries a generated `msg_fusion_*` id and input_tokens 0 unless
+ * begin({ messageId, usage }) supplied them; finish()'s values then land in
+ * message_delta / the aggregated JSON. begin() therefore takes an optional
+ * seed for callers that DO know them up front.
+ *
+ * `streamed` reports whether a text delta has already reached the sink: once
+ * it is true the caller must not fall back to a buffered write, because the
+ * client already holds part of the answer.
+ */
+export function createStreamWriter(sink, { model, stream = true, messages } = {}) {
+  const modelId = typeof model === "string" && model ? model : "auto";
+  const streaming = stream === true;
+  const events = [];
+  let wireBytes = 0;
+  let headWritten = false;
+  let begun = false;
+  let ended = false;
+  let streamedFlag = false;
+  let nextIndex = 0;
+  let openSegment = null;
+  const segments = [];
+  const toolUses = [];
+
+  const writeHead = () => {
+    if (headWritten) return;
+    headWritten = true;
+    if (sink.headersSent) return;
+    sink.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" });
+  };
+
+  const emit = (name, data) => {
+    const payload = `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+    events.push(name);
+    wireBytes += Buffer.byteLength(payload);
+    sink.write(payload);
+  };
+
+  function begin(seed = {}) {
+    if (begun || ended) return;
+    begun = true;
+    if (!streaming) return;
+    writeHead();
+    emit("message_start", {
+      type: "message_start",
+      message: {
+        id: seed.messageId ?? `msg_fusion_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+        type: "message",
+        role: "assistant",
+        model: modelId,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: Number.isFinite(seed.usage?.input_tokens) ? seed.usage.input_tokens : 0, output_tokens: 0 },
+      },
+    });
+  }
+
+  function closeSegment() {
+    if (!openSegment) return;
+    const segment = openSegment;
+    openSegment = null;
+    segments.push(segment);
+    if (streaming) emit("content_block_stop", { type: "content_block_stop", index: segment.index });
+  }
+
+  function textDelta(text) {
+    if (ended || typeof text !== "string" || text === "") return;
+    if (!openSegment) {
+      begin();
+      openSegment = { index: nextIndex, text: "" };
+      nextIndex += 1;
+      if (streaming) {
+        emit("content_block_start", { type: "content_block_start", index: openSegment.index, content_block: { type: "text", text: "" } });
+      }
+    }
+    openSegment.text += text;
+    if (!streaming) return;
+    emit("content_block_delta", { type: "content_block_delta", index: openSegment.index, delta: { type: "text_delta", text } });
+    streamedFlag = true;
+  }
+
+  function endTextSegment() {
+    if (ended) return;
+    closeSegment();
+  }
+
+  function addToolUse(call) {
+    if (ended || !call || typeof call !== "object") return;
+    toolUses.push({ id: call.id, name: call.name, input: call.input ?? {} });
+  }
+
+  function finish(options = {}) {
+    if (ended) return { status: 200, events, bytes: wireBytes, blocks: [], stopReason: null };
+    ended = true;
+    closeSegment();
+    const text = segments.map((segment) => segment.text).join("\n\n");
+    const blocks = [];
+    if (streaming) {
+      for (const segment of segments) blocks.push({ type: "text", text: segment.text });
+    } else if (text) {
+      blocks.push({ type: "text", text });
+    }
+    for (const call of toolUses) blocks.push({ type: "tool_use", id: call.id, name: call.name, input: call.input ?? {} });
+    // A response carrying tool_use blocks MUST stop with tool_use, whatever
+    // the caller passed; without tool calls the caller's own reason wins.
+    const stopReason = toolUses.length
+      ? "tool_use"
+      : typeof options.stopReason === "string" && options.stopReason
+        ? options.stopReason
+        : "end_turn";
+    const usage = {
+      input_tokens: Number.isFinite(options.usage?.input_tokens) ? options.usage.input_tokens : approxTokens(JSON.stringify(messages ?? "")),
+      output_tokens: Number.isFinite(options.usage?.output_tokens) ? options.usage.output_tokens : approxTokens(text),
+    };
+    const messageId = options.messageId ?? `msg_fusion_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+
+    if (!streaming) {
+      const message = {
+        id: messageId,
+        type: "message",
+        role: "assistant",
+        model: modelId,
+        content: blocks,
+        stop_reason: stopReason,
+        stop_sequence: null,
+        usage,
+      };
+      const bytes = sendJson(sink, 200, message);
+      return { status: 200, events: ["aggregated_non_stream"], bytes, blocks, stopReason };
+    }
+
+    // begin() may never have run (a turn that only buffered tool calls): the
+    // envelope is written here, with the id and usage finish() finally knows.
+    if (!begun) {
+      begun = true;
+      writeHead();
+      emit("message_start", {
+        type: "message_start",
+        message: {
+          id: messageId,
+          type: "message",
+          role: "assistant",
+          model: modelId,
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: usage.input_tokens, output_tokens: 0 },
+        },
+      });
+    }
+    for (const call of toolUses) {
+      const index = nextIndex;
+      nextIndex += 1;
+      emit("content_block_start", {
+        type: "content_block_start",
+        index,
+        content_block: { type: "tool_use", id: call.id, name: call.name, input: {} },
+      });
+      emit("content_block_delta", {
+        type: "content_block_delta",
+        index,
+        delta: { type: "input_json_delta", partial_json: JSON.stringify(call.input ?? {}) },
+      });
+      emit("content_block_stop", { type: "content_block_stop", index });
+    }
+    emit("message_delta", {
+      type: "message_delta",
+      delta: { stop_reason: stopReason, stop_sequence: null },
+      usage: { output_tokens: usage.output_tokens },
+    });
+    emit("message_stop", { type: "message_stop" });
+    sink.end();
+    return { status: 200, events, bytes: wireBytes, blocks, stopReason };
+  }
+
+  function fail(err) {
+    if (ended) return { status: streaming ? 200 : 502, events, bytes: wireBytes, blocks: [], stopReason: null };
+    ended = true;
+    const message = String(err?.message ?? err ?? "stream failed");
+    if (!streaming) {
+      const bytes = sendJson(sink, 502, { type: "error", error: { type: "api_error", message } });
+      if (!bytes && !sink.writableEnded) sink.end();
+      return { status: 502, events: ["aggregated_non_stream_error"], bytes, blocks: [], stopReason: null };
+    }
+    writeHead();
+    emit("error", { type: "error", error: { type: "api_error", message } });
+    emit("message_stop", { type: "message_stop" });
+    sink.end();
+    return { status: 200, events, bytes: wireBytes, blocks: [], stopReason: null };
+  }
+
+  return {
+    begin,
+    textDelta,
+    endTextSegment,
+    addToolUse,
+    finish,
+    fail,
+    get streamed() {
+      return streamedFlag;
+    },
+  };
+}
+
 /** Tool_result content blocks for a matched batch of pending entries. */
 export function buildToolResultBlocks(entries, resultBlocks) {
   const byId = new Map(resultBlocks.map((block) => [block.tool_use_id, block]));

@@ -65,6 +65,13 @@
 // elided; messages, tool_use ids and pairings are never touched; the stored
 // session.leadMessages keeps the full text, so only the wire shrinks. One
 // "lead context elided: …" line per change of the elided count.
+//
+// Turn serialization (2026-12-20, 0.13.0): handleTurn queues per sessionKey in
+// a promise chain. Two requests for the same session run strictly one after
+// the other (no interleaved session state, leadMessages or bridge mutations);
+// different sessions run concurrently. A queued turn whose signal aborts while
+// it waits returns the same {status:499, events:[], bytes:0, aborted:true}
+// shape as a failed sink write and never touches session state.
 
 import { randomUUID } from "node:crypto";
 
@@ -628,6 +635,68 @@ function clampLeadContextBudgetBytes(value) {
 const LEAD_CONTEXT_KEEP_RECENT = 12;
 
 /**
+ * Cached elision wire copy for the Lead request (0.13.0). elideOldToolResults
+ * is pure but O(transcript); driveLead asks for it on every step, and a step
+ * that never mutated session.leadMessages (repeated retry/error path or an
+ * unchanged transcript) must reuse the SAME copy instead of re-walking the
+ * whole history.
+ *
+ * The cache key is transcript identity: the array reference, its length and a
+ * version stamp the coordinator bumps on every internal mutation
+ * (setLeadMessages/appendLeadMessage/touchLeadMessages). Any push changes the
+ * length; any replacement changes the reference; in-place mutation by the
+ * coordinator bumps the version — a stale copy can never be served. The
+ * budget/keepRecent/protectedNames are part of the key so this helper is safe
+ * to reuse with different options.
+ *
+ * Returns the elideOldToolResults result verbatim: { messages, elided,
+ * freedBytes }. session.leadMessages itself is never mutated.
+ */
+export function cachedElideOldToolResults(session, { budgetBytes, keepRecent = LEAD_CONTEXT_KEEP_RECENT, protectedNames = [] } = {}) {
+  const list = Array.isArray(session?.leadMessages) ? session.leadMessages : [];
+  const version = session?.leadMessagesVersion ?? 0;
+  const protectedKey = Array.isArray(protectedNames) ? protectedNames.join("\u0000") : "";
+  const cache = session?.elisionCache ?? null;
+  if (
+    cache &&
+    cache.ref === list &&
+    cache.length === list.length &&
+    cache.version === version &&
+    cache.budgetBytes === budgetBytes &&
+    cache.keepRecent === keepRecent &&
+    cache.protectedKey === protectedKey
+  ) {
+    return cache.result;
+  }
+  const result = elideOldToolResults(list, { budgetBytes, keepRecent, protectedNames });
+  if (session && typeof session === "object") {
+    session.elisionCache = { ref: list, length: list.length, version, budgetBytes, keepRecent, protectedKey, result };
+  }
+  return result;
+}
+
+/**
+ * Session map idle TTL self-guard: integer ms clamped into [0, 86_400_000].
+ * 0 is a LEGAL value meaning "off" (no idle expiry); absent or non-numeric
+ * falls back to the 30 minute default.
+ */
+function clampSessionTtlMs(value) {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value.trim()) : NaN;
+  if (!Number.isFinite(numeric)) return 1_800_000;
+  return Math.min(86_400_000, Math.max(0, Math.round(numeric)));
+}
+
+/**
+ * Session map size self-guard: integer clamped into [1, 100_000]; absent or
+ * non-numeric falls back to the 500 default.
+ */
+function clampMaxSessions(value) {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value.trim()) : NaN;
+  if (!Number.isFinite(numeric)) return 500;
+  return Math.min(100_000, Math.max(1, Math.round(numeric)));
+}
+
+/**
  * options:
  *   store        gateway/store.mjs store (required)
  *   bridge       session bridge (optional; created with onAbandon -> abortSession)
@@ -641,6 +710,10 @@ const LEAD_CONTEXT_KEEP_RECENT = 12;
  *   workerRoute  {providerId, modelId, baseUrl, apiKey} | null => leadRoute
  *   prompts      loadPrompts() result (optional; loaded from gateway/prompts/)
  *   callLlm      injected LLM caller (default llm.mjs callMessages) — tests use this
+ *   streamWriter injected stream-writer factory (optional; contract §3/§4
+ *                signature createStreamWriter(sink, { model, stream })); the
+ *                coordinator never imports session-bridge's writer itself.
+ *                Absent/null => streaming unavailable, buffered path only.
  *   config       {maxWorkerSteps, maxReworkRounds, maxLeadSteps, maxTokens, workerTools, leadTools, pendingTimeoutMs,
  *                leadCooldownMs, taskTurnWarnAt, leadContextBudgetBytes}
  *                maxLeadSteps is self-guarded: integer clamped into [1, 64],
@@ -654,9 +727,12 @@ const LEAD_CONTEXT_KEEP_RECENT = 12;
  *                (clamped [0, 20_000_000], 0 = off, default 1_000_000) — over
  *                budget, the OLDEST tool_result contents become placeholders
  *                (see elideOldToolResults; session.leadMessages is untouched)
+ *                sessionTtlMs evicts idle sessions (clamped [0, 86_400_000],
+ *                0 = off, default 1_800_000); maxSessions caps the session map
+ *                (clamped [1, 100_000], default 500, LRU by lastTurnAt)
  *   log          (message) => void
- *   now          clock injection (ms); used ONLY for cooldown timestamps (the
- *                durationMs numbers keep Date.now)
+ *   now          clock injection (ms); used for cooldown timestamps and session
+ *                TTL/LRU activity stamps (llm.mjs's durationMs keeps Date.now)
  *
  * Vision passthrough ("retina"): with config.imageForward the pair's Lead is
  * text-only and its Worker takes images, so at a fresh user turn the image
@@ -679,6 +755,7 @@ export function createCoordinator(options = {}) {
   const workerRoute = options.workerRoute ?? leadRoute;
   const prompts = options.prompts ?? loadPrompts();
   const callLlm = options.callLlm ?? callMessages;
+  const streamWriter = typeof options.streamWriter === "function" ? options.streamWriter : null;
   const log = typeof options.log === "function" ? options.log : () => {};
   const config = {
     maxWorkerSteps: options.config?.maxWorkerSteps ?? DEFAULT_POLICY.maxWorkerSteps,
@@ -702,13 +779,19 @@ export function createCoordinator(options = {}) {
     // when the Lead request exceeds this many bytes. 0 = off (the elision
     // call is skipped entirely, byte-identical pre-aging requests).
     leadContextBudgetBytes: clampLeadContextBudgetBytes(options.config?.leadContextBudgetBytes),
+    // Session map bounds (0.13.0): idle TTL (0 = off, default 30 min) and an
+    // LRU cap by lastTurnAt (default 500). Swept opportunistically, never by a
+    // background interval. Top-level option names are accepted as a fallback.
+    sessionTtlMs: clampSessionTtlMs(options.config?.sessionTtlMs ?? options.sessionTtlMs),
+    maxSessions: clampMaxSessions(options.config?.maxSessions ?? options.maxSessions),
   };
   const sessions = new Map();
   const coordinatorRef = { current: null };
   // Route label -> ms timestamp until which the route is benched. Engine-wide
   // (shared by every session of this pair); cleared when the engine closes.
   const routeCooldown = new Map();
-  // Cooldown timestamps only; llm.mjs's durationMs keeps Date.now.
+  // Cooldown and session-activity timestamps only; llm.mjs's durationMs keeps
+  // Date.now.
   const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
 
   const bridge =
@@ -734,7 +817,99 @@ export function createCoordinator(options = {}) {
     `- 本版本不自动执行验收命令：accept 表示"已审查"，不是"测试通过"。\n` +
     `- Worker 路由：${workerRoute.providerId}/${workerRoute.modelId}。状态见 magpie 网关的 Fusion 插件（任务记录与运行日志在 magpie 日志里）。\n`;
 
+  /** Promote one session to "most recently used" (LRU key + idle TTL anchor). */
+  function touchSession(session, nowValue = nowMs()) {
+    session.lastTurnAt = new Date(nowValue).toISOString();
+    session.lastTurnAtMs = nowValue;
+  }
+
+  /**
+   * Would evicting this session drop something live? An in-flight (or queued)
+   * turn always protects it; so does a Worker that is still running/suspended
+   * and (for the LRU/max sweep only) bridge pending entries belonging to a
+   * tool round trip the client has not answered yet. The idle TTL deliberately
+   * ignores stale bridge entries: a session idle beyond TTL is dead, and the
+   * entries are cleaned up by evictSession.
+   */
+  function sessionProtected(session, { includePending = true } = {}) {
+    if (!session) return false;
+    if ((session.activeTurns ?? 0) > 0) return true;
+    if (session.worker) return true;
+    if (!includePending) return false;
+    const key = session.key;
+    if (!key) return false;
+    try {
+      return (bridge.forSession?.(key)?.length ?? 0) > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Drop one session: worker abort, pending bridge cleanup, map removal. */
+  function evictSession(sessionKey, session, reason) {
+    if (sessions.get(sessionKey) === session) sessions.delete(sessionKey);
+    try {
+      session.worker?.abort(reason);
+    } catch {
+      // A worker that is already gone is not an eviction failure.
+    }
+    session.worker = null;
+    // The session is already off the map, so the bridge's onAbandon callback
+    // (coordinator.abortSession) short-circuits: no pause events are written
+    // for a session that no longer exists, yet no pending tool_use is left
+    // behind in the bridge either.
+    try {
+      bridge.abortSession?.(sessionKey, reason);
+    } catch {
+      // A custom bridge without abortSession has nothing to drop.
+    }
+    log(`session evicted (${reason}): ${sessionKey}`);
+  }
+
+  /**
+   * Opportunistic sweep: idle TTL first, then LRU over maxSessions. Never
+   * throws; called on ensureSession / access / turn end — not from a timer, so
+   * it can never keep the process alive.
+   */
+  function sweepSessions(excludeKey = null) {
+    const nowValue = nowMs();
+    if (config.sessionTtlMs > 0) {
+      for (const [key, session] of [...sessions]) {
+        if (sessions.get(key) !== session) continue;
+        if (sessionProtected(session, { includePending: false })) continue;
+        const last = Number.isFinite(session.lastTurnAtMs)
+          ? session.lastTurnAtMs
+          : typeof session.lastTurnAt === "string" && session.lastTurnAt
+            ? Date.parse(session.lastTurnAt)
+            : NaN;
+        if (Number.isFinite(last) && nowValue - last >= config.sessionTtlMs) {
+          evictSession(key, session, "session_ttl");
+        }
+      }
+    }
+    if (sessions.size > config.maxSessions) {
+      const activity = (session) =>
+        Number.isFinite(session.lastTurnAtMs)
+          ? session.lastTurnAtMs
+          : typeof session.lastTurnAt === "string" && session.lastTurnAt
+            ? Date.parse(session.lastTurnAt) || 0
+            : 0;
+      const candidates = [...sessions.entries()]
+        // The session being created/accessed is not a candidate for its own
+        // sweep: an over-cap map evicts an OLDER session instead.
+        .filter(([key, session]) => key !== excludeKey && !sessionProtected(session, { includePending: true }))
+        .sort((left, right) => activity(left[1]) - activity(right[1]));
+      for (const [key, session] of candidates) {
+        if (sessions.size <= config.maxSessions) break;
+        evictSession(key, session, "session_lru");
+      }
+    }
+  }
+
   function ensureSession(sessionKey) {
+    // An idle-expired session is dropped before the lookup, so the accessor /
+    // next turn sees a fresh session (and its stale pending entries are gone).
+    sweepSessions();
     let session = sessions.get(sessionKey);
     if (!session) {
       session = {
@@ -754,6 +929,14 @@ export function createCoordinator(options = {}) {
         takeover: false,
         aborted: null,
         lastTurnAt: null,
+        /** Numeric twin of lastTurnAt used by TTL/LRU (created-at baseline). */
+        lastTurnAtMs: nowMs(),
+        /** In-flight (running + queued) turns of this session; never evicted > 0. */
+        activeTurns: 0,
+        /** Transcript version stamp for the elision cache (Task 3 / 0.13.0). */
+        leadMessagesVersion: 0,
+        /** Last elided Lead transcript copy keyed on ref/length/version. */
+        elisionCache: null,
         workerParentId: null,
         /** Successful response turns of the CURRENT task (warn-only guardrail). */
         taskTurns: 0,
@@ -767,12 +950,37 @@ export function createCoordinator(options = {}) {
         parkedImages: [],
       };
       sessions.set(sessionKey, session);
+      if (sessions.size > config.maxSessions) sweepSessions(sessionKey);
+    } else {
+      touchSession(session);
     }
     return session;
   }
 
   function sessionState(session) {
     return session.taskId ? store.loadState(session.taskId) : null;
+  }
+
+  // ---- lead transcript mutation helpers (0.13.0) --------------------------
+  // Every internal mutation of session.leadMessages goes through one of these
+  // so the elision cache (cachedElideOldToolResults) is always invalidated.
+
+  function setLeadMessages(session, messages) {
+    session.leadMessages = Array.isArray(messages) ? messages : [];
+    session.leadMessagesVersion = (session.leadMessagesVersion ?? 0) + 1;
+    session.elisionCache = null;
+  }
+
+  function appendLeadMessage(session, message) {
+    session.leadMessages.push(message);
+    session.leadMessagesVersion = (session.leadMessagesVersion ?? 0) + 1;
+    session.elisionCache = null;
+  }
+
+  /** Invalidate after an in-place mutation of a message already in the list. */
+  function touchLeadMessages(session) {
+    session.leadMessagesVersion = (session.leadMessagesVersion ?? 0) + 1;
+    session.elisionCache = null;
   }
 
   function startTask(session) {
@@ -951,17 +1159,55 @@ export function createCoordinator(options = {}) {
     }
   }
 
-  function writeResponse({ session, parsed, sink, emit }) {
+  /**
+   * Record one client-facing tool_use on `emit` and, on a live stream writer,
+   * buffer it for finish() as a tool_use content block. Fusion orchestration
+   * calls never reach this helper (they are executed in-process), so only
+   * calls the client is really supposed to execute are added.
+   */
+  function pushToolUse(emit, entry, writer = null) {
+    const call = { id: entry.id, name: entry.name, input: entry.input ?? {} };
+    emit.toolUses.push(call);
+    if (writer) writer.addToolUse(call);
+    return call;
+  }
+
+  /** Push one complete (non-live) text segment through an active stream writer. */
+  function writeSealedText(writer, text) {
+    if (!writer || typeof text !== "string" || text === "") return;
+    writer.begin();
+    writer.textDelta(text);
+    writer.endTextSegment();
+  }
+
+  /**
+   * Shared finalizer for every response path. Buffered (no writer): the
+   * existing writeAssistantStream call, byte for byte. Streaming (`writer`
+   * passed by driveLead): writer.finish() instead, with the same turn receipt,
+   * abort check and task-turn counting.
+   */
+  function writeResponse({ session, parsed, sink, emit, writer = null, messageId = undefined }) {
     const toolUses = emit.toolUses;
     let result;
     try {
-      result = writeAssistantStream(sink, {
-        model: typeof parsed.model === "string" ? parsed.model : "auto",
-        texts: emit.texts,
-        toolUses,
-        usage: emit.usage,
-        stream: parsed.stream === true,
-      });
+      if (writer) {
+        // begin() is idempotent; guarantees message_start even for a stream
+        // whose step carried no text delta (tool-only answer or step limit).
+        writer.begin();
+        result = writer.finish({
+          usage: emit.usage,
+          messageId: messageId ?? undefined,
+          stopReason: toolUses.length ? "tool_use" : "end_turn",
+        });
+      } else {
+        result = writeAssistantStream(sink, {
+          model: typeof parsed.model === "string" ? parsed.model : "auto",
+          texts: emit.texts,
+          toolUses,
+          usage: emit.usage,
+          stream: parsed.stream === true,
+        });
+      }
     } catch (err) {
       log(`WARN response write failed: ${err?.message ?? err}`);
       abortSession(session.key, "client_write_failed");
@@ -1036,7 +1282,7 @@ export function createCoordinator(options = {}) {
    * the empty response passed through honestly (never fabricated).
    * All routes failing (errors only) throws one error naming every route tried.
    */
-  async function callLeadStep({ session, system, messages, tools, maxTokens, temperature, topP, thinking, signal }) {
+  async function callLeadStep({ session, system, messages, tools, maxTokens, temperature, topP, thinking, signal, stream = false, onTextDelta = undefined }) {
     const sticky = session.leadStickyRoute;
     const ordered = sticky ? [sticky, ...leadRoutes.filter((route) => route !== sticky)] : leadRoutes;
     // leadCooldownMs 0 short-circuits the whole filter: byte-identical to the
@@ -1049,7 +1295,7 @@ export function createCoordinator(options = {}) {
       const startedMs = Date.now();
       let response;
       try {
-        response = await callLlm({
+        const request = {
           route,
           system,
           messages,
@@ -1060,7 +1306,15 @@ export function createCoordinator(options = {}) {
           thinking,
           signal,
           timeoutMs: leadTimeoutMs,
-        });
+        };
+        // Streaming is opt-in and only used when driveLead activated it (one
+        // route + injected writer + streamDeltas): the non-streaming request
+        // object stays exactly as before.
+        if (stream === true) {
+          request.stream = true;
+          if (typeof onTextDelta === "function") request.onTextDelta = onTextDelta;
+        }
+        response = await callLlm(request);
       } catch (err) {
         const code = err?.code ?? null;
         if (!SWITCHABLE_LEAD_ERROR_CODES.has(code)) throw err;
@@ -1121,7 +1375,7 @@ export function createCoordinator(options = {}) {
     throw fusionError("lead_all_routes_failed", `全部 lead 路由已试尽（${tried}）：${detail}`, { failures });
   }
 
-  async function driveLead({ session, parsed, sink, signal }) {
+  async function driveLead({ session, parsed, sink, signal, streamDeltas = false }) {
     const emit = { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
     const leadTools = [...leadToolsFor(parsed.tools, config.leadTools), ...FUSION_TOOLS];
     // The face the Lead was actually given: only calls naming one of these may
@@ -1130,14 +1384,40 @@ export function createCoordinator(options = {}) {
     // wrong implementation on the client, so it is answered in-process instead
     // (E17 v7 §l; the worker loop already rejects unknown tools the same way).
     const leadAllowed = new Set(leadTools.map((tool) => tool.name).filter(Boolean));
+    // parsed.system and session.clientLabel are fixed for the whole turn:
+    // compose the Lead system prompt ONCE, not on every step (0.13.0).
+    const system = composeSystem(leadSystemBase(session.clientLabel), parsed.system);
+    // True-streaming Lead (contract §4): only when the caller asked for deltas,
+    // an injected writer factory exists, and the engine has exactly ONE lead
+    // route (a multi-route engine may switch mid-turn and must stay buffered).
+    const streaming = streamDeltas === true && typeof streamWriter === "function" && leadRoutes.length === 1;
+    const writer = streaming
+      ? streamWriter(sink, { model: typeof parsed.model === "string" ? parsed.model : "auto", stream: true })
+      : null;
+    let writerBegun = false;
+    let stepDeltaText = "";
+    let upstreamMessageId;
+    const onTextDelta = writer
+      ? (text) => {
+          if (typeof text !== "string" || text === "") return;
+          if (!writerBegun) {
+            writer.begin();
+            writerBegun = true;
+          }
+          stepDeltaText += text;
+          writer.textDelta(text);
+        }
+      : undefined;
     for (let step = 0; step < config.maxLeadSteps; step += 1) {
-      // Lead context aging (Stage 3): the request gets a freshly elided COPY;
+      // Lead context aging (Stage 3): the request gets an elided COPY;
       // session.leadMessages is never touched, so the client-visible history
       // and later steps keep the full text. The same copy feeds every route of
-      // this step's failover walk.
+      // this step's failover walk; when the transcript did not change since
+      // the previous step the cached copy is reused instead of re-walking it
+      // (cachedElideOldToolResults invalidates on any push/replace/mutation).
       let messages = session.leadMessages;
       if (config.leadContextBudgetBytes > 0) {
-        const elided = elideOldToolResults(session.leadMessages, {
+        const elided = cachedElideOldToolResults(session, {
           budgetBytes: config.leadContextBudgetBytes,
           keepRecent: LEAD_CONTEXT_KEEP_RECENT,
           protectedNames: FUSION_TOOL_NAMES,
@@ -1153,10 +1433,11 @@ export function createCoordinator(options = {}) {
         }
       }
       let response;
+      stepDeltaText = "";
       try {
         response = await callLeadStep({
           session,
-          system: composeSystem(leadSystemBase(session.clientLabel), parsed.system),
+          system,
           messages,
           tools: leadTools,
           maxTokens: parsed.max_tokens,
@@ -1164,16 +1445,51 @@ export function createCoordinator(options = {}) {
           topP: parsed.top_p,
           thinking: parsed.thinking,
           signal,
+          stream: streaming,
+          onTextDelta,
         });
       } catch (err) {
         log(`lead LLM error: ${err?.message ?? err}`);
         if (session.taskId) {
           store.recordReceipt({ taskId: session.taskId, kind: "lead_error", payload: { message: String(err?.message ?? err), code: err?.code ?? null } });
         }
+        // Streaming turn with bytes already on the wire (a delta or message_start
+        // went out): a JSON 502 is impossible now — close the SSE with
+        // writer.fail(err) (event: error + message_stop). Before any writer
+        // output the old JSON 502 path is byte-identical, so keep it.
+        if (writer && (writerBegun || writer.streamed === true)) {
+          let failResult;
+          try {
+            failResult = writer.fail(err);
+          } catch (failErr) {
+            log(`WARN response write failed: ${failErr?.message ?? failErr}`);
+            abortSession(session.key, "client_write_failed");
+            return { status: 499, events: [], bytes: 0, aborted: true };
+          }
+          if (sink.destroyed && !sink.writableEnded) abortSession(session.key, "client_aborted");
+          return { ...failResult, aborted: false };
+        }
         return respondError(sink, parsed, 502, "api_error", `Fusion lead 调用失败：${err?.message ?? err}`);
       }
       addUsage(emit.usage, response.usage);
       recordLeadStepUsage({ session, response, step: step + 1 });
+      if (typeof response.message?.id === "string" && response.message.id) upstreamMessageId = response.message.id;
+      if (writer) {
+        // The streamed deltas are the response's text segment. A callLlm that
+        // did not invoke onTextDelta (a buffered fake or an upstream answering a
+        // plain message) still gets its text on the stream here, then the text
+        // block is closed before any tool calls / the next step starts.
+        if (!stepDeltaText && typeof response.text === "string" && response.text) {
+          if (!writerBegun) {
+            writer.begin();
+            writerBegun = true;
+          }
+          stepDeltaText = response.text;
+          writer.textDelta(response.text);
+        }
+        if (stepDeltaText) writer.endTextSegment();
+        stepDeltaText = "";
+      }
       const content = Array.isArray(response.content) ? response.content : [];
       const calls = content.filter((block) => block && block.type === "tool_use");
       const fusionCalls = calls.filter((call) => FUSION_TOOL_NAMES.includes(call.name));
@@ -1194,7 +1510,7 @@ export function createCoordinator(options = {}) {
         if (externalCalls.length) {
           const known = externalCalls.filter((call) => leadAllowed.has(call.name));
           const unknown = externalCalls.filter((call) => !leadAllowed.has(call.name));
-          session.leadMessages.push({ role: "assistant", content });
+          appendLeadMessage(session, { role: "assistant", content });
           if (unknown.length) {
             // Off-face calls never reach the client: answer each with an error
             // tool_result so the Lead can self-correct (the model sees the
@@ -1208,7 +1524,7 @@ export function createCoordinator(options = {}) {
                 "不要发明或使用别名工具名；委派请用 fusion_delegate，读文件用 Read/Glob/Grep。",
             }));
             if (!known.length) {
-              session.leadMessages.push({ role: "user", content: faceErrors });
+              appendLeadMessage(session, { role: "user", content: faceErrors });
               session.pendingLeadIds = [];
               // Nothing to forward: stay inside the loop so the model retries
               // cleanly (no client round trip for a call that cannot execute).
@@ -1224,20 +1540,20 @@ export function createCoordinator(options = {}) {
             const id = typeof call.id === "string" && call.id.trim() ? call.id : bridge.nextId("lead");
             bridge.register({ id, owner: "lead", sessionKey: session.key, name: call.name });
             ids.push(id);
-            emit.toolUses.push({ id, name: call.name, input: call.input ?? {} });
+            pushToolUse(emit, { id, name: call.name, input: call.input ?? {} }, writer);
           }
           session.pendingLeadIds = ids;
         }
-        return writeResponse({ session, parsed, sink, emit });
+        return writeResponse({ session, parsed, sink, emit, writer, messageId: upstreamMessageId });
       }
 
-      session.leadMessages.push({ role: "assistant", content });
+      appendLeadMessage(session, { role: "assistant", content });
       if (externalCalls.length) {
         // Mixing orchestration tools with client tools in one assistant message
         // would leave some tool_use blocks without results on the next turn
         // (Anthropic requires one result per call). Refuse the whole step and
         // let the Lead retry cleanly; nothing is emitted to the client.
-        session.leadMessages.push({
+        appendLeadMessage(session, {
           role: "user",
           content: calls.map((call) => ({
             type: "tool_result",
@@ -1252,7 +1568,7 @@ export function createCoordinator(options = {}) {
       let suspended = false;
       for (let index = 0; index < fusionCalls.length; index += 1) {
         const call = fusionCalls[index];
-        const outcome = await dispatchFusionTool({ session, call, parsed, emit, signal });
+        const outcome = await dispatchFusionTool({ session, call, parsed, emit, signal, writer });
         if (outcome.kind === "suspend") {
           suspended = true;
           // Every tool_use of one assistant message needs a tool_result on the
@@ -1275,15 +1591,16 @@ export function createCoordinator(options = {}) {
         });
       }
       if (suspended) {
-        return writeResponse({ session, parsed, sink, emit });
+        return writeResponse({ session, parsed, sink, emit, writer, messageId: upstreamMessageId });
       }
-      session.leadMessages.push({ role: "user", content: [...results, ...(session.deferredFusion ?? [])] });
+      appendLeadMessage(session, { role: "user", content: [...results, ...(session.deferredFusion ?? [])] });
       session.deferredFusion = [];
     }
-    emit.texts.push(
+    const stepLimitText =
       `[fusion] Lead 内部循环达到 ${config.maxLeadSteps} 步上限，本轮暂停。用 fusion_read_state 查看状态后再继续。` +
-        `步上限可通过组合配置调整。`,
-    );
+      `步上限可通过组合配置调整。`;
+    emit.texts.push(stepLimitText);
+    if (writer) writeSealedText(writer, stepLimitText);
     if (session.taskId) {
       try {
         store.append(session.taskId, "task/paused", { reason: "lead_step_limit" });
@@ -1291,7 +1608,7 @@ export function createCoordinator(options = {}) {
         // Ignore a racing terminal transition.
       }
     }
-    return writeResponse({ session, parsed, sink, emit });
+    return writeResponse({ session, parsed, sink, emit, writer, messageId: upstreamMessageId });
   }
 
   // ---- worker -------------------------------------------------------------
@@ -1357,7 +1674,7 @@ export function createCoordinator(options = {}) {
    * registering tool_use blocks into `emit`, or {kind:'result', content} when
    * the Worker produced a report / stopped / errored.
    */
-  async function advanceWorker({ session, parsed, emit, signal }) {
+  async function advanceWorker({ session, parsed, emit, signal, writer = null }) {
     const state = sessionState(session);
     const order = state?.currentWorkOrder;
     if (!session.worker || !order) {
@@ -1366,7 +1683,13 @@ export function createCoordinator(options = {}) {
     const outcome = await session.worker.step(signal);
     switch (outcome.kind) {
       case "tools": {
-        if (outcome.text) emit.texts.push(outcome.text);
+        if (outcome.text) {
+          emit.texts.push(outcome.text);
+          // A Worker step reached from a streaming driveLead: its text is a
+          // complete segment (Worker calls stay buffered), pushed before the
+          // tool_use blocks finish() will emit.
+          writeSealedText(writer, outcome.text);
+        }
         const ids = [];
         for (const call of outcome.calls) {
           const id = bridge.nextId("worker");
@@ -1379,7 +1702,7 @@ export function createCoordinator(options = {}) {
             step: outcome.calls.indexOf(call) + 1,
           });
           ids.push(id);
-          emit.toolUses.push({ id, name: call.name, input: call.input ?? {} });
+          pushToolUse(emit, { id, name: call.name, input: call.input ?? {} }, writer);
         }
         session.workerFlow = true;
         if (session.taskId) {
@@ -1485,7 +1808,7 @@ export function createCoordinator(options = {}) {
 
   // ---- fusion tools -------------------------------------------------------
 
-  async function dispatchFusionTool({ session, call, parsed, emit, signal }) {
+  async function dispatchFusionTool({ session, call, parsed, emit, signal, writer = null }) {
     const input = isPlainObject(call.input) ? call.input : {};
     const state = sessionState(session);
     if (state && ["COMPLETED", "CANCELLED", "FAILED"].includes(state.phase)) {
@@ -1608,7 +1931,7 @@ export function createCoordinator(options = {}) {
           } catch (err) {
             log(`rework child/accepted rejected: ${err?.message ?? err}`);
           }
-          return advanceWorker({ session, parsed, emit, signal });
+          return advanceWorker({ session, parsed, emit, signal, writer });
         }
         if (session.worker && !session.workOrderHasReport) {
           return {
@@ -1672,7 +1995,7 @@ export function createCoordinator(options = {}) {
           log(`child/accepted rejected: ${err?.message ?? err}`);
         }
         session.pendingDelegate = { toolUseId: call.id, orderId: order.id };
-        return advanceWorker({ session, parsed, emit, signal });
+        return advanceWorker({ session, parsed, emit, signal, writer });
       }
 
       default:
@@ -1732,17 +2055,68 @@ export function createCoordinator(options = {}) {
 
   // ---- turn entry ---------------------------------------------------------
 
-  async function handleTurn({ parsed, sink: providedSink, res, sessionKey: providedSessionKey, signal, dialect, clientLabel }) {
+  // Per-session serialization: a request waiting here holds one slot in its
+  // session's promise chain and starts only after the previous turn of the
+  // SAME sessionKey has fully settled. Different sessions never wait for each
+  // other. The chain entry is deleted once its last queued turn settles, so
+  // the map stays bounded by the number of concurrently active sessions.
+  const sessionTurnTail = new Map();
+  const abortedTurnResult = () => ({ status: 499, events: [], bytes: 0, aborted: true });
+
+  async function handleTurn(args = {}) {
+    const { parsed, signal } = args;
+    const sessionKey =
+      typeof args.sessionKey === "string" && args.sessionKey.trim() ? args.sessionKey.trim() : deriveSessionKey(parsed);
+    // Already stopped before the turn even reaches the queue: run nothing.
+    if (signal?.aborted) return abortedTurnResult();
+    const prior = sessionTurnTail.get(sessionKey) ?? Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    // Never let a failed predecessor poison the chain: the tail settles when
+    // BOTH the predecessor settled (either way) and this turn released.
+    const tail = prior.then(() => gate, () => gate);
+    sessionTurnTail.set(sessionKey, tail);
+    await prior.catch(() => {});
+    try {
+      // A turn aborted while it was queued never touches session state.
+      if (signal?.aborted) return abortedTurnResult();
+      return await runTurn({ ...args, sessionKey });
+    } finally {
+      release();
+      if (sessionTurnTail.get(sessionKey) === tail) sessionTurnTail.delete(sessionKey);
+    }
+  }
+
+  /**
+   * Turn lifecycle wrapper: pins activeTurns for the whole turn (so eviction
+   * never drops a session mid-turn), promotes the session on turn start and
+   * sweeps again on turn end (idle TTL / LRU). A thrown turn still releases
+   * the pin in finally.
+   */
+  async function runTurn(args) {
+    const session = ensureSession(args.sessionKey);
+    session.activeTurns = (session.activeTurns ?? 0) + 1;
+    try {
+      return await runTurnInner(args, session);
+    } finally {
+      session.activeTurns = Math.max(0, (session.activeTurns ?? 1) - 1);
+      if (session.activeTurns === 0) {
+        touchSession(session);
+        sweepSessions();
+      }
+    }
+  }
+
+  async function runTurnInner({ parsed, sink: providedSink, res, sessionKey, signal, dialect, clientLabel, streamDeltas = false }, session) {
     // `res` is the legacy name from the standalone gateway/tests; both are the
     // same minimal sink surface (writeHead/write/end + flags).
     const sink = providedSink ?? res;
-    const sessionKey =
-      typeof providedSessionKey === "string" && providedSessionKey.trim() ? providedSessionKey.trim() : deriveSessionKey(parsed);
-    const session = ensureSession(sessionKey);
     // The harness label this turn speaks for (dialect default when the caller
     // sends none); driveLead resolves the Lead prompt with it each step.
     session.clientLabel = typeof clientLabel === "string" && clientLabel.trim() ? clientLabel.trim() : dialect === "openai" ? "客户端" : "Anthropic";
-    session.lastTurnAt = new Date().toISOString();
+    touchSession(session);
     const resultBlocks = lastToolResults(parsed.messages);
     const ids = resultBlocks.map((block) => block.tool_use_id);
     const classification = bridge.classify({ sessionKey, toolResultIds: ids });
@@ -1812,7 +2186,7 @@ export function createCoordinator(options = {}) {
       const delegateId = session.pendingDelegate?.toolUseId;
       session.pendingDelegate = null;
       if (delegateId) {
-        session.leadMessages.push({
+        appendLeadMessage(session, {
           role: "user",
           content: [
             {
@@ -1826,7 +2200,7 @@ export function createCoordinator(options = {}) {
         });
         session.deferredFusion = [];
       }
-      return driveLead({ session, parsed, sink, signal });
+      return driveLead({ session, parsed, sink, signal, streamDeltas });
     }
 
     if (classification.kind === "lead") {
@@ -1836,9 +2210,9 @@ export function createCoordinator(options = {}) {
       // result per tool_use, and consecutive user turns stay merged into one.
       const pendingUnknown = session.pendingLeadUnknownResults ?? [];
       session.pendingLeadUnknownResults = [];
-      session.leadMessages.push({ role: "user", content: [...buildToolResultBlocks(entries, resultBlocks), ...pendingUnknown] });
+      appendLeadMessage(session, { role: "user", content: [...buildToolResultBlocks(entries, resultBlocks), ...pendingUnknown] });
       session.pendingLeadIds = [];
-      return driveLead({ session, parsed, sink, signal });
+      return driveLead({ session, parsed, sink, signal, streamDeltas });
     }
 
     // A fresh user turn. An aborted turn's park is cleared by abortSession;
@@ -1850,10 +2224,10 @@ export function createCoordinator(options = {}) {
     const sanitized = sanitizeClientMessages(parsed.messages);
     // Vision passthrough: the Lead never sees pixels.
     session.parkedImages = [];
-    session.leadMessages = sanitized;
+    setLeadMessages(session, sanitized);
     if (config.imageForward) {
       const stripped = stripClientImages(sanitized);
-      session.leadMessages = stripped.messages;
+      setLeadMessages(session, stripped.messages);
       session.parkedImages = stripped.images;
     }
     if (orphan) {
@@ -1868,14 +2242,20 @@ export function createCoordinator(options = {}) {
         text: "[提示] 上一回合的执行状态已丢失（网关重启、配置热保存或挂起超时），上方 tool_result 来自已结束的回合，请作为新请求处理；部分工具结果可能已被过滤。",
       };
       const lastUser = [...session.leadMessages].reverse().find((message) => message?.role === "user" && Array.isArray(message.content));
-      if (lastUser) lastUser.content.push(hint);
-      else session.leadMessages.push({ role: "user", content: [hint] });
+      if (lastUser) {
+        lastUser.content.push(hint);
+        // In-place mutation of an already-installed message: bump the version
+        // so the elision cache can never serve the pre-hint copy.
+        touchLeadMessages(session);
+      } else {
+        appendLeadMessage(session, { role: "user", content: [hint] });
+      }
     }
     session.texts = userTexts(parsed.messages);
     session.workOrderHasReport = false;
     session.takeover = false;
     startTask(session);
-    return driveLead({ session, parsed, sink, signal });
+    return driveLead({ session, parsed, sink, signal, streamDeltas });
   }
 
   // ---- read models --------------------------------------------------------
@@ -1974,8 +2354,17 @@ export function createCoordinator(options = {}) {
     stateInfo,
     adminSnapshot,
     review: (sessionKey, decision, reason, verdicts) => recordReview(ensureSession(sessionKey), decision, reason, verdicts),
-    /** Test/diagnostic accessor: the in-memory session for a key. */
-    session: (sessionKey) => sessions.get(sessionKey) ?? null,
+    /**
+     * Test/diagnostic accessor: the in-memory session for a key. Sweeps idle
+     * sessions first (an idle-expired key returns null) and promotes the
+     * returned session (LRU/access).
+     */
+    session: (sessionKey) => {
+      sweepSessions();
+      const session = sessions.get(sessionKey) ?? null;
+      if (session) touchSession(session);
+      return session;
+    },
     sessions,
     close: () => {
       for (const session of sessions.values()) session.worker?.abort("gateway_closed");

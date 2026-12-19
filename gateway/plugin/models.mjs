@@ -233,16 +233,26 @@ export function writeModelsFile(file, content, { fsImpl = fs } = {}) {
   return { changed: true, file: target };
 }
 
-/**
- * Read a snapshot back: the JSON array from the file renderModelsJs wrote
- * (`window.MAGPIE_FUSION_MODELS = [...]`) — everything after the FIRST "=",
- * with a trailing ";" tolerated. Returns null for a missing file, unparsable
- * content, non-array payload or any other failure: the pair-limit resolver
- * then falls back to its defaults, never to a throw.
- */
-export function readModelsSnapshotFile(filePath, { fsImpl = fs } = {}) {
+/** Per-fsImpl snapshot cache keyed by resolved path: { stamp, value }. */
+const snapshotCaches = new WeakMap();
+
+/** Same identity tuple as pairs.mjs revisionStamp (mtime/ctime/birthtime/size/ino/dev). */
+function snapshotStamp(stat) {
+  return `${stat.mtimeMs}\n${stat.ctimeMs}\n${stat.birthtimeMs}\n${stat.size}\n${stat.ino}\n${stat.dev}`;
+}
+
+function snapshotCacheFor(fsImpl) {
+  if (!fsImpl || (typeof fsImpl !== "object" && typeof fsImpl !== "function")) return null;
+  let cache = snapshotCaches.get(fsImpl);
+  if (!cache) {
+    cache = new Map();
+    snapshotCaches.set(fsImpl, cache);
+  }
+  return cache;
+}
+
+function parseModelsSnapshotText(text) {
   try {
-    const text = fsImpl.readFileSync(filePath, "utf8");
     const cut = String(text).indexOf("=");
     if (cut < 0) return null;
     const body = String(text).slice(cut + 1).trim().replace(/;$/, "").trim();
@@ -251,6 +261,54 @@ export function readModelsSnapshotFile(filePath, { fsImpl = fs } = {}) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Read a snapshot back: the JSON array from the file renderModelsJs wrote
+ * (`window.MAGPIE_FUSION_MODELS = [...]`) — everything after the FIRST "=",
+ * with a trailing ";" tolerated. Returns null for a missing file, unparsable
+ * content, non-array payload or any other failure: the pair-limit resolver
+ * then falls back to its defaults, never to a throw.
+ *
+ * Stat-gated (index.mjs readCatalogSnapshot runs it on every request): the
+ * file is re-read and re-parsed only when the stat tuple changes, so an
+ * unchanged `.generated/models.js` costs one statSync per request. A rewritten
+ * or atomically replaced snapshot changes the tuple and is picked up
+ * immediately; a missing file returns null as before.
+ */
+export function readModelsSnapshotFile(filePath, { fsImpl = fs } = {}) {
+  const target = path.resolve(filePath);
+  const cache = snapshotCacheFor(fsImpl);
+  const canStat = Boolean(cache) && typeof fsImpl?.statSync === "function";
+  let stamp = null;
+  if (canStat) {
+    try {
+      const stat = fsImpl.statSync(target);
+      if (stat && (typeof stat.isFile !== "function" || stat.isFile())) {
+        stamp = snapshotStamp(stat);
+        const hit = cache.get(target);
+        if (hit && hit.stamp === stamp) return hit.value;
+      } else {
+        cache?.delete(target);
+      }
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        cache?.delete(target);
+        return null;
+      }
+      // Other stat failures: fall through to the historical direct read.
+      cache?.delete(target);
+    }
+  }
+  let value = null;
+  try {
+    value = parseModelsSnapshotText(fsImpl.readFileSync(target, "utf8"));
+  } catch {
+    value = null;
+  }
+  if (stamp) cache?.set(target, { stamp, value });
+  else cache?.delete(target);
+  return value;
 }
 
 /** Parse an httpJsonFetch response body into the payload object. */

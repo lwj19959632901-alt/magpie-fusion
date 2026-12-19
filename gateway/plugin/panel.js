@@ -88,6 +88,9 @@
   const DELETE_NOTE = "已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到 auto。";
 
   const els = {};
+  /** row key -> that row's rendered view (keyed reconciliation, see renderRows). */
+  const rowViews = new Map();
+  const ROLES = ["lead", "worker"];
   const state = {
     options: {},
     foreign: false,
@@ -96,6 +99,7 @@
     source: null, // "options" | "feed" | "missing"
     saveLocked: false, // the 双缺 lock: saving would blind-shadow pairs.json
     resetDone: false, // 回到 pairs.json succeeded: the stale table must never re-shadow
+    deadToken: false, // the control token was rotated/401: nothing here may write
     catalog: null,
     rowSeq: 0, // internal row keys, unique per panel session
     usedPairIds: new Set(), // ids handed out this session: never reused
@@ -256,8 +260,41 @@
     return null;
   }
 
+  /**
+   * The catalog's identity for a render pass: its option list plus its id set.
+   * Memoized on the array, so the O(n) signature is computed once per catalog
+   * instead of once per select (a 12-row table used to walk the whole catalog
+   * 24 times per render).
+   */
+  const catalogKeys = new WeakMap();
+  function catalogKey(catalog) {
+    let key = catalogKeys.get(catalog);
+    if (!key) {
+      const ids = new Set();
+      for (const model of catalog) ids.add(model.id);
+      key = {
+        ids,
+        options: catalog.map((model) => `${model.id}\u0000${model.provider}\u0000${model.name}\u0000${model.context}`).join("\u0002"),
+      };
+      catalogKeys.set(catalog, key);
+    }
+    return key;
+  }
+
   /** optgroup per provider; option text is the id (+ its context when known). */
   function populate(select, catalog, current, { placeholder, keepValue } = {}) {
+    const value = typeof current === "string" ? current.trim() : "";
+    const key = catalogKey(catalog);
+    // Everything the option DOM depends on: the catalog itself, the row's
+    // current value and the two per-role decorations. Unchanged signature =>
+    // the live <select> is left alone, so an open dropdown and the keyboard
+    // focus inside it survive a re-render of the table.
+    const signature = `${key.options}\u0001${placeholder ?? ""}\u0001${keepValue ?? ""}\u0001${value}`;
+    if (select.dataset.signature === signature) {
+      if (select.value !== value) select.value = value;
+      return;
+    }
+    select.dataset.signature = signature;
     select.textContent = "";
     if (placeholder) {
       const blank = document.createElement("option");
@@ -281,8 +318,7 @@
       if (model.name && model.name !== model.model) option.title = model.name;
       group.appendChild(option);
     }
-    const value = typeof current === "string" ? current.trim() : "";
-    if (value && !catalog.some((model) => model.id === value)) {
+    if (value && !key.ids.has(value)) {
       const own = document.createElement("option");
       own.value = value;
       own.textContent = keepValue ? `${value}${keepValue}` : value;
@@ -300,6 +336,14 @@
     return "";
   }
 
+  /** Non-color cue for an error: the color alone must not carry the meaning. */
+  const ERROR_PREFIX = "⚠ ";
+  /** Said whenever the control token is gone: only a reopen can fix it. */
+  const DEAD_TOKEN_NOTE = "控制令牌已失效，请返回 Magpie 重新打开；本页不再保存。";
+  /** The rows whose error blames one role, and the rest (row-level problems). */
+  const LEAD_ERROR = "Lead：";
+  const WORKER_ERROR = "Sidekick：";
+
   /**
    * Raw option/feed rows -> panel rows. A hand-edited options.pairs can hold
    * anything: a row validatePair would refuse is RENDERED (with its inline
@@ -308,18 +352,22 @@
    * worker is NOT an error: the panel's own affordance is "Sidekick 空 = 同
    * Lead", repaired by materializing at save time; an empty lead is the
    * picker's placeholder, flagged only at save.
+   *
+   * Row KEYS are carried over from the table already on screen when the pair
+   * id matches, so a reload of the same table keeps its DOM (and the focus in
+   * it). A key is never handed to two rows of one table.
    */
-  function rowsFromRaw(rawList) {
+  function rowsFromRaw(rawList, previous = state.rows) {
     const rows = [];
     const seen = new Set();
+    const taken = new Set();
     for (const raw of Array.isArray(rawList) ? rawList : []) {
-      const key = `r${state.rowSeq}`;
-      state.rowSeq += 1;
+      const id = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.id === "string" ? raw.id.trim() : "";
+      const key = takeRowKey(id, previous, taken);
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
         rows.push({ key, id: "", loaded: null, lead: "", worker: "", error: "条目不是对象，请删除后重建" });
         continue;
       }
-      const id = typeof raw.id === "string" ? raw.id.trim() : "";
       let error = "";
       if (!PAIR_ID_RE.test(id)) {
         error = `id 不合法（${JSON.stringify(raw.id ?? null)}），只允许 1-40 个 [A-Za-z0-9._-]`;
@@ -343,31 +391,56 @@
     return rows;
   }
 
+  /** Reuse the on-screen row's key for the same pair id; else a fresh one. */
+  function takeRowKey(id, previous, taken) {
+    if (id) {
+      const match = previous.find((row) => row.id === id && !taken.has(row.key));
+      if (match) {
+        taken.add(match.key);
+        return match.key;
+      }
+    }
+    const key = `r${state.rowSeq}`;
+    state.rowSeq += 1;
+    taken.add(key);
+    return key;
+  }
+
   /** An option value as a trimmed string (plugins.json is hand-editable). */
   function currentValue(value) {
     return typeof value === "string" ? value.trim() : "";
   }
 
-  /** The options-derived auto row, mirroring pairs.mjs' built-in pair. */
-  function autoRowFromOptions() {
+  /**
+   * The options-derived auto row, mirroring pairs.mjs' built-in pair. It
+   * reuses the key of the auto row already on screen when there is one, so an
+   * authoritative reload does not swap that row's DOM underneath the user.
+   */
+  function autoRowFromOptions(previous = state.rows) {
     const lead = currentValue(state.options.leadModel);
     const worker = currentValue(state.options.workerModel) || lead;
-    const row = {
-      key: `r${state.rowSeq}`,
+    const held = previous.find((row) => row.id === DEFAULT_PAIR_ID);
+    const key = held ? held.key : `r${state.rowSeq}`;
+    if (!held) state.rowSeq += 1;
+    return {
+      key,
       id: DEFAULT_PAIR_ID,
       loaded: { id: DEFAULT_PAIR_ID, name: lead ? `Fusion · ${shortNameOf(lead)}` : "", lead, worker },
       lead,
       worker,
       error: "",
     };
-    state.rowSeq += 1;
-    return row;
   }
 
   /** Every source needs the auto row present (loadPairs guarantees it). */
-  function withAutoRow(rows) {
+  function withAutoRow(rows, previous = state.rows) {
     if (rows.some((row) => row.id === DEFAULT_PAIR_ID)) return rows;
-    return [autoRowFromOptions(), ...rows];
+    const auto = autoRowFromOptions(previous);
+    const taken = new Set([auto.key, ...rows.map((row) => row.key)]);
+    // A hand-edited list can hold its own row with the id "auto"; the injected
+    // default must not steal that row's key.
+    if (taken.size !== rows.length + 1) auto.key = `r${state.rowSeq++}`;
+    return [auto, ...rows];
   }
 
   /** The row header's name: the loaded name, else derived, else the id. */
@@ -407,53 +480,180 @@
     return select;
   }
 
-  /** One rendered row. All elements are created here: CSP has no inline. */
-  function buildRow(row) {
+  /**
+   * One row's DOM, built once per row key and then UPDATED in place. All
+   * elements are created here: CSP has no inline. The view keeps a `last`
+   * snapshot of what is on screen, so a re-render touches a control only when
+   * what it shows actually changed.
+   */
+  function buildRowView(row) {
     const wrap = document.createElement("div");
     wrap.className = "pair-row";
+    // A named group: a screen reader announces WHICH pair the two pickers and
+    // the delete key belong to before reading the control.
+    wrap.setAttribute("role", "group");
     const head = document.createElement("div");
     head.className = "pair-head";
     const name = document.createElement("span");
     name.className = "pair-name";
-    name.textContent = rowHeadName(row);
+    name.id = `pair-name-${row.key}`;
+    wrap.setAttribute("aria-labelledby", name.id);
     const badge = document.createElement("span");
     badge.className = "pair-id";
-    badge.textContent = row.id === DEFAULT_PAIR_ID ? "auto · 默认车道" : row.id;
     head.appendChild(name);
     head.appendChild(badge);
-    if (row.id !== DEFAULT_PAIR_ID) {
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "pair-delete";
-      del.textContent = "删除";
-      del.dataset.action = "delete";
-      del.dataset.rowKey = row.key;
-      head.appendChild(del);
-    }
     wrap.appendChild(head);
-    for (const role of ["lead", "worker"]) {
+
+    const view = { row, wrap, head, name, badge, del: null, pickers: {}, error: null, last: null };
+    for (const role of ROLES) {
       const control = pickerFor(row, role);
       const label = document.createElement("label");
       label.htmlFor = control.id;
       label.textContent = role === "lead" ? "Lead" : "Sidekick";
       wrap.appendChild(label);
       wrap.appendChild(control);
+      view.pickers[role] = { control, kind: state.usingTextInputs ? "input" : "select" };
     }
+
     const error = document.createElement("p");
     error.className = "pair-error";
-    error.hidden = !row.error;
-    error.textContent = row.error || "";
+    error.id = `pair-error-${row.key}`;
+    // A row error blocks saving, so it is a hard error: role="alert" announces
+    // it when it appears or changes. The ⚠ prefix (added by updateRowView)
+    // carries the meaning without the color.
+    error.setAttribute("role", "alert");
+    view.error = error;
     wrap.appendChild(error);
-    return wrap;
+    return view;
   }
 
-  /** Redraw the whole table (row add/remove/rerender keeps postSize honest). */
-  function renderRows() {
-    els.pairsList.replaceChildren();
-    for (const row of state.rows) {
-      els.pairsList.appendChild(buildRow(row));
+  /** The delete key exists only on a deletable row (the auto lane never is). */
+  function syncDeleteKey(view, deletable) {
+    if (!deletable) {
+      if (view.del) {
+        view.del.remove();
+        view.del = null;
+      }
+      return;
     }
-    els.add.disabled = state.rows.length >= MAX_PAIRS;
+    if (!view.del) {
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "pair-delete";
+      del.textContent = "删除";
+      del.dataset.action = "delete";
+      del.dataset.rowKey = view.row.key;
+      view.head.appendChild(del);
+      view.del = del;
+    }
+  }
+
+  /** Bring one row's DOM up to date with its row object (only what changed). */
+  function updateRowView(view) {
+    const row = view.row;
+    const head = rowHeadName(row);
+    const badge = row.id === DEFAULT_PAIR_ID ? "auto · 默认车道" : row.id;
+    const deletable = row.id !== DEFAULT_PAIR_ID;
+    const text = row.error ? ERROR_PREFIX + row.error : "";
+    const first = view.last === null;
+    if (first || view.last.head !== head) view.name.textContent = head;
+    if (first || view.last.badge !== badge) view.badge.textContent = badge;
+    if (first || view.last.deletable !== deletable || view.last.badge !== badge) {
+      syncDeleteKey(view, deletable);
+      if (view.del) {
+        // "删除" alone is the same name on every row — name the pair instead.
+        view.del.setAttribute("aria-label", `删除组合 ${badge || head || "（未命名）"}`);
+      }
+    }
+    if (view.del) view.del.disabled = state.deadToken || state.foreign;
+
+    for (const role of ROLES) {
+      const picker = view.pickers[role];
+      const value = role === "lead" ? row.lead : row.worker || row.lead;
+      if (picker.kind === "select") {
+        populate(picker.control, state.catalog ?? [], value, {
+          placeholder: role === "lead" ? "（未设置——请选择 Lead）" : "（未设置——Sidekick 将与 Lead 相同）",
+          keepValue: role === "worker" ? "（当前值）" : "",
+        });
+      } else if (picker.control.value !== value) {
+        picker.control.value = value;
+      }
+      // A dead token (401) or a foreign editor: nothing in this row may be
+      // edited or deleted until the page is reopened.
+      picker.control.disabled = state.deadToken || state.foreign;
+    }
+
+    if (first || view.last.error !== text) {
+      view.error.textContent = text;
+      view.error.hidden = !text;
+    }
+    // The message is associated with the control it blames: aria-describedby
+    // points at it, aria-invalid flags the control. A row-level problem (bad
+    // id, not-an-object) blames no single picker, so the whole group describes
+    // it and both pickers point at it for reachability.
+    const blamed = row.error.startsWith(LEAD_ERROR) ? "lead" : row.error.startsWith(WORKER_ERROR) ? "worker" : null;
+    for (const role of ROLES) {
+      const control = view.pickers[role].control;
+      if (row.error) control.setAttribute("aria-describedby", view.error.id);
+      else control.removeAttribute("aria-describedby");
+      if (row.error && blamed === role) control.setAttribute("aria-invalid", "true");
+      else control.removeAttribute("aria-invalid");
+    }
+    if (row.error && blamed === null) view.wrap.setAttribute("aria-describedby", view.error.id);
+    else view.wrap.removeAttribute("aria-describedby");
+    view.last = { head, badge, deletable, error: text };
+  }
+
+  /**
+   * Redraw the table (row add/remove/rerender keeps postSize honest) by KEYED
+   * RECONCILIATION: reuse the DOM of every row whose key survived, create only
+   * the new rows and destroy only the gone ones. Deleting one row must not tear
+   * down the other rows' selects — the old full rebuild dropped the keyboard
+   * focus and any open dropdown every time.
+   */
+  function renderRows() {
+    if (!state.rows.length) {
+      // The table itself is gone (回到 pairs.json, a foreign editor): drop every
+      // view, not just the delta.
+      rowViews.clear();
+      els.pairsList.replaceChildren();
+      els.add.disabled = state.deadToken || state.foreign;
+      postSize();
+      return;
+    }
+    const alive = new Set();
+    for (const row of state.rows) {
+      alive.add(row.key);
+      let view = rowViews.get(row.key);
+      if (!view) {
+        view = buildRowView(row);
+        rowViews.set(row.key, view);
+      }
+      view.row = row;
+      updateRowView(view);
+    }
+    for (const [key, view] of rowViews) {
+      if (alive.has(key)) continue;
+      rowViews.delete(key);
+      view.wrap.remove();
+    }
+    // Keep the DOM order in step with state.rows without recreating anything:
+    // insertBefore MOVES a node, it does not rebuild it.
+    let cursor = els.pairsList.firstChild ?? null;
+    for (const row of state.rows) {
+      const node = rowViews.get(row.key).wrap;
+      if (node === cursor) {
+        cursor = cursor.nextSibling ?? null;
+        continue;
+      }
+      els.pairsList.insertBefore(node, cursor);
+    }
+    while (cursor) {
+      const next = cursor.nextSibling ?? null;
+      cursor.remove();
+      cursor = next;
+    }
+    els.add.disabled = state.deadToken || state.foreign || state.rows.length >= MAX_PAIRS;
     postSize();
   }
 
@@ -481,6 +681,12 @@
   }
 
   function addRow() {
+    if (state.deadToken || state.foreign) {
+      // Nothing may be added once the token is gone: the row could never be
+      // saved from this page.
+      setStatus(state.deadToken ? DEAD_TOKEN_NOTE : FOREIGN_PROVIDER_NOTE, "bad");
+      return;
+    }
     if (state.rows.length >= MAX_PAIRS) {
       setStatus(`最多 ${MAX_PAIRS} 组（含 auto），已达上限。`, "bad");
       return;
@@ -501,6 +707,12 @@
   function deleteRow(key) {
     const row = state.rows.find((entry) => entry.key === key);
     if (!row || row.id === DEFAULT_PAIR_ID) return;
+    if (state.deadToken || state.foreign) {
+      // The rows stay readable (they are the user's unsaved work), but the
+      // table is frozen: no delete may reach a save that can no longer happen.
+      setStatus(state.deadToken ? DEAD_TOKEN_NOTE : FOREIGN_PROVIDER_NOTE, "bad");
+      return;
+    }
     // The id stays in usedPairIds: it is never handed to a new row again.
     state.rows = state.rows.filter((entry) => entry.key !== key);
     renderRows();
@@ -565,7 +777,24 @@
     els.save.hidden = true;
     els.reset.hidden = true;
     els.save.disabled = true;
+    els.add.disabled = true;
+    els.reset.disabled = true;
     setStatus("", "");
+  }
+
+  /**
+   * A 401 means the host rotated its token: this page can never write again,
+   * so every writable control stays dead until the page is reopened. Without
+   * this, save()'s finally re-enabled the button and the next click just
+   * 401s again.
+   */
+  function lockWritesForDeadToken(message) {
+    state.deadToken = true;
+    els.save.disabled = true;
+    els.reset.disabled = true;
+    els.add.disabled = true;
+    showReopen(message);
+    renderRows();
   }
 
   function showReopen(message) {
@@ -628,10 +857,12 @@
     state.control = authoritative;
     if (!preserveRows) {
       state.rows = authoritative.error ? [] : withAutoRow(rowsFromRaw(state.authoritativePairs));
-      state.source = "control";
+      // state.source is deliberately NOT written here: nothing reads a
+      // "control" source (the control page has no render-source notes), so the
+      // assignment was dead. The three launcher sources keep theirs.
     }
     els.reset.hidden = !authoritative.hot;
-    els.save.disabled = Boolean(authoritative.error);
+    els.save.disabled = state.deadToken || Boolean(authoritative.error);
     if (authoritative.error) {
       els.feedNote.textContent = `hot pairs 文件错误：${authoritative.error}`;
       els.feedNote.hidden = false;
@@ -669,7 +900,7 @@
     if (!state.token && meta && meta.content) state.token = meta.content;
     els.reset.hidden = true;
     if (!state.token) {
-      showReopen("控制页缺少令牌，请返回 Magpie 重新打开。");
+      lockWritesForDeadToken("控制页缺少令牌，请返回 Magpie 重新打开。");
       return;
     }
     const catalogPromise = loadCatalog();
@@ -677,7 +908,7 @@
     try {
       authoritative = await fetchControlState();
     } catch (err) {
-      if (err.status === 401) showReopen("控制令牌已失效，请返回 Magpie 重新打开。");
+      if (err.status === 401) lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开。");
       else setStatus(`读取权威组合失败：${messageOf(err)}`, "bad");
       await catalogPromise;
       return;
@@ -696,10 +927,13 @@
       applyControlState(authoritative);
       setStatus("已重新读取 hot pairs.json； Magpie 选项未被修改。", "ok");
     } catch (err) {
-      if (err.status === 401) showReopen("控制令牌已失效，请返回 Magpie 重新打开。");
+      if (err.status === 401) lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开。");
       else setStatus(`重新读取失败：${messageOf(err)}`, "bad");
     } finally {
-      els.reset.disabled = false;
+      // A dead token stays dead: the finally must not re-enable the link. (An
+      // authoritative ERROR does not disable it — retrying the reload is how
+      // the user recovers from a broken hot pairs file.)
+      els.reset.disabled = state.deadToken;
     }
   }
 
@@ -708,6 +942,12 @@
     if (!state.controlMode && !api) return;
     if (state.foreign) {
       setStatus(FOREIGN_PROVIDER_NOTE, "bad");
+      return;
+    }
+    if (state.deadToken) {
+      // The token was rotated under this page: nothing can be written from
+      // here any more, whatever the button state says.
+      setStatus(DEAD_TOKEN_NOTE, "bad");
       return;
     }
     if (state.resetDone) {
@@ -771,6 +1011,13 @@
     // the comparison — catalog drift must not restart the host on its own.
     // A migration-state panel (options.pairs absent, rows from the feed or
     // the fallback) ALWAYS counts as changed: saving creates the option.
+    //
+    // The signature alone decides. The old revision-equality clause (comparing
+    // state.revision with the revision inside state.control) was tautological:
+    // applyControlState assigns both from the same authoritative payload, so
+    // it could never be false and only suggested a staleness check the client
+    // does not do. Real staleness is the SERVER's 409 on expectedRevision,
+    // which stays exactly as strong as before.
     const currentSignature = JSON.stringify(pairs.map((pair) => ({ id: pair.id, lead: pair.lead, worker: pair.worker })));
     const baseline = state.controlMode ? state.authoritativePairs : Array.isArray(state.options.pairs) ? state.options.pairs : null;
     const baselineSignature = baseline
@@ -782,7 +1029,7 @@
           }),
         )
       : null;
-    if (baselineSignature === currentSignature && (state.controlMode ? state.revision === state.control?.revision : true)) {
+    if (baselineSignature === currentSignature) {
       setStatus("未改动，未保存（组合仍是当前值）。", "");
       return;
     }
@@ -805,20 +1052,29 @@
         setStatus("已热保存，下一条请求生效；请在 Magpie 点一次「重新获取模型」。", "ok");
       } catch (err) {
         if (err.status === 401) {
-          showReopen("控制令牌已失效，请返回 Magpie 重新打开；未保存编辑仍留在本页。");
+          // The token is gone for good: keep the unsaved rows on screen (they
+          // are the user's work) but freeze every writable control.
+          lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开；未保存编辑仍留在本页（只读）。");
         } else if (err.status === 409) {
           try {
             const latest = await fetchControlState();
             applyControlState(latest, { preserveRows: true });
-          } catch {
-            // Keep the unsaved rows even when the authoritative refetch fails.
+          } catch (refetchError) {
+            // Keep the unsaved rows even when the authoritative refetch fails…
+            // unless it failed because the token died in the meantime, which
+            // freezes the page exactly like a 401 on the save itself.
+            if (refetchError && refetchError.status === 401) {
+              lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开；未保存编辑仍留在本页（只读）。");
+              return;
+            }
           }
           setStatus("组合已被其它窗口修改；未保存编辑已保留，请核对后再保存。", "bad");
         } else {
           setStatus(`热保存失败：${messageOf(err)}`, "bad");
         }
       } finally {
-        els.save.disabled = Boolean(state.control && state.control.error);
+        // A dead token must NOT be re-enabled here: that was the bug.
+        els.save.disabled = state.deadToken || Boolean(state.control && state.control.error);
       }
       return;
     }
@@ -877,6 +1133,10 @@
   async function resetToFile() {
     const api = window.magpie;
     if (state.foreign) return;
+    if (state.deadToken) {
+      setStatus(DEAD_TOKEN_NOTE, "bad");
+      return;
+    }
     if (!state.controlMode && state.control && state.control.hot) {
       setStatus("hot 控制服务不可用；不会回退写入 Magpie 选项。", "bad");
       return;
@@ -930,6 +1190,8 @@
       if (!target || !target.dataset) return;
       const row = state.rows.find((entry) => entry.key === target.dataset.rowKey);
       if (!row) return;
+      // State only: never a re-render here. Rebuilding the table per keystroke
+      // would destroy the very control the user is typing in.
       const value = String(target.value ?? "").trim();
       if (target.dataset.role === "lead") row.lead = value;
       if (target.dataset.role === "worker") row.worker = value;

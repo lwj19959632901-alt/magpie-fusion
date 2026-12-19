@@ -9,6 +9,7 @@ import {
   buildToolResultBlocks,
   composeSystem,
   createSessionBridge,
+  createStreamWriter,
   deriveSessionKey,
   elideOldToolResults,
   isCancellationResult,
@@ -298,6 +299,179 @@ test("writeAssistantStream: non-stream request aggregates into one message", () 
   assert.equal(body.type, "message");
   assert.deepEqual(body.content, [{ type: "text", text: "答案" }]);
   assert.equal(body.stop_reason, "end_turn");
+});
+
+// ---- incremental writer (createStreamWriter, contract §3) ------------------
+
+test("createStreamWriter: the event sequence matches writeAssistantStream exactly", () => {
+  const res = fakeRes();
+  const writer = createStreamWriter(res, { model: "auto", stream: true });
+  assert.equal(writer.streamed, false, "nothing has been written before the first delta");
+  writer.begin();
+  writer.textDelta("先读文件");
+  writer.addToolUse({ id: "toolu_fusionw_1", name: "Read", input: { path: "a.mjs" } });
+  const out = writer.finish({ usage: { input_tokens: 12, output_tokens: 7 } });
+
+  assert.equal(writer.streamed, true);
+  assert.equal(out.stopReason, "tool_use");
+  assert.equal(res.status, 200);
+  assert.match(res.headers["content-type"], /text\/event-stream/);
+  assert.equal(res.ended, true);
+  const events = parseSse(res.body);
+  assert.deepEqual(
+    events.map((event) => event.event),
+    ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"],
+    "the same nine frames writeAssistantStream emits for text + tool_use",
+  );
+  assert.equal(events[0].data.message.model, "auto");
+  assert.equal(events[0].data.message.role, "assistant");
+  assert.deepEqual(events[0].data.message.content, []);
+  assert.equal(events[1].data.content_block.type, "text");
+  assert.equal(events[2].data.delta.type, "text_delta");
+  assert.equal(events[2].data.delta.text, "先读文件");
+  const toolStart = events[4].data.content_block;
+  assert.deepEqual({ id: toolStart.id, name: toolStart.name, type: toolStart.type }, { id: "toolu_fusionw_1", name: "Read", type: "tool_use" });
+  assert.deepEqual(JSON.parse(events[5].data.delta.partial_json), { path: "a.mjs" });
+  assert.equal(events[7].data.delta.stop_reason, "tool_use");
+  assert.equal(events[7].data.usage.output_tokens, 7);
+});
+
+test("createStreamWriter: one text_delta frame per delta, in order, inside one block", () => {
+  const res = fakeRes();
+  const writer = createStreamWriter(res, { model: "auto", stream: true });
+  writer.begin();
+  writer.textDelta("先");
+  writer.textDelta("读");
+  writer.textDelta("文件");
+  writer.finish({ usage: { input_tokens: 1, output_tokens: 2 } });
+  const events = parseSse(res.body);
+  assert.deepEqual(
+    events.map((event) => event.event),
+    ["message_start", "content_block_start", "content_block_delta", "content_block_delta", "content_block_delta", "content_block_stop", "message_delta", "message_stop"],
+  );
+  assert.deepEqual(
+    events.filter((event) => event.event === "content_block_delta").map((event) => [event.data.index, event.data.delta.text]),
+    [
+      [0, "先"],
+      [0, "读"],
+      [0, "文件"],
+    ],
+    "every delta is forwarded once, in order, on the same index",
+  );
+});
+
+test("createStreamWriter: endTextSegment closes the block and the next delta opens a new one", () => {
+  const res = fakeRes();
+  const writer = createStreamWriter(res, { model: "auto", stream: true });
+  writer.begin();
+  writer.textDelta("第一段");
+  writer.endTextSegment();
+  writer.endTextSegment(); // no open block: a no-op
+  writer.textDelta("第二段");
+  const out = writer.finish({ stopReason: "end_turn" });
+  const events = parseSse(res.body);
+  assert.deepEqual(
+    events.map((event) => event.event),
+    ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"],
+  );
+  assert.deepEqual(
+    events.filter((event) => event.event === "content_block_start").map((event) => event.data.index),
+    [0, 1],
+  );
+  assert.equal(out.stopReason, "end_turn", "the caller's stop reason is used when there is no tool call");
+  assert.deepEqual(out.blocks, [
+    { type: "text", text: "第一段" },
+    { type: "text", text: "第二段" },
+  ]);
+});
+
+test("createStreamWriter: a tool call with no text still emits message_start first", () => {
+  const res = fakeRes();
+  const writer = createStreamWriter(res, { model: "auto", stream: true });
+  writer.addToolUse({ id: "toolu_1", name: "Read", input: {} });
+  assert.equal(writer.streamed, false, "buffered tool calls never count as streamed text");
+  const out = writer.finish({ usage: { input_tokens: 3, output_tokens: 4 }, messageId: "msg_fixed" });
+  const events = parseSse(res.body);
+  assert.deepEqual(
+    events.map((event) => event.event),
+    ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"],
+  );
+  assert.equal(events[0].data.message.id, "msg_fixed", "finish()'s messageId reaches message_start when begin() never ran");
+  assert.equal(events[0].data.message.usage.input_tokens, 3);
+  assert.equal(out.stopReason, "tool_use", "tool calls force stop_reason tool_use");
+});
+
+test("createStreamWriter: begin() is idempotent and finish() is terminal", () => {
+  const res = fakeRes();
+  const writer = createStreamWriter(res, { model: "auto", stream: true });
+  writer.begin();
+  writer.begin();
+  writer.textDelta("x");
+  writer.textDelta(""); // empty deltas are not frames
+  writer.finish({});
+  const before = res.written.length;
+  writer.textDelta("late");
+  writer.finish({});
+  writer.fail(new Error("late"));
+  assert.equal(res.written.length, before, "nothing is written after finish()");
+});
+
+test("createStreamWriter: non-stream writes no SSE and finish() sends the aggregated JSON", () => {
+  const res = fakeRes();
+  const writer = createStreamWriter(res, { model: "auto", stream: false });
+  writer.begin();
+  writer.textDelta("答案");
+  writer.endTextSegment();
+  writer.textDelta("补充");
+  writer.addToolUse({ id: "toolu_1", name: "Read", input: { path: "a" } });
+  assert.equal(res.written.length, 0, "no frame is written before finish()");
+  const out = writer.finish({ usage: { input_tokens: 5, output_tokens: 6 }, messageId: "msg_json" });
+  assert.equal(writer.streamed, false, "nothing was streamed, so a buffered fallback is still possible");
+  assert.equal(out.stopReason, "tool_use");
+  assert.equal(res.status, 200);
+  assert.match(res.headers["content-type"], /application\/json/);
+  assert.equal(res.body.includes("event:"), false, "a non-stream turn never emits SSE");
+  const body = JSON.parse(res.body);
+  assert.equal(body.id, "msg_json");
+  assert.equal(body.type, "message");
+  assert.equal(body.role, "assistant");
+  assert.equal(body.model, "auto");
+  assert.deepEqual(body.content, [
+    { type: "text", text: "答案\n\n补充" },
+    { type: "tool_use", id: "toolu_1", name: "Read", input: { path: "a" } },
+  ]);
+  assert.deepEqual(body.usage, { input_tokens: 5, output_tokens: 6 });
+  assert.equal(body.stop_reason, "tool_use");
+  assert.equal(body.stop_sequence, null);
+});
+
+test("createStreamWriter: fail() emits event: error then message_stop and ends the sink", () => {
+  const res = fakeRes();
+  const writer = createStreamWriter(res, { model: "auto", stream: true });
+  writer.begin();
+  writer.textDelta("半句");
+  writer.fail(new Error("上游流中断"));
+  const events = parseSse(res.body);
+  assert.deepEqual(
+    events.map((event) => event.event),
+    ["message_start", "content_block_start", "content_block_delta", "error", "message_stop"],
+    "the open text block is left as is; the error frame closes the turn",
+  );
+  assert.equal(events[3].data.type, "error");
+  assert.equal(events[3].data.error.message, "上游流中断");
+  assert.equal(res.ended, true);
+});
+
+test("createStreamWriter: a non-stream fail() answers with an error JSON body", () => {
+  const res = fakeRes();
+  const writer = createStreamWriter(res, { model: "auto", stream: false });
+  writer.begin();
+  writer.fail(new Error("boom"));
+  assert.equal(res.status, 502);
+  const body = JSON.parse(res.body);
+  assert.equal(body.type, "error");
+  assert.equal(body.error.message, "boom");
+  assert.equal(res.ended, true);
 });
 
 // ---- lead context aging (elideOldToolResults, 2026-11-26) -------------------

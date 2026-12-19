@@ -157,35 +157,94 @@ test("panel.js gates the writable form on the bridge's provider id", () => {
 
 // ---- the fake DOM -----------------------------------------------------------
 
+/**
+ * A fake node with the DOM behaviours the panel actually relies on: a live
+ * child list (appendChild / insertBefore / remove / replaceChildren), parent
+ * links, and attributes. `textContent` is a real accessor — assigning it drops
+ * the children, like the DOM — so a re-populated <select> cannot accumulate
+ * stale <option>s.
+ */
 function fakeNode(id) {
-  return {
+  const node = {
     id,
     hidden: false,
     disabled: false,
     className: "",
-    textContent: "",
     value: "",
     title: "",
     type: "",
     htmlFor: "",
+    placeholder: "",
+    spellcheck: false,
+    autocomplete: "",
     children: [],
     handlers: {},
     dataset: {},
+    attributes: {},
+    parentNode: null,
     appendChild(child) {
-      this.children.push(child);
+      if (child.parentNode) child.remove();
+      child.parentNode = node;
+      node.children.push(child);
       return child;
     },
-    replaceChildren() {
-      this.children.length = 0;
+    insertBefore(child, reference) {
+      if (child.parentNode) child.remove();
+      child.parentNode = node;
+      const index = reference ? node.children.indexOf(reference) : -1;
+      if (index === -1) node.children.push(child);
+      else node.children.splice(index, 0, child);
+      return child;
     },
-    remove() {},
+    replaceChildren(...next) {
+      for (const child of [...node.children]) child.remove();
+      for (const child of next) node.appendChild(child);
+    },
+    remove() {
+      const parent = node.parentNode;
+      if (!parent) return;
+      const index = parent.children.indexOf(node);
+      if (index >= 0) parent.children.splice(index, 1);
+      node.parentNode = null;
+    },
+    setAttribute(name, value) {
+      node.attributes[name] = String(value);
+    },
+    getAttribute(name) {
+      return name in node.attributes ? node.attributes[name] : null;
+    },
+    removeAttribute(name) {
+      delete node.attributes[name];
+    },
+    hasAttribute(name) {
+      return name in node.attributes;
+    },
     addEventListener(type, fn) {
-      (this.handlers[type] ??= []).push(fn);
+      (node.handlers[type] ??= []).push(fn);
     },
     getBoundingClientRect() {
       return { height: 0 };
     },
+    get firstChild() {
+      return node.children[0] ?? null;
+    },
+    get nextSibling() {
+      const parent = node.parentNode;
+      if (!parent) return null;
+      const index = parent.children.indexOf(node);
+      return index >= 0 ? (parent.children[index + 1] ?? null) : null;
+    },
   };
+  let text = "";
+  Object.defineProperty(node, "textContent", {
+    enumerable: true,
+    get: () => text,
+    set: (value) => {
+      text = String(value ?? "");
+      for (const child of [...node.children]) child.remove();
+    },
+  });
+  return node;
 }
 
 /**
@@ -956,4 +1015,469 @@ test("control page: 409 preserves unsaved edits, refetches revision, and retries
   await settle();
   assert.equal(posts, 2);
   assert.match(nodes.get("status").textContent, /已热保存/);
+});
+
+// ---- a 401 mid-session: the token is dead, so the page must stop writing ----
+
+test("control page: a 401 on SAVE freezes every writable control (no re-enabled button)", async () => {
+  let posts = 0;
+  const fetchImpl = async (path) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      posts += 1;
+      // The host rotated its token between the load and the save.
+      return Response.json({ ok: false, error: "token rotated" }, { status: 401 });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes, calls } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  // Make the table differ so the save is not a no-op.
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts, 1);
+  assert.equal(nodes.get("reopen").hidden, false, "the way back to Magpie is offered");
+  assert.match(nodes.get("status").textContent, /令牌已失效/);
+  // THE BUG: save()'s finally used to re-enable the button (state.control.error
+  // is empty), so the next click just 401'd again.
+  assert.equal(nodes.get("save").disabled, true, "save stays disabled after a 401");
+  assert.equal(nodes.get("reset-pairs").disabled, true, "reset stays disabled after a 401");
+  assert.equal(nodes.get("add-pair").disabled, true, "add stays disabled after a 401");
+  assert.equal(pickerOf(rowNodes(nodes)[0], "lead").disabled, true, "row pickers are read-only");
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, true, "row pickers are read-only");
+
+  // A synthetic second click posts nothing and says why.
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts, 1, "a dead token never posts again");
+  assert.match(nodes.get("status").textContent, /本页不再保存/);
+
+  // The unsaved edit is still on screen (it is the user's work) and the row
+  // can no longer be deleted either.
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, "glm/glm-5.3");
+  assert.deepEqual(calls.set, []);
+});
+
+test("control page: a 401 on RESET freezes the page too (its finally must not re-enable)", async () => {
+  const fetchImpl = async (path) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./reset") return Response.json({ ok: false, error: "token rotated" }, { status: 401 });
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(nodes.get("reopen").hidden, false);
+  assert.match(nodes.get("status").textContent, /令牌已失效/);
+  assert.equal(nodes.get("reset-pairs").disabled, true, "reset stays disabled after a 401");
+  assert.equal(nodes.get("save").disabled, true, "save is disabled too");
+  assert.equal(nodes.get("add-pair").disabled, true);
+});
+
+test("control page: a 401 on the INITIAL state read never renders a writable table", async () => {
+  const { nodes } = runPanel({
+    controlPage: true,
+    models: CATALOG,
+    fetchImpl: async () => Response.json({ ok: false, error: "token rotated" }, { status: 401 }),
+  });
+  await settle();
+  assert.equal(nodes.get("reopen").hidden, false);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(rowNodes(nodes).length, 0, "nothing is rendered from an unauthorized read");
+});
+
+test("control page: a control page without a token is locked, not merely warned", async () => {
+  // runPanel always supplies a token; drive the token-less branch by running
+  // the panel body with the globals cleared before init reads them.
+  const nodes = new Map(PANEL_IDS.map((id) => [id, fakeNode(id)]));
+  for (const id of ["foreign", "where", "reset-pairs", "reopen", "feed-note"]) nodes.get(id).hidden = true;
+  const sandbox = {
+    document: {
+      readyState: "complete",
+      getElementById: (id) => nodes.get(id) ?? null,
+      querySelector: () => null,
+      documentElement: { getBoundingClientRect: () => ({ height: 0 }) },
+      createElement: (tag) => fakeNode(tag),
+      head: { appendChild(child) { if (typeof child.onerror === "function") Promise.resolve().then(() => child.onerror(new Error("404"))); } },
+    },
+    parent: { postMessage() {} },
+    addEventListener() {},
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 0; },
+    clearTimeout,
+    console,
+    location: { href: "http://127.0.0.1:3425/fusion" },
+    fetch: async () => { throw new Error("no fetch expected without a token"); },
+    magpie: { ready: Promise.resolve(), context: { provider: { id: "fusion" } }, options: { get: async () => ({}), set: async () => {} } },
+  };
+  sandbox.FUSION_CONTROL_PAGE = true;
+  sandbox.FUSION_TOKEN = "";
+  sandbox.FUSION_RETURN_URL = "http://127.0.0.1:3425/fusion";
+  sandbox.MAGPIE_FUSION_MODELS = CATALOG;
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(js, sandbox, { filename: "panel.js" });
+  await settle();
+  assert.equal(nodes.get("reopen").hidden, false, "the way back to Magpie is offered");
+  assert.match(nodes.get("status").textContent, /缺少令牌/);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.equal(rowNodes(nodes).length, 0);
+});
+
+test("control page: a 409 keeps the controls writable (only a 401 locks the page)", async () => {
+  let posts = 0;
+  const fetchImpl = async (path) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      posts += 1;
+      return Response.json({ ok: false, error: "conflict" }, { status: 409 });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts, 1);
+  assert.match(nodes.get("status").textContent, /未保存编辑已保留/);
+  // The rows stay editable and savable after a conflict — only a rotated token
+  // freezes the page.
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("add-pair").disabled, false);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, false);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, "glm/glm-5.3");
+});
+
+// ---- accessibility ----------------------------------------------------------
+
+test("a11y: every delete key is named after its pair, not just 删除", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, { id: "solo", lead: "dumate/kimi-k3", worker: WORKER }] },
+    models: CATALOG,
+  });
+  await settle();
+  const buttons = deleteButtons(nodes);
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].textContent, "删除", "the visible text stays short");
+  assert.equal(buttons[0].getAttribute("aria-label"), "删除组合 solo");
+  // The auto lane has no key at all.
+  assert.equal(rowNodes(nodes)[0].children.some((child) => walk(child, (n) => n.dataset && n.dataset.action === "delete").length), false);
+});
+
+test("a11y: the row error is announced, associated with its control and not color-only", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: LEAD, worker: WORKER },
+        { id: "bad", lead: "kimi-k31", worker: "p/w" },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  const bad = rowNodes(nodes)[1];
+  const error = rowErrorOf(bad);
+  const lead = pickerOf(bad, "lead");
+  const worker = pickerOf(bad, "worker");
+  // Announced: role=alert (an implicit assertive live region).
+  assert.equal(error.getAttribute("role"), "alert");
+  // Not color-only: the message carries its own marker.
+  assert.match(error.textContent, /^⚠ /);
+  assert.match(error.textContent, /Lead：请用 provider\/model 形式/);
+  // Associated with the offending control, which is also marked invalid.
+  assert.equal(lead.getAttribute("aria-describedby"), error.id);
+  assert.equal(lead.getAttribute("aria-invalid"), "true");
+  // The worker is NOT the offender here, so it is not marked invalid.
+  assert.equal(worker.getAttribute("aria-invalid"), null);
+  // The row is a named group, so a screen reader says which pair it belongs to.
+  assert.equal(bad.getAttribute("role"), "group");
+  const nameId = bad.getAttribute("aria-labelledby");
+  assert.ok(nameId, "the group is labelled");
+  assert.equal(walk(bad, (n) => n.id === nameId)[0].className, "pair-name");
+
+  // The healthy row carries no error wiring at all.
+  const good = rowNodes(nodes)[0];
+  assert.equal(rowErrorOf(good).hidden, true);
+  assert.equal(pickerOf(good, "lead").getAttribute("aria-invalid"), null);
+  assert.equal(pickerOf(good, "lead").getAttribute("aria-describedby"), null);
+});
+
+test("a11y: a save-time lead error marks the LEAD control and clears once fixed", async () => {
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, { id: "fresh", lead: "", worker: "" }] },
+    models: CATALOG,
+  });
+  await settle();
+  // No inline error at render time (an empty lead is only flagged at save).
+  assert.equal(rowErrorOf(rowNodes(nodes)[1]).hidden, true);
+  click(nodes.get("save"));
+  await settle();
+  assert.deepEqual(calls.set, [], "an empty lead blocks the save");
+  const row = rowNodes(nodes)[1];
+  const error = rowErrorOf(row);
+  assert.match(error.textContent, /^⚠ /);
+  assert.match(error.textContent, /Lead：请选择一个模型/);
+  assert.equal(pickerOf(row, "lead").getAttribute("aria-invalid"), "true");
+  assert.equal(pickerOf(row, "lead").getAttribute("aria-describedby"), error.id);
+  assert.equal(pickerOf(row, "worker").getAttribute("aria-invalid"), null, "the sidekick is not the offender");
+
+  // Fixing the lead and saving succeeds. A successful launcher save does NOT
+  // re-render (existing behaviour), so the stale inline message is only
+  // refreshed by the next render — here forced by adding a row.
+  const lead = pickerOf(row, "lead");
+  lead.value = "dumate/kimi-k3";
+  fire(nodes, "change", lead);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  click(nodes.get("add-pair"));
+  await settle();
+  const fixed = rowNodes(nodes)[1];
+  assert.equal(rowErrorOf(fixed).hidden, true);
+  assert.equal(rowErrorOf(fixed).textContent, "");
+  assert.equal(pickerOf(fixed, "lead").getAttribute("aria-invalid"), null);
+  assert.equal(pickerOf(fixed, "lead").getAttribute("aria-describedby"), null);
+});
+
+test("a11y: a row-level problem (bad id) describes the whole group", async () => {
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: LEAD, worker: WORKER },
+        { id: "not a legal id", lead: LEAD, worker: WORKER },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  const row = rowNodes(nodes)[1];
+  const error = rowErrorOf(row);
+  assert.match(error.textContent, /^⚠ /);
+  assert.match(error.textContent, /id 不合法/);
+  // No single picker is to blame: the group carries the description and both
+  // pickers point at the message so it is reachable from either.
+  assert.equal(row.getAttribute("aria-describedby"), error.id);
+  assert.equal(pickerOf(row, "lead").getAttribute("aria-describedby"), error.id);
+  assert.equal(pickerOf(row, "worker").getAttribute("aria-describedby"), error.id);
+  assert.equal(pickerOf(row, "lead").getAttribute("aria-invalid"), null, "no control is falsely marked invalid");
+  click(nodes.get("save"));
+  await settle();
+  assert.deepEqual(calls.set, [], "a bad id still blocks the save");
+});
+
+// ---- keyed reconciliation ---------------------------------------------------
+
+test("reconciliation: deleting one row keeps the OTHER rows' DOM (focus survives)", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: LEAD, worker: WORKER },
+        { id: "solo", lead: "dumate/kimi-k3", worker: WORKER },
+        { id: "duo", lead: "glm/glm-5.3", worker: WORKER },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  const before = rowNodes(nodes);
+  assert.equal(before.length, 3);
+  const autoRow = before[0];
+  const autoLead = pickerOf(autoRow, "lead");
+  const duoRow = before[2];
+  const duoLead = pickerOf(duoRow, "lead");
+
+  // The user is keyboard-focusing the third row's lead select, with the
+  // dropdown open, and deletes the SECOND row.
+  let focused = duoLead;
+  fire(nodes, "click", deleteButtons(nodes)[0]);
+  await settle();
+
+  const after = rowNodes(nodes);
+  assert.equal(after.length, 2);
+  // Same node objects: nothing was destroyed and rebuilt.
+  assert.equal(after[0], autoRow, "the auto row's node is reused");
+  assert.equal(after[1], duoRow, "the surviving row's node is reused");
+  assert.equal(pickerOf(after[0], "lead"), autoLead, "the auto row's select is the same element");
+  assert.equal(pickerOf(after[1], "lead"), focused, "the focused select is the very same element");
+  // And its options were not rebuilt either.
+  const optionIds = walk(duoLead, (n) => n.value && n.className !== "pair-row" && n.textContent.includes("/")).length;
+  assert.ok(optionIds > 0, "the reused select still holds its options");
+  // DOM order matches state order.
+  assert.deepEqual(after.map((row) => badgeOf(row).textContent), ["auto · 默认车道", "duo"]);
+});
+
+test("reconciliation: adding a row creates ONE row node and leaves the others alone", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    models: CATALOG,
+  });
+  await settle();
+  const before = rowNodes(nodes);
+  const autoLead = pickerOf(before[0], "lead");
+  click(nodes.get("add-pair"));
+  await settle();
+  const after = rowNodes(nodes);
+  assert.equal(after.length, 2);
+  assert.equal(after[0], before[0], "the existing row is reused");
+  assert.equal(pickerOf(after[0], "lead"), autoLead);
+  assert.match(badgeOf(after[1]).textContent, /^p-/);
+});
+
+test("reconciliation: an authoritative reload reuses the rows it still has", async () => {
+  const saved = { ...CONTROL_STATE, revision: "b".repeat(64), pairs: [{ id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER }, { id: "extra", lead: "dumate/kimi-k3", worker: WORKER }] };
+  let state = CONTROL_STATE;
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(state);
+    if (path === "./pairs") {
+      const body = JSON.parse(init.body);
+      state = { ...CONTROL_STATE, revision: "c".repeat(64), pairs: body.pairs };
+      return Response.json(state);
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const before = rowNodes(nodes);
+  assert.equal(before.length, 1);
+  const autoLead = pickerOf(before[0], "lead");
+
+  // Save a table that adds a row: applyControlState re-renders from the
+  // authoritative payload, and the auto row must keep its DOM.
+  click(nodes.get("add-pair"));
+  await settle();
+  const added = rowNodes(nodes);
+  assert.equal(added.length, 2);
+  const addedLead = pickerOf(added[1], "lead");
+  addedLead.value = "dumate/kimi-k3";
+  fire(nodes, "change", addedLead);
+  click(nodes.get("save"));
+  await settle();
+  const after = rowNodes(nodes);
+  assert.equal(after.length, 2);
+  assert.equal(after[0], before[0], "the auto row survives the authoritative re-render");
+  assert.equal(pickerOf(after[0], "lead"), autoLead);
+  assert.equal(after[1], added[1], "the new row survives too (same id keeps its key)");
+});
+
+test("reconciliation: an untouched row's select is never re-populated (no dropped dropdown)", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: LEAD, worker: WORKER },
+        { id: "solo", lead: "dumate/kimi-k3", worker: WORKER },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  const solo = rowNodes(nodes)[1];
+  const lead = pickerOf(solo, "lead");
+  // Mark the option nodes so a rebuild would be detectable.
+  const optionsBefore = walk(lead, (n) => n !== lead);
+  for (const option of optionsBefore) option.title = "kept";
+  // A no-op save re-renders (validation pass) — the select must be untouched.
+  click(nodes.get("save"));
+  await settle();
+  const optionsAfter = walk(lead, (n) => n !== lead);
+  assert.equal(optionsAfter.length, optionsBefore.length);
+  for (const option of optionsAfter) assert.equal(option.title, "kept", "the option nodes are the same objects");
+  assert.deepEqual(optionsAfter, optionsBefore);
+});
+
+// ---- the no-op guard ---------------------------------------------------------
+
+test("no-op guard: an unchanged table never posts, whatever the revision says", async () => {
+  const posts = [];
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      posts.push(JSON.parse(init.body));
+      return Response.json({ ok: true, revision: "b".repeat(64), pairs: JSON.parse(init.body).pairs });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.deepEqual(posts, [], "an unchanged signature is a no-op");
+  assert.match(nodes.get("status").textContent, /未改动/);
+  // The dead clause is gone from the source: no client-side revision equality.
+  assert.doesNotMatch(js, /state\.revision === state\.control\?\.revision/);
+  // …and the SERVER's staleness check is untouched: expectedRevision is still sent.
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].expectedRevision, CONTROL_STATE.revision);
+});
+
+test("control page: a 409 whose refetch 401s still freezes the page", async () => {
+  let stateCalls = 0;
+  const fetchImpl = async (path) => {
+    if (path === "./state") {
+      stateCalls += 1;
+      if (stateCalls > 1) return Response.json({ ok: false, error: "token rotated" }, { status: 401 });
+      return Response.json(CONTROL_STATE);
+    }
+    if (path === "./pairs") return Response.json({ ok: false, error: "conflict" }, { status: 409 });
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(nodes.get("reopen").hidden, false);
+  assert.match(nodes.get("status").textContent, /令牌已失效/);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, "glm/glm-5.3", "the unsaved edit is still visible");
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, true);
+});
+
+test("control page: an authoritative file error renders no rows and still allows a reload", async () => {
+  const broken = { ...CONTROL_STATE, error: "pairs.json 解析失败" };
+  let resets = 0;
+  const fetchImpl = async (path) => {
+    if (path === "./state") return Response.json(broken);
+    if (path === "./reset") {
+      resets += 1;
+      return Response.json(CONTROL_STATE);
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0);
+  assert.equal(nodes.get("feed-note").hidden, false);
+  assert.match(nodes.get("feed-note").textContent, /pairs\.json 解析失败/);
+  assert.equal(nodes.get("save").disabled, true);
+  // Reloading is the recovery path: it must stay available.
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(resets, 1);
+  assert.equal(rowNodes(nodes).length, 1);
+  assert.equal(nodes.get("save").disabled, false);
 });

@@ -79,6 +79,41 @@ function eventConflict(message, details) {
   return fusionError("event_conflict", message, details);
 }
 
+/**
+ * Idempotency index: `appliedEventIds` ARRAY -> Set of the ids in it.
+ *
+ * `state.appliedEventIds` stays an ARRAY in the persisted projection — that is
+ * the shape existing databases hold, and an older gateway reading a newer
+ * state_json must not hit `undefined.includes`. Only the membership CHECK
+ * changes: it is an O(1) Set lookup instead of the old per-event
+ * `.includes()` scan over the whole array.
+ *
+ * Keyed by the array, never by the state object, and every Set is built fresh
+ * from its own array: the states derived from one event form a chain where
+ * each array CONTAINS the previous one, so sharing one mutable Set between
+ * them would leak a later event id into an earlier state. Building the Set is
+ * O(n) per applied event — the same order as the array copy that the reducer
+ * already does on that line — and a state loaded from state_json pays it once.
+ */
+const appliedIndex = new WeakMap();
+const EMPTY_IDS = new Set();
+
+/** The applied-id Set of one array, built once and cached on the array. */
+function idsOf(ids) {
+  let set = appliedIndex.get(ids);
+  if (!set) {
+    set = new Set(ids);
+    appliedIndex.set(ids, set);
+  }
+  return set;
+}
+
+/** The state's applied ids as a Set — READ ONLY (never mutate the result). */
+function appliedIds(state) {
+  const ids = state?.appliedEventIds;
+  return Array.isArray(ids) ? idsOf(ids) : EMPTY_IDS;
+}
+
 function need(state, event) {
   if (!state) throw eventConflict(`${event.type} requires an existing task`, { type: event.type });
   if (state.taskId !== event.taskId) throw eventConflict("taskId mismatch", { type: event.type });
@@ -87,11 +122,12 @@ function need(state, event) {
   if (TERMINAL_PHASES.has(state.phase) && event.type !== "task/cancelled") {
     throw eventConflict(`terminal phase ${state.phase} rejects ${event.type}`, { phase: state.phase });
   }
+  const appliedEventIds = [...(Array.isArray(state.appliedEventIds) ? state.appliedEventIds : []), event.id];
   return {
     ...state,
     seq: event.seq,
     revision: Math.max(state.revision, event.revision),
-    appliedEventIds: [...state.appliedEventIds, event.id],
+    appliedEventIds,
   };
 }
 
@@ -114,12 +150,15 @@ export function reduce(state, event) {
   if (!event || event.schemaVersion !== GATEWAY_SCHEMA_VERSION) {
     throw eventConflict(`unsupported schemaVersion ${event?.schemaVersion}`, { type: event?.type });
   }
-  if (state && state.appliedEventIds.includes(event.id)) return state;
+  // O(1) idempotency: a replayed event is a no-op. (Seq continuity in need()
+  // would also reject a replay, but as an error rather than a no-op — this
+  // guard keeps the "already applied" semantics.)
+  if (state && appliedIds(state).has(event.id)) return state;
   switch (event.type) {
     case "task/created": {
       if (state) throw eventConflict("task already exists", { taskId: event.taskId });
       if (event.seq !== 1) throw eventConflict("task/created must be seq 1", { seq: event.seq });
-      return {
+      const created = {
         schemaVersion: GATEWAY_SCHEMA_VERSION,
         taskId: event.taskId,
         revision: event.revision,
@@ -136,6 +175,8 @@ export function reduce(state, event) {
         createdAt: event.createdAt,
         updatedAt: event.createdAt,
       };
+      appliedIndex.set(created.appliedEventIds, new Set(created.appliedEventIds));
+      return created;
     }
     case "intent/chosen": {
       const next = need(state, event);
@@ -397,6 +438,34 @@ function parseJson(raw, fallback = null) {
 }
 
 /**
+ * How long a FINISHED task's rows are kept before the prune deletes them.
+ * FUSION_RETENTION_DAYS overrides it; "0", a negative number or anything that
+ * is not a number DISABLES pruning entirely (nothing is ever deleted). An
+ * unset variable keeps this default.
+ */
+export const DEFAULT_RETENTION_DAYS = 30;
+
+/**
+ * Resolve the retention window in days, or null when pruning is off.
+ *
+ * FUSION_RETENTION_DAYS is the kill switch: "0", a negative number or anything
+ * that is not a number means "never delete". An explicit `days` argument wins
+ * over the env (tests need a fixed window); `false` also disables. An unset
+ * (or empty) env value keeps the DEFAULT_RETENTION_DAYS window.
+ */
+export function resolveRetentionDays({ days, env = process.env } = {}) {
+  if (days === undefined || days === null) {
+    const raw = String(env?.FUSION_RETENTION_DAYS ?? "").trim();
+    if (raw === "") return DEFAULT_RETENTION_DAYS;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  if (days === false) return null;
+  const parsed = Number(days);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
  * Open (and migrate) the gateway database. `file` defaults to
  * ~/.magpie-fusion/gateway-fusion.db; env FUSION_GATEWAY_DB overrides
  * (tests use ":memory:" or a temp file).
@@ -436,6 +505,11 @@ export function createGatewayStore(options = {}) {
     }
     return stmt;
   };
+
+  // Task-scoped child tables, in deletion order. Every one of them keys on
+  // task_id and is joined to the pruned task set, so a row can only be removed
+  // when its OWN task is terminal and older than the cutoff.
+  const TASK_CHILD_TABLES = ["gateway_events", "gateway_receipts", "gateway_worker_calls", "gateway_work_orders", "gateway_usage"];
 
   function loadState(taskId) {
     const row = sql("SELECT state_json FROM gateway_tasks WHERE task_id = ?").get(taskId);
@@ -736,11 +810,81 @@ export function createGatewayStore(options = {}) {
       .map((row) => ({ id: row.id, mode: row.mode, goal: row.goal, revision: Number(row.revision), createdAt: row.created_at }));
   }
 
+  /**
+   * Delete the persisted rows of tasks that are FINISHED and OLD.
+   *
+   * This is the only DELETE in the store: gateway_events / gateway_receipts /
+   * gateway_worker_calls / gateway_work_orders / gateway_usage used to grow
+   * forever. It is deliberately conservative:
+   *   * a task is eligible only when its `phase` is TERMINAL (COMPLETED /
+   *     CANCELLED / FAILED) — a running or paused task is never touched;
+   *   * and only when its `updated_at` is strictly older than the cutoff
+   *     (julianday comparison, so it does not depend on the timestamp format
+   *     as long as it is a comparable ISO string);
+   *   * every child row is deleted through a join on that same task set, so a
+   *     row can never be removed because of a neighbouring task;
+   *   * the whole thing is one transaction: either everything goes or nothing.
+   *
+   * The session row is dropped only when it still points at a deleted task and
+   * no surviving task uses that session key.
+   *
+   * @param {{olderThanDays?: number, now?: () => string}} [options]
+   * @returns {{enabled: boolean, cutoff: string|null, tasks: number, rows: object}}
+   */
+  function pruneOldTasks(options = {}) {
+    const days = resolveRetentionDays({ days: options.olderThanDays, env: options.env });
+    if (days === null) return { enabled: false, cutoff: null, tasks: 0, rows: {} };
+    const at = typeof options.now === "function" ? options.now() : now();
+    const base = Date.parse(at);
+    if (!Number.isFinite(base)) return { enabled: false, cutoff: null, tasks: 0, rows: {} };
+    const cutoff = new Date(base - days * 24 * 60 * 60 * 1000).toISOString();
+    const terminals = [...TERMINAL_PHASES];
+
+    return withTransaction(db, () => {
+      const eligible =
+        `SELECT task_id FROM gateway_tasks
+          WHERE phase IN (${terminals.map(() => "?").join(", ")})
+            AND julianday(updated_at) < julianday(?)`;
+      const params = [...terminals, cutoff];
+      const rows = {};
+      for (const table of TASK_CHILD_TABLES) {
+        const result = sql(`DELETE FROM ${table} WHERE task_id IN (${eligible})`).run(...params);
+        rows[table] = Number(result?.changes ?? 0);
+      }
+      const sessionResult = sql(
+        `DELETE FROM gateway_sessions
+          WHERE task_id IN (${eligible})
+            AND NOT EXISTS (
+              SELECT 1 FROM gateway_tasks t
+               WHERE t.session_key = gateway_sessions.session_key
+                 AND t.task_id NOT IN (${eligible})
+            )`,
+      ).run(...params, ...params);
+      rows.gateway_sessions = Number(sessionResult?.changes ?? 0);
+      const taskResult = sql(`DELETE FROM gateway_tasks WHERE task_id IN (${eligible})`).run(...params);
+      rows.gateway_tasks = Number(taskResult?.changes ?? 0);
+      return { enabled: true, cutoff, tasks: rows.gateway_tasks, rows };
+    });
+  }
+
   function close() {
     try {
       db.close();
     } catch {
       // Already closed.
+    }
+  }
+
+  // Retention runs once per open, never on a request path. A prune failure
+  // (locked file, read-only volume, a schema a newer gateway owns) must never
+  // take the gateway down: log it and serve.
+  if (options.pruneOnOpen !== false) {
+    try {
+      const days = resolveRetentionDays({ days: options.retentionDays, env: options.env });
+      if (days !== null) pruneOldTasks({ olderThanDays: days });
+    } catch (err) {
+      const log = typeof options.log === "function" ? options.log : (line) => console.warn(line);
+      log(`[fusion-gateway] 保留清理失败（不影响本次请求）：${err?.message ?? err}`);
     }
   }
 
@@ -763,6 +907,7 @@ export function createGatewayStore(options = {}) {
     listWorkerCalls,
     listReceipts,
     workOrders,
+    pruneOldTasks,
     close,
   };
 }

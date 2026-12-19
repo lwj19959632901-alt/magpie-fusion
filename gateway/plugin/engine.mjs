@@ -34,7 +34,7 @@ import path from "node:path";
 
 import { SESSION_HEADERS, clientLabelFor } from "../client-codec.mjs";
 import { createCoordinator } from "../coordinator.mjs";
-import { deriveSessionKey } from "../session-bridge.mjs";
+import { createStreamWriter, deriveSessionKey } from "../session-bridge.mjs";
 import { loadPrompts } from "../prompts.mjs";
 import { createGatewayStore } from "../store.mjs";
 import { fusionDataDir, resolveLeadTimeoutMs } from "./pairs.mjs";
@@ -117,6 +117,8 @@ export function resolveClientLabel({ headers, pair, dialect } = {}) {
 }
 
 const PING_FRAME = `event: ping\ndata: ${JSON.stringify({ type: "ping" })}\n\n`;
+/** Default keepalive period for an active SSE response (contract §5). */
+export const SSE_PING_INTERVAL_MS = 15_000;
 
 function errorFrame(raw) {
   let parsed = null;
@@ -141,14 +143,20 @@ function errorFrame(raw) {
  * translated into an `event: error` frame instead of being spliced raw into
  * the SSE body.
  */
-export function createSseSink() {
+export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS } = {}) {
   const encoder = new TextEncoder();
   let controller = null;
   let active = false;
   let closed = false;
   let closedBeforeActivate = false;
   let jsonError = false;
+  let pingTimer = null;
   const buffered = [];
+  const stopPing = () => {
+    if (!pingTimer) return;
+    clearInterval(pingTimer);
+    pingTimer = null;
+  };
 
   const stream = new ReadableStream({
     start(next) {
@@ -163,6 +171,7 @@ export function createSseSink() {
   function close() {
     if (closed) return;
     closed = true;
+    stopPing();
     try {
       controller?.close();
     } catch {
@@ -188,10 +197,17 @@ export function createSseSink() {
     write(chunk) {
       if (this.destroyed || this.writableEnded) return false;
       const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-      this.chunks.push(text);
       this.bytes += Buffer.byteLength(text);
-      if (active && !jsonError) controller?.enqueue(encoder.encode(text));
-      else buffered.push(encoder.encode(text));
+      const bytes = encoder.encode(text);
+      if (active && !jsonError) {
+        // Streaming: hand the chunk straight to the web stream. Retaining it in
+        // this.chunks as well would grow without bound for the whole turn.
+        controller?.enqueue(bytes);
+      } else {
+        // Before activate() the body is still buffered for text()/errorFrame().
+        this.chunks.push(text);
+        buffered.push(bytes);
+      }
       return true;
     },
     end(chunk) {
@@ -224,7 +240,22 @@ export function createSseSink() {
       controller?.enqueue(encoder.encode(PING_FRAME));
       if (jsonError) buffered.length = 0;
       else for (const bytes of buffered.splice(0)) controller?.enqueue(bytes);
-      if (closedBeforeActivate) close();
+      if (closedBeforeActivate) {
+        close();
+        return;
+      }
+      if (!jsonError && Number.isFinite(pingIntervalMs) && pingIntervalMs > 0) {
+        pingTimer = setInterval(() => {
+          if (closed || jsonError) return;
+          try {
+            controller?.enqueue(encoder.encode(PING_FRAME));
+          } catch {
+            stopPing();
+          }
+        }, pingIntervalMs);
+        // Keepalive must never keep the host process alive.
+        pingTimer.unref?.();
+      }
     },
   };
 }
@@ -284,7 +315,11 @@ export function createFusionEngine(options = {}) {
     options.callLlm ?? createMagpieCallLlm({ callMessages: options.callMessages, fetchImpl: options.fetchImpl });
   const log = typeof options.log === "function" ? options.log : () => {};
 
-  const coordinator = createCoordinator({
+  // coordinatorFactory is an internal test seam; production always uses the
+  // real createCoordinator. The stream writer factory is injected per contract
+  // §4/§5 (the coordinator must not import session-bridge itself).
+  const makeCoordinator = options.coordinatorFactory ?? createCoordinator;
+  const coordinator = makeCoordinator({
     store,
     leadRoute,
     leadRoutes,
@@ -292,6 +327,7 @@ export function createFusionEngine(options = {}) {
     workerRoute,
     prompts,
     callLlm,
+    streamWriter: createStreamWriter,
     config: options.config,
     log,
   });
@@ -344,7 +380,15 @@ export function createFusionEngine(options = {}) {
 
     const turn = (async () => {
       try {
-        await coordinator.handleTurn({ parsed, sink: sse.sink, sessionKey: effectiveKey, signal, dialect, clientLabel });
+        await coordinator.handleTurn({
+          parsed,
+          sink: sse.sink,
+          sessionKey: effectiveKey,
+          signal,
+          dialect,
+          clientLabel,
+          streamDeltas: parsed.stream === true,
+        });
       } catch (err) {
         log(`turn failed: ${err?.message ?? err}`);
         if (!sse.sink.headersSent) {
@@ -397,8 +441,24 @@ export function createFusionEngine(options = {}) {
     coordinator,
     respond,
     close() {
-      coordinator.close();
-      store.close();
+      // Both halves always get their close attempt: a throwing coordinator
+      // close must not leave the store (SQLite handle) open. The first error is
+      // logged and surfaced after both attempts; callers (index dispose /
+      // retire) catch it per engine.
+      let failure = null;
+      try {
+        coordinator.close();
+      } catch (err) {
+        failure = err;
+        log(`coordinator close failed: ${err?.message ?? err}`);
+      }
+      try {
+        store.close();
+      } catch (err) {
+        if (!failure) failure = err;
+        log(`store close failed: ${err?.message ?? err}`);
+      }
+      if (failure) throw failure;
     },
   };
 }
