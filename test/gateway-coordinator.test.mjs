@@ -1,0 +1,1539 @@
+// gateway/coordinator.mjs + gateway/store.mjs tests: the event reduction, the
+// two hard invariants (Lead has no write tools, Worker face = request tools ∩
+// configured workerTools), verbatim requirement quotes, and the full
+// delegate -> work order -> worker tool -> submit -> review chain against a
+// scripted provider layer (no HTTP).
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  FUSION_TOOLS,
+  FUSION_TOOL_NAMES,
+  assertRequirementQuotes,
+  assembleBrief,
+  buildWorkOrder,
+  createCoordinator,
+  isWriteTool,
+  leadToolsFor,
+  normalizeQuote,
+  normalizeRequirements,
+  waitInfo,
+  workerFace,
+  workerToolsFor,
+  WORKER_VISION_PARAGRAPH,
+} from "../gateway/coordinator.mjs";
+import { createGatewayStore, reduce, reduceAll } from "../gateway/store.mjs";
+import { createWorkerLoop } from "../gateway/worker.mjs";
+import { imageStubText, sanitizeClientMessages, toolResultElisionPlaceholder } from "../gateway/session-bridge.mjs";
+import { loadPrompts } from "../gateway/prompts.mjs";
+
+// ---- fixtures -------------------------------------------------------------
+
+const CLIENT_TOOLS = [
+  { name: "Read", description: "read a file", input_schema: { type: "object", properties: { path: { type: "string" } } } },
+  { name: "Grep", description: "search", input_schema: { type: "object", properties: {} } },
+  { name: "Edit", description: "edit a file", input_schema: { type: "object", properties: {} } },
+  { name: "Write", description: "write a file", input_schema: { type: "object", properties: {} } },
+  { name: "Bash", description: "run a command", input_schema: { type: "object", properties: {} } },
+  { name: "MultiEdit", description: "edit many", input_schema: { type: "object", properties: {} } },
+  { name: "StrReplace", description: "replace", input_schema: { type: "object", properties: {} } },
+];
+
+const LEAD_ROUTE = { providerId: "p-lead", modelId: "lead-model", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k" };
+const WORKER_ROUTE = { providerId: "p-worker", modelId: "worker-model", baseUrl: "http://127.0.0.1:2/v1", apiKey: "k" };
+
+function fakeRes() {
+  return {
+    headersSent: false,
+    destroyed: false,
+    writableEnded: false,
+    status: null,
+    headers: null,
+    chunks: [],
+    writeHead(status, headers) {
+      this.status = status;
+      this.headers = headers;
+      this.headersSent = true;
+    },
+    write(chunk) {
+      this.chunks.push(String(chunk));
+      return true;
+    },
+    end() {
+      this.writableEnded = true;
+    },
+    get body() {
+      return this.chunks.join("");
+    },
+  };
+}
+
+/** Scripted LLM: one queue of responses, each tagged with the model it answers. */
+function scriptedLlm(scripts) {
+  const queue = [...scripts];
+  const calls = [];
+  const fn = async (request) => {
+    calls.push({
+      model: request.route.modelId,
+      messages: request.messages,
+      tools: request.tools,
+      system: request.system,
+      thinking: request.thinking,
+      temperature: request.temperature,
+      topP: request.topP,
+    });
+    const next = queue.shift();
+    if (!next) throw new Error(`unexpected LLM call for ${request.route.modelId}`);
+    if (next.model && next.model !== request.route.modelId) {
+      throw new Error(`script mismatch: expected ${next.model}, called ${request.route.modelId}`);
+    }
+    const content = next.content ?? [];
+    return {
+      message: { content },
+      content,
+      text: content
+        .filter((block) => block.type === "text")
+        .map((block) => block.text)
+        .join(""),
+      toolUses: content.filter((block) => block.type === "tool_use"),
+      usage: { input_tokens: 10, output_tokens: 5 },
+      stopReason: content.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn",
+      durationMs: 1,
+    };
+  };
+  fn.calls = calls;
+  fn.remaining = () => queue.length;
+  return fn;
+}
+
+function toolUse(name, input, id) {
+  return { type: "tool_use", id, name, input };
+}
+
+function streamedToolUse(res, name) {
+  const body = res.body;
+  const blocks = [];
+  let current = null;
+  for (const line of body.split("\n")) {
+    const m = /^data: (\{.*\})$/.exec(line);
+    if (!m) continue;
+    const data = JSON.parse(m[1]);
+    if (data.type === "content_block_start" && data.content_block?.type === "tool_use") {
+      current = { id: data.content_block.id, name: data.content_block.name, json: "" };
+      blocks.push(current);
+    } else if (data.type === "content_block_delta" && data.delta?.type === "input_json_delta" && current) {
+      current.json += data.delta.partial_json;
+    }
+  }
+  return name ? blocks.find((block) => block.name === name) : blocks;
+}
+
+function streamedText(res) {
+  let text = "";
+  for (const line of res.body.split("\n")) {
+    const m = /^data: (\{.*\})$/.exec(line);
+    if (!m) continue;
+    const data = JSON.parse(m[1]);
+    if (data.type === "content_block_delta" && data.delta?.type === "text_delta") text += data.delta.text;
+  }
+  return text;
+}
+
+// ---- reducer / store ------------------------------------------------------
+
+test("store reducer: created -> delegate -> report -> accept -> completed", () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  try {
+    const taskId = "task-reducer";
+    let state = store.createTask({ taskId, sessionKey: "s1", selection: null });
+    assert.equal(state.phase, "READY");
+    state = store.append(taskId, "intent/chosen", { intent: "DELEGATE" }).state;
+    assert.equal(state.phase, "PLANNING");
+    const order = buildWorkOrder({ taskId, revision: state.revision, mode: "implement", goal: "g", brief: "b", requirements: [] });
+    state = store.append(taskId, "work-order/prepared", { order, reservedChild: "child" }).state;
+    assert.equal(state.currentWorkOrder.id, order.id);
+    state = store.append(taskId, "child/accepted", { operationId: order.operationId, child: "child", messageId: "m1" }).state;
+    assert.equal(state.phase, "WORKER_RUNNING");
+    const report = { schemaVersion: 1, workOrderId: order.id, revision: order.revision, status: "completed", summary: "ok", unresolved: [], snapshot: "s" };
+    state = store.append(taskId, "report/submitted", { operationId: order.operationId, report }).state;
+    assert.equal(state.phase, "REVIEWING");
+    state = store.append(taskId, "review/completed", { decision: "accept", reason: "看了 src/x.mjs:12 的实现并核对了要求", verdicts: [] }).state;
+    assert.equal(state.review.decision, "accept");
+    state = store.append(taskId, "task/completed", { snapshot: "s", verification: "unverified" }).state;
+    assert.equal(state.phase, "COMPLETED");
+    assert.equal(state.verification, "unverified");
+    // Terminal phase rejects further events.
+    assert.throws(() => store.append(taskId, "task/paused", { reason: "x" }), /terminal phase/);
+    // Seq continuity: replaying the events reproduces the state.
+    const events = store.listEvents(taskId, 100).reverse();
+    assert.equal(events.length, 7);
+    const replayed = reduceAll(
+      events.map((event, index) => ({
+        schemaVersion: 1,
+        id: event.id,
+        taskId,
+        seq: index + 1,
+        revision: 1,
+        type: event.type,
+        createdAt: event.at,
+        payload: event.payload,
+      })),
+    );
+    assert.equal(replayed.phase, "COMPLETED");
+  } finally {
+    store.close();
+  }
+});
+
+test("store reducer: delegated completion requires an accepting review", () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  try {
+    const taskId = "task-guard";
+    store.createTask({ taskId });
+    store.append(taskId, "intent/chosen", { intent: "DELEGATE" });
+    const order = buildWorkOrder({ taskId, revision: 1, mode: "implement", goal: "g", brief: "b" });
+    store.append(taskId, "work-order/prepared", { order, reservedChild: "c" });
+    const report = { schemaVersion: 1, workOrderId: order.id, revision: 1, status: "completed", summary: "ok", unresolved: [] };
+    store.append(taskId, "report/submitted", { operationId: order.operationId, report });
+    assert.throws(() => store.append(taskId, "task/completed", { snapshot: "s", verification: "verified" }), /accepting review/);
+  } finally {
+    store.close();
+  }
+});
+
+test("reducer rejects out-of-order sequences (pure reduce)", () => {
+  const base = {
+    schemaVersion: 1,
+    id: "e1",
+    taskId: "t",
+    seq: 1,
+    revision: 1,
+    type: "task/created",
+    createdAt: new Date().toISOString(),
+    payload: { parent: "s", selection: null },
+  };
+  const state = reduce(undefined, base);
+  assert.throws(
+    () => reduce(state, { ...base, id: "e9", seq: 9, type: "task/paused", payload: {} }),
+    /expected seq 2/,
+  );
+});
+
+// ---- invariants -----------------------------------------------------------
+
+test("invariant 1: the Lead tool face never contains write tools", () => {
+  const face = leadToolsFor(CLIENT_TOOLS);
+  const names = face.map((tool) => tool.name);
+  assert.deepEqual(names, ["Read", "Grep"]);
+  for (const forbidden of ["Edit", "Write", "Bash", "MultiEdit", "StrReplace"]) {
+    assert.equal(names.includes(forbidden), false, `${forbidden} must not reach the Lead`);
+    assert.equal(CLIENT_TOOLS.some((tool) => tool.name === forbidden && isWriteTool(tool.name)), true);
+  }
+  // Classifier coverage for names hosts commonly use.
+  for (const name of ["edit", "write_file", "edit_file", "str_replace_editor", "apply_patch", "run_command", "local_shell", "mcp__x__bash", "pwsh", "TodoWrite"]) {
+    assert.equal(isWriteTool(name), true, `${name} should classify as a write tool`);
+  }
+  for (const name of ["Read", "Grep", "Glob", "WebFetch", "WebSearch", "TodoRead", "fusion_delegate"]) {
+    assert.equal(isWriteTool(name), false, `${name} should not classify as a write tool`);
+  }
+});
+
+test("invariant 2: the Worker client face is request tools ∩ configured workerTools", () => {
+  assert.deepEqual(
+    workerToolsFor(CLIENT_TOOLS, null).map((tool) => tool.name),
+    ["Read", "Grep", "Edit", "Write", "Bash", "MultiEdit", "StrReplace"],
+  );
+  assert.deepEqual(workerToolsFor(CLIENT_TOOLS, ["Read", "Grep"]).map((tool) => tool.name), ["Read", "Grep"]);
+  assert.deepEqual(workerToolsFor(CLIENT_TOOLS, ["Bash"]).map((tool) => tool.name), ["Bash"]);
+  // The Loop's tool face adds exactly the two gateway-internal tools.
+  const face = workerFace(workerToolsFor(CLIENT_TOOLS, ["Read"])).map((tool) => tool.name);
+  assert.deepEqual(face, ["Read", "fusion_submit_result", "fusion_read_state"]);
+  // The five v1 Lead tools are exactly the task-book set.
+  assert.deepEqual([...FUSION_TOOL_NAMES].sort(), [
+    "fusion_delegate",
+    "fusion_finish_direct",
+    "fusion_read_state",
+    "fusion_submit_result",
+    "fusion_takeover",
+  ]);
+  assert.deepEqual(FUSION_TOOLS.map((tool) => tool.name).sort(), [...FUSION_TOOL_NAMES].sort());
+});
+
+// ---- requirements ---------------------------------------------------------
+
+test("requirements: verbatim quotes pass, whitespace-insensitive, paraphrases fail", () => {
+  const texts = ["请把 README 的标题改成   Hello World", "并且保留原有段落结构"];
+  const ok = normalizeRequirements(["把 README 的标题改成 Hello World"], { required: true });
+  assert.doesNotThrow(() => assertRequirementQuotes(ok, texts));
+  assert.equal(normalizeQuote("  a \n b  "), "a b");
+  const bad = normalizeRequirements(["把 README 标题换成 Hello World"], { required: true });
+  assert.throws(() => assertRequirementQuotes(bad, texts), (err) => err.code === "requirements_mismatch");
+  assert.throws(() => normalizeRequirements([], { required: true }), /requirements/);
+  assert.throws(() => normalizeRequirements(["abc"], { required: true }), /4-600/);
+  assert.deepEqual(normalizeRequirements(undefined, { required: false }), []);
+});
+
+test("work order freezes user requirements as user-provenance constraints", () => {
+  const order = buildWorkOrder({
+    taskId: "t",
+    revision: 3,
+    mode: "implement",
+    goal: "goal",
+    brief: "brief",
+    constraints: ["keep api stable"],
+    requirements: ["必须返回 hello"],
+    allowedPaths: ["src/"],
+    checks: [{ command: "node --test", parser: "tap" }],
+  });
+  const user = order.constraints.filter((item) => item.provenance === "user");
+  assert.equal(user.length, 1);
+  assert.equal(user[0].text, "必须返回 hello");
+  assert.equal(order.acceptance[0].id, "check-1");
+  assert.equal(order.acceptance[0].verificationKind, "test");
+  const brief = assembleBrief({ order, brief: "做这个", texts: ["用户原话"], requirements: ["必须返回 hello"], checks: order.checks });
+  assert.match(brief, /Original user request \(verbatim/);
+  assert.match(brief, /Hard requirements/);
+  assert.match(brief, /Current stage brief/);
+  assert.match(brief, /Frozen work order/);
+  assert.match(brief, /node --test/);
+});
+
+// ---- full chain against a scripted provider --------------------------------
+
+test("chain: delegate -> worker tool -> submit_result -> review -> completed", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const prompts = loadPrompts();
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [
+        { type: "text", text: "我先把实现交给 Worker。" },
+        toolUse(
+          "fusion_delegate",
+          {
+            goal: "让 index.mjs 返回 hello",
+            brief: "改 index.mjs",
+            requirements: ["让 index.mjs 返回 hello"],
+            allowedPaths: ["index.mjs"],
+            checks: [{ command: "node --test test/index.test.mjs", parser: "tap" }],
+          },
+          "toolu_lead_delegate_1",
+        ),
+      ],
+    },
+    { model: "worker-model", content: [toolUse("Read", { path: "index.mjs" }, "toolu_worker_read_1")] },
+    {
+      model: "worker-model",
+      content: [
+        toolUse("fusion_submit_result", { summary: "index.mjs 现在导出 hello", status: "completed", unresolved: [] }, "toolu_worker_submit_1"),
+      ],
+    },
+    {
+      model: "lead-model",
+      content: [
+        toolUse(
+          "fusion_finish_direct",
+          {
+            summary: "完成",
+            reason: "核对了 index.mjs 的导出与 index.test.mjs 的断言，需求已被测试覆盖。",
+            requirements: [{ index: 1, met: true, evidence: "index.mjs:1 导出 hello，test/index.test.mjs 断言相等" }],
+          },
+          "toolu_lead_finish_1",
+        ),
+      ],
+    },
+    { model: "lead-model", content: [{ type: "text", text: "已完成：index.mjs 返回 hello。" }] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    prompts,
+    callLlm: llm,
+    config: { maxLeadSteps: 6, workerTools: ["Read"] },
+  });
+  try {
+    const parsed1 = {
+      model: "auto",
+      stream: true,
+      system: "你是 Anthropic 的主模型",
+      messages: [{ role: "user", content: [{ type: "text", text: "让 index.mjs 返回 hello" }] }],
+      tools: CLIENT_TOOLS,
+    };
+    const res1 = fakeRes();
+    const turn1 = await coordinator.handleTurn({ parsed: parsed1, res: res1 });
+    assert.equal(turn1.status, 200);
+    const injected = streamedToolUse(res1, "Read");
+    assert.ok(injected, "the worker's Read call must be injected as tool_use");
+    assert.match(injected.id, /^toolu_fusionw_/);
+    // Lead request carried the fusion tools and no write tools.
+    const leadCall = llm.calls[0];
+    const leadNames = leadCall.tools.map((tool) => tool.name);
+    assert.equal(leadNames.includes("Edit"), false);
+    assert.equal(leadNames.includes("Bash"), false);
+    assert.equal(leadNames.includes("fusion_delegate"), true);
+    // Worker request carried only Read + the two internal tools.
+    const workerCall = llm.calls[1];
+    assert.deepEqual(workerCall.tools.map((tool) => tool.name), ["Read", "fusion_submit_result", "fusion_read_state"]);
+
+    const parsed2 = {
+      model: "auto",
+      stream: true,
+      system: parsed1.system,
+      messages: [
+        ...parsed1.messages,
+        { role: "assistant", content: [toolUse("Read", { path: "index.mjs" }, injected.id)] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: injected.id, content: "export const hello = 1" }] },
+      ],
+      tools: CLIENT_TOOLS,
+    };
+    const res2 = fakeRes();
+    const turn2 = await coordinator.handleTurn({ parsed: parsed2, res: res2 });
+    assert.equal(turn2.status, 200);
+    assert.match(streamedText(res2), /已完成/);
+    const state = store.listTasks(1)[0];
+    assert.equal(state.phase, "COMPLETED");
+    assert.equal(state.state.review.decision, "accept");
+    assert.equal(state.state.reworkRounds, 0);
+    assert.ok(store.listWorkerCalls(state.taskId, 10).length >= 2, "worker calls recorded");
+    const events = store.listEvents(state.taskId, 50).map((event) => event.type);
+    for (const type of ["task/created", "work-order/prepared", "child/accepted", "report/submitted", "review/completed", "task/completed"]) {
+      assert.ok(events.includes(type), `missing event ${type}`);
+    }
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("coordinator: parsed.thinking/temperature/top_p reach BOTH lead and worker callLlm (slider passthrough)", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const prompts = loadPrompts();
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [
+        toolUse(
+          "fusion_delegate",
+          {
+            goal: "让 index.mjs 返回 hello",
+            brief: "改 index.mjs",
+            requirements: ["让 index.mjs 返回 hello"],
+          },
+          "toolu_lead_delegate_1",
+        ),
+      ],
+    },
+    {
+      model: "worker-model",
+      content: [
+        toolUse("fusion_submit_result", { summary: "index.mjs 现在导出 hello", status: "completed", unresolved: [] }, "toolu_worker_submit_1"),
+      ],
+    },
+    {
+      model: "lead-model",
+      content: [
+        toolUse(
+          "fusion_finish_direct",
+          {
+            summary: "完成",
+            reason: "核对了导出与断言。",
+            requirements: [{ index: 1, met: true, evidence: "index.mjs:1 导出 hello" }],
+          },
+          "toolu_lead_finish_1",
+        ),
+      ],
+    },
+    { model: "lead-model", content: [{ type: "text", text: "已完成。" }] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    prompts,
+    callLlm: llm,
+    config: { maxLeadSteps: 6 },
+  });
+  try {
+    const thinking = { type: "enabled" };
+    const parsed = {
+      model: "auto",
+      stream: true,
+      system: "sys",
+      messages: [{ role: "user", content: [{ type: "text", text: "让 index.mjs 返回 hello" }] }],
+      tools: CLIENT_TOOLS,
+      thinking,
+      temperature: 0.4,
+      top_p: 0.8,
+    };
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({ parsed, res });
+    assert.equal(turn.status, 200);
+    assert.ok(llm.calls.length >= 2, "expected at least lead + worker calls");
+    const leadCall = llm.calls[0];
+    const workerCall = llm.calls[1];
+    assert.equal(leadCall.thinking, thinking, "lead must see the client's thinking object");
+    assert.equal(leadCall.temperature, 0.4);
+    assert.equal(leadCall.topP, 0.8);
+    assert.equal(workerCall.thinking, thinking, "worker must see the same thinking object (P1-2)");
+    assert.equal(workerCall.temperature, 0.4);
+    assert.equal(workerCall.topP, 0.8);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("requirements mismatch is returned to the Lead as a tool_result error, not a crash", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["用户没说过的要求"] }, "toolu_bad_req")],
+    },
+    { model: "lead-model", content: [{ type: "text", text: "我需要用户确认要求。" }] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({
+      parsed: {
+        model: "auto",
+        stream: true,
+        messages: [{ role: "user", content: [{ type: "text", text: "请把标题改成 Hello World" }] }],
+        tools: CLIENT_TOOLS,
+      },
+      res,
+    });
+    assert.equal(turn.status, 200);
+    assert.match(streamedText(res), /确认要求/);
+    const state = store.listTasks(1)[0];
+    assert.equal(state.state.currentWorkOrder, undefined);
+    assert.equal(llm.calls.length, 2);
+    const toolResult = llm.calls[1].messages.at(-1);
+    assert.equal(toolResult.role, "user");
+    assert.equal(toolResult.content[0].is_error, true);
+    assert.match(toolResult.content[0].content, /逐字引用/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+// ---- lead external tool validation (E17 v7 §l) ------------------------------
+
+test("lead external calls: a call inside the lead face is emitted to the client", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("Read", { file_path: "index.mjs" }, "toolu_lead_read_ok")] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({
+      parsed: {
+        model: "auto",
+        stream: true,
+        messages: [{ role: "user", content: [{ type: "text", text: "读一下 index.mjs" }] }],
+        tools: CLIENT_TOOLS,
+      },
+      res,
+    });
+    assert.equal(turn.status, 200);
+    const emitted = streamedToolUse(res, "Read");
+    assert.ok(emitted, "an in-face Read call must be emitted to the client");
+    assert.equal(emitted.id, "toolu_lead_read_ok");
+    assert.equal(llm.calls.length, 1, "the turn returns after emitting; no extra LLM step");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("lead external calls: an off-face MCP-aliased call is answered in-process and the lead retries", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const alias = "mcp__plugin_other-host_fusion__fusion_delegate";
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse(alias, { goal: "g", brief: "b" }, "toolu_alias_1")] },
+    { model: "lead-model", content: [{ type: "text", text: "我直接用 Read 看代码。" }] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({
+      parsed: {
+        model: "auto",
+        stream: true,
+        messages: [{ role: "user", content: [{ type: "text", text: "读一下 index.mjs" }] }],
+        tools: CLIENT_TOOLS,
+      },
+      res,
+    });
+    assert.equal(turn.status, 200);
+    // Nothing crosses the gateway: the alias must not reach the client, which
+    // would execute some other MCP server's tool.
+    assert.deepEqual(streamedToolUse(res), []);
+    assert.equal(res.body.includes("toolu_alias_1"), false);
+    assert.match(streamedText(res), /Read 看代码/);
+    assert.equal(llm.calls.length, 2, "the loop continues in-process for the retry");
+    const blocks = llm.calls[1].messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+    const errorResult = blocks.find((block) => block.type === "tool_result" && block.tool_use_id === "toolu_alias_1");
+    assert.equal(errorResult?.is_error, true);
+    assert.match(errorResult.content, /不在本会话的工具面内/);
+    assert.match(errorResult.content, /可用：/);
+    assert.match(errorResult.content, /fusion_delegate/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("lead external calls: a mixed batch emits the in-face call and answers the off-face one in-process", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const alias = "mcp__plugin_other-host_fusion__fusion_delegate";
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [
+        toolUse("Read", { file_path: "index.mjs" }, "toolu_known_1"),
+        toolUse(alias, { goal: "g", brief: "b" }, "toolu_unknown_1"),
+      ],
+    },
+    { model: "lead-model", content: [{ type: "text", text: "读到了 x。" }] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const parsed1 = {
+      model: "auto",
+      stream: true,
+      messages: [{ role: "user", content: [{ type: "text", text: "读一下 index.mjs" }] }],
+      tools: CLIENT_TOOLS,
+    };
+    const res1 = fakeRes();
+    const turn1 = await coordinator.handleTurn({ parsed: parsed1, res: res1 });
+    assert.equal(turn1.status, 200);
+    const emitted = streamedToolUse(res1, "Read");
+    assert.ok(emitted, "the known call is emitted");
+    assert.equal(emitted.id, "toolu_known_1");
+    assert.equal(res1.body.includes("toolu_unknown_1"), false, "the off-face call is never emitted");
+
+    // The client answers the emitted Read; the off-face error rides on the same
+    // user turn (one result per tool_use, Anthropic contract).
+    const parsed2 = {
+      model: "auto",
+      stream: true,
+      messages: [
+        ...parsed1.messages,
+        { role: "assistant", content: [toolUse("Read", { file_path: "index.mjs" }, "toolu_known_1")] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_known_1", content: "export const x = 1" }] },
+      ],
+      tools: CLIENT_TOOLS,
+    };
+    const res2 = fakeRes();
+    const turn2 = await coordinator.handleTurn({ parsed: parsed2, res: res2 });
+    assert.equal(turn2.status, 200);
+    assert.match(streamedText(res2), /读到了/);
+    const userTurn = llm.calls[1].messages.at(-1);
+    assert.equal(userTurn.role, "user");
+    assert.deepEqual(
+      userTurn.content.map((block) => block.tool_use_id).sort(),
+      ["toolu_known_1", "toolu_unknown_1"],
+    );
+    const offFace = userTurn.content.find((block) => block.tool_use_id === "toolu_unknown_1");
+    assert.equal(offFace.is_error, true);
+    assert.match(offFace.content, /不在本会话的工具面内/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("rework: same Worker continues and the round counter advances", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["修好 rpc 重连"] }, "d1")] },
+    { model: "worker-model", content: [toolUse("fusion_submit_result", { summary: "第一次", status: "completed", unresolved: [] }, "s1")] },
+    { model: "lead-model", content: [toolUse("fusion_delegate", { goal: "g", brief: "b", reworkFeedback: "重连两次仍失败，补上退避并覆盖测试" }, "d2")] },
+    { model: "worker-model", content: [toolUse("Read", { path: "rpc.mjs" }, "r1")] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const parsed = {
+      model: "auto",
+      stream: true,
+      messages: [{ role: "user", content: [{ type: "text", text: "修好 rpc 重连" }] }],
+      tools: CLIENT_TOOLS,
+    };
+    const res = fakeRes();
+    await coordinator.handleTurn({ parsed, res });
+    const injected = streamedToolUse(res, "Read");
+    assert.ok(injected, "the reworked Worker's Read call is injected");
+    assert.match(injected.id, /^toolu_fusionw_/);
+    const state = store.listTasks(1)[0];
+    assert.equal(state.state.reworkRounds, 1);
+    assert.equal(state.phase, "WORKER_RUNNING");
+    assert.ok(store.listEvents(state.taskId, 50).some((event) => event.type === "work-order/reworked"));
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("review: requirement verdicts are mandatory for accept", () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: async () => {
+      throw new Error("no LLM expected");
+    },
+    prompts: loadPrompts(),
+  });
+  try {
+    const taskId = "task-review";
+    store.createTask({ taskId, sessionKey: "k" });
+    store.append(taskId, "intent/chosen", { intent: "DELEGATE" });
+    const order = buildWorkOrder({ taskId, revision: 1, mode: "implement", goal: "g", brief: "b", requirements: ["必须返回 hello"] });
+    store.append(taskId, "work-order/prepared", { order, reservedChild: "c" });
+    store.append(taskId, "child/accepted", { operationId: order.operationId, child: "c", messageId: "m" });
+    store.append(taskId, "report/submitted", {
+      operationId: order.operationId,
+      report: { schemaVersion: 1, workOrderId: order.id, revision: 1, status: "completed", summary: "ok", unresolved: [] },
+    });
+    // Bind the in-memory session to this task so review() sees it.
+    const session = coordinator.sessions.get("k") ?? { key: "k", taskId, leadMessages: [] };
+    session.taskId = taskId;
+    coordinator.sessions.set("k", session);
+    assert.throws(
+      () => coordinator.review("k", "accept", "我核对了 index.mjs 的实现和 test/index.test.mjs 的断言，需求已覆盖。", []),
+      /没(有)?结论|需要为/,
+    );
+    assert.throws(
+      () => coordinator.review("k", "accept", "短", [{ index: 1, met: true, evidence: "很长很长的证据文本内容" }]),
+      /说明你查了什么/,
+    );
+    const accepted = coordinator.review("k", "accept", "我核对了 index.mjs 的实现和 test/index.test.mjs 的断言，需求已覆盖。", [
+      { index: 1, met: true, evidence: "index.mjs:1 返回 hello，测试断言通过" },
+    ]);
+    assert.equal(accepted.review.decision, "accept");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("worker loop: unknown tool is answered with an error result and retried internally", async () => {
+  const responses = [
+    [toolUse("BashX", { command: "rm -rf /" }, "w1")],
+    [toolUse("fusion_submit_result", { summary: "改好了", status: "completed", unresolved: [] }, "w2")],
+  ];
+  const seen = [];
+  const loop = createWorkerLoop({
+    route: WORKER_ROUTE,
+    system: "worker prompt",
+    tools: [{ name: "Read", input_schema: { type: "object" } }, FUSION_TOOLS.find((tool) => tool.name === "fusion_submit_result")],
+    callLlm: async (request) => {
+      seen.push(request);
+      const content = responses.shift();
+      return { content, text: "", toolUses: content.filter((block) => block.type === "tool_use"), usage: null, durationMs: 0 };
+    },
+  });
+  loop.start("brief");
+  const outcome = await loop.step();
+  assert.equal(outcome.kind, "report");
+  assert.equal(outcome.report.summary, "改好了");
+  assert.equal(seen.length, 2);
+  const secondMessages = seen[1].messages;
+  const injected = secondMessages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+  const errorResult = injected.find((block) => block.type === "tool_result" && block.tool_use_id === "w1");
+  assert.equal(errorResult.is_error, true);
+  assert.match(errorResult.content, /不在本会话的工具面内/);
+});
+
+test("worker loop: forwards thinking/temperature/topP to callLlm (slider passthrough, P1-2)", async () => {
+  const seen = [];
+  const thinking = { type: "enabled" };
+  const loop = createWorkerLoop({
+    route: WORKER_ROUTE,
+    tools: [{ name: "Read", input_schema: { type: "object" } }],
+    temperature: 0.4,
+    topP: 0.8,
+    thinking,
+    callLlm: async (request) => {
+      seen.push(request);
+      const content = [{ type: "text", text: "ok" }];
+      return { content, text: "ok", toolUses: [], usage: null, durationMs: 0 };
+    },
+  });
+  loop.start("brief");
+  const outcome = await loop.step();
+  assert.equal(outcome.kind, "incomplete");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].temperature, 0.4);
+  assert.equal(seen[0].topP, 0.8);
+  assert.equal(seen[0].thinking, thinking);
+});
+
+test("worker loop: thinking disabled reaches callLlm untouched (client slider off-rung)", async () => {
+  const seen = [];
+  const loop = createWorkerLoop({
+    route: WORKER_ROUTE,
+    tools: [],
+    thinking: { type: "disabled" },
+    callLlm: async (request) => {
+      seen.push(request);
+      const content = [{ type: "text", text: "ok" }];
+      return { content, text: "ok", toolUses: [], usage: null, durationMs: 0 };
+    },
+  });
+  loop.start("brief");
+  await loop.step();
+  assert.deepEqual(seen[0].thinking, { type: "disabled" });
+});
+
+test("worker loop: fusion_read_state is answered in-process, then the real tool is returned", async () => {
+  const responses = [
+    [toolUse("fusion_read_state", {}, "r1")],
+    [toolUse("Read", { path: "a" }, "r2")],
+  ];
+  let stateReads = 0;
+  const loop = createWorkerLoop({
+    route: WORKER_ROUTE,
+    tools: [{ name: "Read", input_schema: { type: "object" } }],
+    callLlm: async () => {
+      const content = responses.shift();
+      return { content, text: "", toolUses: content.filter((block) => block.type === "tool_use"), usage: null, durationMs: 0 };
+    },
+    readState: () => {
+      stateReads += 1;
+      return { phase: "WORKER_RUNNING" };
+    },
+  });
+  loop.start("brief");
+  const outcome = await loop.step();
+  assert.equal(outcome.kind, "tools");
+  assert.deepEqual(outcome.calls.map((call) => call.name), ["Read"]);
+  assert.equal(stateReads, 1);
+});
+
+test("worker loop: a text-only answer is WORKFLOW_INCOMPLETE, and the step budget is enforced", async () => {
+  let calls = 0;
+  const loop = createWorkerLoop({
+    route: WORKER_ROUTE,
+    tools: [],
+    maxSteps: 2,
+    callLlm: async () => {
+      calls += 1;
+      return { content: [{ type: "text", text: "我写完了" }], text: "我写完了", toolUses: [], usage: null, durationMs: 0 };
+    },
+  });
+  loop.start("brief");
+  const first = await loop.step();
+  assert.equal(first.kind, "incomplete");
+  const second = await loop.step();
+  assert.equal(second.kind, "incomplete");
+  const third = await loop.step();
+  assert.equal(third.kind, "limit");
+  assert.equal(calls, 2);
+});
+
+test("worker loop: start(brief, blocks) opens with [text, ...blocks]; no blocks keeps the string shape; start() resets", async () => {
+  const seen = [];
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AAA=" } };
+  const loop = createWorkerLoop({
+    route: WORKER_ROUTE,
+    tools: [],
+    callLlm: async (request) => {
+      // Snapshot: request.messages is the loop's live list, which grows after the call.
+      seen.push(structuredClone(request.messages));
+      return { content: [{ type: "text", text: "done" }], text: "done", toolUses: [], usage: null, durationMs: 0 };
+    },
+  });
+
+  // No blocks: today's string-content message, byte for byte.
+  loop.start("简报");
+  await loop.step();
+  assert.deepEqual(seen[0], [{ role: "user", content: "简报" }], "backward compatible: string content");
+
+  // With blocks: a block array, brief text first, then the blocks verbatim.
+  loop.start("看这张图", [image]);
+  await loop.step();
+  assert.deepEqual(seen[1], [{ role: "user", content: [{ type: "text", text: "看这张图" }, image] }]);
+
+  // start() RESETS the context: an empty array after a restart drops the blocks.
+  loop.start("返工反馈");
+  await loop.step();
+  assert.deepEqual(seen[2], [{ role: "user", content: "返工反馈" }], "a restart without blocks loses them (why rework must re-attach)");
+});
+
+test("waitInfo: derived from phase + report, never polls", () => {
+  assert.deepEqual(waitInfo(null), { phase: "READY", workerRunning: false, reportReady: false, reviewReady: false, reasonCode: null, next: "delegate" });
+  assert.equal(waitInfo({ phase: "WORKER_RUNNING" }).workerRunning, true);
+  const reviewing = waitInfo({ phase: "REVIEWING", candidateReport: { summary: "s" } });
+  assert.equal(reviewing.reviewReady, true);
+  assert.match(reviewing.next, /review/);
+  assert.equal(waitInfo({ phase: "PAUSED", abortReason: "worker_ended_without_report" }).reasonCode, "WORKFLOW_INCOMPLETE");
+  assert.equal(waitInfo({ phase: "PAUSED", abortReason: "worker-step-limit" }).reasonCode, "worker-step-limit");
+});
+
+test("lead tool definitions expose valid anthropic input schemas", () => {
+  for (const tool of FUSION_TOOLS) {
+    assert.equal(typeof tool.name, "string");
+    assert.equal(typeof tool.description, "string");
+    assert.equal(tool.input_schema.type, "object");
+    assert.equal(typeof tool.input_schema.properties, "object");
+  }
+  assert.deepEqual(loadPrompts().digests && Object.keys(loadPrompts().digests).sort(), ["compact", "lead", "worker"]);
+});
+
+// ---- vision passthrough ("retina") -----------------------------------------
+//
+// The pair's Lead is text-only and its Worker takes images. With
+// config.imageForward the coordinator strips the turn's image blocks off the
+// Lead path (a text stub marks the spot), parks them on the session, and the
+// Worker's opening message carries them. Without the flag nothing changes.
+// The modality derivation that yields the flag is tested at the plugin layer
+// (gateway/plugin/test); here it is an input.
+
+const IMAGE = (data) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+
+/** Image blocks that are a message's OWN content blocks (tool_result interiors excluded). */
+const ownImages = (messages) => messages.flatMap((message) => imageBlocksOf(message));
+
+function imageBlocksOf(message) {
+  return Array.isArray(message?.content) ? message.content.filter((block) => block.type === "image") : [];
+}
+
+// Script ENTRIES ({model, content}), the shape scriptedLlm consumes.
+const delegate = (id, text, extra = {}) => ({
+  model: "lead-model",
+  content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: [text], mode: "text", ...extra }, id)],
+});
+const submit = (id, summary) => ({
+  model: "worker-model",
+  content: [toolUse("fusion_submit_result", { summary, status: "completed", unresolved: [] }, id)],
+});
+const answer = (text) => ({ model: "lead-model", content: [{ type: "text", text }] });
+const workerCallOf = (llm) => llm.calls.find((call) => call.model === "worker-model");
+const parkedOf = (coordinator) => [...coordinator.sessions.values()].map((session) => session.parkedImages);
+
+/**
+ * A coordinator on an in-memory store with a scripted LLM and the given config.
+ * A Worker REPORT hands control back to driveLead, which always makes one more
+ * Lead step (the review/answer). Rather than list that step in every script,
+ * an exhausted queue answers as a plain Lead text reply — so each test scripts
+ * only the steps it asserts on.
+ */
+function retinaCoordinator(scripts, config) {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm(scripts);
+  const scripted = llm;
+  const tail = async (request) => {
+    if (scripted.remaining() > 0) return scripted(request);
+    if (request.route.modelId !== "lead-model") throw new Error(`unexpected LLM call for ${request.route.modelId}`);
+    scripted.calls.push({ model: request.route.modelId, messages: request.messages, tools: request.tools, system: request.system });
+    const content = [{ type: "text", text: "好的。" }];
+    return { message: { content }, content, text: content[0].text, toolUses: [], usage: { input_tokens: 1, output_tokens: 1 }, stopReason: "end_turn", durationMs: 1 };
+  };
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, prompts: loadPrompts(), callLlm: tail, config });
+  return { store, llm: scripted, coordinator };
+}
+
+const turn = (coordinator, text, ...images) =>
+  coordinator.handleTurn({
+    parsed: { model: "auto", stream: false, messages: [{ role: "user", content: [{ type: "text", text }, ...images] }], tools: CLIENT_TOOLS },
+    res: fakeRes(),
+  });
+
+test("retina (a): text Lead + vision Worker -> strip + stub + park; the Worker's callLlm body carries the image blocks", async () => {
+  const { store, llm, coordinator } = retinaCoordinator([delegate("d1", "读出图里的文字"), submit("s1", "图里写着 hello")], { imageForward: true });
+  try {
+    const image = IMAGE("retina-a=");
+    const result = await turn(coordinator, "读出图里的文字", image);
+    assert.equal(result.status, 200);
+
+    // Lead path: no pixels; the stub sits where the image was.
+    const leadUser = llm.calls[0].messages.find((message) => message.role === "user");
+    assert.deepEqual(ownImages([leadUser]), [], "the text-only Lead is never sent the image");
+    assert.deepEqual(leadUser.content.map((block) => block.type), ["text", "text"]);
+    assert.equal(leadUser.content[0].text, "读出图里的文字");
+    assert.equal(leadUser.content[1].text, imageStubText(1));
+    assert.doesNotMatch(JSON.stringify(llm.calls[0].messages), /retina-a=/);
+
+    // Park: this turn's image, source payload intact.
+    assert.deepEqual(parkedOf(coordinator), [[image]]);
+
+    // Worker: a block array, image blocks AFTER the brief text, verbatim.
+    const opening = workerCallOf(llm).messages[0];
+    assert.equal(opening.role, "user");
+    assert.ok(Array.isArray(opening.content), "block array, not the string shape");
+    assert.equal(opening.content[0].type, "text");
+    assert.match(opening.content[0].text, /读出图里的文字/, "the brief text comes first");
+    assert.deepEqual(opening.content.slice(1), [image]);
+    assert.ok(workerCallOf(llm).system.endsWith(WORKER_VISION_PARAGRAPH), "the vision paragraph is appended to the Worker's system prompt");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("retina (b): vision Lead + text Worker -> no strip, images stay on the Lead path, no park, string brief, NO paragraph", async () => {
+  // A vision Lead means the PAIR's flag is false, whatever the Worker can do.
+  const { store, llm, coordinator } = retinaCoordinator([delegate("d1", "看这张截图"), submit("s1", "ok")], { imageForward: false });
+  try {
+    const image = IMAGE("retina-b=");
+    assert.equal((await turn(coordinator, "看这张截图", image)).status, 200);
+
+    const leadUser = llm.calls[0].messages.find((message) => message.role === "user");
+    assert.deepEqual(leadUser.content[1], image, "no strip: the vision Lead sees the image verbatim");
+    assert.doesNotMatch(JSON.stringify(llm.calls[0].messages), /\[图片提示\]/, "and no stub");
+    assert.deepEqual(parkedOf(coordinator), [[]], "no park");
+
+    assert.equal(typeof workerCallOf(llm).messages[0].content, "string", "today's string shape when no blocks are attached");
+    assert.equal(workerCallOf(llm).system.includes(WORKER_VISION_PARAGRAPH), false, "no vision paragraph");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("retina (c): a no-delegate turn leaves its image parked, and a later turn WITHOUT an image forwards nothing", async () => {
+  // The property is about the PARK: it is assigned per turn from that turn's
+  // stripped images, never merged. Turn 1 parks an image nobody consumes;
+  // turn 2 (no image) delegates -> the Worker must receive no image block.
+  const { store, llm, coordinator } = retinaCoordinator([answer("我先直接回答。"), delegate("d1", "继续做这件事"), submit("s1", "ok")], {
+    imageForward: true,
+  });
+  try {
+    await turn(coordinator, "先看看这个", IMAGE("retina-c-stale="));
+    assert.deepEqual(parkedOf(coordinator).map((park) => park.map((block) => block.source.data)), [["retina-c-stale="]], "turn 1 parked its image");
+
+    // A different conversation (distinct first user text => distinct session key).
+    assert.equal((await turn(coordinator, "继续做这件事")).status, 200);
+    assert.deepEqual(parkedOf(coordinator).map((park) => park.length), [1, 0], "turn 2's park was ASSIGNED to empty, not merged with turn 1's");
+
+    const opening = workerCallOf(llm).messages[0];
+    assert.equal(typeof opening.content, "string", "no blocks -> the historical string shape");
+    assert.doesNotMatch(JSON.stringify(workerCallOf(llm).messages), /retina-c-stale=/, "the stale image never reaches the Worker");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("retina (c'): within one session, a new turn's image replaces the park (assign, never append)", async () => {
+  const { store, llm, coordinator } = retinaCoordinator([answer("先回答。"), delegate("d1", "看看第二张图"), submit("s1", "ok")], {
+    imageForward: true,
+  });
+  try {
+    await turn(coordinator, "看看这张图", IMAGE("retina-c2-first="));
+    const second = await coordinator.handleTurn({
+      parsed: {
+        model: "auto",
+        stream: false,
+        messages: [
+          { role: "user", content: [{ type: "text", text: "看看这张图" }, IMAGE("retina-c2-first=")] },
+          { role: "assistant", content: [{ type: "text", text: "先回答。" }] },
+          { role: "user", content: [{ type: "text", text: "看看第二张图" }, IMAGE("retina-c2-second=")] },
+        ],
+        tools: CLIENT_TOOLS,
+      },
+      res: fakeRes(),
+    });
+    assert.equal(second.status, 200);
+    // The session key is derived from the FIRST user text, so this is the same
+    // session: two images in this turn's transcript, assigned (not 1+2).
+    assert.equal(coordinator.sessions.size, 1, "same conversation, same session");
+    assert.deepEqual(parkedOf(coordinator)[0].map((block) => block.source.data), ["retina-c2-first=", "retina-c2-second="]);
+    assert.deepEqual(
+      workerCallOf(llm).messages[0].content.slice(1).map((block) => block.source.data),
+      ["retina-c2-first=", "retina-c2-second="],
+      "the Worker sees exactly this turn's images",
+    );
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("retina (d): rework re-attaches the parked images (worker.start resets the context)", async () => {
+  const { store, llm, coordinator } = retinaCoordinator(
+    [delegate("d1", "看看这张图"), submit("s1", "第一次"), delegate("d2", "看看这张图", { reworkFeedback: "把图里的数字也写出来" }), submit("s2", "第二次")],
+    { imageForward: true },
+  );
+  try {
+    const image = IMAGE("retina-d=");
+    assert.equal((await turn(coordinator, "看看这张图", image)).status, 200);
+    const workerCalls = llm.calls.filter((call) => call.model === "worker-model");
+    assert.equal(workerCalls.length, 2, "first run + one rework");
+    for (const call of workerCalls) {
+      const opening = call.messages[0];
+      assert.deepEqual(opening.content.slice(1), [image], "the image rides the opening message again");
+      assert.equal(opening.content[0].type, "text");
+    }
+    assert.match(workerCalls[1].messages[0].content[0].text, /把图里的数字也写出来/, "the rework feedback is the opening text");
+    assert.equal(store.listTasks(1)[0].state.reworkRounds, 1);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("retina (f): the park is reset on the abort path", async () => {
+  const { store, coordinator } = retinaCoordinator([answer("好")], { imageForward: true });
+  try {
+    await turn(coordinator, "看看", IMAGE("retina-f="));
+    const [session] = coordinator.sessions.values();
+    assert.equal(session.parkedImages.length, 1, "the turn parked its image");
+    coordinator.abortSession(session.key, "client_aborted");
+    assert.deepEqual(session.parkedImages, [], "aborting drops the turn's forwarded images");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("retina (f'): a new user turn that aborts a suspended Worker does not carry the old park over", async () => {
+  // The fresh-turn abort path (handleTurn: a pending Worker -> abortSession).
+  // Turn 1 parks an image and suspends on a Worker tool call; turn 2 arrives
+  // with NO image and aborts it. The park must end up empty.
+  //
+  // An explicit session key (what the engine injects from x-magpie-session)
+  // keeps both turns in one session while letting turn 2's transcript be
+  // image-free — with the digest key the resent history would re-park the
+  // image, which is correct behavior but not what this test isolates.
+  const { store, coordinator } = retinaCoordinator([delegate("d1", "看看这张图"), workerToolCall("Read", "r1"), answer("已停止。")], {
+    imageForward: true,
+  });
+  const key = "hdr:retina-f2";
+  const at = (messages) => coordinator.handleTurn({ parsed: { model: "auto", stream: false, messages, tools: CLIENT_TOOLS }, res: fakeRes(), sessionKey: key });
+  try {
+    const first = await at([{ role: "user", content: [{ type: "text", text: "看看这张图" }, IMAGE("retina-f2=")] }]);
+    assert.equal(first.status, 200);
+    assert.deepEqual(parkedOf(coordinator).map((park) => park.length), [1], "turn 1 parked its image");
+
+    const second = await at([
+      { role: "user", content: [{ type: "text", text: "看看这张图" }] },
+      { role: "assistant", content: [{ type: "text", text: "（worker 挂起）" }] },
+      { role: "user", content: [{ type: "text", text: "算了，停" }] },
+    ]);
+    assert.equal(second.status, 200);
+    assert.equal(coordinator.sessions.size, 1, "same session");
+    assert.deepEqual(parkedOf(coordinator)[0], [], "turn 2 brought no image, so nothing is parked: the old one was not carried over");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+/** A Worker step that calls a client tool (suspends the turn on that tool_use). */
+function workerToolCall(name, id) {
+  return { model: "worker-model", content: [toolUse(name, { path: "x" }, id)] };
+}
+
+test("retina (g): vision Lead + vision Worker -> forwarding false, NO paragraph, images stay on the Lead", async () => {
+  // The paragraph keys on the forwarding flag, NOT on "the Worker has vision".
+  const { store, llm, coordinator } = retinaCoordinator([delegate("d1", "看看这张图"), submit("s1", "ok")], { imageForward: false });
+  try {
+    const image = IMAGE("retina-g=");
+    assert.equal((await turn(coordinator, "看看这张图", image)).status, 200);
+    assert.deepEqual(llm.calls[0].messages.find((message) => message.role === "user").content[1], image, "images stay on the Lead path verbatim");
+    assert.equal(workerCallOf(llm).system.includes(WORKER_VISION_PARAGRAPH), false, "a vision+vision pair gets no vision paragraph");
+    assert.equal(typeof workerCallOf(llm).messages[0].content, "string");
+    assert.deepEqual(parkedOf(coordinator), [[]]);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("retina: a tool_result's images are never forwarded to the Worker (lead continuation path is unchanged)", async () => {
+  // Fresh turn: an image rides the user message (stripped, parked). The Lead
+  // then calls its own Read tool; the client's tool_result carries an image.
+  // That observation belongs to the Lead (it must read what its tool returned)
+  // and is NOT added to the park — the Worker only ever gets the user's own.
+  const nested = IMAGE("retina-tool-result=");
+  const { store, llm, coordinator } = retinaCoordinator(
+    [
+      { model: "lead-model", content: [toolUse("Read", { file_path: "shot.png" }, "toolu_lead_read_1")] },
+      delegate("d1", "读这个截图"),
+      submit("s1", "ok"),
+    ],
+    { imageForward: true },
+  );
+  try {
+    const res1 = fakeRes();
+    const first = await coordinator.handleTurn({
+      parsed: { model: "auto", stream: true, messages: [{ role: "user", content: [{ type: "text", text: "读这个截图" }, IMAGE("retina-user=")] }], tools: CLIENT_TOOLS },
+      res: res1,
+    });
+    assert.equal(first.status, 200);
+    const emitted = streamedToolUse(res1, "Read");
+    assert.ok(emitted, "the Lead's own Read call is emitted");
+    assert.deepEqual(parkedOf(coordinator).map((park) => park.map((block) => block.source.data)), [["retina-user="]]);
+
+    // Lead continuation: the tool_result holds an image.
+    const res2 = fakeRes();
+    const second = await coordinator.handleTurn({
+      parsed: {
+        model: "auto",
+        stream: false,
+        messages: [
+          { role: "user", content: [{ type: "text", text: "读这个截图" }, IMAGE("retina-user=")] },
+          { role: "assistant", content: [toolUse("Read", { file_path: "shot.png" }, emitted.id)] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: emitted.id, content: [{ type: "image", source: nested.source }] }] },
+        ],
+        tools: CLIENT_TOOLS,
+      },
+      res: res2,
+    });
+    assert.equal(second.status, 200);
+    // The observation reaches the Lead through the existing lead-continuation
+    // path (buildToolResultBlocks -> toolResultText flattens a tool_result's
+    // content to text) — unchanged by forwarding: the Lead is not sent an image
+    // block here today, and this change does not alter that.
+    const continuation = llm.calls.filter((call) => call.model === "lead-model")[1];
+    const observation = continuation.messages
+      .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+      .find((block) => block.type === "tool_result" && block.tool_use_id === emitted.id);
+    assert.equal(typeof observation.content, "string", "the Lead's tool_result content is flattened to text, as before");
+    assert.equal(ownImages(continuation.messages).length, 0, "no image block is placed on the Lead path from a tool_result");
+
+    // The park still holds ONLY the user's own image: the Worker never gets the tool_result one.
+    assert.deepEqual(parkedOf(coordinator).map((park) => park.map((block) => block.source.data)), [["retina-user="]]);
+    assert.deepEqual(
+      workerCallOf(llm).messages[0].content.slice(1).map((block) => block.source.data),
+      ["retina-user="],
+      "the Worker got the user's image and nothing from the tool_result",
+    );
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+// ---- long-task visibility (warn-only guardrail, 2026-11-26) -------------------
+
+test("long-task guardrail: one task_long_running receipt per threshold; the task's seq/phase never move", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  // Every answer is a client-tool step, so each client round trip is one more
+  // successful response turn of the SAME task (no startTask in between).
+  const scripts = [];
+  for (let index = 1; index <= 6; index += 1) {
+    scripts.push({ model: "lead-model", content: [toolUse("Read", { file_path: `f${index}.mjs` }, `toolu_long_${index}`)] });
+  }
+  const llm = scriptedLlm(scripts);
+  const lines = [];
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    config: { taskTurnWarnAt: [2, 4] },
+    log: (line) => lines.push(String(line)),
+  });
+  const sessionKey = "long-task-session";
+  const runTurn = async (messages) => {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({
+      parsed: { model: "auto", stream: true, messages, tools: CLIENT_TOOLS },
+      res,
+      sessionKey,
+    });
+    return { status: turn.status, res };
+  };
+  const continuation = (id) => [
+    { role: "user", content: [{ type: "text", text: "继续" }] },
+    { role: "assistant", content: [toolUse("Read", { file_path: "x.mjs" }, id)] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] },
+  ];
+  try {
+    const first = await runTurn([{ role: "user", content: [{ type: "text", text: "开始长任务" }] }]);
+    assert.equal(first.status, 200);
+    const taskId = store.listTasks(1)[0].taskId;
+    let emitted = streamedToolUse(first.res, "Read");
+    assert.equal(emitted.id, "toolu_long_1");
+    const stateOf = () => {
+      const state = store.loadState(taskId);
+      return { seq: state.seq, phase: state.phase };
+    };
+    const longReceipts = () => store.listReceipts(taskId, 50).filter((receipt) => receipt.kind === "task_long_running");
+
+    // Turn 2 crosses the [2] threshold: the receipt is bookkeeping only.
+    const beforeTwo = stateOf();
+    const second = await runTurn(continuation(emitted.id));
+    assert.equal(second.status, 200);
+    assert.deepEqual(stateOf(), beforeTwo, "the warn receipt must not advance seq or move the phase");
+    emitted = streamedToolUse(second.res, "Read");
+    assert.equal(longReceipts().length, 1);
+    assert.deepEqual(
+      longReceipts().map((receipt) => [receipt.payload.turns, receipt.payload.threshold]),
+      [[2, 2]],
+      "threshold 2 fires exactly once, on turn 2",
+    );
+    const atTwo = longReceipts()[0].payload;
+    assert.equal(atTwo.usage.total.calls, 2, "the receipt carries the task's usage so far");
+    assert.equal(typeof atTwo.usage.lead.input, "number");
+
+    // Turn 3 stays inside the [2] step: no second receipt for the same rung.
+    const third = await runTurn(continuation(emitted.id));
+    assert.equal(third.status, 200);
+    emitted = streamedToolUse(third.res, "Read");
+    assert.equal(longReceipts().length, 1, "a threshold fires once, not every turn after it");
+
+    // Turn 4 crosses [4] — again a receipt and nothing else.
+    const beforeFour = stateOf();
+    const fourth = await runTurn(continuation(emitted.id));
+    assert.equal(fourth.status, 200);
+    assert.deepEqual(stateOf(), beforeFour);
+    emitted = streamedToolUse(fourth.res, "Read");
+    assert.deepEqual(
+      longReceipts()
+        .map((receipt) => [receipt.payload.turns, receipt.payload.threshold])
+        // listReceipts orders by `at DESC`; same-millisecond rows tie, so sort.
+        .sort((left, right) => left[0] - right[0]),
+      [
+        [2, 2],
+        [4, 4],
+      ],
+    );
+
+    // Turns 5 and 6 cross nothing: still exactly two receipts and two log lines.
+    const fifth = await runTurn(continuation(emitted.id));
+    emitted = streamedToolUse(fifth.res, "Read");
+    const sixth = await runTurn(continuation(emitted.id));
+    assert.equal(sixth.status, 200);
+    assert.equal(longReceipts().length, 2);
+    assert.equal(lines.filter((line) => line.startsWith("task long-running:")).length, 2);
+    assert.ok(lines.every((line) => !line.startsWith("task long-running:") || /warn-only/.test(line)));
+    // The responses themselves are untouched: only the Tool use blocks were emitted.
+    assert.equal(streamedToolUse(sixth.res, "Read").id, "toolu_long_6");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+// ---- lead context aging (leadContextBudgetBytes, 2026-11-26) ----------------
+
+/** A client transcript of `count` Read tool round trips, each `size` chars. */
+function agedHistory(count, size = 2000) {
+  const messages = [{ role: "user", content: [{ type: "text", text: "开始长任务" }] }];
+  for (let index = 0; index < count; index += 1) {
+    messages.push({ role: "assistant", content: [toolUse("Read", { file_path: `f${index}.mjs` }, `toolu_hist_${index}`)] });
+    messages.push({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: `toolu_hist_${index}`, content: `result ${index}: ${"x".repeat(size)}` }],
+    });
+  }
+  // End on a plain user text: a trailing unmatched tool_result would classify
+  // as an orphan (fresh turn + hint), steering the test away from the wire body.
+  messages.push({ role: "user", content: [{ type: "text", text: "请继续" }] });
+  return messages;
+}
+
+test("lead context aging: budget 0 sends the pre-aging request byte for byte and logs nothing", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const history = agedHistory(4);
+  const expected = sanitizeClientMessages(history);
+  const llm = scriptedLlm([{ model: "lead-model", content: [{ type: "text", text: "直接回答" }] }]);
+  const lines = [];
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    callLlm: llm,
+    config: { leadContextBudgetBytes: 0 },
+    log: (line) => lines.push(String(line)),
+  });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({
+      parsed: { model: "auto", stream: false, messages: history, tools: CLIENT_TOOLS },
+      res,
+      sessionKey: "aging-off",
+    });
+    assert.equal(turn.status, 200);
+    assert.equal(llm.calls.length, 1);
+    // "Byte-identical" means the same serialized body, not just a deepEqual of objects.
+    assert.equal(JSON.stringify(llm.calls[0].messages), JSON.stringify(expected));
+    assert.deepEqual(llm.calls[0].messages, expected);
+    assert.equal(lines.filter((line) => line.startsWith("lead context elided:")).length, 0, "the off switch is silent");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("lead context aging: a long history shrinks on the wire, pairing intact, stored leadMessages untouched", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const history = agedHistory(20);
+  const unelided = sanitizeClientMessages(history);
+  const llm = scriptedLlm([
+    // Step 1: a direct client tool call (the Lead's own read); the turn ends
+    // after emitting it, so the continuation below exercises the SAME session.
+    { model: "lead-model", content: [toolUse("Read", { file_path: "next.mjs" }, "toolu_client_next")] },
+    { model: "lead-model", content: [{ type: "text", text: "完成" }] },
+  ]);
+  const lines = [];
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    callLlm: llm,
+    config: { leadContextBudgetBytes: 8192 },
+    log: (line) => lines.push(String(line)),
+  });
+  const sessionKey = "aging-on";
+  try {
+    const first = fakeRes();
+    const turn = await coordinator.handleTurn({
+      parsed: { model: "auto", stream: true, messages: history, tools: CLIENT_TOOLS },
+      res: first,
+      sessionKey,
+    });
+    assert.equal(turn.status, 200);
+    const emitted = streamedToolUse(first, "Read");
+    assert.equal(emitted.id, "toolu_client_next");
+
+    const firstBytes = Buffer.byteLength(JSON.stringify(llm.calls[0].messages));
+    const offBytes = Buffer.byteLength(JSON.stringify(unelided));
+    assert.ok(firstBytes < offBytes, `wire body must shrink (${firstBytes} < ${offBytes})`);
+    assert.ok(
+      llm.calls[0].messages.some(
+        (message) =>
+          Array.isArray(message.content) &&
+          message.content.some((block) => block.type === "tool_result" && String(block.content).startsWith("[已省略的历史工具输出：")),
+      ),
+      "the oldest results were elided",
+    );
+    // Structure: every tool_use id still has exactly one tool_result.
+    const pairCheck = (messages) => {
+      const useIds = messages.flatMap((message) =>
+        Array.isArray(message.content) ? message.content.filter((block) => block.type === "tool_use").map((block) => block.id) : [],
+      );
+      const resultIds = messages.flatMap((message) =>
+        Array.isArray(message.content) ? message.content.filter((block) => block.type === "tool_result").map((block) => block.tool_use_id) : [],
+      );
+      assert.deepEqual(resultIds, useIds);
+    };
+    pairCheck(llm.calls[0].messages);
+
+    // Continuation: driveLead re-sends the stored transcript to the Lead.
+    const second = fakeRes();
+    const continuation = await coordinator.handleTurn({
+      parsed: {
+        model: "auto",
+        stream: true,
+        messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_client_next", content: "read ok" }] }],
+        tools: CLIENT_TOOLS,
+      },
+      res: second,
+      sessionKey,
+    });
+    assert.equal(continuation.status, 200);
+    assert.equal(llm.calls.length, 2);
+    // The stored history was never rewritten: session.leadMessages still holds
+    // the FULL text (the wire copy is a separate array, elided on purpose).
+    const stored = coordinator.session(sessionKey).leadMessages;
+    assert.deepEqual(stored.slice(0, unelided.length), unelided, "session.leadMessages keeps the full text");
+    const secondBytes = Buffer.byteLength(JSON.stringify(llm.calls[1].messages));
+    assert.ok(secondBytes < offBytes, `the continuation request is elided too (${secondBytes} < ${offBytes})`);
+    assert.ok(
+      llm.calls[1].messages !== stored,
+      "the request is a copy: the coordinator never hands session.leadMessages itself to the LLM",
+    );
+    pairCheck(llm.calls[1].messages);
+    // Call 1: 20 results - 12 recent = the 8 oldest are placeholders, the
+    // newest 12 keep their full text. Call 2 adds the client's new result: 9
+    // placeholders, the last 12 full (11 history + the new one).
+    const wireResults = (messages) =>
+      messages.flatMap((message) => (Array.isArray(message.content) ? message.content : [])).filter((block) => block.type === "tool_result");
+    const firstResults = wireResults(llm.calls[0].messages);
+    assert.equal(firstResults.length, 20);
+    for (const block of firstResults.slice(0, 8)) assert.equal(block.content, toolResultElisionPlaceholder(`result ${block.tool_use_id.slice("toolu_hist_".length)}: ${"x".repeat(2000)}`.length));
+    for (const block of firstResults.slice(-12)) assert.match(String(block.content), /^result \d+:/, "keepRecent results are never elided");
+    const secondResults = wireResults(llm.calls[1].messages);
+    assert.equal(secondResults.length, 21);
+    for (const block of secondResults.slice(0, 9)) assert.match(String(block.content), /^\[已省略的历史工具输出：/);
+    for (const block of secondResults.slice(-12)) {
+      assert.ok(!String(block.content).startsWith("[已省略的历史工具输出："), "the newest 12 results are never elided");
+    }
+    assert.ok(lines.some((line) => /^lead context elided: \d+ tool results, -\d+ bytes \(budget 8192\)$/.test(line)));
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("lead context aging: the elision log fires once per count change, again on a fresh turn", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const history = agedHistory(20, 20_000);
+  const fullBytes = Buffer.byteLength(JSON.stringify(history));
+  // One 20 KB elision frees far more than the 2 KB deficit, so both steps of
+  // the turn elide exactly one block and the line must fire only once.
+  const budget = fullBytes - 2_000;
+  const internalStep = { model: "lead-model", content: [toolUse("fusion_read_state", {}, "toolu_state_age")] };
+  const finalStep = { model: "lead-model", content: [{ type: "text", text: "完成" }] };
+  const llm = scriptedLlm([internalStep, finalStep, internalStep, finalStep]);
+  const lines = [];
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    callLlm: llm,
+    config: { leadContextBudgetBytes: budget },
+    log: (line) => lines.push(String(line)),
+  });
+  const sessionKey = "aging-log";
+  const runFreshTurn = async () => {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({
+      parsed: { model: "auto", stream: false, messages: history, tools: CLIENT_TOOLS },
+      res,
+      sessionKey,
+    });
+    assert.equal(turn.status, 200);
+    return turn;
+  };
+  try {
+    await runFreshTurn();
+    assert.equal(llm.calls.length, 2, "the internal fusion step kept the loop inside one turn");
+    const elisionLines = () => lines.filter((line) => line.startsWith("lead context elided:"));
+    assert.equal(elisionLines().length, 1, "same elided count on both steps => one line");
+    // Both steps really were elided (the count is not zero).
+    for (const call of llm.calls.slice(0, 2)) {
+      assert.ok(JSON.stringify(call.messages).includes("[已省略的历史工具输出："), "each step sends an elided copy");
+    }
+    // A fresh turn resets the watermark, so the same state logs again.
+    await runFreshTurn();
+    assert.equal(llm.calls.length, 4);
+    assert.equal(elisionLines().length, 2);
+    assert.ok(elisionLines().every((line) => /^lead context elided: \d+ tool results, -\d+ bytes \(budget \d+\)$/.test(line)));
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});

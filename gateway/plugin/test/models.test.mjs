@@ -1,0 +1,580 @@
+// The Fusion panel's model catalog (gateway/plugin/models.mjs): /v1/models ->
+// .generated/models.js (served like a sibling of panel.html, but under a
+// dot-prefixed directory the host's pathsStamp walk skips), generated off the
+// request path.
+//
+// Run with: node --test test/*.test.mjs (from gateway/plugin).
+import test, { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import FusionPlugin from "../index.mjs";
+import {
+  MODELS_FAILURE_TTL_MS,
+  MODELS_GLOBAL,
+  MODELS_TTL_MS,
+  catalogFromModelsPayload,
+  createModelsCatalogRefresher,
+  defaultModelsFile,
+  deleteLegacyGeneratedFiles,
+  outputOf,
+  readModelsSnapshotFile,
+  renderModelsJs,
+  splitModelId,
+  writeModelsFile,
+} from "../models.mjs";
+import { defaultPairsFeedFile, resolveInputModalities, writePairsJs } from "../pairs.mjs";
+
+const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-models-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** A gateway-shaped /v1/models payload. */
+function payload(models) {
+  return { object: "list", data: models };
+}
+
+const sample = payload([
+  { id: "workbuddy/hy4flash", display_name: "Hy4 flash", context_length: 960_000 },
+  { id: "fusion/auto", display_name: "Fusion", context_window: 200_000 },
+  { id: "dumate/kimi-k31", display_name: "Kimi K3.1", context_length: 1_000_000 },
+  { id: "dumate/kimi-k31", display_name: "duplicate", context_length: 5 },
+  { id: "no-slash-model" },
+  { id: "dumate/", context_length: 1 },
+  { id: "opencode-zen-free/big/path", magpie_label: "Big · Zen", max_input_tokens: 128_000 },
+  { id: "fusion/auto" },
+  { id: "", display_name: "empty" },
+  { id: "workbuddy/kimi-k3.1-pro", display_name: "Kimi-K3.1-Pro", context_length: 1_048_576 },
+]);
+
+test("splitModelId: first slash only, both sides required", () => {
+  assert.deepEqual(splitModelId("dumate/kimi-k31"), { provider: "dumate", model: "kimi-k31", id: "dumate/kimi-k31" });
+  assert.deepEqual(splitModelId("a/b/c"), { provider: "a", model: "b/c", id: "a/b/c" });
+  assert.equal(splitModelId("fusion"), null);
+  assert.equal(splitModelId("dumate/"), null);
+  assert.equal(splitModelId("/x"), null);
+  assert.equal(splitModelId(undefined), null);
+});
+
+test("catalogFromModelsPayload: drops fusion/* and shapeless ids, dedupes, sorts by provider then model", () => {
+  const catalog = catalogFromModelsPayload(sample);
+  assert.deepEqual(
+    catalog.map((entry) => entry.id),
+    ["dumate/kimi-k31", "opencode-zen-free/big/path", "workbuddy/hy4flash", "workbuddy/kimi-k3.1-pro"],
+  );
+  assert.equal(catalog.some((entry) => entry.provider === "fusion"), false);
+  // First entry wins on a duplicate id.
+  assert.equal(catalog[0].name, "Kimi K3.1");
+  assert.equal(catalog[0].context, 1_000_000);
+  // name falls back display_name -> magpie_label -> model; context falls back
+  // context_length -> context_window -> max_input_tokens.
+  assert.equal(catalog[1].name, "Big · Zen");
+  assert.equal(catalog[1].context, 128_000);
+  assert.equal(catalog[0].model, "kimi-k31");
+  assert.equal(catalog[0].provider, "dumate");
+});
+
+test("catalogFromModelsPayload: accepts a bare array and garbage without throwing", () => {
+  assert.deepEqual(catalogFromModelsPayload([{ id: "p/m" }]).map((entry) => entry.id), ["p/m"]);
+  assert.deepEqual(catalogFromModelsPayload(null), []);
+  assert.deepEqual(catalogFromModelsPayload({ data: "nope" }), []);
+  assert.deepEqual(catalogFromModelsPayload({ data: [null, 1, "x", { id: 5 }] }), []);
+});
+
+test("outputOf: max_output_tokens wins, max_completion_tokens fallback, absent -> 0", () => {
+  assert.equal(outputOf({ max_output_tokens: 64_000, max_completion_tokens: 32_000 }), 64_000);
+  assert.equal(outputOf({ max_completion_tokens: 32_000 }), 32_000);
+  assert.equal(outputOf({ max_output_tokens: "16000" }), 16_000);
+  assert.equal(outputOf({ max_output_tokens: 0 }), 0);
+  assert.equal(outputOf({ max_output_tokens: -5 }), 0);
+  assert.equal(outputOf({}), 0);
+  assert.equal(outputOf(null), 0);
+});
+
+test("catalogFromModelsPayload carries the output window", () => {
+  const catalog = catalogFromModelsPayload(
+    payload([
+      { id: "p/out", context_length: 1_000_000, max_output_tokens: 64_000 },
+      { id: "p/fallback", max_completion_tokens: 32_000 },
+      { id: "p/unknown", context_length: 8_000 },
+    ]),
+  );
+  assert.deepEqual(
+    catalog.map((entry) => [entry.id, entry.output]),
+    [
+      ["p/fallback", 32_000],
+      ["p/out", 64_000],
+      ["p/unknown", 0],
+    ],
+  );
+});
+
+test("catalogFromModelsPayload captures modalities.input as a string array ([] when absent)", () => {
+  const catalog = catalogFromModelsPayload(
+    payload([
+      { id: "p/vision", modalities: { input: ["text", "image"], output: ["text"] } },
+      { id: "p/text", modalities: { input: ["text"] } },
+      { id: "p/none" },
+      { id: "p/empty", modalities: { input: [] } },
+      { id: "p/malformed", modalities: { input: "image" } },
+      { id: "p/noisy", modalities: { input: ["text", 42, "", null, "image"] } },
+      { id: "p/no-input-key", modalities: { output: ["text"] } },
+    ]),
+  );
+  assert.deepEqual(
+    catalog.map((entry) => [entry.id, entry.input]),
+    [
+      ["p/empty", []],
+      ["p/malformed", []],
+      ["p/no-input-key", []],
+      ["p/noisy", ["text", "image"]],
+      ["p/none", []],
+      ["p/text", ["text"]],
+      ["p/vision", ["text", "image"]],
+    ],
+  );
+});
+
+test("readModelsSnapshotFile: write -> read round-trip keeps context+output+input; absent/garbage -> null", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  const catalog = catalogFromModelsPayload(
+    payload([{ id: "dumate/kimi-k31", context_length: 1_000_000, max_output_tokens: 64_000, modalities: { input: ["text", "image"] } }]),
+  );
+  writeModelsFile(file, renderModelsJs(catalog));
+  assert.deepEqual(readModelsSnapshotFile(file), catalog, "the reader takes the array after the first =");
+  assert.deepEqual(readModelsSnapshotFile(file)[0], {
+    id: "dumate/kimi-k31",
+    provider: "dumate",
+    model: "kimi-k31",
+    name: "kimi-k31",
+    context: 1_000_000,
+    output: 64_000,
+    input: ["text", "image"],
+  });
+  // The pair resolvers read the modality straight off the snapshot.
+  const pair = { id: "auto", lead: "dumate/kimi-k31", worker: "dumate/kimi-k31" };
+  assert.deepEqual(resolveInputModalities(pair, { catalog: readModelsSnapshotFile(file) }), ["text", "image"]);
+
+  assert.equal(readModelsSnapshotFile(path.join(dir, "missing.js")), null, "a missing file is null, never a throw");
+  fs.writeFileSync(file, "window.MAGPIE_FUSION_MODELS = not json;", "utf8");
+  assert.equal(readModelsSnapshotFile(file), null, "unparsable content is null");
+  fs.writeFileSync(file, "// no assignment here", "utf8");
+  assert.equal(readModelsSnapshotFile(file), null, "a file without = is null");
+  fs.writeFileSync(file, 'window.MAGPIE_FUSION_MODELS = {"id":"p/m"};', "utf8");
+  assert.equal(readModelsSnapshotFile(file), null, "a non-array payload is not a catalog");
+});
+
+test("renderModelsJs: stable bytes for the same catalog, and the panel's global", () => {
+  const catalog = catalogFromModelsPayload(sample);
+  const first = renderModelsJs(catalog);
+  assert.equal(renderModelsJs(catalogFromModelsPayload(sample)), first);
+  assert.match(first, new RegExp(`window\\.${MODELS_GLOBAL} = \\[`));
+  assert.match(first, /"id":"dumate\/kimi-k31"/);
+  assert.doesNotMatch(first, /fusion\//);
+  assert.equal(renderModelsJs([]).includes("window.MAGPIE_FUSION_MODELS = [];"), true);
+});
+
+test("writeModelsFile: writes once, skips identical content, rewrites on change, leaves no temp files", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  const first = renderModelsJs(catalogFromModelsPayload(sample));
+
+  assert.deepEqual(writeModelsFile(file, first), { changed: true, file: path.resolve(file) });
+  assert.equal(fs.readFileSync(file, "utf8"), first);
+  assert.deepEqual(writeModelsFile(file, first), { changed: false, file: path.resolve(file) });
+
+  const second = renderModelsJs([]);
+  assert.equal(writeModelsFile(file, second).changed, true);
+  assert.equal(fs.readFileSync(file, "utf8"), second);
+
+  const leftovers = fs.readdirSync(dir).filter((name) => name.startsWith(".models.js.tmp-"));
+  assert.deepEqual(leftovers, [], "the atomic write must not leave temp files behind");
+});
+
+// ---- the .generated/ move (pathsStamp restart-loop fix, yetone/magpie#7198) --
+
+test("defaultModelsFile/defaultPairsFeedFile live under the plugin's .generated/ directory", () => {
+  assert.equal(path.basename(defaultModelsFile()), "models.js");
+  assert.equal(path.dirname(defaultModelsFile()), path.join(PLUGIN_DIR, ".generated"));
+  assert.equal(path.basename(defaultPairsFeedFile()), "pairs.js");
+  assert.equal(path.dirname(defaultPairsFeedFile()), path.join(PLUGIN_DIR, ".generated"));
+  // The directory must be dot-prefixed: that is the whole point (the stamp
+  // walk skips dot-prefixed directories).
+  assert.ok(path.basename(path.dirname(defaultModelsFile())).startsWith("."));
+});
+
+test(".generated is NOT in package.json files: runtime artifacts are never packed", () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
+  const files = Array.isArray(pkg.files) ? pkg.files : [];
+  assert.equal(files.some((entry) => String(entry).includes(".generated")), false, "files must not list .generated");
+  assert.equal(files.includes("models.js"), false, "models.js is a runtime artifact, never packed");
+  assert.equal(files.includes("pairs.js"), false, "pairs.js is a runtime artifact, never packed");
+});
+
+test("deleteLegacyGeneratedFiles deletes exactly the two legacy names and never throws", (t) => {
+  const lines = [];
+  const calls = [];
+  const fsImpl = {
+    unlinkSync(target) {
+      calls.push(target);
+      if (String(target).endsWith("models.js")) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    },
+  };
+  deleteLegacyGeneratedFiles({ fsImpl, log: (line) => lines.push(line) });
+  assert.equal(calls.length, 2, "exactly the two legacy names are deleted");
+  assert.deepEqual(
+    calls.map((target) => path.basename(target)).sort(),
+    ["models.js", "pairs.js"],
+    "only models.js and pairs.js, directly at the plugin root",
+  );
+  assert.ok(
+    calls.every((target) => path.dirname(target) === PLUGIN_DIR),
+    "the targets sit directly at the plugin root (never inside .generated/)",
+  );
+  assert.ok(lines.some((line) => /删除旧位置的 models\.js 失败/.test(line)), "a failure is one log line, never a throw");
+  assert.ok(lines.some((line) => /已删除旧位置的运行时产物 pairs\.js/.test(line)), "a success is logged too");
+
+  // The absent-file case is silent: no log lines at all.
+  const quiet = [];
+  deleteLegacyGeneratedFiles({
+    fsImpl: {
+      unlinkSync() {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+    },
+    log: (line) => quiet.push(line),
+  });
+  assert.deepEqual(quiet, [], "nothing to migrate -> nothing logged");
+});
+
+/**
+ * The pathsStamp-perspective regression test (yetone/magpie#7198): magpie's
+ * stampPath walk hashes path:mtime:size of every file under the plugin
+ * directory, SKIPPING dot-prefixed directories and node_modules. If any
+ * runtime write lands outside those skips, the host restarts every TTL cycle.
+ * This walk mirrors that rule and asserts the catalog/feed writes leave the
+ * stamp-visible view untouched.
+ */
+function stampView(root) {
+  const out = new Map();
+  const walk = (dir, rel) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === "node_modules") continue;
+      const full = path.join(dir, entry.name);
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith(".")) continue; // the stamp walk skips dot dirs
+        walk(full, relPath);
+        continue;
+      }
+      const stat = fs.statSync(full);
+      out.set(relPath, `${stat.mtimeMs}:${stat.size}`);
+    }
+  };
+  walk(root, "");
+  return out;
+}
+
+test("pathsStamp view: the TTL refresh and the pairs feed write leave no stamp-visible trace", async (t) => {
+  // A synthetic plugin root: config()/provider.models() write their artifacts
+  // under dir/.generated/, which the walk above skips. The stamp-visible view
+  // must be byte-identical before and after the full refresh cycle.
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, "panel.html"), "<html></html>");
+  fs.writeFileSync(path.join(dir, "index.mjs"), "// plugin");
+  const before = stampView(dir);
+
+  const pairsFile = path.join(dir, "pairs.json");
+  const previous = process.env.FUSION_PAIRS_FILE;
+  process.env.FUSION_PAIRS_FILE = pairsFile;
+  t.after(() => {
+    if (previous === undefined) delete process.env.FUSION_PAIRS_FILE;
+    else process.env.FUSION_PAIRS_FILE = previous;
+  });
+
+  let calls = 0;
+  const plugin = await FusionPlugin(
+    {
+      magpie: {},
+      modelsCatalogFetch: async () => {
+        calls += 1;
+        return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+      },
+      modelsCatalogFile: path.join(dir, ".generated", "models.js"),
+      pairsFeedFile: path.join(dir, ".generated", "pairs.js"),
+    },
+    {},
+  );
+  const config = {};
+  await plugin.config(config);
+  // Let the fire-and-forget catalog refresh finish.
+  for (let i = 0; i < 100 && calls === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  for (let i = 0; i < 100 && !fs.existsSync(path.join(dir, ".generated", "models.js")); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(calls, 1, "the catalog refresh ran");
+  await plugin.provider.models(config.provider.fusion);
+  assert.ok(fs.existsSync(path.join(dir, ".generated", "pairs.js")), "the feed was written");
+
+  // Force a second TTL refresh with CHANGED content (a new model arrives):
+  // even a real write must stay inside .generated/.
+  await plugin.catalog.refresh({ force: true });
+  const after = stampView(dir);
+  assert.deepEqual([...after.keys()].sort(), [...before.keys()].sort(), "no stamp-visible file appeared or vanished");
+  for (const [rel, stamp] of before) {
+    assert.equal(after.get(rel), stamp, `${rel}: mtime/size unchanged (the stamp walk sees nothing)`);
+  }
+  // The artifacts themselves exist, under the skipped directory.
+  assert.match(fs.readFileSync(path.join(dir, ".generated", "models.js"), "utf8"), /window\.MAGPIE_FUSION_MODELS = \[/);
+});
+
+test("refresher: a fetch failure logs and resolves null (never throws), and a later retry succeeds", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  const lines = [];
+  let calls = 0;
+  let fail = true;
+  const refresher = createModelsCatalogRefresher({
+    file,
+    ttlMs: 0,
+    log: (line) => lines.push(line),
+    fetchImpl: async () => {
+      calls += 1;
+      if (fail) throw new Error("ECONNREFUSED");
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  assert.equal(await refresher.refresh(), null);
+  assert.equal(calls, 1);
+  assert.equal(fs.existsSync(file), false);
+  assert.ok(lines.some((line) => /模型清单刷新失败/.test(line)));
+
+  fail = false;
+  const result = await refresher.refresh({ force: true });
+  assert.deepEqual(result, { changed: true, count: 4 });
+  assert.match(fs.readFileSync(file, "utf8"), /"id":"workbuddy\/hy4flash"/);
+});
+
+test("refresher: TTL skips a second attempt; force overrides it", async (t) => {
+  const dir = tempDir(t);
+  let calls = 0;
+  const hits = [];
+  const refresher = createModelsCatalogRefresher({
+    file: path.join(dir, "models.js"),
+    ttlMs: MODELS_TTL_MS,
+    fetchImpl: async () => {
+      calls += 1;
+      hits.push(calls);
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  await refresher.refresh();
+  assert.equal(await refresher.refresh(), null, "within the TTL nothing is fetched");
+  assert.equal(calls, 1);
+  await refresher.refresh({ force: true });
+  assert.equal(calls, 2);
+});
+
+test("refresher: single-flight folds concurrent refreshes into one fetch", async (t) => {
+  const dir = tempDir(t);
+  let calls = 0;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const refresher = createModelsCatalogRefresher({
+    file: path.join(dir, "models.js"),
+    fetchImpl: async () => {
+      calls += 1;
+      await gate;
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  const a = refresher.refresh();
+  const b = refresher.refresh();
+  assert.equal(a, b, "the second caller joins the in-flight run");
+  release();
+  await a;
+  assert.equal(calls, 1);
+});
+
+test("refresher: a failure backs off for the short TTL, a success for the long one", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  assert.deepEqual([MODELS_FAILURE_TTL_MS, MODELS_TTL_MS], [60_000, 600_000]);
+  let clock = 1_000_000;
+  let calls = 0;
+  let fail = true;
+  const refresher = createModelsCatalogRefresher({
+    file,
+    ttlMs: MODELS_TTL_MS,
+    failureTtlMs: MODELS_FAILURE_TTL_MS,
+    now: () => clock,
+    fetchImpl: async () => {
+      calls += 1;
+      if (fail) throw new Error("ECONNREFUSED");
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  assert.equal(await refresher.refresh(), null);
+  assert.equal(calls, 1);
+
+  clock += 30_000;
+  assert.equal(await refresher.refresh(), null, "inside the failure TTL nothing is retried");
+  assert.equal(calls, 1);
+
+  fail = false;
+  clock += 31_000;
+  assert.deepEqual(await refresher.refresh(), { changed: true, count: 4 }, "after ~60 s the retry runs");
+  assert.equal(calls, 2);
+
+  clock += 120_000;
+  assert.equal(await refresher.refresh(), null, "a success uses the 10-minute TTL");
+  assert.equal(calls, 2);
+});
+
+test("refresher: the fetch carries an abort timeout and a hung socket clears state", async (t) => {
+  const dir = tempDir(t);
+  // AbortSignal.timeout's timer is unref'd (it must not keep a host alive);
+  // this stub has no socket handle, so the test keeps the loop alive itself.
+  const keepAlive = setTimeout(() => {}, 5_000);
+  t.after(() => clearTimeout(keepAlive));
+  const seen = [];
+  const refresher = createModelsCatalogRefresher({
+    file: path.join(dir, "models.js"),
+    timeoutMs: 30,
+    fetchImpl: (url, init) => {
+      seen.push(init);
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true });
+      });
+    },
+  });
+  const started = Date.now();
+  assert.equal(await refresher.refresh(), null, "a hung fetch resolves null, never hangs the refresher");
+  assert.ok(Date.now() - started < 2000);
+  assert.ok(seen[0].signal instanceof AbortSignal, "the fetch receives an AbortSignal");
+
+  const before = seen.length;
+  await refresher.refresh({ force: true });
+  assert.equal(seen.length, before + 1, "a timed-out run must not leave `running` stuck");
+});
+
+test("refresher: touch() schedules on a timer and never blocks the caller", async (t) => {
+  const dir = tempDir(t);
+  let calls = 0;
+  const refresher = createModelsCatalogRefresher({
+    file: path.join(dir, "models.js"),
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  const returned = refresher.touch();
+  assert.equal(returned, undefined, "touch is fire-and-forget");
+  assert.equal(calls, 0, "the fetch is not started synchronously");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(calls, 1);
+  // Inside the TTL a touch does not even schedule a timer.
+  refresher.touch();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(calls, 1);
+});
+
+test("plugin wiring: config() touches the catalog, provider.models() does NOT fetch (P1-3)", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  const pairsFile = path.join(dir, "pairs.json");
+  const previous = process.env.FUSION_PAIRS_FILE;
+  process.env.FUSION_PAIRS_FILE = pairsFile;
+  t.after(() => {
+    if (previous === undefined) delete process.env.FUSION_PAIRS_FILE;
+    else process.env.FUSION_PAIRS_FILE = previous;
+  });
+
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+  };
+  const plugin = await FusionPlugin({ magpie: {}, modelsCatalogFetch: fetchImpl, modelsCatalogFile: file, pairsFeed: false }, {});
+
+  // The provider-listing hook runs inside magpie's own provider path; fetching
+  // the gateway from there is the wait loop P1-3 forbids.
+  const provider = { models: {} };
+  await plugin.provider.models(provider);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(calls, 0, "provider.models() must not start a catalog fetch");
+  assert.equal(fs.existsSync(file), false);
+
+  // config() only SCHEDULES the refresh; the call returns without waiting.
+  const config = {};
+  await plugin.config(config);
+  assert.equal(calls, 0, "config() must not await the fetch");
+  for (let i = 0; i < 50 && calls === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(calls, 1, "the scheduled refresh runs after config() returned");
+  for (let i = 0; i < 50 && !fs.existsSync(file); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.match(fs.readFileSync(file, "utf8"), /window\.MAGPIE_FUSION_MODELS = \[/);
+  assert.equal(config.provider.fusion.name, "Fusion");
+});
+
+test("plugin wiring: modelsCatalog:false disables the refresher entirely", async (t) => {
+  const dir = tempDir(t);
+  let calls = 0;
+  const plugin = await FusionPlugin(
+    {
+      magpie: {},
+      modelsCatalog: false,
+      pairsFeed: false,
+      modelsCatalogFetch: async () => {
+        calls += 1;
+        return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+      },
+      modelsCatalogFile: path.join(dir, "models.js"),
+    },
+    {},
+  );
+  await plugin.config({});
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(calls, 0);
+});
+
+// ---- config() model declarations -------------------------------------------
+
+describe("config() model declarations", () => {
+  it("declares the auto model with reasoning and a single max variant", async (t) => {
+    const dir = tempDir(t);
+    // An absent pairs file: the user's real ~/.magpie-fusion/pairs.json
+    // must not change the outcome (and must not be read at all).
+    const previous = process.env.FUSION_PAIRS_FILE;
+    process.env.FUSION_PAIRS_FILE = path.join(dir, "pairs.json");
+    t.after(() => {
+      if (previous === undefined) delete process.env.FUSION_PAIRS_FILE;
+      else process.env.FUSION_PAIRS_FILE = previous;
+    });
+
+    // modelsCatalog:false / pairsFeed:false keep config() free of side effects.
+    const plugin = await FusionPlugin(
+      {
+        magpie: {},
+        modelsCatalog: false,
+        pairsFeed: false,
+        modelsCatalogFile: path.join(dir, "models.js"),
+      },
+      {},
+    );
+    const config = {};
+    await plugin.config(config);
+    const auto = config.provider.fusion.models.auto;
+    assert.equal(auto.reasoning, true);
+    assert.deepEqual(auto.variants, { max: {} });
+  });
+});

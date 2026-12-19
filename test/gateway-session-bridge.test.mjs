@@ -1,0 +1,476 @@
+// gateway/session-bridge.mjs tests: attribution (which continuation belongs to
+// whom), the Lead-transcript sanitizer, pending-map lifecycle (abort, timeout),
+// session-key derivation and the synthesized SSE envelope.
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  WORKER_TOOL_ID_PREFIX,
+  buildToolResultBlocks,
+  composeSystem,
+  createSessionBridge,
+  deriveSessionKey,
+  elideOldToolResults,
+  isCancellationResult,
+  imageStubText,
+  lastToolResults,
+  messageText,
+  sanitizeClientMessages,
+  stripClientImages,
+  toolResultBlocks,
+  toolResultElisionPlaceholder,
+  toolResultText,
+  userTexts,
+  writeAssistantStream,
+} from "../gateway/session-bridge.mjs";
+
+function fakeRes() {
+  return {
+    headersSent: false,
+    written: [],
+    status: null,
+    headers: null,
+    ended: false,
+    writeHead(status, headers) {
+      this.status = status;
+      this.headers = headers;
+      this.headersSent = true;
+    },
+    write(chunk) {
+      this.written.push(String(chunk));
+      return true;
+    },
+    end(chunk) {
+      if (chunk !== undefined) this.written.push(String(chunk));
+      this.ended = true;
+    },
+    get body() {
+      return this.written.join("");
+    },
+  };
+}
+
+function parseSse(text) {
+  const events = [];
+  let current = null;
+  for (const line of text.split("\n")) {
+    if (line === "") {
+      if (current) events.push(current);
+      current = null;
+      continue;
+    }
+    const ev = /^event: (\S+)$/.exec(line);
+    if (ev) {
+      current = current ?? { event: null, data: null };
+      current.event = ev[1];
+      continue;
+    }
+    const data = /^data: (.*)$/.exec(line);
+    if (data) {
+      current = current ?? { event: null, data: null };
+      current.data = JSON.parse(data[1]);
+    }
+  }
+  return events;
+}
+
+// ---- message helpers ------------------------------------------------------
+
+test("deriveSessionKey: metadata wins, otherwise stable across turn growth", () => {
+  const first = { system: "sys", messages: [{ role: "user", content: "hi" }] };
+  const grown = { system: "sys", messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "yo" }, { role: "user", content: "again" }] };
+  assert.equal(deriveSessionKey(first), deriveSessionKey(grown));
+  assert.match(deriveSessionKey(first), /^conv:[0-9a-f]{20}$/);
+  assert.equal(deriveSessionKey({ ...first, metadata: { session_id: "abc" } }), "meta:abc");
+  assert.notEqual(deriveSessionKey({ system: "sys", messages: [{ role: "user", content: "different" }] }), deriveSessionKey(first));
+});
+
+test("sanitizeClientMessages drops worker-injected blocks and keeps the Lead's own", () => {
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "问题" }] },
+    { role: "assistant", content: [{ type: "text", text: "worker 说的话" }, { type: "tool_use", id: `${WORKER_TOOL_ID_PREFIX}abc`, name: "Read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: `${WORKER_TOOL_ID_PREFIX}abc`, content: "文件内容" }] },
+    { role: "assistant", content: [{ type: "text", text: "lead 说的话" }, { type: "tool_use", id: "toolu_lead_1", name: "Grep", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_lead_1", content: "grep 结果" }, { type: "text", text: "补充" }] },
+  ];
+  const clean = sanitizeClientMessages(messages);
+  assert.equal(clean.length, 3);
+  assert.equal(messageText(clean[0]), "问题");
+  assert.equal(clean[1].content[1].id, "toolu_lead_1");
+  assert.equal(clean[2].content.length, 2);
+  // A user message with only injected results disappears entirely.
+  assert.deepEqual(sanitizeClientMessages([messages[2]]), []);
+});
+
+// ---- vision passthrough (strip helper) -------------------------------------
+
+const IMAGE = (data) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+
+test("sanitizeClientMessages leaves image blocks untouched (default behavior unchanged)", () => {
+  const image = IMAGE("AAA=");
+  const clean = sanitizeClientMessages([{ role: "user", content: [{ type: "text", text: "看图" }, image] }]);
+  assert.equal(clean.length, 1);
+  assert.deepEqual(clean[0].content[1], image, "the image rides the Lead path verbatim");
+});
+
+test("stripClientImages: takes a user message's own images, leaves a stub, returns the blocks verbatim", () => {
+  const a = IMAGE("AAA=");
+  const b = IMAGE("BBB=");
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "这两张图" }, a, { type: "text", text: "有什么区别？" }] },
+    { role: "user", content: [b] },
+    { role: "user", content: [{ type: "text", text: "没有图" }] },
+    { role: "user", content: "纯字符串" },
+  ];
+  const { messages: stripped, images } = stripClientImages(messages);
+  assert.deepEqual(images, [a, b], "stripped blocks in transcript order, source payload unchanged");
+  assert.notEqual(images[0], a, "returned blocks are copies, not the client's objects");
+  // First message: one stub replaces both positions — it sits where the FIRST image was.
+  assert.deepEqual(
+    stripped[0].content.map((block) => block.type),
+    ["text", "text", "text"],
+  );
+  assert.equal(stripped[0].content[0].text, "这两张图");
+  assert.equal(stripped[0].content[1].text, imageStubText(1));
+  assert.equal(stripped[0].content[2].text, "有什么区别？", "text after the picture keeps its order");
+  // A message that held only images is left with the stub alone.
+  assert.equal(stripped[1].content.length, 1);
+  assert.equal(stripped[1].content[0].type, "text");
+  // Untouched messages are the same objects; the input list is not mutated.
+  assert.equal(stripped[2], messages[2]);
+  assert.equal(stripped[3], messages[3]);
+  assert.equal(messages[0].content.length, 3);
+});
+
+test("stripClientImages: several images in one message count once in the stub", () => {
+  const { messages: stripped, images } = stripClientImages([{ role: "user", content: [IMAGE("A="), IMAGE("B="), IMAGE("C=")] }]);
+  assert.equal(images.length, 3);
+  assert.equal(stripped[0].content.length, 1);
+  assert.equal(stripped[0].content[0].text, imageStubText(3));
+  assert.match(imageStubText(3), /^\[图片提示\] 用户本轮附了 3 张图片/);
+});
+
+test("stripClientImages: images inside tool_result blocks and assistant messages pass through untouched", () => {
+  const nested = IMAGE("nested=");
+  const assistantImage = IMAGE("assistant=");
+  const messages = [
+    { role: "assistant", content: [{ type: "text", text: "ok" }, assistantImage] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_lead_1", content: [{ type: "image", source: nested.source }] }] },
+  ];
+  const { messages: stripped, images } = stripClientImages(messages);
+  assert.deepEqual(images, [], "nothing is forwarded");
+  assert.equal(stripped[0], messages[0], "assistant message untouched");
+  assert.equal(stripped[1], messages[1], "the tool_result observation stays whole for the Lead");
+});
+
+test("stripClientImages: no images or non-array input returns the list itself", () => {
+  const list = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
+  const result = stripClientImages(list);
+  assert.equal(result.messages, list, "no copy when nothing is stripped");
+  assert.deepEqual(result.images, []);
+  // A non-array is read as an empty transcript, like sanitizeClientMessages.
+  assert.deepEqual(stripClientImages("nope"), { messages: [], images: [] });
+});
+
+test("toolResultBlocks/lastToolResults/userTexts read the anthropic shapes", () => {
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "第一条" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: "结果" }] }] },
+  ];
+  const results = lastToolResults(messages);
+  assert.equal(results.length, 1);
+  assert.equal(toolResultText(results[0]), "结果");
+  assert.deepEqual(toolResultBlocks({ role: "user", content: "plain" }), []);
+  assert.deepEqual(userTexts(messages), ["第一条"]);
+  // A trailing text-only user turn is a new instruction, not a continuation.
+  const trailing = [...messages, { role: "user", content: [{ type: "text", text: "第二条" }] }];
+  assert.deepEqual(lastToolResults(trailing), []);
+  assert.deepEqual(userTexts(trailing), ["第一条", "第二条"]);
+});
+
+test("composeSystem keeps both the role prompt and the client system", () => {
+  assert.equal(composeSystem("role", ""), "role");
+  assert.equal(composeSystem("", "client"), "client");
+  assert.match(composeSystem("role", [{ type: "text", text: "client" }]), /^role\n\n---\n\nclient$/);
+});
+
+test("isCancellationResult recognises a user Stop result and ignores plain failures", () => {
+  assert.equal(isCancellationResult({ type: "tool_result", is_error: true, content: "Interrupted by user" }), true);
+  assert.equal(isCancellationResult({ type: "tool_result", is_error: true, content: "The user doesn't want to proceed with this tool use." }), true);
+  assert.equal(isCancellationResult({ type: "tool_result", is_error: true, content: "用户拒绝了这个工具调用" }), true);
+  assert.equal(isCancellationResult({ type: "tool_result", is_error: true, content: "ENOENT: no such file" }), false);
+  assert.equal(isCancellationResult({ type: "tool_result", content: "Interrupted by user" }), false, "requires is_error");
+  assert.equal(isCancellationResult({ type: "text", text: "Interrupted by user" }), false);
+});
+
+// ---- pending map ----------------------------------------------------------
+
+test("classify: new turn, worker continuation, lead continuation, waiting, unknown", () => {
+  const bridge = createSessionBridge({ timeoutMs: 0 });
+  assert.deepEqual(bridge.classify({ sessionKey: "s", toolResultIds: [] }), { kind: "new-turn" });
+
+  const worker = bridge.register({ owner: "worker", sessionKey: "s", name: "Read", workerToolUseId: "upstream-1" });
+  const lead = bridge.register({ owner: "lead", sessionKey: "s", name: "Grep" });
+  assert.equal(bridge.classify({ sessionKey: "s", toolResultIds: [worker.id] }).kind, "worker");
+  assert.equal(bridge.classify({ sessionKey: "s", toolResultIds: [lead.id] }).kind, "lead");
+  assert.equal(bridge.classify({ sessionKey: "s", toolResultIds: ["toolu_unknown"] }).kind, "unknown");
+
+  const worker2 = bridge.register({ owner: "worker", sessionKey: "s", name: "Glob" });
+  const partial = bridge.classify({ sessionKey: "s", toolResultIds: [worker.id] });
+  assert.equal(partial.kind, "waiting");
+  assert.deepEqual(partial.missing, [worker2.id]);
+
+  const taken = bridge.take([worker.id, lead.id, worker2.id]);
+  assert.equal(taken.length, 3);
+  assert.equal(bridge.stats().total, 0);
+  assert.equal(bridge.classify({ sessionKey: "s", toolResultIds: [worker.id] }).kind, "unknown");
+});
+
+test("register rejects duplicate ids and take maps to the upstream worker id", () => {
+  const bridge = createSessionBridge({ timeoutMs: 0 });
+  const entry = bridge.register({ id: "fixed-id", owner: "worker", sessionKey: "s", name: "Read", workerToolUseId: "toolu_up_9" });
+  assert.throws(() => bridge.register({ id: "fixed-id", owner: "worker", sessionKey: "s" }), /duplicate/);
+  const blocks = buildToolResultBlocks([entry], [
+    { type: "tool_result", tool_use_id: "fixed-id", content: "hello" },
+  ]);
+  assert.deepEqual(blocks, [{ type: "tool_result", tool_use_id: "toolu_up_9", content: "hello" }]);
+});
+
+test("abortSession clears the session's pending entries and reports them once", () => {
+  const abandoned = [];
+  const bridge = createSessionBridge({ timeoutMs: 0, onAbandon: (info) => abandoned.push(info) });
+  bridge.register({ owner: "worker", sessionKey: "s", name: "Read" });
+  bridge.register({ owner: "lead", sessionKey: "s", name: "Grep" });
+  bridge.register({ owner: "worker", sessionKey: "other", name: "Read" });
+  const dropped = bridge.abortSession("s", "client_aborted");
+  assert.equal(dropped.length, 2);
+  assert.equal(abandoned.length, 1);
+  assert.equal(abandoned[0].reason, "client_aborted");
+  assert.equal(bridge.stats().total, 1);
+  assert.equal(bridge.forSession("other").length, 1);
+});
+
+test("pending timeout abandons the entry and fires onAbandon", async () => {
+  const abandoned = [];
+  const bridge = createSessionBridge({ timeoutMs: 25, onAbandon: (info) => abandoned.push(info) });
+  const entry = bridge.register({ owner: "worker", sessionKey: "s", name: "Read" });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(bridge.has(entry.id), false);
+  assert.equal(abandoned.length, 1);
+  assert.equal(abandoned[0].reason, "pending_timeout");
+});
+
+// ---- response writer ------------------------------------------------------
+
+test("writeAssistantStream: text + tool_use blocks, stop_reason tool_use", () => {
+  const res = fakeRes();
+  const out = writeAssistantStream(res, {
+    model: "auto",
+    stream: true,
+    texts: ["先读文件"],
+    toolUses: [{ id: "toolu_fusionw_1", name: "Read", input: { path: "a.mjs" } }],
+    usage: { input_tokens: 12, output_tokens: 7 },
+  });
+  assert.equal(out.stopReason, "tool_use");
+  assert.equal(res.status, 200);
+  assert.match(res.headers["content-type"], /text\/event-stream/);
+  const events = parseSse(res.body);
+  assert.deepEqual(
+    events.map((event) => event.event),
+    ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"],
+  );
+  const start = events.find((event) => event.event === "message_start");
+  assert.equal(start.data.message.model, "auto");
+  assert.equal(start.data.message.usage.input_tokens, 12);
+  const toolStart = events[4].data.content_block;
+  assert.deepEqual({ id: toolStart.id, name: toolStart.name, type: toolStart.type }, { id: "toolu_fusionw_1", name: "Read", type: "tool_use" });
+  assert.deepEqual(JSON.parse(events[5].data.delta.partial_json), { path: "a.mjs" });
+  assert.equal(events[7].data.delta.stop_reason, "tool_use");
+  assert.equal(events[7].data.usage.output_tokens, 7);
+});
+
+test("writeAssistantStream: non-stream request aggregates into one message", () => {
+  const res = fakeRes();
+  const out = writeAssistantStream(res, { model: "auto", stream: false, texts: ["答案"], toolUses: [] });
+  assert.equal(out.stopReason, "end_turn");
+  const body = JSON.parse(res.body);
+  assert.equal(body.type, "message");
+  assert.deepEqual(body.content, [{ type: "text", text: "答案" }]);
+  assert.equal(body.stop_reason, "end_turn");
+});
+
+// ---- lead context aging (elideOldToolResults, 2026-11-26) -------------------
+
+/**
+ * A transcript of `count` assistant(tool_use Read) + user(tool_result) pairs.
+ * Each result's content is ~2 KB of ASCII so the byte accounting is exact.
+ */
+function agedTranscript(count, { name = () => "Read", isError = () => false } = {}) {
+  const messages = [];
+  for (let index = 0; index < count; index += 1) {
+    messages.push({ role: "assistant", content: [{ type: "tool_use", id: `toolu_age_${index}`, name: name(index), input: { index } }] });
+    messages.push({
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: `toolu_age_${index}`,
+          content: `result ${index}: ${"x".repeat(2000)}`,
+          ...(isError(index) ? { is_error: true } : {}),
+        },
+      ],
+    });
+  }
+  return messages;
+}
+
+test("elideOldToolResults: under budget returns the same array reference; the input is untouched", () => {
+  const messages = agedTranscript(3);
+  const before = JSON.stringify(messages);
+  const result = elideOldToolResults(messages, { budgetBytes: 10_000_000 });
+  assert.equal(result.messages, messages, "under budget the original array comes back by reference");
+  assert.equal(result.elided, 0);
+  assert.equal(result.freedBytes, 0);
+  assert.equal(JSON.stringify(messages), before);
+
+  // No usable budget behaves like the disabled switch, never like zero.
+  const noBudget = elideOldToolResults(messages, {});
+  assert.equal(noBudget.messages, messages);
+  assert.equal(noBudget.elided, 0);
+});
+
+test("elideOldToolResults: oldest first until under budget; the newest keepRecent results never change", () => {
+  const messages = agedTranscript(20);
+  const originalBytes = Buffer.byteLength(JSON.stringify(messages));
+  const budgetBytes = originalBytes - 5_000; // a few 2 KB blocks must go
+  const result = elideOldToolResults(messages, { budgetBytes, keepRecent: 12 });
+  assert.ok(result.elided >= 1);
+  // 20 results - 12 recent = the 8 oldest are the only eligible ones.
+  assert.ok(result.elided <= 8, `never outside the eligible window (elided ${result.elided})`);
+  const originalBlocks = messages.filter((message) => message.role === "user").map((message) => message.content[0]);
+  const elidedBlocks = result.messages.filter((message) => message.role === "user").map((message) => message.content[0]);
+  for (let index = 0; index < result.elided; index += 1) {
+    assert.equal(elidedBlocks[index].content, toolResultElisionPlaceholder(originalBlocks[index].content.length));
+  }
+  for (let index = result.elided; index < 8; index += 1) {
+    assert.match(elidedBlocks[index].content, /^result /, "candidates beyond the budget stay verbatim");
+  }
+  for (let index = 8; index < 20; index += 1) {
+    assert.match(elidedBlocks[index].content, /^result /, "the newest 12 results are untouchable");
+  }
+  assert.equal(result.freedBytes > 0, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(result.messages)) <= budgetBytes, "the elided copy fits the budget");
+  assert.equal(Buffer.byteLength(JSON.stringify(messages)), originalBytes, "the input transcript was not modified");
+});
+
+test("elideOldToolResults: fusion_*, protectedNames and is_error results are never elided", () => {
+  const messages = agedTranscript(20, {
+    name: (index) => (index === 0 ? "fusion_delegate" : index === 1 ? "Bash" : index === 3 ? "fusion_custom_tool" : "Read"),
+    isError: (index) => index === 2,
+  });
+  // Budget 0 forces every eligible candidate; only protection can keep a block.
+  const result = elideOldToolResults(messages, { budgetBytes: 0, keepRecent: 12, protectedNames: ["Bash"] });
+  const blocks = result.messages.filter((message) => message.role === "user").map((message) => message.content[0]);
+  // Eligible window = indices 0..7. 0 (fusion_ prefix), 1 (protectedNames),
+  // 2 (is_error) and 3 (fusion_ prefix) must survive; 4..7 are elided.
+  for (const index of [0, 1, 2, 3]) assert.match(blocks[index].content, /^result /, `index ${index} is protected`);
+  for (const index of [4, 5, 6, 7]) assert.match(blocks[index].content, /^\[已省略的历史工具输出：/);
+  for (let index = 8; index < 20; index += 1) assert.match(blocks[index].content, /^result /);
+  assert.equal(result.elided, 4);
+});
+
+test("elideOldToolResults: string and blocks content both elide; images are replaced whole", () => {
+  const longText = `text: ${"y".repeat(1000)}`;
+  const blockContent = [
+    { type: "text", text: longText, cache_control: { type: "ephemeral" } },
+    { type: "text", text: "second part" },
+  ];
+  const imageContent = [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }];
+  const messages = [
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_s", name: "Read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_s", content: longText }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_b", name: "Read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_b", content: blockContent, cache_control: { type: "ephemeral" } }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_i", name: "Read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_i", content: imageContent }] },
+  ];
+  const result = elideOldToolResults(messages, { budgetBytes: 0, keepRecent: 0 });
+  assert.equal(result.elided, 3);
+  const [stringBlock, blocksBlock, imageBlock] = result.messages
+    .filter((message) => message.role === "user")
+    .map((message) => message.content[0]);
+  assert.equal(stringBlock.content, toolResultElisionPlaceholder(longText.length));
+  assert.equal(blocksBlock.content, toolResultElisionPlaceholder(JSON.stringify(blockContent).length));
+  assert.equal(imageBlock.content, toolResultElisionPlaceholder(JSON.stringify(imageContent).length));
+  // Every other block field survives (cache_control included); only content changed.
+  assert.deepEqual(blocksBlock.cache_control, { type: "ephemeral" });
+  assert.equal(typeof blocksBlock.content, "string");
+});
+
+test("elideOldToolResults: content not larger than its placeholder is skipped (eliding would grow it)", () => {
+  const messages = [
+    { role: "assistant", content: [{ type: "tool_use", id: "toolu_tiny", name: "Read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_tiny", content: "ok" }] },
+  ];
+  const result = elideOldToolResults(messages, { budgetBytes: 0, keepRecent: 0 });
+  assert.equal(result.elided, 0);
+  assert.equal(result.messages, messages);
+  assert.equal(messages[1].content[0].content, "ok");
+});
+
+test("elideOldToolResults: a result with no assistant tool_use name is skipped conservatively", () => {
+  const messages = agedTranscript(20);
+  // Break the id -> name mapping for the oldest result only (a sanitized or
+  // truncated transcript can lose the assistant block that carried the name).
+  messages[0].content[0].id = "toolu_renamed_away";
+  const result = elideOldToolResults(messages, { budgetBytes: 0, keepRecent: 12 });
+  const blocks = result.messages.filter((message) => message.role === "user").map((message) => message.content[0]);
+  assert.match(blocks[0].content, /^result 0:/, "an unclassifiable result is never elided");
+  for (let index = 1; index < 8; index += 1) {
+    assert.match(blocks[index].content, /^\[已省略的历史工具输出：/, `index ${index} is classifiable and elided`);
+  }
+  assert.equal(result.elided, 7);
+});
+
+test("elideOldToolResults: freedBytes matches the actual JSON delta even with escaped content", () => {
+  // Reviewer case: raw UTF-8 lengths under-count JSON's escaping (quotes,
+  // newlines, backslashes), which used to over-elide. Both sides of the
+  // decrement are JSON-encoded now, so before - after == freedBytes exactly.
+  const escaped = 'x"\n\\'.repeat(300);
+  const messages = [];
+  for (let index = 0; index < 20; index += 1) {
+    messages.push({ role: "assistant", content: [{ type: "tool_use", id: `toolu_esc_${index}`, name: "Read", input: {} }] });
+    messages.push({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: `toolu_esc_${index}`, content: index < 8 ? escaped : `result ${index}` }],
+    });
+  }
+  const before = Buffer.byteLength(JSON.stringify(messages));
+  const budgetBytes = before - 100;
+  const result = elideOldToolResults(messages, { budgetBytes, keepRecent: 12 });
+  const after = Buffer.byteLength(JSON.stringify(result.messages));
+  assert.equal(result.elided, 1, "one escaped block is enough to cover a 100-byte deficit");
+  assert.equal(before - after, result.freedBytes, "the accounting is exact in JSON bytes");
+  assert.ok(after <= budgetBytes);
+});
+
+test("elideOldToolResults: deterministic, non-mutating, pairing-preserving, other fields kept", () => {
+  const messages = agedTranscript(20);
+  messages[1].content[0].cache_control = { type: "ephemeral" };
+  const snapshot = structuredClone(messages);
+  const first = elideOldToolResults(messages, { budgetBytes: 20_000, keepRecent: 12 });
+  const second = elideOldToolResults(messages, { budgetBytes: 20_000, keepRecent: 12 });
+  assert.deepEqual(messages, snapshot, "the input is never modified");
+  assert.equal(JSON.stringify(first.messages), JSON.stringify(second.messages), "same input, byte-identical output");
+  assert.deepEqual(first.freedBytes, second.freedBytes);
+  // Every tool_use still has exactly one tool_result carrying its id.
+  const toolUseIds = first.messages.flatMap((message) =>
+    Array.isArray(message.content) ? message.content.filter((block) => block.type === "tool_use").map((block) => block.id) : [],
+  );
+  const resultIds = first.messages.flatMap((message) =>
+    Array.isArray(message.content) ? message.content.filter((block) => block.type === "tool_result").map((block) => block.tool_use_id) : [],
+  );
+  assert.deepEqual(resultIds, toolUseIds, "pairing order and ids are intact");
+  assert.deepEqual(first.messages[1].content[0].cache_control, { type: "ephemeral" });
+});

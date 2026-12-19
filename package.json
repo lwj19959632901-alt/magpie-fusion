@@ -1,0 +1,52 @@
+{
+  "name": "magpie-fusion",
+  "version": "0.12.0",
+  "description": "Fusion (Lead + Worker) as a Magpie provider: one model id per preset lead/worker pair, all routed through the local Magpie gateway",
+  "type": "module",
+  "main": "gateway/plugin/index.mjs",
+  "exports": "./gateway/plugin/index.mjs",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lwj19959632901-alt/magpie-fusion.git"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "fusion",
+    "lead-worker",
+    "anthropic"
+  ],
+  "files": [
+    "gateway/*.mjs",
+    "gateway/prompts/*.md",
+    "gateway/plugin/*.mjs",
+    "gateway/plugin/*.js",
+    "gateway/plugin/*.html",
+    "gateway/plugin/*.json",
+    "gateway/plugin/README.md",
+    "src/paths.mjs",
+    "src/state.mjs"
+  ],
+  "magpie": {
+    "name": "Fusion",
+    "summary": {
+      "en": "Lead + Worker fusion for any Magpie provider: a frontier Lead plans, delegates and reviews while a cheaper Worker executes; one model id per preset pair.",
+      "zh": "把 Lead + Worker 的 Fusion 编排作为 Magpie 供应商：强模型 Lead 规划、委派与验收，便宜模型 Worker 执行；每组预设对暴露一个模型 id。"
+    },
+    "maxConcurrency": 2,
+    "panels": [
+      {
+        "slot": "provider",
+        "file": "gateway/plugin/panel.html",
+        "title": "Fusion"
+      }
+    ],
+    "options": {
+      "leadModel": "",
+      "workerModel": "",
+      "pairs": [],
+      "servicePort": 39427
+    }
+  }
+}

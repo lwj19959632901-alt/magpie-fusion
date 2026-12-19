@@ -1,0 +1,185 @@
+# gateway/UPSTREAM.md — provenance record for the Fusion gateway (Stage 1 + 2)
+
+Everything under `gateway/` is Apache-2.0, same as the rest of this repository.
+This file records what was adapted, consulted, or written fresh, per the
+Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
+预审修订).
+
+> **2026-11-18 note.** The standalone 127.0.0.1:3426 gateway was retired once the
+> engine moved into the Magpie plugin (`gateway/plugin/`). Deleted:
+> `server.mjs`, `admin.mjs`, `providers.mjs`, `lead-config.mjs`,
+> `register-provider.mjs`, `serve.ps1`, `serve.vbs`, plus the six tests that
+> covered them. Rows below naming those files are history: they record what was
+> copied or consulted at the time, not files that still exist.
+>
+> **2026-12-19 note.** The ZCode-plugin-era surface was removed entirely
+> (`.zcode-plugin/`, `hostpatch/`, `mcp/`, `hooks/`, `commands/`, `skills/`,
+> `workflow/`, `recon/`, `bench/`, `docs/` and their tests; `src/` keeps only
+> `paths.mjs` + `state.mjs`). This repository is now the Magpie plugin
+> `magpie-fusion` alone.
+
+## Adapted from upstream (code with a source)
+
+| # | Source | Version | What was taken | Where it lives now | Why | What changed |
+|---|--------|---------|----------------|--------------------|-----|--------------|
+| 1 | `aa2246740/dsh-model-fusion` (https://github.com/aa2246740/dsh-model-fusion), `src/host/native-selection.ts:11-14` | 0.2.11 (npm package == GitHub HEAD, verified 2026-11-18) | The Fusion selection constants: `FUSION_PROVIDER` / `FUSION_MODEL` / `isFusionSelection` | `gateway/plugin/routes.mjs` (provider/model split) | These three lines are the whole "Fusion is a provider named X with a model named auto" contract; copying them keeps DSH semantics as the reference point | Provider id is now `fusion` (the Magpie provider id); predicate rewritten from TS arrow to plain JS function, same semantics |
+| 2 | same repo, `src/dsh-model-fusion.ts:41-48` (apply() assembly line) | 0.2.11 | The startup shape: read config -> build store/routes -> install selection (as a commented skeleton, not literal code) | `gateway/server.mjs` `createGatewayServer()` (routes -> state -> listen order) | DSH's apply() shows what minimal fusion assembly needs; Stage 1 keeps only config + routes + call state | All Cordis `ctx.effect` / adapter registration replaced by a plain HTTP server; no store in Stage 1 (SQLite lands in Stage 2) |
+| 5 | same repo, `src/host/coordinator.ts:1246-1385` (delegate) | 0.2.11 | Work-order construction, the `mode` split (`implement`/`explore`/`text`), allowedPaths/checks freeze, the "settle the current writer first" refusal | `gateway/coordinator.mjs` `buildWorkOrder()` + the `fusion_delegate` branch of `dispatchFusionTool()` | The order is the contract the Worker is briefed with and the Lead reviews against; the shape must stay recognisable | No write leases, no effects registry, no workspace snapshot (Stage 2 records `baseSnapshot: "gateway:v1-no-snapshot"`); dispatch goes to an in-gateway Worker loop instead of `ctx.subagents`; `block=false` accepted but logged as unsupported (blocking semantics always) |
+| 6 | same repo, `src/host/coordinator.ts:1392-1405` (`#requirements`) | 0.2.11 | Verbatim-quote validation: 1-20 quotes, 4-600 chars, whitespace-insensitive containment in the user's own messages, paraphrase rejected with the missing quotes named | `gateway/coordinator.mjs` `normalizeRequirements()` + `assertRequirementQuotes()` | A Worker "personalising" a required literal is the failure mode this check exists for; the Lead must not paraphrase requirements | Throws a `FusionError` (`requirements_*`) instead of `Error`; the request text list comes from the sanitized client transcript instead of DSH session events; `implement` still requires at least one quote, `explore`/`text` do not |
+| 7 | same repo, `src/host/coordinator.ts:1336-1346` (brief assembly) | 0.2.11 | Section order and wording: verbatim user request -> hard requirements -> stage brief -> frozen work order JSON -> acceptance commands; pre-existing-failure block omitted | `gateway/coordinator.mjs` `assembleBrief()` | The brief is the only thing the Worker sees; DSH tuned this composition against real cheap-model handoffs | The acceptance block says explicitly that this gateway records but does not execute commands (Stage 2); no baseline/allowedFailures block (Stage 3) |
+| 8 | same repo, `src/host/coordinator.ts:1489-1500` (rework) + `:118-130` (`normalizeChecks`) | 0.2.11 | Rework continues the same Worker with new Lead-authored feedback; scope only ever expands; check normalization defaults (`check-N`, description = command, kind inferred from parser) | `gateway/coordinator.mjs` `applyRework()` + `normalizeChecks()` | The rework direction is what keeps the pair cheaper than re-delegating; the check defaults exist because a rejected call makes the expensive Lead regenerate its whole brief | Delivered through `fusion_delegate.reworkFeedback` (the five-tool v1 face has no `fusion_rework`); the rework limit is enforced from the order policy; added paths recorded as `work-order/scope-expanded` |
+| 9 | same repo, `src/host/coordinator.ts:1716-1760` (review) + `#assertRequirementVerdicts` | 0.2.11 | Accept requires a substantive reason and one `{index, met, evidence}` verdict per user requirement (evidence names a file/line or test; spans missing from the diff must be addressed) | `gateway/coordinator.mjs` `recordReview()` + `assertRequirementVerdicts()`, reached through `fusion_finish_direct` | Without per-requirement verdicts the accept is a rubber stamp; the review is the Lead's only product | No `fusion_review_result` in v1 (Stage 3), no diff-span check (no snapshots), no review tickets/generations; `verification` stays `unverified` because no acceptance command runs |
+| 10 | same repo, `src/host/coordinator.ts:1764-1860` (pause/reconcile) | 0.2.11 | The minimal abandon transitions: stop-requested -> paused, drop pending effects, record the reason | `gateway/coordinator.mjs` `abortSession()` + `gateway/session-bridge.mjs` `abortSession()` | A user Stop must not leave a Worker waiting on a tool_result that will never arrive | Reconcile/recovery events removed (no native effects to inspect); the reason strings are `client_aborted` / `client_write_failed` / `pending_timeout` / `worker_missing` / `gateway_closed` |
+| 11 | same repo, `src/host/coordinator.ts:1875-2041` (tool surface) | 0.2.11 | Tool names, descriptions and parameter shape for delegate / submit_result / read_state / takeover / finish_direct | `gateway/coordinator.mjs` `FUSION_TOOLS` | Keeping names and argument semantics lets DSH prompt experience transfer | `ctx.tools.register` replaced by a plain anthropic tools array appended to the Lead's LLM request; exactly five v1 tools (no evidence/explore/delegate_text/rework/wait/review_result); `fusion_finish_direct` additionally carries the accept verdicts |
+| 12 | same repo, `src/host/native-worker.ts:63-166` (start/continue/settle/stop) | 0.2.11 | Worker semantics: independent persistent context, a turn ends only on submit, feedback continues the same context, stop is explicit | `gateway/worker.mjs` `createWorkerLoop()` | These are the semantics that make "Lead decides, Worker persists" work at all | The execution body is a step machine in this process, not `ctx.subagents`; `settle` becomes "fusion_submit_result ends the turn"; `stop` becomes `abort()` with an in-memory (non-persistent) message list |
+| 13 | same repo, `src/task/reducer.ts` (679 lines) + `src/task/state.ts` | 0.2.11 | The event-sourced reduction and its guards: seq continuity, terminal phases reject later events, work-order identity conflict, report -> REVIEWING, review decision -> COMPLETED/REWORK/NEEDS_DECISION, pause/resume | `gateway/store.mjs` `reduce()` + `reduceAll()` | A durable, replayable task record is the only way the state page and later stages can trust what happened | Leases, approvals, review tickets, checkpoints, recovery/effects events dropped; `report/submitted` goes straight to REVIEWING (no separate validation step); added gateway-only events `worker/call`, `receipt/recorded`, `worker/aborted`, `work-order/reworked`; I/O is node:sqlite via `src/state.mjs`'s openDb/withTransaction |
+| 14 | same repo, `prompts/model-lead.md`, `prompts/model-worker.md`, `prompts/compact.md` | 0.2.11 | Role split, delegation discipline, verbatim requirement handling, review proportionality, submit contract, checkpoint template | `gateway/prompts/*.md` (Chinese rewrite) + `gateway/prompts.mjs` (loader + sha256 digests) | The prompts are half the behaviour; the digest block is the `profile/resolve.ts:71 promptDigests` contract | DSH host claims removed (no Host read-only sandbox, no native evidence tool, no frozen check runner); replaced with what this gateway actually enforces; `Sidekick` -> `Worker`; the Lead's five tools and the "accept is reviewed, not verified" rule stated explicitly |
+| 15 | same repo, `src/host/workspace.ts:24-142` (`pathAllowed`/`workspacePath`) | 0.2.11 | Consulted for the Stage 3 path gate | not yet used | The allowlist logic was the planned resident of `gateway/guard.mjs` in Stage 3 | Not copied: `allowedPaths` was recorded in the order but enforced only by the client's native permissions; the port plan put the hard gate in Stage 3 (never built) |
+
+Upstream license: Apache-2.0 (https://github.com/aa2246740/dsh-model-fusion — LICENSE preserved upstream; this repo ships the same license). No NOTICE file upstream at 0.2.11.
+
+## Stage 2 deviations from the task book (explicit)
+
+1. **Upstream calls are non-streaming.** `gateway/llm.mjs` calls the lead/worker
+   routes with `stream:false` and `gateway/session-bridge.mjs` synthesizes the
+   client-facing SSE stream from the aggregated message. Reason: the gateway must
+   inspect the complete content block list to separate internal Fusion tools from
+   client tools. Consequence: the client sees the Lead's text as one delta per
+   response, not token by token.
+2. **No `fusion_review_result` / `fusion_rework` / `fusion_wait` tools in v1.**
+   The five-tool face is the task book's set; rework is
+   `fusion_delegate.reworkFeedback`, wait is the blocking default, and the accept
+   decision rides on `fusion_finish_direct` (with requirement verdicts).
+3. **No workspace snapshots, no acceptance-command execution.** The order
+   records `baseSnapshot: "gateway:v1-no-snapshot"` and a normalized `checks`
+   array (an extra field beside the contract's `acceptance` criteria, needed so
+   the brief and Stage 3's runner share one normalized shape), but nothing runs
+   them; an accept is recorded as `verification: unverified` and the Lead is
+   told to say so. Snapshots, path gates and receipts are Stage 3.
+4. **The Worker's in-memory context does not survive a gateway restart.** A
+   later `tool_result` for a lost id is refused with a 400 that says the pending
+   Worker is gone (tested); the durable task record keeps the history.
+5. **`fusion_takeover` only records the intent.** v1 has no write tools in the
+   Lead's face, so takeover cannot unlock writing until Stage 3; it does unlock
+   `fusion_submit_result` for a Lead-authored correction.
+
+## Consulted, not copied
+
+| # | Source | What was consulted | Adopted | Explicitly NOT adopted |
+|---|--------|--------------------|---------|------------------------|
+| 3 | In-house `cloud-proxy.mjs` `loadZcodeProviders()` (:81-105), a local workspace utility not shipped in this repository | How to read provider_config.json's providerRules + modelConfigRules defensively | The defensive parse shape (asArray over numeric-key objects, enabled check, access.apiKey / api.baseUrl extraction) | The `^https:` baseUrl filter (:103) — the gateway's whole purpose is 127.0.0.1 upstreams; also its env-based path discovery in favor of explicit file order (PLAN P1-1) |
+| 4 | same file, SSE aggregate/passthrough dual-mode (:128-149 area + `/v1/messages` block :809-875) | Dual-mode handling (stream vs non-stream), Anthropic SSE event envelope | lead mode pipes per-chunk; echo mode emits the same message_start/content_block_*/message_delta/message_stop envelope | The reasoning coalescer and WB-lane rt single-flight machinery (irrelevant here) |
+
+## Original to this repository
+
+* `gateway/server.mjs` — gateway HTTP surface (auth, echo synthesis with
+  tool_use generation, lead forwarding with abort/truncation handling, sample
+  capture + masking, /admin/state).
+* `gateway/lead-config.mjs` — lead route storage (atomic write via
+  `src/lock.mjs`, mirroring `src/config.mjs`'s tmp+rename).
+* `gateway/providers.mjs` (rest of the file) — explicit-path resolution,
+  anthropic-messages-only route flattening with counted skips.
+* `gateway/register-provider.mjs` — the gate -> rolling-backup -> read-modify-
+  write -> readback-assert -> gate procedure (exit code = step number).
+* `gateway/serve.vbs` / `gateway/serve.ps1` — resident launcher (VBS one ASCII
+  line + PS7 logic body, in-house scheduler precedent).
+* `gateway/session-bridge.mjs` (original): the client round-trip protocol —
+  pending map keyed by tool_use id, the three-way attribution (worker / lead /
+  new turn / waiting / unknown), the Worker-block sanitizer that keeps the Lead's
+  transcript clean, session-key derivation, and the synthesized SSE writer. The
+  DSH side has no equivalent: DSH's subagents share a host session log, so this
+  file is the port's own core risk point.
+* `gateway/llm.mjs` (original): the non-streaming anthropic-messages caller +
+  the single `upstreamMessagesUrl` implementation now shared with Stage 1.
+* `gateway/admin.mjs` (original): the server-rendered `/admin` page; the fusion
+  half of `/admin/state` is produced by `coordinator.adminSnapshot()`.
+* `gateway/prompts.mjs` (original loader): files + sha256 digests.
+* `test/gateway-coordinator.test.mjs`, `test/gateway-session-bridge.test.mjs`,
+  `test/gateway-fusion-e2e.test.mjs` — Stage 2 tests (reducer, invariants,
+  requirement quotes, full chain, attribution, abort/timeout, fake-client e2e).
+
+## Magpie UI surface — provider panel (2026-11-18; sidebar page retired 2026-12-19)
+
+Provenance for the Magpie-facing UI layer (`gateway/plugin/*.html|js`). The host
+engine and routes predate this slice; this section records what was taken from
+upstream Magpie / community plugins, what is original to this repo, and what was
+checked against source versus what remains runtime-unverified. The standalone
+sidebar page (`magpie.page` / `page.html` / `page-mode.js`) was removed in
+0.11.5: Magpie's Extensions → Plugins list owns install/update, and the
+provider panel is the model picker; only the `provider` panel remains.
+
+### Pinned references
+
+| Ref | Pin | What it was used for |
+|---|---|---|
+| `yetone/magpie` main | `8634c4ad0890f9159e0367873c357eaded61f714` | Manifest schema, sidebar mount, page bridge contract |
+| `yetone/magpie` tag `v0.1.4454` | commit `3e66d25d84a2f346241da4eb0708469dfd5dc74a` | Tag-level snapshot of the same contracts; task-book target build |
+| `magpie-community/plugins` | `63c2ff93f4f3c39630c94267c2d098a0e817142a` | Real community manifest shapes (page-only; page + panel together) — manifest shape only, not runtime proof |
+
+Local source copies lived under `recon/2026-11-18-fusion-sidebar-page/cache/`
+(`page-internal-plugin-page.go`, `bridge-assets-pluginpages.js`,
+`bridge-pagebridge.js`, …); the recon directory was removed with the
+ZCode-era code (2026-12-19), the pins above remain the reference.
+
+### Exact manifest fields (source: `internal/plugin/page.go` `Window`)
+
+- `magpie.page` is a **singular object** (there is no `magpie.pages` array):
+  `{ title, titles?: {lang: string}, file, icon?, replaces?, service?, keepAlive? }`.
+  `file` must be an `.html` inside the plugin folder; the page's files are served
+  from the file's own directory.
+- `magpie.panels` is an **array** of `{ slot, title, titles?, file, icon? }`;
+  valid `slot` values are `agents`, `usage`, `settings`, `provider`; at most 8
+  panels per plugin. This plugin keeps its existing `provider` panel unchanged.
+- This plugin's declaration: `magpie.panels = [{ "slot": "provider", "file": "panel.html", "title": "Fusion" }]`.
+  The former `magpie.page = { "title": "Fusion", "file": "page.html" }` is gone.
+
+### Bridge / events / directory rules (source)
+
+- Frame bridge (`internal/gui/pagebridge.js`): frames talk to the parent by
+  `parent.postMessage({ magpie: 1, id, method, params }, "*")`; methods used by
+  this UI are `ready`, `options.get`, `options.set`, `context`, `postSize`.
+  `options.set` replaces the whole options map, is limited to 1 write/second
+  (429 on overflow), and persists + restarts the plugin host.
+- Provider-slot panels receive `context.provider = { id, name }`; a frame with
+  no provider context is rejected by the panel gate (foreign note, no writable
+  controls). The bridge exposes no page/panel mode flag; the panel is writable
+  only when `context.provider.id === "fusion"`.
+- Sidebar mount (`internal/gui/assets/pluginpages.js`) now has no plugin page
+  to mount (see the retired sidebar page above); panels mount into Magpie's own
+  pages and receive `magpie:contextchange` with the row's provider.
+- All UI resource references are same-directory, forward-slash relative paths.
+  The bridge script `_magpie/bridge.js` is host-provided; an absolute or remote
+  script source is refused by the plugin-page policy. `models.js` is a runtime
+  artifact written by the host `models.mjs` and injected dynamically by
+  `panel.js`; it is never a static script tag and is not packaged in `files`.
+
+### What is original to this repo
+
+- `panel.html` / `panel.js` — the provider-slot pair-list manager: provider gate
+  (Fusion provider writable; missing/foreign provider read-only), control-service
+  launcher navigation, catalog retry, text-input fallback, full get→merge→set,
+  unchanged-pair no-op and restart wording. The retired `page.html` was a thin
+  shell around the same `panel.js`; both it and `page-mode.js` are gone.
+
+### Source-vs-runtime distinction
+
+- **Source-verified** (pinned upstream cache + unit tests): manifest shape,
+  provider gate states, relative paths, no static `models.js`.
+- **Runtime-unverified in that session** (portions verified later): live
+  sidebar entry (now retired), iframe token URL,
+  `hello` ack, rendered catalog dropdown (or text fallback), live `options.get`
+  and no-op save, and the `/api/plugin-panels` HTTP listing in the desktop
+  window. The desktop GUI mux is served in-process to the WebView2 and was not
+  reachable over an external channel from that session (the probe notes were
+  removed with the recon directory). The live build observed was `0.1.4458`
+  (task book targeted `0.1.4454`); the 0.1.4458 binary still contains the
+  compiled `/api/plugin-pages` and `/api/plugin-panels` route strings.
+- Community plugin `@magpie-community/page-day-card` (page-only) and the
+  privacygate-style community entry declaring both `page` and `panels` were read
+  for manifest shape only; their runtime behavior was not exercised.
+
+## Reference headers
+
+Files carrying adapted material carry a provenance comment in their header
+pointing at the upstream file:line and this document (UPSTREAM.md), as required
+by the Stage 1 task book ("gateway/ 内参考性文件头注明 Apache-2.0 出处").

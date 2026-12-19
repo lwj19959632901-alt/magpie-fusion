@@ -1,0 +1,541 @@
+// gateway/client-codec.mjs — client dialect codec for the Fusion engine.
+//
+// Pure functions: no engine/store/pairs imports, no I/O. The engine's internal
+// wire shape is Anthropic Messages; this file detects the caller's dialect,
+// normalizes an OpenAI Chat Completions request into that internal shape, and
+// adapts the internal response (JSON or SSE) back to the client dialect.
+//
+// Anthropic is the default and the identity dialect: requests without any
+// OpenAI marker pass through untouched (the byte-equality invariant).
+// An OpenAI client whose request carries NO marker (plain text chat, no
+// tools) must self-identify — header `x-fusion-client: openai`,
+// `x-fusion-dialect: openai`, or a body field `dialect`/`format` = "openai" —
+// otherwise it is served as Anthropic (see gateway/UPSTREAM.md).
+
+/** Header that may carry either a dialect token or a free-form client label. */
+export const CLIENT_HEADER = "x-fusion-client";
+export const DIALECT_HEADER = "x-fusion-dialect";
+/** Session-id headers, in precedence order (x-magpie-session stays first). */
+export const SESSION_HEADERS = ["x-magpie-session", "x-fusion-session", "x-session-id", "x-client-session"];
+
+export const DIALECT_ANTHROPIC = "anthropic";
+export const DIALECT_OPENAI = "openai";
+
+const DIALECT_TOKENS = new Set([DIALECT_ANTHROPIC, DIALECT_OPENAI]);
+
+/** is_error convention for OpenAI role:'tool' string content (P1-4). */
+const TOOL_ERROR_PREFIX = "[error]";
+const TOOL_CANCEL_PREFIX = "[cancelled]";
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Read one header case-insensitively from Headers | plain object | [name,value] pairs. */
+export function headerValue(headers, name) {
+  if (!headers) return "";
+  const wanted = String(name).toLowerCase();
+  if (typeof headers.get === "function") {
+    const value = headers.get(name);
+    return typeof value === "string" ? value.trim() : "";
+  }
+  if (Array.isArray(headers)) {
+    for (const pair of headers) {
+      if (Array.isArray(pair) && String(pair[0]).toLowerCase() === wanted) {
+        return typeof pair[1] === "string" ? pair[1].trim() : "";
+      }
+    }
+    return "";
+  }
+  if (typeof headers === "object") {
+    for (const [key, value] of Object.entries(headers)) {
+      if (String(key).toLowerCase() === wanted) {
+        return typeof value === "string" ? value.trim() : "";
+      }
+    }
+  }
+  return "";
+}
+
+/** A header/body value that is a dialect token rather than a free-form label. */
+export function dialectToken(value) {
+  const token = String(value ?? "").trim().toLowerCase();
+  return DIALECT_TOKENS.has(token) ? token : null;
+}
+
+/**
+ * OpenAI-only shapes that cannot be produced by an Anthropic Messages client.
+ * Deliberately does NOT include fields that exist in both dialects (model,
+ * stream, temperature, top_p, max_tokens, metadata).
+ */
+function hasOpenAiMarkers(body) {
+  if (!isPlainObject(body)) return false;
+  if (body.max_completion_tokens !== undefined) return true;
+  if (body.reasoning_effort !== undefined) return true;
+  if (body.parallel_tool_calls !== undefined) return true;
+  if (typeof body.user === "string" && body.user) return true;
+  const tools = Array.isArray(body.tools) ? body.tools : [];
+  if (tools.some((tool) => isPlainObject(tool) && (tool.type === "function" || isPlainObject(tool.function)))) return true;
+  if (typeof body.tool_choice === "string" || (isPlainObject(body.tool_choice) && body.tool_choice.type === "function")) return true;
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  for (const message of messages) {
+    if (!isPlainObject(message)) continue;
+    if (message.role === "tool" || message.role === "developer") return true;
+    if (Array.isArray(message.tool_calls)) return true;
+    // OpenAI content parts (Anthropic never emits these type names).
+    const parts = Array.isArray(message.content) ? message.content : [];
+    if (parts.some((part) => isPlainObject(part) && (part.type === "image_url" || part.type === "refusal" || part.type === "input_text"))) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve the request dialect (P1-1). An explicit override always wins; shape
+ * detection only ever upgrades to openai; anything ambiguous stays anthropic.
+ */
+export function detectDialect({ headers, body } = {}) {
+  const explicit =
+    dialectToken(headerValue(headers, CLIENT_HEADER)) ??
+    dialectToken(headerValue(headers, DIALECT_HEADER)) ??
+    dialectToken(body?.dialect) ??
+    dialectToken(body?.format);
+  if (explicit) return explicit;
+  return hasOpenAiMarkers(body) ? DIALECT_OPENAI : DIALECT_ANTHROPIC;
+}
+
+/**
+ * The Lead-facing client label (P1-6 input): an x-fusion-client value that is
+ * a real name wins over the pair's configured clientLabel; a bare dialect
+ * token in that header is not a name and does not become one.
+ */
+export function clientLabelFor({ headers, pair, dialect } = {}) {
+  const fromHeader = String(headerValue(headers, CLIENT_HEADER) ?? "").trim();
+  if (fromHeader && !dialectToken(fromHeader)) return fromHeader;
+  const fromPair = String(pair?.clientLabel ?? "").trim();
+  if (fromPair) return fromPair;
+  return dialect === DIALECT_OPENAI ? "客户端" : "Anthropic";
+}
+
+// ---- inbound: OpenAI -> internal anthropic shape ----------------------------
+
+/** One OpenAI content part -> one internal block (null = drop). */
+function openAiPartToBlock(part) {
+  if (typeof part === "string") return { type: "text", text: part };
+  if (!isPlainObject(part)) return null;
+  if (part.type === "text" || part.type === "input_text") return { type: "text", text: String(part.text ?? "") };
+  if (part.type === "refusal") return { type: "text", text: String(part.refusal ?? part.text ?? "") };
+  if (part.type === "image_url") {
+    // Only data: URLs can be honored without a fetch; a remote URL is never
+    // dereferenced — a text marker keeps the position visible instead.
+    const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
+    const data = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(String(url ?? ""));
+    if (data && data[2]) {
+      return { type: "image", source: { type: "base64", media_type: data[1] || "application/octet-stream", data: data[3] } };
+    }
+    return { type: "text", text: `[image omitted: remote image_url is not fetched]` };
+  }
+  // Already-anthropic blocks (text/image/tool_use/tool_result) pass through.
+  if (typeof part.type === "string" && ["image", "tool_use", "tool_result"].includes(part.type)) return { ...part };
+  return { type: "text", text: typeof part.text === "string" ? part.text : "" };
+}
+
+function openAiContentToBlocks(content) {
+  if (content == null) return [];
+  if (typeof content === "string") return content ? [{ type: "text", text: content }] : [];
+  if (Array.isArray(content)) {
+    const blocks = [];
+    for (const part of content) {
+      const block = openAiPartToBlock(part);
+      if (block) blocks.push(block);
+    }
+    return blocks;
+  }
+  return [{ type: "text", text: String(content) }];
+}
+
+/**
+ * tool_calls[].function.arguments is a JSON STRING. Parsed objects become the
+ * tool_use input verbatim; an unparseable payload is kept under {_raw} so the
+ * Lead can see what the model emitted instead of the call silently losing its
+ * arguments ({} would fabricate "no arguments", which is worse — see P-notes).
+ */
+function toolCallInput(call) {
+  const raw = call?.function?.arguments;
+  if (raw === undefined || raw === null) return isPlainObject(call?.input) ? call.input : {};
+  if (isPlainObject(raw)) return raw;
+  try {
+    const parsed = JSON.parse(String(raw));
+    return isPlainObject(parsed) ? parsed : { _raw: parsed };
+  } catch {
+    return { _raw: String(raw) };
+  }
+}
+
+function toolCallToBlock(call) {
+  if (!isPlainObject(call)) return null;
+  const name = String(call.function?.name ?? call.name ?? "").trim();
+  if (!name) return null;
+  // The id round-trips verbatim: the pending map keys on it.
+  return { type: "tool_use", id: String(call.id ?? ""), name, input: toolCallInput(call) };
+}
+
+/** role:'tool' message -> one tool_result block (is_error conventions: P1-4). */
+function toolMessageToBlock(message) {
+  const raw = message?.content;
+  let content;
+  let isError = message?.is_error === true;
+  if (typeof raw === "string") {
+    content = raw;
+    if (raw.startsWith(TOOL_ERROR_PREFIX) || raw.startsWith(TOOL_CANCEL_PREFIX)) isError = true;
+  } else if (Array.isArray(raw)) {
+    // Already block-shaped content passes through untouched.
+    content = raw;
+  } else if (isPlainObject(raw)) {
+    if (raw.is_error === true || raw.error != null || raw.status === "error") isError = true;
+    content = typeof raw.content === "string" ? raw.content : typeof raw.text === "string" ? raw.text : JSON.stringify(raw);
+  } else {
+    content = raw == null ? "" : String(raw);
+  }
+  return {
+    type: "tool_result",
+    tool_use_id: String(message?.tool_call_id ?? ""),
+    content,
+    ...(isError ? { is_error: true } : {}),
+  };
+}
+
+/** tools[] OpenAI -> internal tool descriptors (type:'function' unwrapped). */
+function normalizeTools(tools) {
+  if (!Array.isArray(tools)) return tools;
+  const out = [];
+  for (const tool of tools) {
+    if (!isPlainObject(tool)) continue;
+    if (tool.type === "function" || isPlainObject(tool.function)) {
+      const fn = tool.function ?? {};
+      out.push({
+        name: String(fn.name ?? tool.name ?? ""),
+        ...(fn.description || tool.description ? { description: String(fn.description ?? tool.description) } : {}),
+        input_schema: isPlainObject(fn.parameters) ? fn.parameters : { type: "object" },
+      });
+      continue;
+    }
+    out.push(tool);
+  }
+  return out;
+}
+
+function normalizeToolChoice(choice) {
+  if (choice === undefined || choice === null) return undefined;
+  if (typeof choice === "string") {
+    if (choice === "none") return { type: "none" };
+    if (choice === "auto") return { type: "auto" };
+    if (choice === "required") return { type: "any" };
+    return undefined;
+  }
+  if (isPlainObject(choice) && choice.type === "function") {
+    const name = String(choice.function?.name ?? "").trim();
+    return name ? { type: "tool", name } : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Normalize an OpenAI Chat Completions body into the internal Anthropic
+ * Messages shape. Returns a NEW object; the input is never mutated.
+ *
+ * - Consecutive role:'tool' messages merge into ONE role:'user' message whose
+ *   content holds every tool_result (P1-2: without the merge a parallel round
+ *   deadlocks on the waiting-400, since only the last message is read).
+ * - role:'system'/'developer' messages fold into the top-level `system`
+ *   param (composeSystem and the session-key seed read only that).
+ * - assistant content AND tool_calls are both preserved on one message.
+ * - max_completion_tokens falls back into max_tokens; every other
+ *   OpenAI-only parameter is left on the body (inert — nothing reads it).
+ */
+export function normalizeRequest(body) {
+  const parsed = isPlainObject(body) ? body : {};
+  const out = { ...parsed };
+  const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+  const systemParts = [];
+  const normalized = [];
+  let pendingToolRun = null;
+  const flushToolRun = () => {
+    if (!pendingToolRun) return;
+    normalized.push({ role: "user", content: pendingToolRun });
+    pendingToolRun = null;
+  };
+  for (const message of messages) {
+    if (!isPlainObject(message)) continue;
+    if (message.role === "system" || message.role === "developer") {
+      flushToolRun();
+      const text =
+        typeof message.content === "string" ? message.content : openAiContentToBlocks(message.content).map((block) => block.text ?? "").join("");
+      if (text.trim()) systemParts.push(text);
+      continue;
+    }
+    if (message.role === "tool") {
+      (pendingToolRun ??= []).push(toolMessageToBlock(message));
+      continue;
+    }
+    flushToolRun();
+    if (message.role === "assistant") {
+      const content = [...openAiContentToBlocks(message.content)];
+      if (Array.isArray(message.tool_calls)) {
+        for (const call of message.tool_calls) {
+          const block = toolCallToBlock(call);
+          if (block) content.push(block);
+        }
+      }
+      normalized.push({ role: "assistant", content });
+      continue;
+    }
+    if (message.role === "user") {
+      normalized.push({ role: "user", content: openAiContentToBlocks(message.content) });
+      continue;
+    }
+    normalized.push(message);
+  }
+  flushToolRun();
+  out.messages = normalized;
+
+  if (systemParts.length) {
+    const existing = parsed.system;
+    const base =
+      typeof existing === "string"
+        ? existing
+        : Array.isArray(existing)
+          ? existing.map((block) => (block && typeof block.text === "string" ? block.text : "")).join("\n")
+          : "";
+    out.system = [base, ...systemParts].filter((part) => String(part).trim()).join("\n");
+  }
+  if (parsed.max_tokens === undefined && parsed.max_completion_tokens !== undefined) {
+    out.max_tokens = parsed.max_completion_tokens;
+  }
+  const choice = normalizeToolChoice(parsed.tool_choice);
+  if (choice !== undefined) out.tool_choice = choice;
+  const tools = normalizeTools(parsed.tools);
+  if (tools !== undefined) out.tools = tools;
+  return out;
+}
+
+// ---- outbound: internal anthropic shape -> OpenAI ----------------------------
+
+function openAiFinishReason(stopReason) {
+  if (stopReason === "tool_use") return "tool_calls";
+  if (stopReason === "max_tokens") return "length";
+  return "stop";
+}
+
+function openAiUsage(usage) {
+  const input = Number.isFinite(usage?.input_tokens) ? usage.input_tokens : 0;
+  const output = Number.isFinite(usage?.output_tokens) ? usage.output_tokens : 0;
+  return { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
+}
+
+/** {type:'error',error:{type,message}} -> {error:{message,type,code}}. */
+export function openAiErrorBody(anthropicError) {
+  const error = isPlainObject(anthropicError?.error) ? anthropicError.error : {};
+  return { error: { message: String(error.message ?? "Fusion 内部错误"), type: String(error.type ?? "api_error"), code: error.code ?? null } };
+}
+
+/** Internal anthropic message JSON -> OpenAI chat.completion JSON. */
+export function openAiCompletionBody(message) {
+  const blocks = Array.isArray(message?.content) ? message.content : [];
+  const text = blocks.filter((block) => block && block.type === "text").map((block) => block.text).join("");
+  const calls = blocks.filter((block) => block && block.type === "tool_use");
+  const toolCalls = calls.length
+    ? calls.map((call, index) => ({
+        id: String(call.id ?? `call_${index}`),
+        type: "function",
+        function: { name: String(call.name ?? ""), arguments: JSON.stringify(call.input ?? {}) },
+      }))
+    : undefined;
+  return {
+    id: String(message?.id ?? "chatcmpl-fusion"),
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: String(message?.model ?? "auto"),
+    choices: [
+      {
+        index: 0,
+        message: {
+          role: "assistant",
+          content: text || null,
+          ...(toolCalls ? { tool_calls: toolCalls } : {}),
+        },
+        finish_reason: openAiFinishReason(message?.stop_reason),
+      },
+    ],
+    usage: openAiUsage(message?.usage),
+  };
+}
+
+const sseLine = (data) => `data: ${JSON.stringify(data)}\n\n`;
+
+/**
+ * Transform the engine's Anthropic SSE body into an OpenAI
+ * chat.completion.chunk stream (`delta` chunks, then `data: [DONE]`).
+ * Events the dialect has no analogue for (ping, content_block_stop) are
+ * skipped; an `error` frame becomes one error object chunk then [DONE].
+ */
+export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    async start(controller) {
+      const reader = source.getReader();
+      let buffer = "";
+      let messageId = "chatcmpl-fusion";
+      let model = "auto";
+      let promptTokens = 0;
+      let toolIndex = -1;
+      let doneSent = false;
+      // Emit the OpenAI stream terminator exactly once, even when the upstream
+      // Anthropic stream is cut short without a message_stop frame.
+      const emitDone = () => {
+        if (doneSent) return;
+        doneSent = true;
+        try {
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        } catch {
+          // Controller already closed/errored — nothing left to terminate.
+        }
+      };
+      const blockToolIndex = new Map();
+      const chunk = (delta, finishReason = null, extra = {}) =>
+        encoder.encode(
+          sseLine({
+            id: messageId,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model,
+            choices: [{ index: 0, delta, finish_reason: finishReason }],
+            ...extra,
+          }),
+        );
+      const flush = (frame) => {
+        const data = /^data: (.*)$/m.exec(frame);
+        if (!data) return;
+        let payload;
+        try {
+          payload = JSON.parse(data[1]);
+        } catch {
+          return; // Not a JSON event (comment line, keepalive) — skip.
+        }
+        if (payload.type === "ping") return;
+        if (payload.type === "message_start") {
+          messageId = String(payload.message?.id ?? messageId);
+          model = String(payload.message?.model ?? model);
+          promptTokens = Number.isFinite(payload.message?.usage?.input_tokens) ? payload.message.usage.input_tokens : 0;
+          controller.enqueue(chunk({ role: "assistant", content: "" }));
+          return;
+        }
+        if (payload.type === "content_block_start") {
+          const block = payload.content_block;
+          if (block?.type === "tool_use") {
+            toolIndex += 1;
+            blockToolIndex.set(payload.index, toolIndex);
+            controller.enqueue(
+              chunk({
+                tool_calls: [
+                  {
+                    index: toolIndex,
+                    id: String(block.id ?? `call_${toolIndex}`),
+                    type: "function",
+                    function: { name: String(block.name ?? ""), arguments: "" },
+                  },
+                ],
+              }),
+            );
+          }
+          return;
+        }
+        if (payload.type === "content_block_delta") {
+          const delta = payload.delta ?? {};
+          if (delta.type === "text_delta") {
+            controller.enqueue(chunk({ content: String(delta.text ?? "") }));
+            return;
+          }
+          if (delta.type === "input_json_delta" && blockToolIndex.has(payload.index)) {
+            controller.enqueue(
+              chunk({ tool_calls: [{ index: blockToolIndex.get(payload.index), function: { arguments: String(delta.partial_json ?? "") } }] }),
+            );
+          }
+          return;
+        }
+        if (payload.type === "message_delta") {
+          // Anthropic splits usage: input_tokens on message_start,
+          // output_tokens on message_delta. OpenAI reports both on one chunk.
+          const output = Number.isFinite(payload.usage?.output_tokens) ? payload.usage.output_tokens : 0;
+          controller.enqueue(
+            chunk({}, openAiFinishReason(payload.delta?.stop_reason), {
+              usage: { prompt_tokens: promptTokens, completion_tokens: output, total_tokens: promptTokens + output },
+            }),
+          );
+          return;
+        }
+        if (payload.type === "message_stop") {
+          emitDone();
+          return;
+        }
+        if (payload.type === "error") {
+          controller.enqueue(encoder.encode(sseLine(openAiErrorBody(payload))));
+          emitDone();
+          return;
+        }
+        // content_block_start(text) / content_block_stop / anything else: no
+        // OpenAI analogue — the deltas they frame still arrive.
+      };
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let split;
+          while ((split = buffer.indexOf("\n\n")) >= 0) {
+            flush(buffer.slice(0, split));
+            buffer = buffer.slice(split + 2);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) flush(buffer);
+      } catch (err) {
+        controller.error(err);
+        return;
+      }
+      emitDone();
+      controller.close();
+    },
+    cancel(reason) {
+      return source.cancel(reason);
+    },
+  });
+}
+
+/**
+ * Adapt the engine Response to the client dialect. Anthropic returns the
+ * response untouched (identity). OpenAI: a JSON body is rewritten as
+ * chat.completion or the chat error shape; an event-stream body is pumped
+ * through openAiStreamFromAnthropic. Any other content type fails loudly
+ * rather than leaking Anthropic bytes to an OpenAI client.
+ */
+export async function adaptResponse({ response, dialect } = {}) {
+  if (dialect !== DIALECT_OPENAI) return response;
+  const contentType = String(response.headers.get("content-type") ?? "");
+  if (contentType.includes("text/event-stream")) {
+    return new Response(openAiStreamFromAnthropic(response.body), {
+      status: response.status,
+      headers: response.headers,
+    });
+  }
+  if (contentType.includes("application/json")) {
+    let body;
+    try {
+      body = await response.json();
+    } catch {
+      return response;
+    }
+    const out = body?.type === "error" ? openAiErrorBody(body) : openAiCompletionBody(body);
+    return Response.json(out, { status: response.status });
+  }
+  throw new Error(`openai dialect cannot adapt response content-type ${contentType || "(none)"}`);
+}

@@ -1,0 +1,354 @@
+// gateway/plugin/models.mjs — the model catalog behind the Fusion panel.
+//
+// Apache-2.0. Original to this repository.
+//
+// The provider panel (panel.html, declared in package.json's magpie.panels)
+// runs inside magpie's sandbox: `connect-src 'none'`, so it cannot ask the
+// gateway for the model list itself. What it CAN load is a script from its own
+// folder (pagePolicy in magpie's pluginpage.go allows the token directory).
+// This module therefore writes that script — `models.js` — from the host side:
+//
+//   window.MAGPIE_FUSION_MODELS = [{ id, provider, model, name, context, output, input }...]
+//
+// 🔴 Where it is written: magpie's `input.directory` is magpie's SETTINGS
+// directory (host.go settings.Dir()), while a panel's files are served from
+// filepath.Dir(panel.html) (page.go). The only path that is guaranteed to sit
+// beside panel.html is under `import.meta.url` — hence the default below.
+//
+// 🔴 Why `.generated/`: magpie's pathsStamp() (internal/plugin/pathstamp.go,
+// yetone/magpie#7198) walks every local plugin directory once per second,
+// skipping only `node_modules` and dot-prefixed directories, and restarts the
+// host on any mtime/size change. A runtime artifact written at the plugin
+// ROOT therefore trips the restart loop every TTL refresh. Writing inside a
+// dot-prefixed `.generated/` subdirectory keeps the file servable to the
+// panel (page.go's FileIn/inside check refuses absolute paths, backslashes
+// and `..`, but NOT dot-prefixed segments) while staying invisible to the
+// stamp walk.
+//
+// 🔴 When it is refreshed: never inside provider.models(). That hook runs in
+// magpie's provider-listing path, and fetching this gateway's /v1/models from
+// there invites a wait loop. Instead the refresher is single-flight, TTL'd
+// (~10 min after success, ~60 s after a failure so one bad start does not
+// strand the panel on text inputs for ten minutes) and fire-and-forget:
+// callers `touch()` it and move on; the fetch happens on a timer, never
+// awaited. Each fetch carries an abort timeout, so a hung loopback socket
+// cannot keep the refresher "running" forever.
+//
+// The catalog source is GET http://127.0.0.1:3425/v1/models (the same gateway
+// the plugin already calls for every outbound request) through routes.mjs's
+// httpJsonFetch — node:http, NOT globalThis.fetch, which magpie patches to
+// strip x-magpie-* headers and proxy per account.
+//
+// Rules for the catalog itself:
+//   - keep only ids shaped `provider/model` (first "/" splits; model may
+//     contain further "/"),
+//   - drop the self-loop provider segment ("fusion"): feeding fusion/auto back
+//     into the panel would let a user pick this plugin as its own lead,
+//   - one entry per id, sorted by provider then model, so the file's content is
+//     stable and an unchanged catalog is never rewritten (the panel is a live
+//     worktree file; needless writes churn git status and mtime),
+//   - failure of any kind is a log line, never a throw: the panel then falls
+//     back to two text inputs.
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { MAGPIE_BASE_URL, httpJsonFetch } from "./routes.mjs";
+
+/** The gateway's OpenAI-style model list. */
+export const MODELS_URL = `${MAGPIE_BASE_URL}/v1/models`;
+/** The file the panel loads; its content is window.MAGPIE_FUSION_MODELS. */
+export const MODELS_FILENAME = "models.js";
+/**
+ * The dot-prefixed subdirectory the runtime artifacts live in: magpie's
+ * pathsStamp walk skips dot-prefixed directories (yetone/magpie#7198), so a
+ * TTL refresh here can no longer restart the host in a loop.
+ */
+export const GENERATED_DIRNAME = ".generated";
+/** How long a SUCCESSFUL refresh is trusted before another try. */
+export const MODELS_TTL_MS = 10 * 60 * 1000;
+/** How long a FAILED refresh is trusted: short, so the panel recovers quickly. */
+export const MODELS_FAILURE_TTL_MS = 60 * 1000;
+/** Abort a catalog fetch that hangs (a loopback socket can stay open forever). */
+export const MODELS_REQUEST_TIMEOUT_MS = 8 * 1000;
+/** The provider segment that means "this plugin" — never offered. */
+export const FUSION_PROVIDER_SEGMENT = "fusion";
+/** The global the panel reads (see panel.js). */
+export const MODELS_GLOBAL = "MAGPIE_FUSION_MODELS";
+
+/**
+ * The default destination: models.js inside the plugin folder's `.generated/`
+ * subdirectory (servable to the panel like a sibling of panel.html, but under
+ * a dot-prefixed directory the pathsStamp walk never descends into — see the
+ * header comment). fileURLToPath keeps Windows paths (D:\...) intact; new URL
+ * alone would hand fs a file: URL.
+ */
+export function defaultModelsFile() {
+  return fileURLToPath(new URL(`./${GENERATED_DIRNAME}/${MODELS_FILENAME}`, import.meta.url));
+}
+
+/**
+ * One-time migration (2026-11-19): delete the legacy runtime artifacts that
+ * predate the `.generated/` move — `models.js` and `pairs.js` directly at the
+ * plugin root, next to panel.html. Only these two exact file names, only in
+ * the default directory; an `input.*File` override never points there and
+ * skips this cleanup. Failures are one log line, never a throw: the plugin
+ * must load even on a read-only install. The deletion itself is a one-time
+ * directory-mtime change and trips one host restart (pathsStamp hashes
+ * `path:mtime:size`, so a removed file changes the stamp) — expected, and the
+ * last one these two files can ever cause.
+ */
+export function deleteLegacyGeneratedFiles({ fsImpl = fs, log } = {}) {
+  const emit = typeof log === "function" ? log : () => {};
+  const pluginDir = fileURLToPath(new URL(".", import.meta.url));
+  for (const name of [MODELS_FILENAME, "pairs.js"]) {
+    const target = path.join(pluginDir, name);
+    try {
+      fsImpl.unlinkSync(target);
+      emit(`models: 已删除旧位置的运行时产物 ${name}（现生成于 ${GENERATED_DIRNAME}/ 下）`);
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      emit(`models: 删除旧位置的 ${name} 失败（不影响运行）：${err?.message ?? err}`);
+    }
+  }
+}
+
+/** Split at the FIRST "/": provider ids never contain one, model ids may. */
+export function splitModelId(modelId) {
+  const raw = typeof modelId === "string" ? modelId.trim() : "";
+  const cut = raw.indexOf("/");
+  if (cut <= 0 || cut === raw.length - 1) return null;
+  const provider = raw.slice(0, cut).trim();
+  const model = raw.slice(cut + 1).trim();
+  if (!provider || !model) return null;
+  return { provider, model, id: `${provider}/${model}` };
+}
+
+/** A positive finite context length from the entry, else 0 (unknown). */
+function contextOf(entry) {
+  for (const key of ["context_length", "context_window", "max_input_tokens"]) {
+    const value = Number(entry?.[key]);
+    if (Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return 0;
+}
+
+/** A positive finite output length from the entry, else 0 (unknown). */
+export function outputOf(entry) {
+  for (const key of ["max_output_tokens", "max_completion_tokens"]) {
+    const value = Number(entry?.[key]);
+    if (Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return 0;
+}
+
+/** The member's INPUT modalities as a string array; [] when the payload has none. */
+function inputOf(entry) {
+  const input = entry?.modalities?.input;
+  if (!Array.isArray(input)) return [];
+  return input.filter((item) => typeof item === "string" && item.trim() !== "");
+}
+
+/** Human name for the option label: display_name, then magpie_label, then id. */
+function nameOf(entry, model) {
+  for (const key of ["display_name", "magpie_label"]) {
+    const value = entry?.[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return model;
+}
+
+/** Locale-independent ordering: the output must never depend on the host. */
+function compareStrings(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * /v1/models payload -> the panel catalog.
+ * Accepts { data: [...] } (the gateway's shape) or a bare array. Never throws.
+ */
+export function catalogFromModelsPayload(payload, { fusionProvider = FUSION_PROVIDER_SEGMENT } = {}) {
+  const list = Array.isArray(payload) ? payload : Array.isArray(payload?.data) ? payload.data : [];
+  const byId = new Map();
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") continue;
+    const split = splitModelId(entry.id);
+    if (!split) continue;
+    if (split.provider === fusionProvider) continue;
+    if (byId.has(split.id)) continue;
+    byId.set(split.id, {
+      id: split.id,
+      provider: split.provider,
+      model: split.model,
+      name: nameOf(entry, split.model),
+      context: contextOf(entry),
+      output: outputOf(entry),
+      // Input modalities (e.g. ["text"] or ["text","image"]): the pair resolver
+      // derives a fusion model's declared input from the Lead's and the
+      // Worker's (pairs.mjs resolveInputModalities).
+      input: inputOf(entry),
+    });
+  }
+  return [...byId.values()].sort(
+    (a, b) => compareStrings(a.provider, b.provider) || compareStrings(a.model, b.model) || compareStrings(a.id, b.id),
+  );
+}
+
+/**
+ * The exact file content. No timestamps: identical catalogs produce identical
+ * bytes, which is what makes the "unchanged -> no rewrite" rule possible.
+ */
+export function renderModelsJs(models) {
+  const entries = Array.isArray(models) ? models : [];
+  return `// Generated by the Fusion plugin (gateway/plugin/models.mjs). Do not edit.\nwindow.${MODELS_GLOBAL} = ${JSON.stringify(entries)};\n`;
+}
+
+/**
+ * Atomic write: a sibling temp file, then rename over the target. A panel
+ * reading mid-write sees either the old file or the new one, never half of
+ * either. Returns { changed } — false when the file already had these bytes.
+ */
+export function writeModelsFile(file, content, { fsImpl = fs } = {}) {
+  const target = path.resolve(file);
+  try {
+    if (fsImpl.readFileSync(target, "utf8") === content) return { changed: false, file: target };
+  } catch {
+    // Missing or unreadable: write it.
+  }
+  const dir = path.dirname(target);
+  fsImpl.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(target)}.tmp-${process.pid}-${Date.now().toString(36)}`);
+  try {
+    fsImpl.writeFileSync(tmp, content, "utf8");
+    fsImpl.renameSync(tmp, target);
+  } catch (err) {
+    try {
+      fsImpl.unlinkSync(tmp);
+    } catch {
+      // The rename may already have consumed it.
+    }
+    throw err;
+  }
+  return { changed: true, file: target };
+}
+
+/**
+ * Read a snapshot back: the JSON array from the file renderModelsJs wrote
+ * (`window.MAGPIE_FUSION_MODELS = [...]`) — everything after the FIRST "=",
+ * with a trailing ";" tolerated. Returns null for a missing file, unparsable
+ * content, non-array payload or any other failure: the pair-limit resolver
+ * then falls back to its defaults, never to a throw.
+ */
+export function readModelsSnapshotFile(filePath, { fsImpl = fs } = {}) {
+  try {
+    const text = fsImpl.readFileSync(filePath, "utf8");
+    const cut = String(text).indexOf("=");
+    if (cut < 0) return null;
+    const body = String(text).slice(cut + 1).trim().replace(/;$/, "").trim();
+    const parsed = JSON.parse(body);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Parse an httpJsonFetch response body into the payload object. */
+async function readJson(res, url) {
+  const text = await res.text();
+  if (!res.ok) throw new Error(`GET ${url} -> HTTP ${res.status}`);
+  const payload = JSON.parse(text);
+  if (!payload || typeof payload !== "object") throw new Error("模型目录响应不是 JSON 对象");
+  return payload;
+}
+
+/**
+ * The host-side catalog refresher.
+ *
+ *   touch()             schedule a refresh (fire-and-forget, never awaited)
+ *   refresh({force})    run one now; resolves { changed, count } or null when
+ *                       skipped/failed — never rejects
+ *   close()             drop a pending scheduled run
+ *
+ * Single-flight: touch()s while a fetch is in flight are folded into it.
+ * TTL: after a SUCCESS another touch() within ttlMs does nothing; after a
+ * FAILURE another touch() within failureTtlMs does nothing, so a dead gateway
+ * costs one connection attempt per short window instead of locking the panel
+ * out of a catalog for ten minutes. Every fetch is aborted after timeoutMs.
+ */
+export function createModelsCatalogRefresher({
+  log,
+  fetchImpl = httpJsonFetch,
+  file = defaultModelsFile(),
+  url = MODELS_URL,
+  ttlMs = MODELS_TTL_MS,
+  failureTtlMs = MODELS_FAILURE_TTL_MS,
+  timeoutMs = MODELS_REQUEST_TIMEOUT_MS,
+  fusionProvider = FUSION_PROVIDER_SEGMENT,
+  now = () => Date.now(),
+  writeImpl = writeModelsFile,
+} = {}) {
+  const emit = typeof log === "function" ? log : () => {};
+  let running = null;
+  let lastAttempt = 0;
+  let lastFailed = false;
+  let timer = null;
+  let closed = false;
+
+  /** Within the window appropriate to the last attempt's outcome. */
+  const withinTtl = () => Boolean(lastAttempt) && now() - lastAttempt < (lastFailed ? failureTtlMs : ttlMs);
+
+  const run = async () => {
+    lastAttempt = now();
+    const signal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+    const res = await fetchImpl(url, { method: "GET", headers: { authorization: "Bearer magpie" }, signal });
+    const payload = await readJson(res, url);
+    const models = catalogFromModelsPayload(payload, { fusionProvider });
+    const { changed } = writeImpl(file, renderModelsJs(models));
+    if (changed) emit(`models: 模型清单已更新（${models.length} 个）`);
+    return { changed, count: models.length };
+  };
+
+  const refresh = ({ force = false } = {}) => {
+    if (running) return running;
+    if (!force && withinTtl()) return Promise.resolve(null);
+    running = run()
+      .then((result) => {
+        lastFailed = false;
+        return result;
+      })
+      .catch((err) => {
+        lastFailed = true;
+        emit(`models: 模型清单刷新失败（面板将退化为手填）：${err?.message ?? err}`);
+        return null;
+      })
+      .finally(() => {
+        running = null;
+      });
+    return running;
+  };
+
+  const touch = () => {
+    if (closed || timer || running) return;
+    // Within the TTL there is nothing to do: skip the timer as well, so a
+    // request-heavy host does not schedule one no-op timer per request.
+    if (withinTtl()) return;
+    // 0 ms: the fetch starts on its own tick, after the caller (config() or a
+    // request) has returned. unref(): a test process must not wait for it.
+    timer = setTimeout(() => {
+      timer = null;
+      void refresh();
+    }, 0);
+    timer.unref?.();
+  };
+
+  const close = () => {
+    closed = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  return { touch, refresh, close };
+}

@@ -1,0 +1,580 @@
+// Client-dialect tests: the client-codec detection matrix, OpenAI inbound
+// normalization, outbound adapters (chat.completion JSON + stream chunks +
+// error shape), session-key precedence, the Lead client label
+// (leadSystemBase byte-equality for the default client), and the engine-level path —
+// including a providerFetch round trip proving an OpenAI client completes a
+// tool loop while an Anthropic request stays byte-identical (Anthropic).
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  adaptResponse,
+  clientLabelFor,
+  detectDialect,
+  normalizeRequest,
+  openAiCompletionBody,
+  openAiErrorBody,
+  openAiStreamFromAnthropic,
+} from "../gateway/client-codec.mjs";
+import FusionPlugin from "../gateway/plugin/index.mjs";
+import { createFusionEngine, resolveSessionKey } from "../gateway/plugin/engine.mjs";
+import { createGatewayStore } from "../gateway/store.mjs";
+import { writeAssistantStream } from "../gateway/session-bridge.mjs";
+
+const LEAD = "dumate/kimi-k31";
+const WORKER = "workbuddy/hy4flash";
+
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-dialect-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function usePairsFile(t, file) {
+  const previous = process.env.FUSION_PAIRS_FILE;
+  process.env.FUSION_PAIRS_FILE = file;
+  t.after(() => {
+    if (previous === undefined) delete process.env.FUSION_PAIRS_FILE;
+    else process.env.FUSION_PAIRS_FILE = previous;
+  });
+}
+
+function memoryStore() {
+  return createGatewayStore({ file: ":memory:" });
+}
+
+function textLlm(text = "fusion answer") {
+  const calls = [];
+  const fn = async (request) => {
+    calls.push(request);
+    return {
+      content: [{ type: "text", text }],
+      text,
+      toolUses: [],
+      usage: { input_tokens: 3, output_tokens: 2 },
+      stopReason: "end_turn",
+    };
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+function engineWith(callLlm, extra = {}) {
+  const store = memoryStore();
+  return createFusionEngine({
+    leadModel: LEAD,
+    workerModel: WORKER,
+    store,
+    callLlm,
+    log: extra.log ?? (() => {}),
+    ...extra,
+  });
+}
+
+/** An OpenAI body, normalized by hand the way providerFetch does it. */
+async function respondAs(engine, { body, headers, sessionKey, dialect = "openai", clientLabel, stream } = {}) {
+  const normalized = dialect === "openai" ? normalizeRequest(body) : body;
+  return engine.respond({
+    body: stream === undefined ? normalized : { ...normalized, stream },
+    headers,
+    sessionKey,
+    dialect,
+    clientLabel,
+  });
+}
+
+// ---- detection matrix (P1-1) ------------------------------------------------
+
+test("detectDialect: ambiguous requests stay anthropic, markers and overrides detect openai", () => {
+  const plain = { model: "auto", messages: [{ role: "user", content: "hi" }] };
+  assert.equal(detectDialect({ body: plain }), "anthropic", "no markers, no override → anthropic (Anthropic)");
+  assert.equal(detectDialect({ headers: {}, body: plain }), "anthropic");
+  assert.equal(
+    detectDialect({ body: { messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t", name: "Read", input: {} }] }] } }),
+    "anthropic",
+    "anthropic tool_use blocks are not openai markers",
+  );
+  assert.equal(
+    detectDialect({ body: { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "x" }] }] } }),
+    "anthropic",
+  );
+
+  // OpenAI-only shapes.
+  for (const body of [
+    { messages: [{ role: "assistant", content: null, tool_calls: [{ id: "call_1", function: { name: "f", arguments: "{}" } }] }] },
+    { messages: [{ role: "tool", tool_call_id: "call_1", content: "ok" }] },
+    { messages: [{ role: "developer", content: "be terse" }, { role: "user", content: "hi" }] },
+    { messages: [], max_completion_tokens: 128 },
+    { messages: [], reasoning_effort: "high" },
+    { messages: [], parallel_tool_calls: true },
+    { messages: [], user: "tenant-7" },
+    { messages: [], tools: [{ type: "function", function: { name: "f", parameters: {} } }] },
+    { messages: [], tool_choice: "required" },
+    { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] }] },
+  ]) {
+    assert.equal(detectDialect({ body }), "openai", `marker missed: ${JSON.stringify(body).slice(0, 80)}`);
+  }
+
+  // Explicit override wins over shape and over ambiguity.
+  assert.equal(detectDialect({ headers: { "x-fusion-client": "openai" }, body: plain }), "openai");
+  assert.equal(detectDialect({ headers: { "x-fusion-dialect": "openai" }, body: plain }), "openai");
+  assert.equal(detectDialect({ body: { ...plain, dialect: "openai" } }), "openai");
+  assert.equal(detectDialect({ body: { ...plain, format: "openai" } }), "openai");
+  assert.equal(
+    detectDialect({ headers: { "x-fusion-client": "anthropic" }, body: { messages: [{ role: "tool", content: "x" }] } }),
+    "anthropic",
+    "the explicit anthropic token beats openai markers",
+  );
+  assert.equal(
+    detectDialect({ headers: { "x-fusion-client": "dsh" }, body: plain }),
+    "anthropic",
+    "a non-dialect client label is not an override",
+  );
+  // Headers win over body fields.
+  assert.equal(
+    detectDialect({ headers: { "x-fusion-dialect": "openai" }, body: { ...plain, dialect: "anthropic" } }),
+    "openai",
+  );
+});
+
+// ---- inbound normalization ---------------------------------------------------
+
+test("normalizeRequest: consecutive role:'tool' messages merge into one user message (P1-2)", () => {
+  const body = normalizeRequest({
+    messages: [
+      { role: "user", content: "run both" },
+      { role: "assistant", content: null, tool_calls: [{ id: "call_a", function: { name: "Read", arguments: "{}" } }, { id: "call_b", function: { name: "Glob", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_a", content: "file text" },
+      { role: "tool", tool_call_id: "call_b", content: "glob list" },
+      { role: "user", content: "thanks" },
+      { role: "tool", tool_call_id: "call_late", content: "late" },
+    ],
+  });
+  const merged = body.messages[2];
+  assert.equal(merged.role, "user");
+  assert.deepEqual(
+    merged.content.map((block) => [block.type, block.tool_use_id, block.content]),
+    [
+      ["tool_result", "call_a", "file text"],
+      ["tool_result", "call_b", "glob list"],
+    ],
+    "the parallel round lands in ONE user message so lastToolResults sees every id",
+  );
+  const lone = body.messages[4];
+  assert.equal(lone.role, "user");
+  assert.equal(lone.content.length, 1);
+  assert.equal(lone.content[0].tool_use_id, "call_late", "a standalone tool message becomes a one-block user message");
+});
+
+test("normalizeRequest: system/developer fold into top-level system; assistant keeps content + tool_calls", () => {
+  const body = normalizeRequest({
+    system: "base",
+    messages: [
+      { role: "system", content: "sys one" },
+      { role: "developer", content: "dev two" },
+      {
+        role: "assistant",
+        content: "checking files",
+        tool_calls: [{ id: "call_9", type: "function", function: { name: "Read", arguments: "{\"file_path\":\"a.txt\"}" } }],
+      },
+      { role: "user", content: [{ type: "text", text: "ok" }] },
+    ],
+  });
+  assert.equal(body.system, "base\nsys one\ndev two", "system messages merge into the anthropic system param");
+  const assistant = body.messages.find((message) => message.role === "assistant");
+  assert.deepEqual(assistant.content[0], { type: "text", text: "checking files" });
+  assert.deepEqual(assistant.content[1], { type: "tool_use", id: "call_9", name: "Read", input: { file_path: "a.txt" } });
+  assert.equal(body.messages.length, 2, "system and developer messages leave the message list");
+});
+
+test("normalizeRequest: arguments JSON-string parses; invalid JSON keeps {_raw}; ids round-trip verbatim", () => {
+  const body = normalizeRequest({
+    messages: [
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "call_ok", function: { name: "Read", arguments: "{\"file_path\":\"x\"}" } },
+          { id: "call_bad", function: { name: "Read", arguments: "{not json" } },
+          { id: "call_none", function: { name: "Glob" } },
+        ],
+      },
+    ],
+  });
+  const [ok, bad, none] = body.messages[0].content;
+  assert.deepEqual(ok.input, { file_path: "x" });
+  assert.deepEqual(bad.input, { _raw: "{not json" }, "unparseable arguments are preserved, never fabricated empty");
+  assert.deepEqual(none.input, {});
+  assert.equal(ok.id, "call_ok");
+  assert.equal(bad.id, "call_bad", "tool ids are never rewritten — the pending map keys on them");
+});
+
+test("normalizeRequest: is_error conventions (P1-4) and tool/param mapping", () => {
+  const body = normalizeRequest({
+    max_completion_tokens: 512,
+    tool_choice: "required",
+    tools: [{ type: "function", function: { name: "Read", description: "d", parameters: { type: "object" } } }],
+    messages: [
+      { role: "tool", tool_call_id: "call_1", content: "[error] denied by user" },
+      { role: "tool", tool_call_id: "call_2", content: { status: "error", content: "boom" } },
+      { role: "tool", tool_call_id: "call_3", content: "fine", is_error: true },
+      { role: "tool", tool_call_id: "call_4", content: "fine" },
+    ],
+  });
+  assert.equal(body.max_tokens, 512, "max_completion_tokens maps into max_tokens");
+  assert.deepEqual(body.tool_choice, { type: "any" });
+  assert.deepEqual(body.tools[0], { name: "Read", description: "d", input_schema: { type: "object" } });
+  const results = body.messages[0].content;
+  assert.equal(results[0].is_error, true, "[error] prefix");
+  assert.equal(results[1].is_error, true, "object with status:'error'");
+  assert.equal(results[2].is_error, true, "explicit is_error boolean passes through");
+  assert.equal("is_error" in results[3], false, "plain content stays unflagged");
+});
+
+// ---- outbound adapters ---------------------------------------------------------
+
+test("openAiCompletionBody: anthropic message -> chat.completion with tool_calls", () => {
+  const out = openAiCompletionBody({
+    id: "msg_1",
+    model: "auto",
+    content: [
+      { type: "text", text: "done" },
+      { type: "tool_use", id: "toolu_x", name: "Read", input: { file_path: "a" } },
+    ],
+    stop_reason: "tool_use",
+    usage: { input_tokens: 10, output_tokens: 4 },
+  });
+  assert.equal(out.object, "chat.completion");
+  assert.equal(out.choices[0].finish_reason, "tool_calls");
+  assert.equal(out.choices[0].message.role, "assistant");
+  assert.equal(out.choices[0].message.content, "done");
+  assert.equal(out.choices[0].message.tool_calls.length, 1);
+  assert.equal(out.choices[0].message.tool_calls[0].id, "toolu_x", "tool ids round-trip verbatim outbound too");
+  assert.equal(out.choices[0].message.tool_calls[0].function.name, "Read");
+  assert.equal(out.choices[0].message.tool_calls[0].function.arguments, "{\"file_path\":\"a\"}");
+  assert.deepEqual(out.usage, { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 });
+  const stop = openAiCompletionBody({ id: "m", model: "auto", content: [{ type: "text", text: "x" }], stop_reason: "end_turn" });
+  assert.equal(stop.choices[0].finish_reason, "stop");
+});
+
+test("openAiErrorBody: anthropic error -> chat error shape (P1-7)", () => {
+  assert.deepEqual(
+    openAiErrorBody({ type: "error", error: { type: "invalid_request_error", message: "bad" } }),
+    { error: { message: "bad", type: "invalid_request_error", code: null } },
+  );
+});
+
+test("openAiStreamFromAnthropic: a full anthropic SSE turn becomes chat.completion chunks + [DONE] (P1-3)", async () => {
+  // Produce real engine SSE bytes through the same writer the coordinator uses.
+  const chunks = [];
+  const sink = {
+    headersSent: false,
+    status: null,
+    headers: null,
+    writeHead(status, headers) {
+      this.status = status;
+      this.headers = headers;
+      this.headersSent = true;
+    },
+    write(chunk) {
+      chunks.push(String(chunk));
+      return true;
+    },
+    end(chunk) {
+      if (chunk !== undefined) this.write(chunk);
+      this.writableEnded = true;
+    },
+  };
+  writeAssistantStream(sink, {
+    model: "auto",
+    texts: ["hello world"],
+    toolUses: [{ id: "toolu_1", name: "Read", input: { file_path: "a.txt" } }],
+    usage: { input_tokens: 5, output_tokens: 3 },
+    stream: true,
+  });
+  const source = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(chunks.join("")));
+      controller.close();
+    },
+  });
+  const out = await new Response(openAiStreamFromAnthropic(source)).text();
+  const frames = out
+    .split("\n\n")
+    .filter((line) => line.trim())
+    .map((line) => line.replace(/^data: /, ""));
+  const parsed = frames.slice(0, -1).map((line) => JSON.parse(line));
+  assert.equal(frames[frames.length - 1], "[DONE]", "the stream ends with the [DONE] sentinel");
+  assert.equal(parsed[0].object, "chat.completion.chunk");
+  assert.deepEqual(parsed[0].choices[0].delta, { role: "assistant", content: "" });
+  const textDelta = parsed.find((frame) => frame.choices[0].delta.content === "hello world");
+  assert.ok(textDelta, "the text block becomes a delta.content chunk");
+  const toolStart = parsed.find((frame) => frame.choices[0].delta.tool_calls?.[0]?.function?.name === "Read");
+  assert.ok(toolStart, "the tool_use block opens a delta.tool_calls entry");
+  assert.equal(toolStart.choices[0].delta.tool_calls[0].id, "toolu_1");
+  const argDelta = parsed.find((frame) => frame.choices[0].delta.tool_calls?.[0]?.function?.arguments);
+  assert.equal(argDelta.choices[0].delta.tool_calls[0].function.arguments, "{\"file_path\":\"a.txt\"}");
+  const last = parsed[parsed.length - 1];
+  assert.equal(last.choices[0].finish_reason, "tool_calls");
+  assert.deepEqual(last.usage, { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 });
+});
+
+test("adaptResponse: anthropic dialect is identity; openai rewrites JSON and SSE", async () => {
+  const anthropic = new Response(JSON.stringify({ type: "message", content: [] }), {
+    headers: { "content-type": "application/json" },
+  });
+  assert.equal(await adaptResponse({ response: anthropic, dialect: "anthropic" }), anthropic, "anthropic is never rewritten");
+
+  const json = new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "仍在等待 1 个" } }), {
+    status: 400,
+    headers: { "content-type": "application/json" },
+  });
+  const adapted = await adaptResponse({ response: json, dialect: "openai" });
+  assert.equal(adapted.status, 400);
+  const body = await adapted.json();
+  assert.deepEqual(body, { error: { message: "仍在等待 1 个", type: "invalid_request_error", code: null } });
+});
+
+// ---- session-key precedence (P1-5) ----------------------------------------------
+
+test("resolveSessionKey: header order, metadata, user field, then digest", () => {
+  const meta = { session_id: "meta-id" };
+  const body = { metadata: meta, user: "tenant", messages: [{ role: "user", content: "hi" }] };
+  assert.equal(
+    resolveSessionKey({ headers: { "x-magpie-session": "m", "x-fusion-session": "f", "x-session-id": "s" }, body }),
+    "hdr:m",
+    "x-magpie-session stays first (Anthropic invariant)",
+  );
+  assert.equal(
+    resolveSessionKey({ headers: { "x-fusion-session": "f", "x-session-id": "s", "x-client-session": "c" }, body }),
+    "hdr:f",
+  );
+  assert.equal(resolveSessionKey({ headers: { "x-session-id": "s", "x-client-session": "c" }, body }), "hdr:s");
+  assert.equal(resolveSessionKey({ headers: { "x-client-session": "c" }, body }), "hdr:c");
+  assert.equal(resolveSessionKey({ headers: {}, body }), "meta:meta-id");
+  assert.equal(
+    resolveSessionKey({ headers: {}, body: { user: "tenant-9", messages: [{ role: "user", content: "hi" }] } }),
+    "usr:tenant-9",
+    "the OpenAI user field beats the digest",
+  );
+  assert.match(resolveSessionKey({ headers: {}, body: { messages: [{ role: "user", content: "hi" }] } }), /^conv:[0-9a-f]{20}$/);
+  const sources = [];
+  resolveSessionKey({ headers: { "x-fusion-session": "f" }, body: {}, onSource: (source) => sources.push(source) });
+  assert.deepEqual(sources, ["x-fusion-session"], "the winning source is reported for the debug log");
+});
+
+// ---- client label (P1-6) ---------------------------------------------------------
+
+test("clientLabelFor: header name > pair label > dialect default; dialect tokens are not names", () => {
+  assert.equal(clientLabelFor({ headers: { "x-fusion-client": "acme-ide" }, dialect: "openai" }), "acme-ide");
+  assert.equal(clientLabelFor({ headers: { "x-fusion-client": "openai" }, pair: { clientLabel: "acme" }, dialect: "openai" }), "acme");
+  assert.equal(clientLabelFor({ pair: { clientLabel: "acme" }, dialect: "openai" }), "acme");
+  assert.equal(clientLabelFor({ dialect: "openai" }), "客户端");
+  assert.equal(clientLabelFor({ dialect: "anthropic" }), "Anthropic");
+});
+
+test("leadSystemBase: the no-arg default bytes are unchanged; other labels substitute", () => {
+  const engine = engineWith(textLlm());
+  try {
+    const coordinator = engine.coordinator;
+    const base = coordinator.leadSystemBase();
+    assert.ok(
+      base.endsWith(
+        "\n\n---\n\n## 本网关的工具面（由 Anthropic 网关强制执行）\n" +
+          `- 你的工具里没有 Edit / Write / Bash 一类写工具；工作区改动只能通过 fusion_delegate 交给 Worker。\n` +
+          `- 你还有 fusion_submit_result（仅 takeover 后）、fusion_read_state、fusion_takeover、fusion_finish_direct。\n` +
+          `- Worker 的工具调用会以本会话的 tool_use 出现，由 Anthropic 的原生权限面执行；用户拒绝时你会看到拒绝结果。\n` +
+          `- 本版本不自动执行验收命令：accept 表示"已审查"，不是"测试通过"。\n` +
+          `- Worker 路由：magpie/workbuddy/hy4flash。状态见 magpie 网关的 Fusion 插件（任务记录与运行日志在 magpie 日志里）。\n`,
+      ),
+      "leadSystemBase() reproduces the default string byte-for-byte",
+    );
+    assert.equal(coordinator.leadSystemBase("Anthropic"), base, "an explicit Anthropic label is identical to the default");
+    const dsh = coordinator.leadSystemBase("dsh");
+    assert.match(dsh, /由 dsh 网关强制执行/);
+    assert.match(dsh, /由 dsh 的原生权限面执行/);
+    assert.equal(dsh.includes("ZCode"), false, "no ZCode literal survives for a foreign harness");
+    assert.match(dsh, /magpie 网关的 Fusion 插件/, "the magpie host reference stays literal");
+  } finally {
+    engine.close();
+  }
+});
+
+// ---- engine-level round trips ------------------------------------------------------
+
+test("engine level: an openai parallel tool round resumes the lead without the waiting 400", async () => {
+  const llm = textLlm("合并后的回答");
+  const engine = engineWith(llm);
+  try {
+    // Seed two lead-owned pending ids the way a first turn emitted them, then
+    // answer with TWO OpenAI tool messages — the merged batch must classify as
+    // 'lead', not 'waiting' (P1-2) and not 'unknown'.
+    const bridge = engine.coordinator.bridge;
+    bridge.register({ id: "call_a", owner: "lead", sessionKey: "oa-1", name: "Read" });
+    bridge.register({ id: "call_b", owner: "lead", sessionKey: "oa-1", name: "Glob" });
+    const response = await respondAs(engine, {
+      sessionKey: "oa-1",
+      clientLabel: "acme-ide",
+      body: {
+        model: "auto",
+        stream: false,
+        messages: [
+          { role: "assistant", content: null, tool_calls: [
+            { id: "call_a", function: { name: "Read", arguments: "{}" } },
+            { id: "call_b", function: { name: "Glob", arguments: "{}" } },
+          ] },
+          { role: "tool", tool_call_id: "call_a", content: "a" },
+          { role: "tool", tool_call_id: "call_b", content: "b" },
+        ],
+      },
+    });
+    assert.equal(response.status, 200, "the merged parallel batch is a complete lead continuation");
+    const request = llm.calls[0];
+    const lastUser = request.messages[request.messages.length - 1];
+    assert.deepEqual(
+      lastUser.content.filter((block) => block.type === "tool_result").map((block) => block.tool_use_id),
+      ["call_a", "call_b"],
+      "both results reach the Lead in one user message, ids verbatim",
+    );
+    assert.match(request.system, /由 acme-ide 网关强制执行/, "the client label reaches the Lead system prompt");
+    assert.equal(bridge.forSession("oa-1").length, 0, "the pending entries were consumed by take()");
+  } finally {
+    engine.close();
+  }
+});
+
+test("engine level: anthropic invariance — an anthropic request keeps the exact response shape and system prompt", async () => {
+  const llm = textLlm("identical");
+  const engine = engineWith(llm);
+  try {
+    const response = await engine.respond({
+      body: { model: "auto", stream: false, max_tokens: 32, messages: [{ role: "user", content: "hi" }] },
+      sessionKey: "anthropic-1",
+    });
+    assert.equal(response.status, 200);
+    const message = await response.json();
+    assert.deepEqual(Object.keys(message).sort(), ["content", "id", "model", "role", "stop_reason", "stop_sequence", "type", "usage"]);
+    assert.equal(message.type, "message");
+    assert.equal(message.role, "assistant");
+    assert.deepEqual(message.content, [{ type: "text", text: "identical" }]);
+    assert.equal(message.stop_reason, "end_turn");
+    assert.equal(message.stop_sequence, null);
+    assert.match(message.id, /^msg_fusion_/);
+    const request = llm.calls[0];
+    assert.match(request.system, /由 Anthropic 网关强制执行/, "no clientLabel → the default prompt is unchanged");
+  } finally {
+    engine.close();
+  }
+});
+
+test("engine level: session-key headers feed resolveSessionKey; source is logged", async () => {
+  const lines = [];
+  const llm = textLlm("keyed");
+  const engine = engineWith(llm, { log: (line) => lines.push(line) });
+  try {
+    const response = await engine.respond({
+      body: { model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] },
+      headers: { "x-fusion-session": "sess-openai" },
+      dialect: "openai",
+      clientLabel: "acme",
+    });
+    assert.equal(response.status, 200);
+    const session = engine.coordinator.session("hdr:sess-openai");
+    assert.ok(session, "the x-fusion-session header lands in the shared hdr: key space");
+    assert.equal(session.clientLabel, "acme");
+    assert.ok(lines.some((line) => /session key source: x-fusion-session/.test(line)), "the winning source is logged");
+  } finally {
+    engine.close();
+  }
+});
+
+// ---- providerFetch round trip --------------------------------------------------------
+
+test("plugin surface: an openai request round-trips chat.completion through providerFetch", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "pairs.json");
+  fs.writeFileSync(file, JSON.stringify({ pairs: [{ id: "auto", lead: "x/a", worker: "x/w", clientLabel: "acme-ide" }] }), "utf8");
+  usePairsFile(t, file);
+  const llm = textLlm("openai surface answer");
+  const plugin = await FusionPlugin(
+    {
+      magpie: { log() {} },
+      pairsFeedFile: path.join(dir, "pairs-feed.js"),
+      modelsCatalogFile: path.join(dir, "models.js"),
+      createEngine: (options) => createFusionEngine({ ...options, store: memoryStore(), callLlm: llm }),
+    },
+    {},
+  );
+  const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
+  const res = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-fusion-session": "oa-surf-1", "x-fusion-client": "acme-ide" },
+    body: JSON.stringify({
+      model: "auto",
+      stream: false,
+      max_completion_tokens: 64,
+      user: "tenant-42",
+      messages: [{ role: "user", content: "hello" }],
+    }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.object, "chat.completion", "providerFetch adapts the engine response to the openai dialect");
+  assert.equal(body.choices[0].finish_reason, "stop");
+  assert.equal(body.choices[0].message.role, "assistant");
+  assert.equal(body.choices[0].message.content, "openai surface answer");
+  assert.ok(llm.calls.length === 1);
+  assert.match(llm.calls[0].system, /由 acme-ide 网关强制执行/, "x-fusion-client sets the Lead label through the plugin path");
+
+  // Same surface, anthropic dialect: the response shape is untouched.
+  const res2 = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-magpie-session": "anthropic-surf-1" },
+    body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  const body2 = await res2.json();
+  assert.equal(body2.type, "message", "anthropic requests keep the anthropic shape through the same code path");
+  assert.equal(body2.content[0].text, "openai surface answer");
+});
+
+// ---- stream terminator: exactly one [DONE], even on a cut-short stream ----
+
+test("openAiStreamFromAnthropic: a truncated stream without message_stop still ends with exactly one [DONE]", async () => {
+  const frames = [
+    { type: "message_start", message: { id: "msg_trunc", model: "auto", usage: { input_tokens: 4 } } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } },
+  ];
+  const source = new ReadableStream({
+    start(controller) {
+      // Upstream closes early: message_start + delta, no message_stop.
+      controller.enqueue(new TextEncoder().encode(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("")));
+      controller.close();
+    },
+  });
+  const out = await new Response(openAiStreamFromAnthropic(source)).text();
+  const doneCount = out.split("data: [DONE]").length - 1;
+  assert.equal(doneCount, 1, "the truncated stream is terminated with exactly one [DONE]");
+  assert.ok(out.trimEnd().endsWith("data: [DONE]"), "[DONE] is the final frame");
+});
+
+test("openAiStreamFromAnthropic: a complete stream emits [DONE] exactly once at the end (regression)", async () => {
+  const frames = [
+    { type: "message_start", message: { id: "msg_full", model: "auto", usage: { input_tokens: 4 } } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "whole" } },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } },
+    { type: "message_stop" },
+  ];
+  const source = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("")));
+      controller.close();
+    },
+  });
+  const out = await new Response(openAiStreamFromAnthropic(source)).text();
+  const doneCount = out.split("data: [DONE]").length - 1;
+  assert.equal(doneCount, 1, "a normal message_stop stream must not double-emit [DONE]");
+  assert.ok(out.trimEnd().endsWith("data: [DONE]"), "[DONE] is the final frame");
+});

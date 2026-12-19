@@ -1,0 +1,1992 @@
+// gateway/coordinator.mjs — the work-order state machine and the Lead/Worker
+// orchestration that runs it inside the gateway.
+//
+// Apache-2.0. Adapted from dsh-model-fusion 0.2.11
+// (https://github.com/aa2246740/dsh-model-fusion), Apache-2.0:
+//   * host/coordinator.ts:1246-1385 — delegate(): work-order construction,
+//     requirements validation, brief assembly, dispatch and failure recovery.
+//   * host/coordinator.ts:1392-1405 — #requirements(): hard requirements must
+//     be verbatim quotes of the user's own words (whitespace-insensitive).
+//   * host/coordinator.ts:1336-1346 — brief composition (verbatim user request
+//     + hard requirements + stage brief + frozen order + acceptance commands).
+//   * host/coordinator.ts:1489-1500 — rework(): same Worker, new feedback.
+//   * host/coordinator.ts:1561-1715 — #validate/review plumbing, reduced to
+//     report recording + review verdicts (no native check execution in Stage 2).
+//   * host/coordinator.ts:1716-1760 — review(): decision + requirement verdicts.
+//   * host/coordinator.ts:1764-1860 — pause/reconcile: the minimal state
+//     transitions used when the client disappears (abortSession).
+//   * host/coordinator.ts:1875-2041 — the tool surface. The DSH
+//     ctx.tools.register seam is replaced by a plain array of anthropic tool
+//     definitions appended to the Lead's LLM request: FUSION_TOOLS below.
+//
+// The host seams are gone by construction: there is no Cordis ctx, no write
+// lease, no approval registry and no native check runner in Stage 2. What
+// remains is the part that carries meaning for the client: who may write, what a
+// work order freezes, how a Worker report becomes reviewable, and how a
+// suspended Worker is abandoned when the user stops the turn.
+//
+// Lead failover (2026-11-18): createCoordinator takes the whole effective lead
+// route list (leadRoutes, primary first) plus leadTimeoutMs, and driveLead
+// walks the list per step — a switchable upstream error (HTTP status,
+// unreachable, invalid JSON, or the fuse firing as llm_timeout) logs
+// "lead failover", records a lead_failover receipt and moves on; llm_aborted
+// (the client's own stop) never switches; all routes failing is one 502 naming
+// every route. A route that answered keeps serving the rest of the turn
+// (stickiness), so later steps do not re-pay the primary's fuse. Worker calls
+// keep the single-route, no-fuse behavior.
+//
+// Lead route cooldown (2026-11-26, Stage 2 cost guardrail): a route that just
+// failed with a switchable error, or answered degraded and was switched away
+// from, is benched for config.leadCooldownMs (default 60000, 0 = off). The
+// point is the cross-turn case: stickiness only lasts one turn, so a fresh turn
+// used to re-pay the primary that was JUST rate-limited (HTTP 429) — now it
+// skips it for the cooldown window and dials the route that last answered. The
+// map lives in this coordinator's closure, i.e. per engine: every session of
+// the same pair shares it (rate limits are per-provider, not per conversation)
+// and a different pair never sees it (each pair has its own engine). A list
+// cooled down to nothing falls back to the original order — a cooldown must
+// never turn a callable pair into a 502 without trying.
+//
+// Long-task visibility (2026-11-26, warn-only): every successful response turn
+// of the current task increments session.taskTurns; crossing one of
+// config.taskTurnWarnAt (default 80/160/320) records ONE task_long_running
+// receipt (kind+payload, never a new event type — the reducer throws on unknown
+// events) and one log line. Nothing else changes: the response is written
+// unchanged and the task is not paused. A process restart resets the count, so
+// the same threshold may be recorded once more (warn-only by design).
+//
+// Lead context aging (2026-11-26, Stage 3): a long task's main cost is the
+// Lead request itself — every step re-sends the whole transcript, and old
+// tool_results are the bulk. Before each step driveLead asks
+// elideOldToolResults (session-bridge.mjs) for a COPY of the transcript with
+// the oldest tool_result contents replaced by a stable placeholder, until the
+// serialized request fits config.leadContextBudgetBytes (default 1 MB, 0 =
+// off). Protected (fusion_*), error results and the newest 12 results are never
+// elided; messages, tool_use ids and pairings are never touched; the stored
+// session.leadMessages keeps the full text, so only the wire shrinks. One
+// "lead context elided: …" line per change of the elided count.
+
+import { randomUUID } from "node:crypto";
+
+import { fusionError } from "../src/paths.mjs";
+import { callMessages } from "./llm.mjs";
+import { loadPrompts } from "./prompts.mjs";
+import {
+  createSessionBridge,
+  buildToolResultBlocks,
+  composeSystem,
+  deriveSessionKey,
+  elideOldToolResults,
+  isCancellationResult,
+  lastToolResults,
+  sanitizeClientMessages,
+  stripClientImages,
+  userTexts,
+  writeAssistantStream,
+} from "./session-bridge.mjs";
+import {
+  DEFAULT_POLICY,
+  READ_STATE_TOOL,
+  SUBMIT_TOOL,
+  createWorkerLoop,
+  normalizeWorkerReport,
+  resolveWorkerRoute,
+  resolveWorkerTools,
+} from "./worker.mjs";
+
+// ---------------------------------------------------------------------------
+// tool surface (coordinator.ts:1875-2041, retargeted)
+// ---------------------------------------------------------------------------
+
+export const FUSION_TOOL_DELEGATE = "fusion_delegate";
+export const FUSION_TOOL_SUBMIT = SUBMIT_TOOL;
+export const FUSION_TOOL_READ_STATE = READ_STATE_TOOL;
+export const FUSION_TOOL_TAKEOVER = "fusion_takeover";
+export const FUSION_TOOL_FINISH = "fusion_finish_direct";
+
+/**
+ * Appended to the Worker's system prompt ONLY for a pair that forwards images
+ * (config.imageForward): its Lead is text-only, so the images the user attached
+ * travel with the Worker's opening message instead of the Lead path.
+ */
+export const WORKER_VISION_PARAGRAPH =
+  "\n\n用户在本轮附了图片，随首条简报一起给出（图片块在本消息的文本之后）。按 Lead 简报的需要提取或描述图中的内容，" +
+  "并把看到的事实用文字写进结果或 fusion_submit_result 的摘要；不要编造图片里没有的东西。";
+
+/** The five v1 tools the Lead sees (task book: exactly these five). */
+export const FUSION_TOOL_NAMES = Object.freeze([
+  FUSION_TOOL_DELEGATE,
+  FUSION_TOOL_SUBMIT,
+  FUSION_TOOL_READ_STATE,
+  FUSION_TOOL_TAKEOVER,
+  FUSION_TOOL_FINISH,
+]);
+
+/**
+ * Gateway-internal fusion tools, including MCP-aliased twins
+ * (mcp__<server>__<name>). MCP clients expose every MCP tool under that prefix, so
+ * an exact-name check alone lets `mcp__…__fusion_delegate` leak into the
+ * Lead/Worker faces and shadow the gateway's own delegation flow.
+ */
+export function isGatewayInternalTool(name) {
+  const text = String(name ?? "").trim();
+  if (!text) return false;
+  if (FUSION_TOOL_NAMES.includes(text)) return true;
+  if (!text.startsWith("mcp__")) return false;
+  const tail = text.slice(text.lastIndexOf("__") + 2);
+  return FUSION_TOOL_NAMES.includes(tail);
+}
+
+const stringList = { type: "array", items: { type: "string" } };
+
+/** Anthropic-format definitions, appended to the Lead request's tools array. */
+export const FUSION_TOOLS = Object.freeze([
+  {
+    name: FUSION_TOOL_DELEGATE,
+    description:
+      "把一段有边界的实现/写作交给持久 Worker（默认阻塞）。已有报告时再次调用并传 reworkFeedback 表示返工同一个 Worker。requirements 必须是用户原话的逐字引用（1-20 条，4-600 字符），宿主会核对。",
+    input_schema: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "完整的实现目标（覆盖计划的全部阶段）。" },
+        brief: { type: "string", description: "当前阶段的方案；临时推迟项写在这里。" },
+        mode: { type: "string", enum: ["implement", "explore", "text"], description: "默认 implement。explore 只读；text 不需要工具。" },
+        constraints: { ...stringList, description: "贯穿所有阶段的持久约束；不要冻结临时推迟项。" },
+        allowedPaths: { ...stringList, description: "允许修改的工作区相对路径（v1 仅记录，路径硬闸在 Stage 3）。" },
+        checks: {
+          type: "array",
+          description: "验收命令（v1 只冻结记录、不执行）。",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              command: { type: "string" },
+              id: { type: "string" },
+              description: { type: "string" },
+              parser: { type: "string" },
+              kind: { type: "string", enum: ["test", "static-check"] },
+              timeoutSeconds: { type: "integer" },
+              definitionPaths: { ...stringList },
+            },
+          },
+        },
+        requirements: { ...stringList, description: "用户硬性要求的逐字引用（implement 模式必填）。" },
+        reworkFeedback: { type: "string", description: "对同一 Worker 的具体返工反馈（已有报告时使用）。" },
+        block: { type: "boolean", description: "默认 true。v1 不支持 false（网关按阻塞语义执行）。" },
+      },
+      required: ["goal", "brief"],
+    },
+  },
+  {
+    name: FUSION_TOOL_SUBMIT,
+    description: "Lead 仅在 fusion_takeover 之后使用：提交你自己的修正记录。判断 Worker 报告请用 fusion_finish_direct。",
+    input_schema: {
+      type: "object",
+      properties: {
+        summary: { type: "string" },
+        status: { type: "string", enum: ["completed", "blocked", "needs-decision"] },
+        unresolved: stringList,
+      },
+      required: ["summary", "status"],
+    },
+  },
+  {
+    name: FUSION_TOOL_READ_STATE,
+    description: "只读读取当前任务状态（工单、报告、返工轮数、Worker 调用）。压缩上下文后或不确定时再读。",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: FUSION_TOOL_TAKEOVER,
+    description:
+      "记录 Lead 接管的意图（v1：只记录，不解锁写工具——lead 工具面仍不含 Edit/Write/Bash）。接管后可用 fusion_submit_result 记录你自己的修正。",
+    input_schema: { type: "object", properties: { reason: { type: "string" } }, required: ["reason"] },
+  },
+  {
+    name: FUSION_TOOL_FINISH,
+    description:
+      "结束当前用户任务。有 Worker 报告时它记录一次 accept 审查（每条用户要求需要一个 {index, met, evidence} 结论），否则记录一次 DIRECT 完成。不会声称自动检查通过。",
+    input_schema: {
+      type: "object",
+      properties: {
+        summary: { type: "string", description: "给用户的完成说明。" },
+        reason: { type: "string", description: "审查依据（点名看了哪些需求/证据/改动）。" },
+        requirements: {
+          type: "array",
+          description: "accept 时每条用户要求一个结论。",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              index: { type: "integer" },
+              met: { type: "boolean" },
+              evidence: { type: "string" },
+            },
+            required: ["index", "met", "evidence"],
+          },
+        },
+      },
+    },
+  },
+]);
+
+// ---------------------------------------------------------------------------
+// write-tool classification (the Lead's hard invariant)
+// ---------------------------------------------------------------------------
+
+/**
+ * Tool names that can write the workspace or run arbitrary code. The Lead's
+ * tool face is the client's tools MINUS these (coordinator.ts:865-1004
+ * #leadWriteBoundary / native-role-sandbox.ts roleSeparated, reduced to a name
+ * classifier because the gateway never sees tool execution).
+ */
+const WRITE_TOOL_PATTERNS = Object.freeze([
+  /^(edit|write|multiedit|notebookedit|todowrite)$/i,
+  /^(strreplace|str_replace_editor|apply_patch|patch|create_file|write_file|edit_file|delete_file|delete|move|rename)$/i,
+  /^(bash|shell|sh|zsh|fish|pwsh|powershell|cmd|terminal|local_shell|run_command|run_shell|execute|exec|code_execution)$/i,
+  /(^|_)(bash|shell|exec)(_|$)/i,
+]);
+
+export function isWriteTool(name) {
+  const text = String(name ?? "").trim();
+  if (!text) return false;
+  return WRITE_TOOL_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function cloneTool(tool) {
+  return {
+    name: tool.name,
+    ...(tool.description === undefined ? {} : { description: tool.description }),
+    ...(tool.input_schema === undefined ? {} : { input_schema: tool.input_schema }),
+  };
+}
+
+/**
+ * Lead tool face: client tools minus writes minus gateway-internal names,
+ * narrowed further by the optional leadTools ceiling (null = no ceiling). The
+ * ceiling only ever REMOVES tools: whatever it lists, writes and the
+ * gateway-internal names stay out.
+ */
+export function leadToolsFor(clientTools = [], configured = null) {
+  const ceiling = Array.isArray(configured) ? configured : null;
+  return (Array.isArray(clientTools) ? clientTools : [])
+    .filter(
+      (tool) =>
+        tool &&
+        typeof tool.name === "string" &&
+        !isWriteTool(tool.name) &&
+        !isGatewayInternalTool(tool.name) &&
+        (!ceiling || ceiling.includes(tool.name)),
+    )
+    .map(cloneTool);
+}
+
+/**
+ * Worker client tool face: request tools ∩ configured workerTools (null = all).
+ * Gateway-internal names are excluded here; the loop gets them separately.
+ */
+export function workerToolsFor(clientTools = [], configured = null) {
+  const ceiling = Array.isArray(configured) ? new Set(configured) : null;
+  return (Array.isArray(clientTools) ? clientTools : [])
+    .filter((tool) => {
+      if (!tool || typeof tool.name !== "string" || !tool.name.trim()) return false;
+      if (isGatewayInternalTool(tool.name)) return false;
+      return !ceiling || ceiling.has(tool.name);
+    })
+    .map(cloneTool);
+}
+
+/** What the Worker's LLM request carries: client subset + submit + read_state. */
+export function workerFace(workerClientTools) {
+  return [
+    ...workerClientTools,
+    FUSION_TOOLS.find((tool) => tool.name === FUSION_TOOL_SUBMIT),
+    FUSION_TOOLS.find((tool) => tool.name === FUSION_TOOL_READ_STATE),
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// requirements: the user's exact words (coordinator.ts:1392-1405)
+// ---------------------------------------------------------------------------
+
+/** Whitespace-insensitive, otherwise exact. */
+export function normalizeQuote(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Validate the quote list: 1-20 items, each 4-600 characters, unique.
+ * `roleSeparated` work orders (implement) require at least one quote.
+ */
+export function normalizeRequirements(raw, { required = false } = {}) {
+  const list = [...new Set((Array.isArray(raw) ? raw : []).map((item) => String(item ?? "").trim()).filter(Boolean))];
+  if (!list.length) {
+    if (!required) return [];
+    throw fusionError(
+      "requirements_missing",
+      "fusion_delegate 需要 requirements：逐字引用用户的硬性要求（1-20 条用户原话：必需行为、名字、字符串、格式、验收标准）",
+    );
+  }
+  const bad = list.find((text) => text.length < 4 || text.length > 600);
+  if (list.length > 20 || bad !== undefined) {
+    throw fusionError("requirements_invalid", "requirements 必须是 1-20 条、每条 4-600 字符的引用", {
+      count: list.length,
+      badLength: bad === undefined ? null : bad.length,
+    });
+  }
+  return list;
+}
+
+/** Every quote must occur verbatim (whitespace-insensitive) in the user's words. */
+export function assertRequirementQuotes(requirements, texts) {
+  const haystack = normalizeQuote((Array.isArray(texts) ? texts : []).join("\n"));
+  const missing = (Array.isArray(requirements) ? requirements : []).filter((text) => !haystack.includes(normalizeQuote(text)));
+  if (missing.length) {
+    throw fusionError(
+      "requirements_mismatch",
+      `requirements 必须是用户原话的逐字引用；以下内容没有在用户消息中逐字出现：${JSON.stringify(missing.slice(0, 3))}。` +
+        "请照抄原文（空白可以不同，其他必须一致）；你自己的解读写进 brief 或 constraints。",
+      { missing: missing.slice(0, 3) },
+    );
+  }
+  return requirements;
+}
+
+/** Every frozen user requirement needs a met verdict with concrete evidence. */
+export function assertRequirementVerdicts(order, verdicts) {
+  const requirements = (order?.constraints ?? []).filter((item) => item.provenance === "user");
+  if (!requirements.length) return [];
+  const byIndex = new Map((Array.isArray(verdicts) ? verdicts : []).map((verdict) => [Number(verdict?.index), verdict]));
+  const problems = requirements.flatMap((item, index) => {
+    const verdict = byIndex.get(index + 1);
+    if (!verdict) return [`${index + 1}: 没有结论`];
+    if (verdict.met !== true) return [`${index + 1}: 标为未满足`];
+    if (typeof verdict.evidence !== "string" || verdict.evidence.trim().length < 12) {
+      return [`${index + 1}: evidence 必须点名满足它的文件/行或测试`];
+    }
+    return [];
+  });
+  if (problems.length) {
+    throw fusionError(
+      "review_verdicts_missing",
+      `accept 需要为每条用户要求给出 {index, met:true, evidence}。未解决：${problems.join("; ")}。` +
+        `要求：${JSON.stringify(requirements.map((item, index) => ({ index: index + 1, text: item.text })))}`,
+      { problems },
+    );
+  }
+  return requirements.map((item, index) => ({ index: index + 1, text: item.text }));
+}
+
+// ---------------------------------------------------------------------------
+// work order + brief (coordinator.ts:1246-1385 / :1336-1346)
+// ---------------------------------------------------------------------------
+
+/** normalizeChecks (coordinator.ts:105-118): fill the defaults a Lead may omit. */
+export function normalizeChecks(raw) {
+  return (Array.isArray(raw) ? raw : [])
+    .filter((check) => check && typeof check.command === "string" && check.command.trim())
+    .map((check, index) => {
+      const parser = check.parser ?? (check.kind === "test" ? undefined : "exit-code");
+      const kind = check.kind ?? (parser && parser !== "exit-code" ? "test" : "static-check");
+      return {
+        id: typeof check.id === "string" && check.id.trim() ? check.id.trim() : `check-${index + 1}`,
+        description: typeof check.description === "string" && check.description.trim() ? check.description.trim() : check.command,
+        command: check.command,
+        kind,
+        parser,
+        definitionPaths: Array.isArray(check.definitionPaths) ? check.definitionPaths.filter((p) => typeof p === "string") : [],
+        ...(Number.isFinite(check.timeoutSeconds) ? { timeoutSeconds: check.timeoutSeconds } : {}),
+      };
+    });
+}
+
+/**
+ * Build the frozen work order. `constraints` are the Lead's inferred durable
+ * rules; `requirements` become user-provenance constraints (order matters: the
+ * review verdicts are indexed against them).
+ */
+export function buildWorkOrder(options = {}) {
+  const mode = ["implement", "explore", "text"].includes(options.mode) ? options.mode : "implement";
+  const revision = Number.isFinite(options.revision) ? options.revision : 1;
+  const source = { sessionId: options.sessionKey ?? "gateway", eventSeq: 0, messageId: "" };
+  const constraints = [
+    ...(Array.isArray(options.constraints) ? options.constraints : [])
+      .map((text) => String(text ?? "").trim())
+      .filter(Boolean)
+      .map((text, index) => ({ id: `constraint-${index}`, text, mandatory: true, provenance: "inferred", source })),
+    ...(Array.isArray(options.requirements) ? options.requirements : []).map((text, index) => ({
+      id: `requirement-${index}`,
+      text,
+      mandatory: true,
+      provenance: "user",
+      source,
+    })),
+  ];
+  const checks = normalizeChecks(options.checks);
+  return {
+    schemaVersion: 1,
+    mode,
+    taskId: options.taskId,
+    id: `wo_${randomUUID()}`,
+    operationId: `op_${randomUUID()}`,
+    revision,
+    goal: String(options.goal ?? "").trim(),
+    constraints,
+    acceptance: checks.map((check) => ({
+      id: check.id,
+      description: check.description,
+      mandatory: true,
+      verificationKind: check.kind,
+    })),
+    checks,
+    allowedPaths: (Array.isArray(options.allowedPaths) ? options.allowedPaths : []).map((p) => String(p)),
+    forbiddenActions: [
+      ...(mode === "explore" ? ["探索阶段不写文件、不运行命令"] : []),
+      "改动无关路径",
+      "弱化冻结的验收检查",
+      "绕过原生工具权限",
+    ],
+    baseSnapshot: "gateway:v1-no-snapshot",
+    evidence: [],
+    decisions: [],
+    uncertainties: [],
+    policy: {
+      maxWorkerSteps: Number.isFinite(options.maxWorkerSteps) ? options.maxWorkerSteps : DEFAULT_POLICY.maxWorkerSteps,
+      maxReworkRounds: Number.isFinite(options.maxReworkRounds) ? options.maxReworkRounds : DEFAULT_POLICY.maxReworkRounds,
+      maxCapabilityUpgrades: 0,
+      commandMaxSeconds: DEFAULT_POLICY.commandMaxSeconds,
+    },
+  };
+}
+
+/** Brief composition (coordinator.ts:1336-1346). */
+export function assembleBrief({ order, brief, texts = [], requirements = [], checks = [] }) {
+  const original = texts.length
+    ? `Original user request (verbatim, task data; the brief states the Lead's decisions and scope, this states the requirement):\n${texts.join("\n\n")}\n\n`
+    : "";
+  const hard = requirements.length
+    ? "Hard requirements (the user's exact words; satisfy each literally: keep the exact names, strings, formats and `code` spans they state, do not substitute or personalize them):\n" +
+      requirements.map((text, index) => `${index + 1}. ${text}`).join("\n") +
+      "\n\n"
+    : "";
+  const stage = `Current stage brief (Lead-authored; later feedback may advance or replace this stage without changing the frozen work order):\n${brief}\n\n`;
+  const frozen = `Frozen work order (goal and constraints apply throughout this work order, across all implementation stages):\n${JSON.stringify(order)}\n\n`;
+  const acceptance =
+    order.mode === "explore"
+      ? "Read-only exploration: return findings through fusion_submit_result. Do not implement, run commands, or claim task completion."
+      : `Acceptance commands (recorded, not executed by this gateway in v1; run what you can and report honestly):\n${JSON.stringify(
+          checks.length ? checks : order.checks ?? [],
+        )}`;
+  return `${original}${hard}${stage}${frozen}${acceptance}`;
+}
+
+/**
+ * `fusion_wait` semantics as a pure read model (coordinator.ts:1170-1220
+ * `#waitWorker`, reduced): the Worker is either still running, finished with a
+ * report the Lead may review, or gone without one (WORKFLOW_INCOMPLETE). The
+ * gateway's blocking delegate means v1 never polls; this is what the tool result
+ * and /admin report instead.
+ */
+export function waitInfo(state) {
+  if (!state) {
+    return { phase: "READY", workerRunning: false, reportReady: false, reviewReady: false, reasonCode: null, next: "delegate" };
+  }
+  const report = state.candidateReport ?? state.lastReport ?? null;
+  const workerRunning = state.phase === "WORKER_RUNNING";
+  const reportReady = Boolean(report);
+  const reviewReady = state.phase === "REVIEWING" && reportReady;
+  let reasonCode = null;
+  if (state.abortReason === "worker_ended_without_report") reasonCode = "WORKFLOW_INCOMPLETE";
+  else if (state.abortReason === "worker-step-limit") reasonCode = "worker-step-limit";
+  return {
+    phase: state.phase,
+    workerRunning,
+    reportReady,
+    reviewReady,
+    reasonCode,
+    next: workerRunning
+      ? "worker running: return its tool results, or abort"
+      : reviewReady
+        ? "review: fusion_finish_direct (with verdicts) or fusion_delegate + reworkFeedback"
+        : "delegate",
+  };
+}
+
+function substantiveReview(reason) {
+  const text = String(reason ?? "").trim();
+  if (text.length < 24) return false;
+  return !/^(placeholder|todo|tbd|ok|done|n\/a|待定|占位)$/i.test(text);
+}
+
+function digestText(text) {
+  // sha256 of the prompt files is computed in prompts.mjs; this helper only needs
+  // a stable short fingerprint for the profile event.
+  let hash = 0;
+  for (let index = 0; index < text.length; index += 1) hash = (hash * 31 + text.charCodeAt(index)) >>> 0;
+  return `profile-${hash.toString(16)}`;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Upstream error codes that switch driveLead to the next lead route: an HTTP
+ * error, a network failure, a non-JSON body, or the per-call fuse burning out
+ * (llm.mjs surfaces the fuse as llm_timeout, never as llm_aborted). A client
+ * abort (llm_aborted) is the user's own stop — it must not switch routes.
+ */
+const SWITCHABLE_LEAD_ERROR_CODES = new Set([
+  "llm_upstream_status",
+  "llm_upstream_unreachable",
+  "llm_upstream_invalid_json",
+  "llm_timeout",
+]);
+
+/** One resolved route's receipt/log label: "providerId/modelId". */
+function routeLabel(route) {
+  return `${route.providerId}/${route.modelId}`;
+}
+
+function sendAnthropicError(sink, status, type, message) {
+  if (sink.headersSent) {
+    try {
+      sink.end();
+    } catch {
+      // Socket/stream gone.
+    }
+    return;
+  }
+  const body = JSON.stringify({ type: "error", error: { type, message } });
+  sink.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) });
+  sink.end(body);
+}
+
+// ---------------------------------------------------------------------------
+// coordinator
+// ---------------------------------------------------------------------------
+
+/**
+ * Self-guard for the Lead step budget: an integer clamped into [1, 64]; the 8
+ * default when the value is absent or not a number (a hand-built config must
+ * never budget NaN or 0 steps). 🔴 The 8 is the SAME VALUE as pairs.mjs
+ * DEFAULT_MAX_LEAD_STEPS (the gateway root must not import plugin constants)
+ * — change both together.
+ */
+function clampLeadSteps(value) {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value.trim()) : NaN;
+  if (!Number.isFinite(numeric)) return 8;
+  return Math.min(64, Math.max(1, Math.round(numeric)));
+}
+
+/**
+ * Lead route cooldown self-guard: an integer clamped into [0, 600000]. 0 is a
+ * LEGAL value meaning "off"; absent or not a number falls back to the 60000
+ * default. 🔴 The 60000 is the SAME VALUE as pairs.mjs DEFAULT_LEAD_COOLDOWN_MS
+ * (the gateway root must not import plugin constants) — change both together.
+ * Do not copy the leadTimeoutMs 5000 floor: that would make 0 unreachable.
+ */
+function clampLeadCooldownMs(value) {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value.trim()) : NaN;
+  if (!Number.isFinite(numeric)) return 60000;
+  return Math.min(600000, Math.max(0, Math.round(numeric)));
+}
+
+/**
+ * Long-task warn thresholds: positive finite numbers, de-duplicated and sorted
+ * ascending so "one receipt per step" is well defined. Anything unusable falls
+ * back to the 80/160/320 default.
+ */
+function normalizeTaskTurnWarnAt(value) {
+  const list = (Array.isArray(value) ? value : [])
+    .map((entry) => (typeof entry === "number" ? entry : typeof entry === "string" && entry.trim() ? Number(entry.trim()) : NaN))
+    .filter((entry) => Number.isFinite(entry) && entry > 0)
+    .map((entry) => Math.round(entry));
+  if (!list.length) return [80, 160, 320];
+  return [...new Set(list)].sort((left, right) => left - right);
+}
+
+/**
+ * Lead context budget self-guard: an integer clamped into [0, 20_000_000].
+ * 0 is a LEGAL value meaning "off" (the coordinator then never calls
+ * elideOldToolResults, so the request is byte-identical to the pre-aging
+ * behavior); absent or not a number falls back to the 1 MB default. 🔴 The
+ * 1_000_000 is the SAME VALUE as pairs.mjs DEFAULT_LEAD_CONTEXT_BUDGET_BYTES
+ * (the gateway root must not import plugin constants) — change both together.
+ */
+function clampLeadContextBudgetBytes(value) {
+  const numeric = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value.trim()) : NaN;
+  if (!Number.isFinite(numeric)) return 1_000_000;
+  return Math.min(20_000_000, Math.max(0, Math.round(numeric)));
+}
+
+/**
+ * How many of the newest tool_results are always kept intact (the current
+ * task's working set). Not a pair field: 12 is deliberately small — the
+ * protected fusion_* results and errors are skipped independently, so type
+ * protection wins over recency here.
+ */
+const LEAD_CONTEXT_KEEP_RECENT = 12;
+
+/**
+ * options:
+ *   store        gateway/store.mjs store (required)
+ *   bridge       session bridge (optional; created with onAbandon -> abortSession)
+ *   leadRoute    {providerId, modelId, baseUrl, apiKey} (required; the primary)
+ *   leadRoutes   resolved lead routes [primary, ...fallbacks] (optional;
+ *                defaults to [leadRoute]); driveLead walks these on switchable
+ *                upstream errors — the lead failover list
+ *   leadTimeoutMs  per-call fuse handed to every lead call as timeoutMs
+ *                (absent => llm.mjs's own DEFAULT_LLM_TIMEOUT_MS; the plugin
+ *                always passes the pair's leadTimeoutMs, default 180 s)
+ *   workerRoute  {providerId, modelId, baseUrl, apiKey} | null => leadRoute
+ *   prompts      loadPrompts() result (optional; loaded from gateway/prompts/)
+ *   callLlm      injected LLM caller (default llm.mjs callMessages) — tests use this
+ *   config       {maxWorkerSteps, maxReworkRounds, maxLeadSteps, maxTokens, workerTools, leadTools, pendingTimeoutMs,
+ *                leadCooldownMs, taskTurnWarnAt, leadContextBudgetBytes}
+ *                maxLeadSteps is self-guarded: integer clamped into [1, 64],
+ *                absent or non-numeric falls back to the 8 default; leadTools
+ *                (pair ceiling) and workerTools narrow the two client faces;
+ *                imageForward turns on vision passthrough (see below);
+ *                leadCooldownMs benches a route that just failed (clamped
+ *                [0, 600000], 0 = off, default 60000); taskTurnWarnAt is the
+ *                long-task warn ladder (default [80, 160, 320]);
+ *                leadContextBudgetBytes caps the serialized Lead request
+ *                (clamped [0, 20_000_000], 0 = off, default 1_000_000) — over
+ *                budget, the OLDEST tool_result contents become placeholders
+ *                (see elideOldToolResults; session.leadMessages is untouched)
+ *   log          (message) => void
+ *   now          clock injection (ms); used ONLY for cooldown timestamps (the
+ *                durationMs numbers keep Date.now)
+ *
+ * Vision passthrough ("retina"): with config.imageForward the pair's Lead is
+ * text-only and its Worker takes images, so at a fresh user turn the image
+ * blocks are stripped off the Lead path (a text stub marks where they were) and
+ * parked on the session; the Worker's opening message carries them — on the
+ * first delegate and again on every rework, because worker.start() resets the
+ * Worker's context. The park is ASSIGNED per turn, never merged.
+ */
+export function createCoordinator(options = {}) {
+  const store = options.store;
+  if (!store) throw fusionError("coordinator_store_required", "createCoordinator requires a store");
+  const leadRoute = options.leadRoute;
+  if (!leadRoute) throw fusionError("coordinator_route_required", "createCoordinator requires a resolved lead route");
+  const leadRoutes =
+    Array.isArray(options.leadRoutes) && options.leadRoutes.filter((route) => route && typeof route === "object").length
+      ? options.leadRoutes.filter((route) => route && typeof route === "object")
+      : [leadRoute];
+  const leadTimeoutMs =
+    Number.isFinite(options.leadTimeoutMs) && options.leadTimeoutMs > 0 ? options.leadTimeoutMs : undefined;
+  const workerRoute = options.workerRoute ?? leadRoute;
+  const prompts = options.prompts ?? loadPrompts();
+  const callLlm = options.callLlm ?? callMessages;
+  const log = typeof options.log === "function" ? options.log : () => {};
+  const config = {
+    maxWorkerSteps: options.config?.maxWorkerSteps ?? DEFAULT_POLICY.maxWorkerSteps,
+    maxReworkRounds: options.config?.maxReworkRounds ?? DEFAULT_POLICY.maxReworkRounds,
+    // The pairs layer resolves this from a pair field (pairs.mjs
+    // resolveMaxLeadSteps / DEFAULT_MAX_LEAD_STEPS); the clamp here is the
+    // engine's own self-defence against hand-built configs.
+    maxLeadSteps: clampLeadSteps(options.config?.maxLeadSteps),
+    maxTokens: options.config?.maxTokens ?? 8192,
+    workerTools: options.config?.workerTools ?? null,
+    // The pair's lead tool ceiling (E17 v5 §j): null = the whole non-write
+    // client face, an array narrows it (leadToolsFor).
+    leadTools: options.config?.leadTools ?? null,
+    imageForward: options.config?.imageForward === true,
+    // Cost guardrails (2026-11-26): the pair's lead cooldown (ms; 0 = off) and
+    // the long-task warn ladder. Both are self-guarded here so a hand-built
+    // config can never bench every route forever or fire NaN thresholds.
+    leadCooldownMs: clampLeadCooldownMs(options.config?.leadCooldownMs),
+    taskTurnWarnAt: normalizeTaskTurnWarnAt(options.config?.taskTurnWarnAt),
+    // Lead context aging (Stage 3, 2026-11-26): elide old tool_result content
+    // when the Lead request exceeds this many bytes. 0 = off (the elision
+    // call is skipped entirely, byte-identical pre-aging requests).
+    leadContextBudgetBytes: clampLeadContextBudgetBytes(options.config?.leadContextBudgetBytes),
+  };
+  const sessions = new Map();
+  const coordinatorRef = { current: null };
+  // Route label -> ms timestamp until which the route is benched. Engine-wide
+  // (shared by every session of this pair); cleared when the engine closes.
+  const routeCooldown = new Map();
+  // Cooldown timestamps only; llm.mjs's durationMs keeps Date.now.
+  const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
+
+  const bridge =
+    options.bridge ??
+    createSessionBridge({
+      timeoutMs: options.config?.pendingTimeoutMs,
+      onAbandon: ({ sessionKey, reason }) => coordinatorRef.current?.abortSession(sessionKey, reason, { fromBridge: true }),
+    });
+
+  /**
+   * The Lead system block, parameterized by the client label (P1-6): a
+   * harness/client name ("Anthropic" by default). The two
+   * literals that name the client ("… 网关" / "… 的原生权限面") both
+   * substitute the label; the magpie reference stays literal — magpie IS the
+   * host regardless of which client talks to it. leadSystemBase() with no
+   * argument produces the default Anthropic string byte-for-byte.
+   */
+  const leadSystemBase = (clientLabel = "Anthropic") =>
+    `${prompts.lead}\n\n---\n\n## 本网关的工具面（由 ${clientLabel} 网关强制执行）\n` +
+    `- 你的工具里没有 Edit / Write / Bash 一类写工具；工作区改动只能通过 ${FUSION_TOOL_DELEGATE} 交给 Worker。\n` +
+    `- 你还有 ${FUSION_TOOL_SUBMIT}（仅 takeover 后）、${FUSION_TOOL_READ_STATE}、${FUSION_TOOL_TAKEOVER}、${FUSION_TOOL_FINISH}。\n` +
+    `- Worker 的工具调用会以本会话的 tool_use 出现，由 ${clientLabel} 的原生权限面执行；用户拒绝时你会看到拒绝结果。\n` +
+    `- 本版本不自动执行验收命令：accept 表示"已审查"，不是"测试通过"。\n` +
+    `- Worker 路由：${workerRoute.providerId}/${workerRoute.modelId}。状态见 magpie 网关的 Fusion 插件（任务记录与运行日志在 magpie 日志里）。\n`;
+
+  function ensureSession(sessionKey) {
+    let session = sessions.get(sessionKey);
+    if (!session) {
+      session = {
+        key: sessionKey,
+        taskId: null,
+        leadMessages: [],
+        texts: [],
+        worker: null,
+        workerFlow: false,
+        workerChildId: null,
+        workOrderHasReport: false,
+        pendingDelegate: null,
+        pendingLeadIds: [],
+        /** Off-face call results awaiting the user turn of the emitted calls. */
+        pendingLeadUnknownResults: [],
+        deferredFusion: [],
+        takeover: false,
+        aborted: null,
+        lastTurnAt: null,
+        workerParentId: null,
+        /** Successful response turns of the CURRENT task (warn-only guardrail). */
+        taskTurns: 0,
+        /** How many taskTurnWarnAt thresholds already fired for this task. */
+        turnWarnIndex: 0,
+        /** Elided tool_result count of the previous Lead step (log de-dup). */
+        lastElidedCount: 0,
+        /** The lead route this turn settled on (failover stickiness). */
+        leadStickyRoute: null,
+        /** Image blocks stripped off this turn's Lead path (vision passthrough); assigned per turn. */
+        parkedImages: [],
+      };
+      sessions.set(sessionKey, session);
+    }
+    return session;
+  }
+
+  function sessionState(session) {
+    return session.taskId ? store.loadState(session.taskId) : null;
+  }
+
+  function startTask(session) {
+    const taskId = `task_${randomUUID()}`;
+    store.createTask({
+      taskId,
+      sessionKey: session.key,
+      parent: session.key,
+      selection: { kind: "model", route: { provider: leadRoute.providerId, model: leadRoute.modelId } },
+    });
+    store.append(taskId, "profile/frozen", {
+      digest: digestText(`${prompts.digests.lead}:${prompts.digests.worker}:${prompts.digests.compact}`),
+      prompts: prompts.digests,
+    });
+    session.taskId = taskId;
+    session.worker = null;
+    session.workerFlow = false;
+    session.workOrderHasReport = false;
+    session.pendingDelegate = null;
+    session.pendingLeadIds = [];
+    session.pendingLeadUnknownResults = [];
+    session.deferredFusion = [];
+    session.takeover = false;
+    session.aborted = null;
+    // A fresh user turn re-pays the primary lead first; stickiness is per turn.
+    session.leadStickyRoute = null;
+    // Long-task counters describe ONE task, not the session.
+    session.taskTurns = 0;
+    session.turnWarnIndex = 0;
+    // The elision log line is per step: a fresh turn starts from "none elided".
+    session.lastElidedCount = 0;
+    return taskId;
+  }
+
+  function abortSession(sessionKey, reason = "aborted", meta = {}) {
+    const session = sessions.get(sessionKey);
+    const dropped = bridge.abortSession(sessionKey, reason);
+    if (!session) return { dropped: dropped.length };
+    if (session.worker) session.worker.abort(reason);
+    session.worker = null;
+    session.workerFlow = false;
+    session.pendingDelegate = null;
+    session.pendingLeadIds = [];
+    session.pendingLeadUnknownResults = [];
+    session.aborted = reason;
+    // An aborted turn's forwarded images are dropped with it (never merged
+    // into whatever turn comes next).
+    session.parkedImages = [];
+    const state = sessionState(session);
+    if (state && !["COMPLETED", "CANCELLED", "FAILED", "PAUSED"].includes(state.phase)) {
+      try {
+        if (state.phase !== "STOPPING") store.append(session.taskId, "task/stop-requested", { intent: "pause" });
+      } catch {
+        // A racing transition may have moved the task; the pause below is the record that matters.
+      }
+      try {
+        store.append(session.taskId, "task/paused", { reason });
+      } catch {
+        // Terminal task: nothing to pause.
+      }
+    }
+    if (!meta.fromBridge) {
+      log(`session ${sessionKey} aborted (${reason}); dropped ${dropped.length} pending tool_use`);
+    }
+    return { dropped: dropped.length, reason };
+  }
+
+  // ---- lead loop ----------------------------------------------------------
+
+  function addUsage(target, usage) {
+    if (!usage || typeof usage !== "object") return;
+    if (Number.isFinite(usage.input_tokens)) target.input_tokens += usage.input_tokens;
+    if (Number.isFinite(usage.output_tokens)) target.output_tokens += usage.output_tokens;
+    // Anthropic's prompt-cache counters, passed through by llm.mjs verbatim
+    // (cache_read_input_tokens / cache_creation_input_tokens). Providers that
+    // do not report them leave the accumulated counter at 0.
+    if (Number.isFinite(usage.cache_read_input_tokens)) {
+      target.cache_read_input_tokens = (target.cache_read_input_tokens ?? 0) + usage.cache_read_input_tokens;
+    }
+    if (Number.isFinite(usage.cache_creation_input_tokens)) {
+      target.cache_creation_input_tokens = (target.cache_creation_input_tokens ?? 0) + usage.cache_creation_input_tokens;
+    }
+  }
+
+  /**
+   * The real provider behind a resolved route, for the usage table. A Magpie
+   * route's providerId is the constant "magpie" and its modelId is the
+   * fully-qualified "provider/model", so the first model segment is the actual
+   * vendor; a plain route (providerId/modelId separate) falls back to its
+   * providerId.
+   */
+  function usageIdentity(route) {
+    const modelId = typeof route?.modelId === "string" && route.modelId.trim() ? route.modelId.trim() : null;
+    const providerId = typeof route?.providerId === "string" && route.providerId.trim() ? route.providerId.trim() : null;
+    if (!modelId) return { provider: providerId, model: null };
+    const cut = modelId.indexOf("/");
+    return { provider: cut > 0 ? modelId.slice(0, cut) : providerId, model: modelId };
+  }
+
+  /** Best-effort telemetry write: a failure is logged, never rethrown. */
+  function recordUsageBestEffort(entry) {
+    try {
+      const recorded = store.recordUsage(entry);
+      if (recorded === false) log(`usage record failed: ${entry?.role ?? "unknown"} step ${entry?.step ?? "-"} not stored`);
+    } catch (err) {
+      log(`usage record failed: ${err?.message ?? err}`);
+    }
+  }
+
+  function emptyUsageSummary() {
+    const bucket = () => ({ calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+    return { lead: bucket(), worker: bucket(), total: bucket() };
+  }
+
+  /** stateInfo.usage: the task's per-call totals, all-zero on any failure. */
+  function usageSummary(session) {
+    try {
+      if (session?.taskId) return store.usageForTask(session.taskId);
+    } catch (err) {
+      log(`usage summarize failed: ${err?.message ?? err}`);
+    }
+    return emptyUsageSummary();
+  }
+
+  /**
+   * One gateway_usage row per successful Lead step. Skipped when the task has
+   * no id yet, when the upstream reported no usage, and for a DEGRADED
+   * response (200 with no readable content): those are failed switch attempts,
+   * so the recorded numbers are a lower bound on real spend.
+   */
+  function recordLeadStepUsage({ session, response, step }) {
+    if (!session?.taskId) return;
+    if (!response?.usage || typeof response.usage !== "object") return;
+    if (response.degraded === true) return;
+    const identity = usageIdentity(response.route ?? session.leadStickyRoute ?? leadRoute);
+    recordUsageBestEffort({
+      taskId: session.taskId,
+      sessionKey: session.key,
+      role: "lead",
+      provider: identity.provider,
+      model: identity.model,
+      step,
+      usage: response.usage,
+      durationMs: response.durationMs,
+    });
+  }
+
+  /**
+   * Long-task visibility (warn-only, 2026-11-26): count ONE successful
+   * response turn of the current task and fire each crossed
+   * config.taskTurnWarnAt threshold exactly once. respondError never reaches
+   * here; a stopped turn (session.aborted, e.g. the user cancelled the Worker)
+   * is not a Lead response turn and is not counted. The receipt is bookkeeping
+   * (gateway_receipts) — a new event type would be rejected by the reducer —
+   * and every failure here is a log line, never a turn error.
+   */
+  function countTaskTurn(session) {
+    if (!session?.taskId || session.aborted) return;
+    session.taskTurns = (session.taskTurns ?? 0) + 1;
+    const thresholds = config.taskTurnWarnAt;
+    while (session.turnWarnIndex < thresholds.length && session.taskTurns >= thresholds[session.turnWarnIndex]) {
+      const threshold = thresholds[session.turnWarnIndex];
+      session.turnWarnIndex += 1;
+      try {
+        store.recordReceipt({
+          taskId: session.taskId,
+          kind: "task_long_running",
+          payload: { turns: session.taskTurns, threshold, usage: usageSummary(session) },
+        });
+      } catch (err) {
+        log(`task long-running receipt failed: ${err?.message ?? err}`);
+      }
+      log(
+        `task long-running: ${session.taskTurns} response turns reached threshold ${threshold} (task ${session.taskId}); warn-only, the turn continues`,
+      );
+    }
+  }
+
+  function writeResponse({ session, parsed, sink, emit }) {
+    const toolUses = emit.toolUses;
+    let result;
+    try {
+      result = writeAssistantStream(sink, {
+        model: typeof parsed.model === "string" ? parsed.model : "auto",
+        texts: emit.texts,
+        toolUses,
+        usage: emit.usage,
+        stream: parsed.stream === true,
+      });
+    } catch (err) {
+      log(`WARN response write failed: ${err?.message ?? err}`);
+      abortSession(session.key, "client_write_failed");
+      return { status: 499, events: [], bytes: 0, aborted: true };
+    }
+    if (session.taskId) {
+      // Record the route this turn actually answered on: the sticky fallback
+      // when a failover succeeded, else the primary (the task's `selection`
+      // at creation time names the primary before any call was made).
+      const usedRoute = session.leadStickyRoute ?? leadRoute;
+      store.recordReceipt({
+        taskId: session.taskId,
+        kind: "turn",
+        payload: {
+          texts: emit.texts.map((text) => text.slice(0, 400)),
+          toolUses: toolUses.map((call) => ({ name: call.name, id: call.id })),
+          stream: parsed.stream === true,
+          leadRoute: { provider: usedRoute.providerId, model: usedRoute.modelId },
+        },
+      });
+    }
+    if (sink.destroyed && !sink.writableEnded) abortSession(session.key, "client_aborted");
+    countTaskTurn(session);
+    return { ...result, aborted: false };
+  }
+
+  function respondError(sink, parsed, status, type, message) {
+    sendAnthropicError(sink, status, type, message);
+    return { status, events: [], bytes: 0, aborted: false };
+  }
+
+  /**
+   * The cooldown filter over the turn's candidate order. The filter and its
+   * logging are decoupled on purpose: per-route "skip" lines are only truthful
+   * when at least one route survives (a skip really happened). When EVERY
+   * route is benched the original order is returned and one
+   * "all routes cooled; falling back" line says so — never a list of skips
+   * that did not happen. A timestamp of a clock that moved backwards counts as
+   * expired (no permanent bench).
+   */
+  function aliveLeadRoutes(ordered) {
+    const nowValue = nowMs();
+    const cooled = [];
+    const alive = ordered.filter((route) => {
+      const until = routeCooldown.get(routeLabel(route));
+      if (typeof until !== "number" || until <= nowValue) return true;
+      cooled.push({ route, left: Math.max(1, Math.ceil(until - nowValue)) });
+      return false;
+    });
+    if (!alive.length) {
+      log("lead all routes cooled; falling back");
+      return ordered;
+    }
+    for (const entry of cooled) log(`lead cooldown skip ${routeLabel(entry.route)} (${entry.left}ms)`);
+    return alive;
+  }
+
+  /**
+   * One Lead LLM step across the effective route list. The primary goes first
+   * (or the route this turn already succeeded on — sticky, so later steps do
+   * not re-pay the primary's fuse). Routes benched by the cooldown are skipped
+   * first (see aliveLeadRoutes); every next/last decision below is made against
+   * the FILTERED order. When every route is benched the ORIGINAL order is used
+   * (one "all routes cooled" line, per-route skips are not logged then).
+   * A switchable upstream error moves to the next route
+   * (log + lead_failover receipt); llm_aborted and any non-switchable error
+   * rethrow untouched (the caller's 502 path, unchanged).
+   * A DEGRADED response (upstream answered 200 with no readable content — soft
+   * throttle shapes like an empty thinking block or an empty content array with
+   * a non-tool_use stop) is handled the same way (log + lead_degraded receipt):
+   * the next route is tried, and only when the LAST route is also degraded is
+   * the empty response passed through honestly (never fabricated).
+   * All routes failing (errors only) throws one error naming every route tried.
+   */
+  async function callLeadStep({ session, system, messages, tools, maxTokens, temperature, topP, thinking, signal }) {
+    const sticky = session.leadStickyRoute;
+    const ordered = sticky ? [sticky, ...leadRoutes.filter((route) => route !== sticky)] : leadRoutes;
+    // leadCooldownMs 0 short-circuits the whole filter: byte-identical to the
+    // pre-cooldown behavior. aliveLeadRoutes already falls back to `ordered`
+    // (with one log line) when every route is benched.
+    const order = config.leadCooldownMs > 0 ? aliveLeadRoutes(ordered) : ordered;
+    const failures = [];
+    for (let index = 0; index < order.length; index += 1) {
+      const route = order[index];
+      const startedMs = Date.now();
+      let response;
+      try {
+        response = await callLlm({
+          route,
+          system,
+          messages,
+          tools,
+          maxTokens,
+          temperature,
+          topP,
+          thinking,
+          signal,
+          timeoutMs: leadTimeoutMs,
+        });
+      } catch (err) {
+        const code = err?.code ?? null;
+        if (!SWITCHABLE_LEAD_ERROR_CODES.has(code)) throw err;
+        const durationMs = Date.now() - startedMs;
+        failures.push({ route: routeLabel(route), message: String(err?.message ?? err) });
+        // Switchable failure: bench the route so the NEXT turn does not pay it
+        // again. Also applied when it is the last route — the failure is real
+        // even though nothing was switched to.
+        if (config.leadCooldownMs > 0) routeCooldown.set(routeLabel(route), nowMs() + config.leadCooldownMs);
+        if (index === order.length - 1) break;
+        const next = order[index + 1];
+        log(`lead failover ${routeLabel(route)} → ${routeLabel(next)} after ${durationMs} ms: ${err?.message ?? err}`);
+        if (session.taskId) {
+          store.recordReceipt({
+            taskId: session.taskId,
+            kind: "lead_failover",
+            payload: { from: routeLabel(route), to: routeLabel(next), afterMs: durationMs, code },
+          });
+        }
+        continue;
+      }
+      if (response && response.degraded === true) {
+        const durationMs = Date.now() - startedMs;
+        if (index === order.length - 1) {
+          // The LAST route also answered-but-empty: pass the empty response
+          // through honestly (never fabricate content). The client seeing an
+          // empty answer is the truthful state of the world when every route
+          // soft-throttled; no lead_all_routes_failed error is thrown here
+          // because nothing actually failed at the transport layer.
+          if (route !== order[0] || order[0] !== leadRoutes[0]) session.leadStickyRoute = route;
+          return { ...response, route };
+        }
+        const next = order[index + 1];
+        // A degraded answer that forces a switch is benched like a failure;
+        // a degraded answer the client receives (the last route) is not.
+        if (config.leadCooldownMs > 0) routeCooldown.set(routeLabel(route), nowMs() + config.leadCooldownMs);
+        log(`lead failover ${routeLabel(route)} → ${routeLabel(next)} after ${durationMs} ms: degraded response (empty thinking or no text)`);
+        if (session.taskId) {
+          store.recordReceipt({
+            taskId: session.taskId,
+            kind: "lead_degraded",
+            payload: { from: routeLabel(route), to: routeLabel(next), afterMs: durationMs },
+          });
+        }
+        continue;
+      }
+      // A route that answered is trusted again immediately (a transient 429
+      // must not keep it benched after a healthy answer).
+      if (config.leadCooldownMs > 0) routeCooldown.delete(routeLabel(route));
+      // Sticky unless this was the turn's own first effective route AND that
+      // route is the true primary: a fallback that served because the primary
+      // was benched still owns the rest of the turn (and the turn receipt).
+      if (route !== order[0] || order[0] !== leadRoutes[0]) session.leadStickyRoute = route;
+      return { ...response, route };
+    }
+    const tried = failures.map((failure) => failure.route).join(" → ");
+    const detail = failures.map((failure) => `${failure.route}：${failure.message}`).join("；");
+    throw fusionError("lead_all_routes_failed", `全部 lead 路由已试尽（${tried}）：${detail}`, { failures });
+  }
+
+  async function driveLead({ session, parsed, sink, signal }) {
+    const emit = { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
+    const leadTools = [...leadToolsFor(parsed.tools, config.leadTools), ...FUSION_TOOLS];
+    // The face the Lead was actually given: only calls naming one of these may
+    // be forwarded to the client. Anything else (typically a hallucinated MCP alias
+    // of the old-line plugin, e.g. mcp__…__fusion_delegate) would execute the
+    // wrong implementation on the client, so it is answered in-process instead
+    // (E17 v7 §l; the worker loop already rejects unknown tools the same way).
+    const leadAllowed = new Set(leadTools.map((tool) => tool.name).filter(Boolean));
+    for (let step = 0; step < config.maxLeadSteps; step += 1) {
+      // Lead context aging (Stage 3): the request gets a freshly elided COPY;
+      // session.leadMessages is never touched, so the client-visible history
+      // and later steps keep the full text. The same copy feeds every route of
+      // this step's failover walk.
+      let messages = session.leadMessages;
+      if (config.leadContextBudgetBytes > 0) {
+        const elided = elideOldToolResults(session.leadMessages, {
+          budgetBytes: config.leadContextBudgetBytes,
+          keepRecent: LEAD_CONTEXT_KEEP_RECENT,
+          protectedNames: FUSION_TOOL_NAMES,
+        });
+        messages = elided.messages;
+        // One line per count CHANGE, not per step: a steady state would
+        // otherwise log the same sentence on every step of every turn.
+        if (elided.elided !== session.lastElidedCount) {
+          log(
+            `lead context elided: ${elided.elided} tool results, -${elided.freedBytes} bytes (budget ${config.leadContextBudgetBytes})`,
+          );
+          session.lastElidedCount = elided.elided;
+        }
+      }
+      let response;
+      try {
+        response = await callLeadStep({
+          session,
+          system: composeSystem(leadSystemBase(session.clientLabel), parsed.system),
+          messages,
+          tools: leadTools,
+          maxTokens: parsed.max_tokens,
+          temperature: parsed.temperature,
+          topP: parsed.top_p,
+          thinking: parsed.thinking,
+          signal,
+        });
+      } catch (err) {
+        log(`lead LLM error: ${err?.message ?? err}`);
+        if (session.taskId) {
+          store.recordReceipt({ taskId: session.taskId, kind: "lead_error", payload: { message: String(err?.message ?? err), code: err?.code ?? null } });
+        }
+        return respondError(sink, parsed, 502, "api_error", `Fusion lead 调用失败：${err?.message ?? err}`);
+      }
+      addUsage(emit.usage, response.usage);
+      recordLeadStepUsage({ session, response, step: step + 1 });
+      const content = Array.isArray(response.content) ? response.content : [];
+      const calls = content.filter((block) => block && block.type === "tool_use");
+      const fusionCalls = calls.filter((call) => FUSION_TOOL_NAMES.includes(call.name));
+      const externalCalls = calls.filter((call) => !FUSION_TOOL_NAMES.includes(call.name));
+      if (typeof response.text === "string" && response.text) emit.texts.push(response.text);
+
+      if (!fusionCalls.length) {
+        // A turn that answers directly (with or without the Lead's own read
+        // tools) is a DIRECT intent — the DSH reducer distinction.
+        const currentState = sessionState(session);
+        if (currentState && !currentState.intent && session.taskId) {
+          try {
+            store.append(session.taskId, "intent/chosen", { intent: "DIRECT" });
+          } catch {
+            // A racing terminal transition; the answer itself is unaffected.
+          }
+        }
+        if (externalCalls.length) {
+          const known = externalCalls.filter((call) => leadAllowed.has(call.name));
+          const unknown = externalCalls.filter((call) => !leadAllowed.has(call.name));
+          session.leadMessages.push({ role: "assistant", content });
+          if (unknown.length) {
+            // Off-face calls never reach the client: answer each with an error
+            // tool_result so the Lead can self-correct (the model sees the
+            // available face instead of the client's deferred-tools list).
+            const faceErrors = unknown.map((call) => ({
+              type: "tool_result",
+              tool_use_id: call.id,
+              is_error: true,
+              content:
+                `工具 "${call.name}" 不在本会话的工具面内（可用：${[...leadAllowed].join(", ") || "无"}）。` +
+                "不要发明或使用别名工具名；委派请用 fusion_delegate，读文件用 Read/Glob/Grep。",
+            }));
+            if (!known.length) {
+              session.leadMessages.push({ role: "user", content: faceErrors });
+              session.pendingLeadIds = [];
+              // Nothing to forward: stay inside the loop so the model retries
+              // cleanly (no client round trip for a call that cannot execute).
+              continue;
+            }
+            // Known calls are emitted now; the off-face results ride on the
+            // user turn that carries the client's tool results (every tool_use
+            // needs exactly one result on the next user turn, Anthropic contract).
+            session.pendingLeadUnknownResults = faceErrors;
+          }
+          const ids = [];
+          for (const call of known) {
+            const id = typeof call.id === "string" && call.id.trim() ? call.id : bridge.nextId("lead");
+            bridge.register({ id, owner: "lead", sessionKey: session.key, name: call.name });
+            ids.push(id);
+            emit.toolUses.push({ id, name: call.name, input: call.input ?? {} });
+          }
+          session.pendingLeadIds = ids;
+        }
+        return writeResponse({ session, parsed, sink, emit });
+      }
+
+      session.leadMessages.push({ role: "assistant", content });
+      if (externalCalls.length) {
+        // Mixing orchestration tools with client tools in one assistant message
+        // would leave some tool_use blocks without results on the next turn
+        // (Anthropic requires one result per call). Refuse the whole step and
+        // let the Lead retry cleanly; nothing is emitted to the client.
+        session.leadMessages.push({
+          role: "user",
+          content: calls.map((call) => ({
+            type: "tool_result",
+            tool_use_id: call.id,
+            is_error: true,
+            content: "不要在同一条消息里混用 Fusion 编排工具和普通工具；请拆成两步。",
+          })),
+        });
+        continue;
+      }
+      const results = [];
+      let suspended = false;
+      for (let index = 0; index < fusionCalls.length; index += 1) {
+        const call = fusionCalls[index];
+        const outcome = await dispatchFusionTool({ session, call, parsed, emit, signal });
+        if (outcome.kind === "suspend") {
+          suspended = true;
+          // Every tool_use of one assistant message needs a tool_result on the
+          // next Lead turn. Calls after the suspending one are answered with an
+          // explicit error and carried in deferredFusionResults, so the resume
+          // appends exactly one user message holding all of them.
+          session.deferredFusion = fusionCalls.slice(index + 1).map((skipped) => ({
+            type: "tool_result",
+            tool_use_id: skipped.id,
+            is_error: true,
+            content: "一次只处理一个 Fusion 编排工具；本次跳过，请在下一轮重新调用。",
+          }));
+          break;
+        }
+        results.push({
+          type: "tool_result",
+          tool_use_id: call.id,
+          content: outcome.content ?? "",
+          ...(outcome.isError ? { is_error: true } : {}),
+        });
+      }
+      if (suspended) {
+        return writeResponse({ session, parsed, sink, emit });
+      }
+      session.leadMessages.push({ role: "user", content: [...results, ...(session.deferredFusion ?? [])] });
+      session.deferredFusion = [];
+    }
+    emit.texts.push(
+      `[fusion] Lead 内部循环达到 ${config.maxLeadSteps} 步上限，本轮暂停。用 fusion_read_state 查看状态后再继续。` +
+        `步上限可通过组合配置调整。`,
+    );
+    if (session.taskId) {
+      try {
+        store.append(session.taskId, "task/paused", { reason: "lead_step_limit" });
+      } catch {
+        // Ignore a racing terminal transition.
+      }
+    }
+    return writeResponse({ session, parsed, sink, emit });
+  }
+
+  // ---- worker -------------------------------------------------------------
+
+  /** The Worker's vision paragraph, only for a pair that forwards images. */
+  function makeWorker(session, order, parsed) {
+    const clientTools = workerToolsFor(parsed.tools, config.workerTools);
+    session.workerClientTools = clientTools;
+    const loop = createWorkerLoop({
+      route: workerRoute,
+      // Keyed on the pair's forwarding flag, NOT on "the Worker has vision":
+      // a pair whose Lead also takes images keeps its images on the Lead path,
+      // and that Worker must not be told to expect any.
+      system: config.imageForward ? `${prompts.worker}${WORKER_VISION_PARAGRAPH}` : prompts.worker,
+      tools: workerFace(clientTools),
+      callLlm,
+      maxSteps: order.policy.maxWorkerSteps,
+      maxTokens: config.maxTokens,
+      // A client thinking slider reaches the engine as parsed.thinking; hand
+      // it (and the sampling knobs) to the Worker too so the slider does not
+      // silently affect the Lead only (P1-2). worker.mjs forwards them to
+      // llm.mjs, which validates shape before writing them into the body.
+      temperature: parsed.temperature,
+      topP: parsed.top_p,
+      thinking: parsed.thinking,
+      readState: () => stateInfo(session),
+      onCall: (call) => {
+        if (!session.taskId) return;
+        store.recordWorkerCall({
+          taskId: session.taskId,
+          sessionKey: session.key,
+          step: call.step,
+          role: "worker",
+          provider: workerRoute.providerId,
+          model: workerRoute.modelId,
+          tools: call.tools ?? [],
+          status: call.status,
+          durationMs: call.durationMs,
+          error: call.error ?? null,
+        });
+        // Per-call token telemetry beside the structural call record; the
+        // worker's error records carry no usage and are skipped.
+        if (call.usage && typeof call.usage === "object") {
+          const identity = usageIdentity(call.route ?? workerRoute);
+          recordUsageBestEffort({
+            taskId: session.taskId,
+            sessionKey: session.key,
+            role: "worker",
+            provider: identity.provider,
+            model: identity.model,
+            step: call.step,
+            usage: call.usage,
+            durationMs: call.durationMs,
+          });
+        }
+      },
+    });
+    return loop;
+  }
+
+  /**
+   * Advance the Worker by one LLM step. Returns {kind:'suspend'} after
+   * registering tool_use blocks into `emit`, or {kind:'result', content} when
+   * the Worker produced a report / stopped / errored.
+   */
+  async function advanceWorker({ session, parsed, emit, signal }) {
+    const state = sessionState(session);
+    const order = state?.currentWorkOrder;
+    if (!session.worker || !order) {
+      return { kind: "result", isError: true, content: "内部错误：没有可推进的 Worker 或工单" };
+    }
+    const outcome = await session.worker.step(signal);
+    switch (outcome.kind) {
+      case "tools": {
+        if (outcome.text) emit.texts.push(outcome.text);
+        const ids = [];
+        for (const call of outcome.calls) {
+          const id = bridge.nextId("worker");
+          bridge.register({
+            id,
+            owner: "worker",
+            sessionKey: session.key,
+            name: call.name,
+            workerToolUseId: call.workerToolUseId,
+            step: outcome.calls.indexOf(call) + 1,
+          });
+          ids.push(id);
+          emit.toolUses.push({ id, name: call.name, input: call.input ?? {} });
+        }
+        session.workerFlow = true;
+        if (session.taskId) {
+          store.recordReceipt({
+            taskId: session.taskId,
+            kind: "worker_tools",
+            payload: { tools: outcome.calls.map((call) => call.name), ids },
+          });
+        }
+        return { kind: "suspend" };
+      }
+      case "report": {
+        const report = {
+          schemaVersion: 1,
+          workOrderId: order.id,
+          revision: order.revision,
+          status: outcome.report.status,
+          summary: outcome.report.summary,
+          unresolved: outcome.report.unresolved,
+          snapshot: `worker:step-${session.worker.info().steps}`,
+          changeManifest: null,
+          coverage: [],
+          verification: [],
+          questions: [],
+        };
+        try {
+          store.append(session.taskId, "report/submitted", { operationId: order.operationId, report });
+        } catch (err) {
+          log(`report record rejected: ${err?.message ?? err}`);
+          return { kind: "result", isError: true, content: `报告入库失败：${err?.message ?? err}` };
+        }
+        session.workOrderHasReport = true;
+        store.recordReceipt({ taskId: session.taskId, kind: "worker_report", payload: report });
+        const requirements = (order.constraints ?? []).filter((item) => item.provenance === "user");
+        return {
+          kind: "result",
+          content: JSON.stringify({
+            status: "review-ready",
+            verification: "unverified",
+            automatedChecks: 0,
+            report: { status: report.status, summary: report.summary, unresolved: report.unresolved },
+            ...(requirements.length
+              ? {
+                  requirements: requirements.map((item, index) => ({ index: index + 1, text: item.text })),
+                  reviewContract: "accept 需要每条用户要求一个 {index, met:true, evidence}，用 fusion_finish_direct 的 requirements 传入。",
+                }
+              : {}),
+            next: "用 fusion_finish_direct 记录 accept（带 requirements 结论），或用 fusion_delegate + reworkFeedback 返工。",
+          }),
+        };
+      }
+      case "incomplete": {
+        if (session.taskId) {
+          try {
+            store.append(session.taskId, "task/paused", { reason: "worker_ended_without_report" });
+          } catch {
+            // Racing terminal transition.
+          }
+        }
+        return {
+          kind: "result",
+          content: JSON.stringify({
+            status: "needs-decision",
+            reasonCode: "WORKFLOW_INCOMPLETE",
+            reason: "worker ended without submitting a report",
+            next: "这不是供应商故障或额度限制。说明缺失的报告，等待用户决定；可以带具体反馈用 fusion_delegate + reworkFeedback 重试。",
+          }),
+        };
+      }
+      case "limit": {
+        if (session.taskId) {
+          try {
+            store.append(session.taskId, "task/paused", { reason: "worker-step-limit" });
+          } catch {
+            // Racing terminal transition.
+          }
+        }
+        return {
+          kind: "result",
+          content: JSON.stringify({
+            status: "needs-decision",
+            reasonCode: "worker-step-limit",
+            reason: `Worker 达到步数上限 ${outcome.maxSteps}`,
+            next: "不要无限重试；说明未完成的工作并等待用户决定。",
+          }),
+        };
+      }
+      case "aborted":
+        return { kind: "result", isError: true, content: `Worker 已中止：${outcome.reason ?? "aborted"}` };
+      case "error":
+      default:
+        return {
+          kind: "result",
+          content: JSON.stringify({
+            status: "needs-decision",
+            reasonCode: "worker-provider-error",
+            reason: String(outcome.message ?? "Worker 调用失败"),
+            next: "说明供应商错误，不要声称完成；可对瞬时错误做一次有界重试。",
+          }),
+        };
+    }
+  }
+
+  // ---- fusion tools -------------------------------------------------------
+
+  async function dispatchFusionTool({ session, call, parsed, emit, signal }) {
+    const input = isPlainObject(call.input) ? call.input : {};
+    const state = sessionState(session);
+    if (state && ["COMPLETED", "CANCELLED", "FAILED"].includes(state.phase)) {
+      return { kind: "result", isError: true, content: "任务已经结束；请直接用文字回答用户，不要再调用编排工具。" };
+    }
+    switch (call.name) {
+      case FUSION_TOOL_READ_STATE:
+        return { kind: "result", content: JSON.stringify(stateInfo(session)) };
+
+      case FUSION_TOOL_TAKEOVER: {
+        const reason = String(input.reason ?? "").trim();
+        if (!reason) return { kind: "result", isError: true, content: "fusion_takeover 需要 reason" };
+        if (session.worker && !session.workOrderHasReport) {
+          return { kind: "result", isError: true, content: "Worker 仍在执行；先等报告或用 fusion_delegate + reworkFeedback。" };
+        }
+        session.takeover = true;
+        if (session.taskId) store.recordReceipt({ taskId: session.taskId, kind: "takeover", payload: { reason } });
+        return {
+          kind: "result",
+          content:
+            "已记录 Lead 接管意图。注意：v1 的 Lead 工具面仍不含 Edit/Write/Bash（写工具硬闸在 Stage 3 落地）；" +
+            "你的修正应通过 fusion_submit_result 记录，实际写操作继续走 Worker 工单。",
+        };
+      }
+
+      case FUSION_TOOL_SUBMIT: {
+        if (!session.takeover) {
+          return {
+            kind: "result",
+            isError: true,
+            content: "Lead 的 fusion_submit_result 只在 fusion_takeover 之后可用；判断 Worker 报告请用 fusion_finish_direct。",
+          };
+        }
+        try {
+          const report = normalizeWorkerReport(input);
+          const order = state?.currentWorkOrder;
+          if (!order) return { kind: "result", isError: true, content: "没有当前工单可提交" };
+          store.append(session.taskId, "report/submitted", {
+            operationId: order.operationId,
+            report: {
+              schemaVersion: 1,
+              workOrderId: order.id,
+              revision: order.revision,
+              status: report.status,
+              summary: report.summary,
+              unresolved: report.unresolved,
+              snapshot: "lead-takeover",
+              changeManifest: null,
+              coverage: [],
+              verification: [],
+              questions: [],
+            },
+          });
+          return { kind: "result", content: JSON.stringify({ status: "review-ready", actor: "lead", verification: "unverified" }) };
+        } catch (err) {
+          return { kind: "result", isError: true, content: String(err?.message ?? err) };
+        }
+      }
+
+      case FUSION_TOOL_FINISH: {
+        const reason = String(input.reason ?? input.summary ?? "").trim();
+        const latest = sessionState(session);
+        if (session.worker && !session.workOrderHasReport) {
+          return { kind: "result", isError: true, content: "Worker 仍在执行当前工单；等它报告后再结束，或用 fusion_delegate + reworkFeedback。" };
+        }
+        if (latest?.currentWorkOrder && session.workOrderHasReport) {
+          try {
+            recordReview(session, "accept", reason, Array.isArray(input.requirements) ? input.requirements : []);
+            store.append(session.taskId, "task/completed", { snapshot: latest.lastReport?.snapshot ?? "review", verification: "unverified" });
+            session.worker = null;
+            session.workerFlow = false;
+          } catch (err) {
+            return { kind: "result", isError: true, content: String(err?.message ?? err) };
+          }
+          return {
+            kind: "result",
+            content: JSON.stringify({
+              status: "completed",
+              verification: "unverified",
+              note: "已记录 accept 审查；本版本不执行自动验收命令，最终回答必须如实说明未运行自动检查。",
+            }),
+          };
+        }
+        try {
+          if (!latest?.intent) store.append(session.taskId, "intent/chosen", { intent: "DIRECT" });
+          store.append(session.taskId, "task/completed", { snapshot: "direct", verification: "unverified" });
+        } catch (err) {
+          return { kind: "result", isError: true, content: String(err?.message ?? err) };
+        }
+        return { kind: "result", content: JSON.stringify({ status: "completed", verification: "unverified" }) };
+      }
+
+      case FUSION_TOOL_DELEGATE: {
+        // Rework path: a Worker exists and has already submitted a report.
+        if (session.worker && session.workOrderHasReport) {
+          const feedback = String(input.reworkFeedback ?? "").trim();
+          if (!feedback) {
+            return {
+              kind: "result",
+              isError: true,
+              content: "已有 Worker 报告；继续同一个 Worker 请把具体反馈放在 reworkFeedback（对应 DSH fusion_rework）。",
+            };
+          }
+          try {
+            applyRework(session, feedback, input);
+          } catch (err) {
+            return { kind: "result", isError: true, content: String(err?.message ?? err) };
+          }
+          session.workOrderHasReport = false;
+          // Rework restarts the Worker's context (worker.start resets it), so
+          // this turn's forwarded images ride along again.
+          session.worker.start(feedback, session.parkedImages ?? []);
+          const reworkedOrder = sessionState(session)?.currentWorkOrder;
+          try {
+            store.append(session.taskId, "child/accepted", {
+              operationId: reworkedOrder?.operationId ?? "",
+              child: session.workerChildId ?? "worker",
+              messageId: `msgf_${randomUUID()}`,
+            });
+          } catch (err) {
+            log(`rework child/accepted rejected: ${err?.message ?? err}`);
+          }
+          return advanceWorker({ session, parsed, emit, signal });
+        }
+        if (session.worker && !session.workOrderHasReport) {
+          return {
+            kind: "result",
+            isError: true,
+            content: "Worker 正在执行当前工单；追加反馈请用 fusion_delegate + reworkFeedback（会接续同一个 Worker）。",
+          };
+        }
+
+        const mode = ["implement", "explore", "text"].includes(input.mode) ? input.mode : "implement";
+        const goal = String(input.goal ?? "").trim();
+        const brief = String(input.brief ?? "").trim();
+        if (!goal || !brief) return { kind: "result", isError: true, content: "fusion_delegate 需要非空的 goal 与 brief" };
+        if (input.block === false) {
+          log("fusion_delegate block=false is not supported in v1; running blocking semantics");
+        }
+        let requirements;
+        try {
+          requirements = normalizeRequirements(input.requirements, { required: mode === "implement" });
+          assertRequirementQuotes(requirements, session.texts);
+        } catch (err) {
+          return { kind: "result", isError: true, content: String(err?.message ?? err) };
+        }
+        const current = sessionState(session);
+        const order = buildWorkOrder({
+          taskId: session.taskId,
+          revision: current?.revision ?? 1,
+          mode,
+          goal,
+          constraints: input.constraints,
+          requirements,
+          allowedPaths: input.allowedPaths,
+          checks: input.checks,
+          sessionKey: session.key,
+          maxWorkerSteps: config.maxWorkerSteps,
+          maxReworkRounds: config.maxReworkRounds,
+        });
+        let prepared;
+        try {
+          if (!current?.intent) store.append(session.taskId, "intent/chosen", { intent: "DELEGATE" });
+          prepared = store.append(session.taskId, "work-order/prepared", {
+            order,
+            reservedChild: `worker_${randomUUID()}`,
+          });
+        } catch (err) {
+          return { kind: "result", isError: true, content: `工单入库失败：${err?.message ?? err}` };
+        }
+        store.recordWorkOrder(order);
+        session.worker = makeWorker(session, order, parsed);
+        session.workOrderHasReport = false;
+        session.workerFlow = true;
+        session.workerChildId = prepared.state.reservedChild ?? null;
+        session.worker.start(assembleBrief({ order, brief, texts: session.texts, requirements, checks: order.checks }), session.parkedImages ?? []);
+        try {
+          store.append(session.taskId, "child/accepted", {
+            operationId: order.operationId,
+            child: prepared.state.reservedChild ?? `worker_${randomUUID()}`,
+            messageId: `msgf_${randomUUID()}`,
+          });
+        } catch (err) {
+          log(`child/accepted rejected: ${err?.message ?? err}`);
+        }
+        session.pendingDelegate = { toolUseId: call.id, orderId: order.id };
+        return advanceWorker({ session, parsed, emit, signal });
+      }
+
+      default:
+        return { kind: "result", isError: true, content: `未知 Fusion 工具：${call.name}` };
+    }
+  }
+
+  function applyRework(session, feedback, input) {
+    const state = sessionState(session);
+    const order = state?.currentWorkOrder;
+    if (!order) throw fusionError("rework_no_order", "没有可返工的工单");
+    const rounds = state.reworkRounds ?? 0;
+    const maxRounds = order.policy?.maxReworkRounds ?? config.maxReworkRounds;
+    if (rounds >= maxRounds) {
+      throw fusionError("rework_limit", `返工轮数已达上限 ${maxRounds}；请把事实交给用户决定`);
+    }
+    let nextOrder = order;
+    const added = (Array.isArray(input.allowedPaths) ? input.allowedPaths : []).filter((path) => !order.allowedPaths.includes(path));
+    if (added.length) {
+      const paths = [...order.allowedPaths, ...added];
+      const expanded = store.append(session.taskId, "work-order/scope-expanded", {
+        workOrderId: order.id,
+        allowedPaths: paths,
+        added,
+        reason: feedback.slice(0, 500),
+      });
+      nextOrder = expanded.state.currentWorkOrder;
+      store.recordWorkOrder(nextOrder);
+    }
+    store.append(session.taskId, "work-order/reworked", { workOrderId: nextOrder.id, feedback: feedback.slice(0, 500) });
+    store.recordReceipt({ taskId: session.taskId, kind: "rework", payload: { feedback: feedback.slice(0, 500), rounds: rounds + 1 } });
+    return nextOrder;
+  }
+
+  // ---- review (coordinator.ts:1716-1760) ---------------------------------
+
+  function recordReview(session, decision, reason, verdicts) {
+    const state = sessionState(session);
+    if (!state) throw fusionError("task_missing", "没有当前任务");
+    if (state.phase !== "REVIEWING") {
+      throw fusionError("review_phase", `只有 REVIEWING 阶段可以记录审查（当前 ${state.phase}）`);
+    }
+    if (decision === "accept") {
+      if (!substantiveReview(reason)) {
+        throw fusionError("review_reason_required", "请说明你查了什么：点名需求、证据或改动（至少一句话，不能是占位符）。");
+      }
+      assertRequirementVerdicts(state.currentWorkOrder, verdicts);
+    }
+    const normalized = (Array.isArray(verdicts) ? verdicts : []).map((verdict) => ({
+      index: Number(verdict?.index),
+      met: verdict?.met === true,
+      evidence: String(verdict?.evidence ?? ""),
+    }));
+    const result = store.append(session.taskId, "review/completed", { decision, reason, verdicts: normalized });
+    return result.state;
+  }
+
+  // ---- turn entry ---------------------------------------------------------
+
+  async function handleTurn({ parsed, sink: providedSink, res, sessionKey: providedSessionKey, signal, dialect, clientLabel }) {
+    // `res` is the legacy name from the standalone gateway/tests; both are the
+    // same minimal sink surface (writeHead/write/end + flags).
+    const sink = providedSink ?? res;
+    const sessionKey =
+      typeof providedSessionKey === "string" && providedSessionKey.trim() ? providedSessionKey.trim() : deriveSessionKey(parsed);
+    const session = ensureSession(sessionKey);
+    // The harness label this turn speaks for (dialect default when the caller
+    // sends none); driveLead resolves the Lead prompt with it each step.
+    session.clientLabel = typeof clientLabel === "string" && clientLabel.trim() ? clientLabel.trim() : dialect === "openai" ? "客户端" : "Anthropic";
+    session.lastTurnAt = new Date().toISOString();
+    const resultBlocks = lastToolResults(parsed.messages);
+    const ids = resultBlocks.map((block) => block.tool_use_id);
+    const classification = bridge.classify({ sessionKey, toolResultIds: ids });
+
+    if (classification.kind === "waiting") {
+      return respondError(
+        sink,
+        parsed,
+        400,
+        "invalid_request_error",
+        `Fusion 仍在等待 ${classification.missing.length} 个 tool_result（${classification.missing.join(", ")}）；请把同一条 assistant 消息里的工具结果一次性返回。`,
+      );
+    }
+    // Captured per turn (never a session flag): unknown degrades to the
+    // fresh-turn tail, where the hint block lands on session.leadMessages.
+    const orphan = classification.kind === "unknown" ? classification : null;
+    if (orphan) {
+      // Orphaned tool_results (gateway restart, pair-save engine retirement, or
+      // the pending-entry TTL) used to hard-400 and wedge the client turn.
+      // Degrade instead: fall through to the fresh-turn tail below so the Lead
+      // re-orients from the full message history. Log-only here — store.append
+      // would throw task_missing before startTask runs.
+      log(
+        `orphaned tool_result (${orphan.ids.length}) treated as a fresh turn: ${orphan.ids.slice(0, 3).join(", ")}` +
+          (orphan.reason ? ` (${orphan.reason})` : ""),
+      );
+    }
+
+    if (classification.kind === "worker") {
+      // A user Stop can arrive as cancelled tool results. Do not feed that back
+      // to the Worker as an observation: it is the pause transition.
+      const cancelled = classification.ids.every((id) =>
+        isCancellationResult(resultBlocks.find((block) => block.tool_use_id === id)),
+      );
+      if (cancelled) {
+        abortSession(sessionKey, "client_aborted");
+        return writeResponse({
+          session,
+          parsed,
+          sink,
+          emit: {
+            texts: ["已按用户中止当前的 Worker 工具调用；任务已暂停，可重新发起请求继续。"],
+            toolUses: [],
+            usage: { input_tokens: 0, output_tokens: 0 },
+          },
+        });
+      }
+      const entries = bridge.take(classification.ids);
+      const results = buildToolResultBlocks(entries, resultBlocks);
+      if (!session.worker) {
+        abortSession(sessionKey, "worker_missing");
+        return respondError(sink, parsed, 409, "invalid_request_error", "Fusion Worker 已不在（可能已中止）。请重新发送请求。");
+      }
+      session.worker.ingest(results);
+      if (session.taskId) {
+        store.recordReceipt({
+          taskId: session.taskId,
+          kind: "tool_result",
+          payload: { count: results.length, tools: entries.map((entry) => entry.name) },
+        });
+      }
+      const emit = { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
+      const outcome = await advanceWorker({ session, parsed, emit, signal });
+      if (outcome.kind === "suspend") return writeResponse({ session, parsed, sink, emit });
+      // Report (or failure) resolves the suspended fusion_delegate call and any
+      // fusion calls that were deferred behind it.
+      const delegateId = session.pendingDelegate?.toolUseId;
+      session.pendingDelegate = null;
+      if (delegateId) {
+        session.leadMessages.push({
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: delegateId,
+              content: outcome.content ?? "",
+              ...(outcome.isError ? { is_error: true } : {}),
+            },
+            ...(session.deferredFusion ?? []),
+          ],
+        });
+        session.deferredFusion = [];
+      }
+      return driveLead({ session, parsed, sink, signal });
+    }
+
+    if (classification.kind === "lead") {
+      const entries = bridge.take(classification.ids);
+      // The user turn answering the emitted calls also carries the in-process
+      // errors of any off-face calls from the same assistant message: one
+      // result per tool_use, and consecutive user turns stay merged into one.
+      const pendingUnknown = session.pendingLeadUnknownResults ?? [];
+      session.pendingLeadUnknownResults = [];
+      session.leadMessages.push({ role: "user", content: [...buildToolResultBlocks(entries, resultBlocks), ...pendingUnknown] });
+      session.pendingLeadIds = [];
+      return driveLead({ session, parsed, sink, signal });
+    }
+
+    // A fresh user turn. An aborted turn's park is cleared by abortSession;
+    // this turn's images are then ASSIGNED below (never merged), so an image
+    // never leaks into a later turn that came without one.
+    if (session.worker || bridge.forSession(sessionKey).length) {
+      abortSession(sessionKey, "client_aborted");
+    }
+    const sanitized = sanitizeClientMessages(parsed.messages);
+    // Vision passthrough: the Lead never sees pixels.
+    session.parkedImages = [];
+    session.leadMessages = sanitized;
+    if (config.imageForward) {
+      const stripped = stripClientImages(sanitized);
+      session.leadMessages = stripped.messages;
+      session.parkedImages = stripped.images;
+    }
+    if (orphan) {
+      // Tell the Lead its previous turn's execution state is gone instead of
+      // letting it infer from orphaned results. Appended AFTER the tool_result
+      // blocks of the last surviving user message (never prepended); when
+      // sanitize dropped that message entirely (only worker-tool results), a
+      // fresh user message carries the hint. parsed.messages is untouched —
+      // session.texts below must stay the client's own words.
+      const hint = {
+        type: "text",
+        text: "[提示] 上一回合的执行状态已丢失（网关重启、配置热保存或挂起超时），上方 tool_result 来自已结束的回合，请作为新请求处理；部分工具结果可能已被过滤。",
+      };
+      const lastUser = [...session.leadMessages].reverse().find((message) => message?.role === "user" && Array.isArray(message.content));
+      if (lastUser) lastUser.content.push(hint);
+      else session.leadMessages.push({ role: "user", content: [hint] });
+    }
+    session.texts = userTexts(parsed.messages);
+    session.workOrderHasReport = false;
+    session.takeover = false;
+    startTask(session);
+    return driveLead({ session, parsed, sink, signal });
+  }
+
+  // ---- read models --------------------------------------------------------
+
+  function stateInfo(session) {
+    const state = sessionState(session);
+    const order = state?.currentWorkOrder ?? null;
+    const report = state?.lastReport ?? state?.candidateReport ?? null;
+    return {
+      taskId: session?.taskId ?? null,
+      sessionKey: session?.key ?? null,
+      phase: state?.phase ?? "READY",
+      intent: state?.intent ?? null,
+      reworkRounds: state?.reworkRounds ?? 0,
+      verification: state?.verification ?? "unverified",
+      workOrder: order
+        ? {
+            id: order.id,
+            mode: order.mode,
+            goal: order.goal,
+            revision: order.revision,
+            allowedPaths: order.allowedPaths,
+            acceptance: order.acceptance,
+            requirements: (order.constraints ?? []).filter((item) => item.provenance === "user").map((item) => item.text),
+          }
+        : null,
+      report: report ? { status: report.status, summary: report.summary, unresolved: report.unresolved } : null,
+      review: state?.review ?? null,
+      usage: usageSummary(session),
+      worker: session?.worker?.info() ?? null,
+      pending: bridge.stats(),
+      wait: waitInfo(state),
+      next:
+        state?.phase === "REVIEWING"
+          ? "用 fusion_finish_direct 记录 accept，或 fusion_delegate + reworkFeedback 返工"
+          : state?.phase === "WORKER_RUNNING"
+            ? "等 Worker 工具结果，或 fusion_delegate + reworkFeedback"
+            : "必要时 fusion_delegate",
+    };
+  }
+
+  function adminSnapshot() {
+    const tasks = store.listTasks(20).map((task) => ({
+      taskId: task.taskId,
+      sessionKey: task.sessionKey,
+      phase: task.phase,
+      revision: task.revision,
+      updatedAt: task.updatedAt,
+      goal: task.state?.currentWorkOrder?.goal ?? null,
+      mode: task.state?.currentWorkOrder?.mode ?? null,
+      reworkRounds: task.state?.reworkRounds ?? 0,
+      report: task.state?.lastReport ? { status: task.state.lastReport.status, summary: String(task.state.lastReport.summary ?? "").slice(0, 300) } : null,
+      review: task.state?.review ? { decision: task.state.review.decision, reason: String(task.state.review.reason ?? "").slice(0, 300) } : null,
+      verification: task.state?.verification ?? null,
+      abortReason: task.state?.abortReason ?? null,
+      workerCalls: store.listWorkerCalls(task.taskId, 12).map((call) => ({
+        step: call.step,
+        tools: call.tools,
+        status: call.status,
+        durationMs: call.durationMs,
+        at: call.at,
+      })),
+      receipts: store.listReceipts(task.taskId, 12).map((receipt) => ({ kind: receipt.kind, at: receipt.at })),
+      workOrders: store.workOrders(task.taskId, 5),
+    }));
+    return {
+      stage: 2,
+      workerRoute: { providerId: workerRoute.providerId, modelId: workerRoute.modelId },
+      workerTools: config.workerTools ?? "all",
+      pending: bridge.stats(),
+      sessions: [...sessions.values()].map((session) => ({
+        key: session.key,
+        taskId: session.taskId,
+        phase: sessionState(session)?.phase ?? null,
+        aborted: session.aborted,
+        worker: session.worker?.info() ?? null,
+        pendingLead: session.pendingLeadIds.length,
+        pendingDelegate: session.pendingDelegate?.toolUseId ?? null,
+      })),
+      tasks,
+    };
+  }
+
+  const coordinator = {
+    bridge,
+    leadRoute,
+    leadRoutes,
+    leadTimeoutMs,
+    workerRoute,
+    prompts,
+    config,
+    /** The Lead system block for one client label; () => the default bytes. */
+    leadSystemBase,
+    handleTurn,
+    abortSession,
+    stateInfo,
+    adminSnapshot,
+    review: (sessionKey, decision, reason, verdicts) => recordReview(ensureSession(sessionKey), decision, reason, verdicts),
+    /** Test/diagnostic accessor: the in-memory session for a key. */
+    session: (sessionKey) => sessions.get(sessionKey) ?? null,
+    sessions,
+    close: () => {
+      for (const session of sessions.values()) session.worker?.abort("gateway_closed");
+      bridge.clear();
+      sessions.clear();
+      // Engine retire: the pair is gone, its cooldown map goes with it.
+      routeCooldown.clear();
+    },
+  };
+  coordinatorRef.current = coordinator;
+  return coordinator;
+}
+
+export { resolveWorkerRoute, resolveWorkerTools };

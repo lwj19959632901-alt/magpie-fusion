@@ -1,0 +1,768 @@
+// gateway/store.mjs — durable task state for the Fusion gateway.
+//
+// Apache-2.0. Two recorded influences, both from dsh-model-fusion 0.2.11
+// (https://github.com/aa2246740/dsh-model-fusion) — see gateway/UPSTREAM.md:
+//   * src/task/reducer.ts (679 lines): the event-sourced reduction
+//     (task/created -> intent -> work-order/prepared -> child/accepted ->
+//     report/submitted -> review/completed -> task/completed, plus the
+//     pause/resume/abort subset) and its guards (seq continuity, terminal
+//     phases reject later events, work-order identity conflicts).
+//   * src/task/state.ts: the TaskState projection fields.
+//
+// I/O is this repository's own: the node:sqlite base (openDb/withTransaction)
+// comes from src/state.mjs, but the tables are gateway-specific. src/state.mjs
+// itself is NOT modified (Stage 2 constraint). Deliberately dropped from the
+// DSH reducer because Stage 2 has no writer leases, approvals or review
+// tickets: lease/acquired, approval/*, checkout/committed, review tickets. The
+// remaining shape keeps the DSH phase vocabulary so Stage 3 can add them
+// without a migration of meaning.
+//
+// Schema (2026-11-26): the DDL is purely additive (CREATE ... IF NOT EXISTS),
+// and the stored schema_version is never overwritten — a database that already
+// carries a different value keeps it and the store logs one warning, so an
+// older gateway cannot silently downgrade a newer file's stamp.
+//
+// Every write goes through append(): load current state, reduce one event,
+// persist event + state in one transaction. A reducer rejection (bad seq,
+// terminal phase, conflicting work order) aborts the transaction and surfaces
+// as a FusionError with a stable code.
+
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+
+import { openDb, withTransaction } from "../src/state.mjs";
+import { dataDir, fusionError } from "../src/paths.mjs";
+
+export const GATEWAY_SCHEMA_VERSION = 1;
+
+/** Phase vocabulary (contracts.ts:43-60, subset Stage 2 reaches). */
+export const PHASES = Object.freeze([
+  "READY",
+  "PLANNING",
+  "DIRECT",
+  "WORKER_RUNNING",
+  "REVIEWING",
+  "REWORK",
+  "WAITING_APPROVAL",
+  "WAITING_USER",
+  "WAITING_BUDGET",
+  "RECOVERING",
+  "PAUSED",
+  "STOPPING",
+  "NEEDS_DECISION",
+  "FAILED",
+  "COMPLETED",
+  "CANCELLED",
+]);
+
+export const TERMINAL_PHASES = new Set(["COMPLETED", "CANCELLED", "FAILED"]);
+
+const WAITING_PHASES = new Set([
+  "WAITING_APPROVAL",
+  "WAITING_USER",
+  "WAITING_BUDGET",
+  "RECOVERING",
+  "PAUSED",
+  "STOPPING",
+  "NEEDS_DECISION",
+]);
+
+function waiting(state, phase) {
+  return { ...state, resumePhase: WAITING_PHASES.has(state.phase) ? state.resumePhase : state.phase, phase };
+}
+
+function runningControl(state) {
+  return { ...state, phase: state.resumePhase ?? (state.intent === "DIRECT" ? "DIRECT" : "PLANNING"), resumePhase: undefined };
+}
+
+function eventConflict(message, details) {
+  return fusionError("event_conflict", message, details);
+}
+
+function need(state, event) {
+  if (!state) throw eventConflict(`${event.type} requires an existing task`, { type: event.type });
+  if (state.taskId !== event.taskId) throw eventConflict("taskId mismatch", { type: event.type });
+  if (event.seq !== state.seq + 1) throw eventConflict(`expected seq ${state.seq + 1}, got ${event.seq}`, { type: event.type });
+  if (event.revision < 1) throw eventConflict("revision must be >= 1", { type: event.type });
+  if (TERMINAL_PHASES.has(state.phase) && event.type !== "task/cancelled") {
+    throw eventConflict(`terminal phase ${state.phase} rejects ${event.type}`, { phase: state.phase });
+  }
+  return {
+    ...state,
+    seq: event.seq,
+    revision: Math.max(state.revision, event.revision),
+    appliedEventIds: [...state.appliedEventIds, event.id],
+  };
+}
+
+function resetReviewForNewSubject(state) {
+  return {
+    ...state,
+    candidateReport: undefined,
+    review: undefined,
+    lastReport: undefined,
+    reviewGeneration: (state.reviewGeneration ?? 0) + 1,
+  };
+}
+
+function initialControl() {
+  return { mode: "running", pendingApprovalIds: [], budgetBlocked: false, recovering: false, outcomeUnknown: false };
+}
+
+/** Apply one event to `state` (undefined only for task/created). Pure. */
+export function reduce(state, event) {
+  if (!event || event.schemaVersion !== GATEWAY_SCHEMA_VERSION) {
+    throw eventConflict(`unsupported schemaVersion ${event?.schemaVersion}`, { type: event?.type });
+  }
+  if (state && state.appliedEventIds.includes(event.id)) return state;
+  switch (event.type) {
+    case "task/created": {
+      if (state) throw eventConflict("task already exists", { taskId: event.taskId });
+      if (event.seq !== 1) throw eventConflict("task/created must be seq 1", { seq: event.seq });
+      return {
+        schemaVersion: GATEWAY_SCHEMA_VERSION,
+        taskId: event.taskId,
+        revision: event.revision,
+        seq: event.seq,
+        phase: "READY",
+        parent: event.payload.parent,
+        selection: event.payload.selection ?? null,
+        verification: "unverified",
+        reviewGeneration: 0,
+        reworkRounds: 0,
+        control: initialControl(),
+        outcomeUnknown: false,
+        appliedEventIds: [event.id],
+        createdAt: event.createdAt,
+        updatedAt: event.createdAt,
+      };
+    }
+    case "intent/chosen": {
+      const next = need(state, event);
+      return { ...next, intent: event.payload.intent, phase: event.payload.intent === "DIRECT" ? "DIRECT" : "PLANNING" };
+    }
+    case "work-order/prepared": {
+      const next = need(state, event);
+      const incoming = event.payload.order;
+      const current = next.currentWorkOrder;
+      if (current && current.taskId === incoming.taskId && current.id === incoming.id && current.revision === incoming.revision) {
+        // Same frozen identity must not silently change content (reducer.ts:305).
+        if (JSON.stringify(current) !== JSON.stringify(incoming)) {
+          throw fusionError("work_order_conflict", "same work-order identity cannot change its frozen content", { workOrderId: incoming.id });
+        }
+        return { ...next, currentWorkOrder: incoming, reservedChild: event.payload.reservedChild, phase: "PLANNING" };
+      }
+      const reset = current || next.candidateReport || next.review ? resetReviewForNewSubject(next) : next;
+      return {
+        ...reset,
+        currentWorkOrder: incoming,
+        reservedChild: event.payload.reservedChild,
+        phase: "PLANNING",
+      };
+    }
+    case "work-order/reworked": {
+      const next = need(state, event);
+      const order = next.currentWorkOrder;
+      if (!order || order.id !== event.payload.workOrderId) {
+        throw fusionError("work_order_conflict", "rework requires the current work order", { workOrderId: event.payload.workOrderId });
+      }
+      return {
+        ...resetReviewForNewSubject(next),
+        reworkRounds: (next.reworkRounds ?? 0) + 1,
+        phase: "REWORK",
+      };
+    }
+    case "work-order/scope-expanded": {
+      const next = need(state, event);
+      const order = next.currentWorkOrder;
+      const paths = Array.isArray(event.payload.allowedPaths) ? event.payload.allowedPaths : [];
+      if (!order || order.id !== event.payload.workOrderId || order.allowedPaths.some((p) => !paths.includes(p))) {
+        throw fusionError("work_order_conflict", "scope expansion requires the current work order and keeps every allowed path", {
+          workOrderId: event.payload.workOrderId,
+        });
+      }
+      return resetReviewForNewSubject({ ...next, currentWorkOrder: { ...order, allowedPaths: paths } });
+    }
+    case "child/accepted": {
+      const next = need(state, event);
+      return {
+        ...next,
+        acceptedChild: event.payload.child,
+        acceptedMessageId: event.payload.messageId ?? null,
+        phase: "WORKER_RUNNING",
+      };
+    }
+    case "report/submitted": {
+      const next = need(state, event);
+      const report = event.payload.report;
+      if (next.currentWorkOrder && report.workOrderId !== next.currentWorkOrder.id) {
+        throw fusionError("work_order_conflict", "report does not belong to the current work order", { workOrderId: report.workOrderId });
+      }
+      if (report.revision < (next.revision ?? 1)) {
+        throw fusionError("revision_stale", `report revision ${report.revision} cannot advance task revision ${next.revision}`);
+      }
+      const reset = next.candidateReport ? resetReviewForNewSubject(next) : next;
+      return { ...reset, candidateReport: report, lastReport: report, phase: "REVIEWING", verification: "unverified" };
+    }
+    case "review/completed": {
+      const next = need(state, event);
+      if (!next.lastReport && !next.candidateReport) {
+        throw eventConflict("review/completed requires a submitted report", {});
+      }
+      const decision = event.payload.decision;
+      if (!["accept", "rework", "needs-decision"].includes(decision)) {
+        throw eventConflict(`unknown review decision ${decision}`, { decision });
+      }
+      const review = {
+        decision,
+        reason: String(event.payload.reason ?? ""),
+        verdicts: Array.isArray(event.payload.verdicts) ? event.payload.verdicts : [],
+        workOrderId: next.currentWorkOrder?.id ?? null,
+        at: event.createdAt,
+      };
+      if (decision === "rework") return { ...next, review, phase: "REWORK" };
+      if (decision === "needs-decision") return { ...next, review, phase: "NEEDS_DECISION" };
+      // An accept is a review result, not a verified acceptance (Stage 2 runs no
+      // acceptance commands). Phase stays REVIEWING until task/completed.
+      return { ...next, review, phase: "REVIEWING", verification: "unverified" };
+    }
+    case "task/stop-requested": {
+      const next = need(state, event);
+      return { ...waiting(next, "STOPPING"), control: { ...next.control, mode: "stop-requested" } };
+    }
+    case "task/paused": {
+      const next = need(state, event);
+      return {
+        ...waiting(next, "PAUSED"),
+        control: { ...next.control, mode: "paused" },
+        abortReason: event.payload.reason ?? null,
+      };
+    }
+    case "task/resumed": {
+      const next = need(state, event);
+      if (next.control.mode !== "paused") {
+        throw fusionError("control_blocked", "only a paused task can resume", { mode: next.control.mode });
+      }
+      return runningControl({ ...next, control: { ...next.control, mode: "running" }, abortReason: undefined });
+    }
+    case "task/completed": {
+      const next = need(state, event);
+      if (next.phase !== "REVIEWING" && next.phase !== "DIRECT") {
+        throw eventConflict(`cannot complete from ${next.phase}`, { phase: next.phase });
+      }
+      if (event.payload.verification === "verified" && next.currentWorkOrder && next.review?.decision !== "accept") {
+        throw fusionError("review_ticket_required", "delegated task cannot complete before an accepting review", {});
+      }
+      return {
+        ...next,
+        phase: "COMPLETED",
+        verification: event.payload.verification ?? "unverified",
+        lastSnapshot: event.payload.snapshot ?? next.lastSnapshot,
+        control: { ...next.control, mode: "completed" },
+      };
+    }
+    case "task/cancelled": {
+      const next = need(state, event);
+      return {
+        ...next,
+        phase: "CANCELLED",
+        control: { ...next.control, mode: "cancelled" },
+        cancelReason: event.payload.reason ?? null,
+      };
+    }
+    // --- bookkeeping events: advance seq, never move the phase --------------
+    case "profile/frozen": {
+      const next = need(state, event);
+      return { ...next, profileDigest: event.payload.digest ?? null, promptDigests: event.payload.prompts ?? null };
+    }
+    case "worker/call":
+    case "receipt/recorded":
+    case "worker/aborted": {
+      const next = need(state, event);
+      if (event.type === "worker/aborted") {
+        return {
+          ...next,
+          abortReason: event.payload.reason ?? "aborted",
+          control: { ...next.control, mode: "paused" },
+          phase: next.phase === "COMPLETED" ? next.phase : "PAUSED",
+        };
+      }
+      return next;
+    }
+    default:
+      throw eventConflict(`unknown event ${event.type}`, { type: event.type });
+  }
+}
+
+/** Replay an event list (used by tests and the admin read model). */
+export function reduceAll(events) {
+  let state;
+  for (const event of events) state = reduce(state, event);
+  if (!state) throw eventConflict("no events", {});
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// store
+// ---------------------------------------------------------------------------
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS gateway_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gateway_sessions (
+  session_key TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gateway_tasks (
+  task_id TEXT PRIMARY KEY,
+  session_key TEXT,
+  phase TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  state_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gateway_tasks_phase ON gateway_tasks(phase, updated_at DESC);
+CREATE TABLE IF NOT EXISTS gateway_events (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gateway_events_task ON gateway_events(task_id, seq);
+CREATE TABLE IF NOT EXISTS gateway_work_orders (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  mode TEXT,
+  goal TEXT,
+  revision INTEGER,
+  allowed_paths_json TEXT NOT NULL,
+  order_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gateway_work_orders_task ON gateway_work_orders(task_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS gateway_receipts (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gateway_receipts_task ON gateway_receipts(task_id, at DESC);
+CREATE TABLE IF NOT EXISTS gateway_worker_calls (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  session_key TEXT,
+  step INTEGER,
+  role TEXT,
+  provider TEXT,
+  model TEXT,
+  tools_json TEXT,
+  status TEXT,
+  duration_ms INTEGER,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gateway_worker_calls_task ON gateway_worker_calls(task_id, at DESC);
+CREATE TABLE IF NOT EXISTS gateway_usage (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  session_key TEXT,
+  role TEXT NOT NULL,
+  provider TEXT,
+  model TEXT,
+  step INTEGER,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  cache_read_tokens INTEGER,
+  cache_write_tokens INTEGER,
+  duration_ms INTEGER,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gateway_usage_task ON gateway_usage(task_id, at DESC);
+CREATE INDEX IF NOT EXISTS gateway_usage_session ON gateway_usage(session_key, at DESC);
+`;
+
+function parseJson(raw, fallback = null) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Open (and migrate) the gateway database. `file` defaults to
+ * ~/.magpie-fusion/gateway-fusion.db; env FUSION_GATEWAY_DB overrides
+ * (tests use ":memory:" or a temp file).
+ */
+export function gatewayDbFile(env = process.env) {
+  const explicit = String(env.FUSION_GATEWAY_DB ?? "").trim();
+  if (explicit) return explicit === ":memory:" ? ":memory:" : path.resolve(explicit);
+  return path.join(dataDir(), "gateway-fusion.db");
+}
+
+export function createGatewayStore(options = {}) {
+  const file = options.file ? (options.file === ":memory:" ? ":memory:" : path.resolve(options.file)) : gatewayDbFile(options.env);
+  const now = options.now ?? (() => new Date().toISOString());
+  const db = openDb(file);
+  db.exec(SCHEMA_SQL);
+  // schema_version guard (2026-11-26): the additive DDL above runs either way,
+  // but an EXISTING value is never overwritten. INSERT OR IGNORE makes the
+  // first write atomic (one statement, no SELECT->INSERT race between two
+  // processes opening the same file); the row is then read back to compare.
+  // A database written by a newer gateway (or a hand-edited meta row) keeps
+  // its own value and gets a warning instead of a silent downgrade stamp.
+  const currentVersion = String(GATEWAY_SCHEMA_VERSION);
+  db.prepare("INSERT OR IGNORE INTO gateway_meta (key, value) VALUES ('schema_version', ?)").run(currentVersion);
+  const versionRow = db.prepare("SELECT value FROM gateway_meta WHERE key = 'schema_version'").get();
+  if (versionRow && String(versionRow.value) !== currentVersion) {
+    console.warn(
+      `[fusion-gateway] 数据库 ${file} 的 schema_version 是 ${versionRow.value}，本代码为 ${currentVersion}；保留原值，不覆盖`,
+    );
+  }
+
+  const statements = new Map();
+  const sql = (text) => {
+    let stmt = statements.get(text);
+    if (!stmt) {
+      stmt = db.prepare(text);
+      statements.set(text, stmt);
+    }
+    return stmt;
+  };
+
+  function loadState(taskId) {
+    const row = sql("SELECT state_json FROM gateway_tasks WHERE task_id = ?").get(taskId);
+    return row ? parseJson(row.state_json) : null;
+  }
+
+  function bindSession(sessionKey, taskId) {
+    const at = now();
+    sql(
+      `INSERT INTO gateway_sessions (session_key, task_id, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(session_key) DO UPDATE SET task_id = excluded.task_id, updated_at = excluded.updated_at`,
+    ).run(sessionKey, taskId, at);
+  }
+
+  function taskForSession(sessionKey) {
+    const row = sql("SELECT task_id FROM gateway_sessions WHERE session_key = ?").get(sessionKey);
+    return row ? String(row.task_id) : null;
+  }
+
+  /**
+   * Append one event and persist the reduced state atomically. Returns
+   * {state, event}. Unknown task => reducer rejects; callers create first.
+   */
+  function append(taskId, type, payload = {}, meta = {}) {
+    return withTransaction(db, () => {
+      const state = loadState(taskId);
+      if (!state) throw fusionError("task_missing", `task ${taskId} does not exist`, { taskId });
+      const event = {
+        schemaVersion: GATEWAY_SCHEMA_VERSION,
+        id: randomUUID(),
+        taskId,
+        seq: state.seq + 1,
+        revision: meta.revision ?? state.revision,
+        type,
+        createdAt: now(),
+        causeId: meta.causeId ?? "gateway",
+        payload,
+      };
+      const next = reduce(state, event);
+      sql("INSERT INTO gateway_events (id, task_id, seq, type, at, payload_json) VALUES (?, ?, ?, ?, ?, ?)").run(
+        event.id,
+        taskId,
+        event.seq,
+        event.type,
+        event.createdAt,
+        JSON.stringify(event.payload),
+      );
+      sql(
+        `UPDATE gateway_tasks SET phase = ?, seq = ?, revision = ?, state_json = ?, updated_at = ? WHERE task_id = ?`,
+      ).run(next.phase, next.seq, next.revision, JSON.stringify(next), event.createdAt, taskId);
+      return { state: next, event };
+    });
+  }
+
+  /** Create the task row + task/created event. */
+  function createTask({ taskId = randomUUID(), sessionKey, parent, selection } = {}) {
+    const id = String(taskId);
+    const at = now();
+    const event = {
+      schemaVersion: GATEWAY_SCHEMA_VERSION,
+      id: randomUUID(),
+      taskId: id,
+      seq: 1,
+      revision: 1,
+      type: "task/created",
+      createdAt: at,
+      causeId: "gateway",
+      payload: { parent: parent ?? sessionKey ?? "unknown", selection: selection ?? null },
+    };
+    const state = reduce(undefined, event);
+    return withTransaction(db, () => {
+      sql(
+        `INSERT INTO gateway_tasks (task_id, session_key, phase, seq, revision, state_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(id, sessionKey ?? null, state.phase, state.seq, state.revision, JSON.stringify(state), at, at);
+      sql("INSERT INTO gateway_events (id, task_id, seq, type, at, payload_json) VALUES (?, ?, ?, ?, ?, ?)").run(
+        event.id,
+        id,
+        event.seq,
+        event.type,
+        at,
+        JSON.stringify(event.payload),
+      );
+      if (sessionKey) bindSession(sessionKey, id);
+      return state;
+    });
+  }
+
+  function recordWorkOrder(order) {
+    sql(
+      `INSERT INTO gateway_work_orders (id, task_id, mode, goal, revision, allowed_paths_json, order_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET order_json = excluded.order_json, allowed_paths_json = excluded.allowed_paths_json`,
+    ).run(
+      order.id,
+      order.taskId,
+      order.mode ?? null,
+      order.goal ?? null,
+      order.revision ?? null,
+      JSON.stringify(order.allowedPaths ?? []),
+      JSON.stringify(order),
+      now(),
+    );
+  }
+
+  function recordWorkerCall(call = {}) {
+    const at = now();
+    sql(
+      `INSERT INTO gateway_worker_calls (id, task_id, session_key, step, role, provider, model, tools_json, status, duration_ms, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      randomUUID(),
+      call.taskId ?? "",
+      call.sessionKey ?? null,
+      Number.isFinite(call.step) ? call.step : null,
+      call.role ?? "worker",
+      call.provider ?? null,
+      call.model ?? null,
+      JSON.stringify(call.tools ?? []),
+      call.status ?? null,
+      Number.isFinite(call.durationMs) ? Math.round(call.durationMs) : null,
+      at,
+    );
+  }
+
+  /**
+   * Best-effort per-call token usage row. NEVER throws (telemetry must not turn
+   * a successful Lead/Worker step into an error): any failure — missing task,
+   * closed database, bad values — returns false and the caller decides whether
+   * to log. Token columns default to 0, identity columns to null.
+   */
+  function recordUsage(entry = {}) {
+    try {
+      const source = entry && typeof entry === "object" ? entry : {};
+      const taskId = typeof source.taskId === "string" ? source.taskId.trim() : "";
+      if (!taskId) return false;
+      const usage = source.usage && typeof source.usage === "object" ? source.usage : {};
+      const count = (value) => (Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0);
+      const optionalInt = (value) => (Number.isFinite(value) ? Math.round(value) : null);
+      const role = typeof source.role === "string" && source.role.trim() ? source.role.trim() : "worker";
+      sql(
+        `INSERT INTO gateway_usage
+           (id, task_id, session_key, role, provider, model, step, input_tokens, output_tokens,
+            cache_read_tokens, cache_write_tokens, duration_ms, at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        randomUUID(),
+        taskId,
+        typeof source.sessionKey === "string" && source.sessionKey ? source.sessionKey : null,
+        role,
+        typeof source.provider === "string" && source.provider ? source.provider : null,
+        typeof source.model === "string" && source.model ? source.model : null,
+        optionalInt(source.step),
+        count(usage.input_tokens),
+        count(usage.output_tokens),
+        count(usage.cache_read_input_tokens ?? usage.cache_read_tokens),
+        count(usage.cache_creation_input_tokens ?? usage.cache_write_tokens),
+        optionalInt(source.durationMs),
+        now(),
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function emptyUsage() {
+    return { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  }
+
+  function emptyUsageSummary() {
+    return { lead: emptyUsage(), worker: emptyUsage(), total: emptyUsage() };
+  }
+
+  /**
+   * Per-task token usage aggregation for fusion_read_state / diagnostics.
+   * Read-side tolerance: a missing task, an empty table or a broken query all
+   * return the same all-zero shape instead of throwing.
+   */
+  function usageForTask(taskId) {
+    try {
+      const id = typeof taskId === "string" ? taskId.trim() : taskId == null ? "" : String(taskId).trim();
+      if (!id) return emptyUsageSummary();
+      const rows = sql(
+        `SELECT role, COUNT(*) AS calls,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens
+           FROM gateway_usage WHERE task_id = ? GROUP BY role`,
+      ).all(id);
+      const summary = emptyUsageSummary();
+      for (const row of rows) {
+        const bucket = row.role === "lead" ? summary.lead : row.role === "worker" ? summary.worker : null;
+        const calls = Number(row.calls) || 0;
+        const input = Number(row.input_tokens) || 0;
+        const output = Number(row.output_tokens) || 0;
+        const cacheRead = Number(row.cache_read_tokens) || 0;
+        const cacheWrite = Number(row.cache_write_tokens) || 0;
+        if (bucket) {
+          bucket.calls += calls;
+          bucket.input += input;
+          bucket.output += output;
+          bucket.cacheRead += cacheRead;
+          bucket.cacheWrite += cacheWrite;
+        }
+        summary.total.calls += calls;
+        summary.total.input += input;
+        summary.total.output += output;
+        summary.total.cacheRead += cacheRead;
+        summary.total.cacheWrite += cacheWrite;
+      }
+      return summary;
+    } catch {
+      return emptyUsageSummary();
+    }
+  }
+
+  function recordReceipt(receipt = {}) {
+    const id = randomUUID();
+    sql("INSERT INTO gateway_receipts (id, task_id, kind, at, payload_json) VALUES (?, ?, ?, ?, ?)").run(
+      id,
+      receipt.taskId ?? "",
+      receipt.kind ?? "unknown",
+      now(),
+      JSON.stringify(receipt.payload ?? receipt),
+    );
+    return id;
+  }
+
+  function listEvents(taskId, limit = 50) {
+    return sql("SELECT id, task_id, seq, type, at, payload_json FROM gateway_events WHERE task_id = ? ORDER BY seq DESC LIMIT ?")
+      .all(taskId, limit)
+      .map((row) => ({
+        id: row.id,
+        taskId: row.task_id,
+        seq: Number(row.seq),
+        type: row.type,
+        at: row.at,
+        payload: parseJson(row.payload_json, {}),
+      }));
+  }
+
+  function listTasks(limit = 20) {
+    return sql("SELECT task_id, session_key, phase, seq, revision, state_json, created_at, updated_at FROM gateway_tasks ORDER BY updated_at DESC LIMIT ?")
+      .all(limit)
+      .map((row) => ({
+        taskId: row.task_id,
+        sessionKey: row.session_key,
+        phase: row.phase,
+        seq: Number(row.seq),
+        revision: Number(row.revision),
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        state: parseJson(row.state_json, {}),
+      }));
+  }
+
+  function getTask(taskId) {
+    const row = sql("SELECT task_id, session_key, phase, seq, revision, state_json, created_at, updated_at FROM gateway_tasks WHERE task_id = ?").get(taskId);
+    if (!row) return null;
+    return {
+      taskId: row.task_id,
+      sessionKey: row.session_key,
+      phase: row.phase,
+      seq: Number(row.seq),
+      revision: Number(row.revision),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      state: parseJson(row.state_json, {}),
+    };
+  }
+
+  function listWorkerCalls(taskId, limit = 100) {
+    return sql("SELECT step, role, provider, model, tools_json, status, duration_ms, at FROM gateway_worker_calls WHERE task_id = ? ORDER BY at DESC LIMIT ?")
+      .all(taskId, limit)
+      .map((row) => ({
+        step: row.step === null ? null : Number(row.step),
+        role: row.role,
+        provider: row.provider,
+        model: row.model,
+        tools: parseJson(row.tools_json, []),
+        status: row.status,
+        durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
+        at: row.at,
+      }));
+  }
+
+  function listReceipts(taskId, limit = 50) {
+    return sql("SELECT id, kind, at, payload_json FROM gateway_receipts WHERE task_id = ? ORDER BY at DESC LIMIT ?")
+      .all(taskId, limit)
+      .map((row) => ({ id: row.id, kind: row.kind, at: row.at, payload: parseJson(row.payload_json, {}) }));
+  }
+
+  function workOrders(taskId, limit = 20) {
+    return sql("SELECT id, mode, goal, revision, created_at FROM gateway_work_orders WHERE task_id = ? ORDER BY created_at DESC LIMIT ?")
+      .all(taskId, limit)
+      .map((row) => ({ id: row.id, mode: row.mode, goal: row.goal, revision: Number(row.revision), createdAt: row.created_at }));
+  }
+
+  function close() {
+    try {
+      db.close();
+    } catch {
+      // Already closed.
+    }
+  }
+
+  return {
+    file,
+    db,
+    append,
+    createTask,
+    loadState,
+    getTask,
+    listTasks,
+    listEvents,
+    bindSession,
+    taskForSession,
+    recordWorkOrder,
+    recordWorkerCall,
+    recordUsage,
+    usageForTask,
+    recordReceipt,
+    listWorkerCalls,
+    listReceipts,
+    workOrders,
+    close,
+  };
+}

@@ -1,0 +1,81 @@
+<!doctype html>
+<!-- Launcher shell: panel.js authorizes Fusion, then navigates to the control
+     service. The service reuses this markup for its authenticated control page. -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- RELATIVE on purpose: magpie's plugin page policy compares this address
+     against the page's own token folder (pluginpage.go); an absolute
+     "/_magpie/bridge.js" is refused and the page never says hello. -->
+<script src="_magpie/bridge.js"></script>
+<script src="panel.js" defer></script>
+<style>
+:root { color-scheme: light dark; }
+body { margin: 0; padding: 16px 4px 8px; }
+.panel { display: grid; gap: 12px; max-width: 560px; }
+.head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.head h2 { margin: 0; font-size: 16px; letter-spacing: -0.01em; }
+.head .where { color: var(--magpie-muted, GrayText); font-size: 12px; }
+.copy { margin: 0; color: var(--magpie-fg, CanvasText); }
+.tip { margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12px;
+  color: var(--magpie-muted, GrayText); background: var(--magpie-card, Canvas);
+  border: 1px solid var(--magpie-line, ButtonBorder); }
+.pairs { display: grid; gap: 12px; }
+.pair-row { display: grid; gap: 6px; padding: 12px; border-radius: 10px;
+  background: var(--magpie-card, Canvas); border: 1px solid var(--magpie-line, ButtonBorder); }
+.pair-row > label { font-weight: 600; }
+.pair-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.pair-name { font-weight: 600; }
+.pair-id { color: var(--magpie-muted, GrayText); font-size: 12px; }
+.pair-delete { margin-left: auto; padding: 2px 10px; border-radius: 6px; font-size: 12px; }
+.pair-error { margin: 0; font-size: 12px; color: var(--magpie-danger, #c0392b); }
+.pair-row select, .pair-row input[type="text"] { width: 100%; box-sizing: border-box;
+  padding: 6px 8px; border-radius: 8px; }
+.row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+#add-pair, #save { padding: 5px 14px; border-radius: 8px; }
+.linkish { border: none; background: none; color: var(--magpie-muted, GrayText);
+  text-decoration: underline; cursor: pointer; padding: 0; font-size: 12px; }
+#reopen { font-size: 12px; }
+.status { min-height: 1.2em; font-size: 12px; color: var(--magpie-muted, GrayText); }
+.status.ok { color: var(--magpie-fg, CanvasText); }
+.status.bad { color: var(--magpie-danger, #c0392b); }
+.notes { display: grid; gap: 4px; font-size: 12px; color: var(--magpie-muted, GrayText); }
+.notes p { margin: 0; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<section class="panel" aria-labelledby="fusion-title">
+  <div class="head">
+    <h2 id="fusion-title">Fusion</h2>
+    <span class="where" id="where" hidden></span>
+  </div>
+
+  <p class="tip" id="foreign" hidden></p>
+
+  <p class="copy" id="intro">每行一组「Lead + Sidekick」组合；auto 是默认车道，不可删。选择 Lead 和 Sidekick。Lead 处理日常请求、安排工作并审查结果；Sidekick 执行委派的任务。</p>
+  <p class="tip" id="tip">省钱提示：Lead 选强模型，Sidekick 选便宜得多的模型——两者价格差距越大，省得越多。</p>
+
+  <!-- The 双缺 lock reason: a FIXED note (the status bar is transient). -->
+  <p class="tip" id="feed-note" hidden></p>
+
+  <!-- The rows are rendered by panel.js (CSP has no inline script). -->
+  <div id="pairs-list" class="pairs"></div>
+
+  <div class="row">
+    <button type="button" id="add-pair">＋ 新建组合</button>
+    <button type="button" id="save">保存组合</button>
+    <button type="button" id="reset-pairs" class="linkish" hidden>回到 pairs.json</button>
+    <a id="reopen" hidden>返回 Magpie 重新打开</a>
+    <span class="status" id="status" role="status" aria-live="polite"></span>
+  </div>
+
+  <div class="notes">
+    <p>新建与删除先记在本地，「保存组合」才落盘。热保存后下一条请求生效，进行中的请求沿用原组合，不重启 Magpie；仅旧版保存会重启宿主。保存后请在 Magpie 点一次「重新获取模型」。</p>
+    <p>已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到 auto。</p>
+    <p>没有独立的上下文压缩模型：压缩由客户端按声明的上下文上限驱动。</p>
+  </div>
+</section>
+</body>
+</html>

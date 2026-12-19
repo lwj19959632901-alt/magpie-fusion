@@ -1,0 +1,188 @@
+// gateway/plugin/routes.mjs — the outbound route layer for the Magpie plugin.
+//
+// Apache-2.0. Original to this repository.
+//
+// The standalone gateway (gateway/server.mjs, deprecated) resolves lead/worker
+// routes from provider_config.json. Inside the Magpie plugin there is no
+// provider_config.json: a route is one fully-qualified Magpie model id such as
+// "dumate/kimi-k31", and every outbound call goes back into the local Magpie
+// gateway at 127.0.0.1:3425, which fans it out to the owning provider and
+// account.
+//
+// Two hard rules live here:
+//   1. 🔴 self-loop sentinel — the provider segment of an outbound model id
+//      must never be "fusion". "fusion/auto" would route the request straight
+//      back into this plugin (infinite recursion), for the Lead and the Worker
+//      alike. assertOutboundRoute() re-checks right before every HTTP write.
+//   2. outbound HTTP uses node:http, never globalThis.fetch: the Magpie host
+//      patches global fetch to strip x-magpie-* headers and to proxy per
+//      account, so the plugin's internal calls must bypass that layer.
+
+import http from "node:http";
+
+import { fusionError } from "../../src/paths.mjs";
+import { callMessages } from "../llm.mjs";
+
+/** The local Magpie gateway. Model prefixes are Magpie's own provider ids. */
+export const MAGPIE_BASE_URL = "http://127.0.0.1:3425";
+/** Loopback is keyless; Magpie accepts any value, this one is self-describing. */
+export const MAGPIE_API_KEY = "magpie";
+/** The provider segment that means "this plugin". */
+export const FUSION_PROVIDER_SEGMENT = "fusion";
+
+/** The exact wording the plan requires in both the Lead and Worker refusals. */
+export const SELF_ROUTE_MESSAGE = "lead/worker 不能指向 fusion 自身";
+
+function nonEmpty(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/**
+ * Split a fully-qualified Magpie model id at the FIRST "/": provider ids never
+ * contain one, model ids may ("dm-auto-model/text.L0").
+ */
+export function splitMagpieModelId(modelId) {
+  const raw = nonEmpty(modelId) ? modelId.trim() : "";
+  if (!raw) {
+    throw fusionError(
+      "magpie_model_id_required",
+      "leadModel/workerModel 必须是全限定 magpie 模型 id（如 dumate/kimi-k31）",
+      { got: modelId === null ? "null" : typeof modelId },
+    );
+  }
+  const cut = raw.indexOf("/");
+  const provider = cut > 0 ? raw.slice(0, cut).trim() : "";
+  const model = cut > 0 ? raw.slice(cut + 1).trim() : "";
+  if (!provider || !model) {
+    throw fusionError(
+      "magpie_model_id_invalid",
+      `leadModel/workerModel 必须是 provider/model 形式（如 dumate/kimi-k31），收到 "${raw}"`,
+      { got: raw },
+    );
+  }
+  return { provider, model, fullId: `${provider}/${model}` };
+}
+
+/**
+ * 🔴 The self-loop sentinel. Throws when an outbound model id's provider
+ * segment is "fusion"; role is only used to say which route was refused.
+ */
+export function assertNotFusionRoute(modelId, { role = "lead" } = {}) {
+  const { provider } = splitMagpieModelId(modelId);
+  if (provider === FUSION_PROVIDER_SEGMENT) {
+    throw fusionError("fusion_self_route", `${SELF_ROUTE_MESSAGE}（${role} 路由 ${modelId} 会以 fusion/auto 回到本插件）`, {
+      role,
+      modelId,
+    });
+  }
+  return { provider };
+}
+
+/**
+ * Resolve a fully-qualified Magpie model id into a coordinator route.
+ *
+ * `modelId` stays fully qualified because that is what Magpie's /v1/messages
+ * expects on the wire; `providerId` is only the receipt label.
+ */
+export function resolveMagpieRoute(modelId, { role = "lead" } = {}) {
+  assertNotFusionRoute(modelId, { role });
+  const { provider, model, fullId } = splitMagpieModelId(modelId);
+  return {
+    providerId: "magpie",
+    modelId: fullId,
+    provider,
+    model: model,
+    baseUrl: MAGPIE_BASE_URL,
+    apiKey: MAGPIE_API_KEY,
+    role,
+  };
+}
+
+/**
+ * Runtime assertion, executed immediately before an outbound HTTP write.
+ * A route built by hand (tests, future refactors) cannot skip the sentinel.
+ */
+export function assertOutboundRoute(route, { role } = {}) {
+  if (!route || typeof route !== "object") {
+    throw fusionError("magpie_route_required", "出站调用缺少解析后的 magpie 路由", { route: route ?? null });
+  }
+  return assertNotFusionRoute(route.modelId, { role: role ?? route.role ?? "lead" });
+}
+
+/**
+ * A minimal fetch() replacement over node:http. callMessages (gateway/llm.mjs)
+ * only consumes ok/status/text(), so that is all this returns.
+ */
+export function httpJsonFetch(url, init = {}) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = new URL(url);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const headers = init.headers && typeof init.headers === "object" ? init.headers : {};
+    const signal = init.signal;
+    // One long-lived request signal may back many LLM calls (a Worker loop can
+    // issue dozens); remove this call's listener when it settles.
+    const onAbort = () => req.destroy(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    const cleanup = () => {
+      try {
+        signal?.removeEventListener?.("abort", onAbort);
+      } catch {
+        // A plain {aborted} object is the caller's business.
+      }
+    };
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port || 80,
+        path: `${target.pathname}${target.search}`,
+        method: init.method ?? "POST",
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on("end", () => {
+          cleanup();
+          const text = Buffer.concat(chunks).toString("utf8");
+          const status = res.statusCode ?? 0;
+          resolve({ ok: status >= 200 && status < 300, status, text: async () => text });
+        });
+        res.on("error", (err) => {
+          cleanup();
+          reject(err);
+        });
+      },
+    );
+    req.on("error", (err) => {
+      cleanup();
+      reject(err);
+    });
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (init.body !== undefined && init.body !== null) req.end(init.body);
+    else req.end();
+  });
+}
+
+/**
+ * Build the callLlm the coordinator/worker loops use: assert the sentinel,
+ * then run the unchanged non-streaming anthropic-messages semantics of
+ * gateway/llm.mjs over node:http.
+ */
+export function createMagpieCallLlm(options = {}) {
+  const call = options.callMessages ?? callMessages;
+  const fetchImpl = options.fetchImpl ?? httpJsonFetch;
+  return async function magpieCallLlm(request = {}) {
+    assertOutboundRoute(request.route, { role: request.route?.role });
+    return call({ ...request, fetchImpl });
+  };
+}

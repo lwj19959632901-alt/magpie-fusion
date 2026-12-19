@@ -1,0 +1,487 @@
+# magpie-fusion
+
+把 Fusion 的 Lead + Worker 引擎挂到 Magpie 上，按「一组预设对 = 一个
+模型 id」暴露（内置 `fusion/auto`，其余见下文「切换大脑 / 执行者」）。请求
+进入 Magpie 后，插件在本进程里跑完整的 Fusion 编排
+（Lead 规划，Worker 执行；Worker 的工具调用会以 `tool_use` 注入回客户端，
+由客户端原生执行后以 `tool_result` 续请求），再自己产出 Anthropic Messages
+响应。插件不会连接任何远程端点：`api` 字段是不可达哨兵
+`http://127.0.0.1:1/fusion`，所有响应由 `loader.fetch` 自产。
+
+## 安装
+
+仓库根目录的 `package.json` 就是 Magpie 插件包（`main` 指向
+`gateway/plugin/index.mjs`，`magpie` 清单声明 Fusion 面板 / 选项）：
+
+```bash
+# 1. 装进 Magpie（GitHub 仓库；Bun 把它装进 ~/.config/magpie/plugins/node_modules）
+magpie plugin add github:lwj19959632901-alt/magpie-fusion
+
+# 2. 登录一次（keyless 方法也要一条账号条目，Magpie 才会运行 loader）
+magpie plugin login fusion
+# 或在 Magpie UI 里点 Fusion -> 使用「本机 Fusion（无需密钥）」登录
+
+# 3. 重启 Magpie 完成首次安装；之后改组合不需要重启
+```
+
+也可以在 Magpie 的 Plugins → Discover → **Unofficial, on GitHub** 里找到
+Fusion 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
+`magpie plugin add <仓库根目录或本目录路径>` 原地运行。
+
+安装后 `curl http://127.0.0.1:3425/v1/models | grep fusion` 应出现
+`"id":"fusion/auto"`。
+
+> **代码布局依赖（必读）**：`gateway/plugin` 目录**不自包含**。`index.mjs` /
+> `engine.mjs` / `routes.mjs` 用相对路径复用仓库里的 `gateway/*.mjs` 与
+> `src/paths.mjs|state.mjs`（不复制引擎，避免双份漂移）。根 `package.json` 的
+> `files` 已把这些引擎文件列进包，所以从 GitHub / npm 安装后相对 import 仍然
+> 有效；`magpie plugin add <本地路径>` 则原地运行（Magpie 的 `spec` 记录该路径）。
+
+## 配置（options）
+
+前两个选项都是**全限定 Magpie 模型 id**（`provider/model`，provider 段必须是
+Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切分）：
+
+| option | 含义 | 默认 |
+| --- | --- | --- |
+| `leadModel` | Lead 模型，例如 `dumate/kimi-k31` | 空（必填，未配置时请求返回 400） |
+| `workerModel` | Worker 模型，例如 `workbuddy/hy4flash` | 空（回落 `leadModel`） |
+| `pairs` | 旧版面板保存的组合表（数组）；**非空 = 旧版运行时事实源**，但被 `hot:true` 文件覆盖 | `[]`（= 文件侧生效） |
+| `servicePort` | loopback 控制服务端口；只绑定 `127.0.0.1`，冲突时失败关闭 | `39427` |
+
+**图形入口只有一处**：供应商编辑页里的「Fusion」面板（`panel.html`）是启动器，
+授权后导航到同一份组合列表 + 「＋ 新建」+「保存组合」。`hot:true` 文件优先于所有
+选项；只有旧版回退仍写 `pairs`/`leadModel`/`workerModel`（见「优先级」）。
+
+🔴 **自环拒绝**：`fusion/...` 一律拒绝（Lead 与 Worker 两路，构造时与每次
+出站 HTTP 前各断言一次），错误文案「lead/worker 不能指向 fusion 自身」。
+把 `leadModel` 配成 `fusion/auto` 等于让插件递归调用自己。选项值若不是
+`provider/model` 形式（例如手改 `plugins.json` 写成 `kimi-k31`），加载时会
+**忽略该值并打一行 log**，不会让每个请求都 400。
+
+出站调用固定走 `http://127.0.0.1:3425`（本机 Magpie 网关），用 `node:http`
+直连，不复用被 Magpie 打补丁的全局 `fetch`（那会剥掉 `x-magpie-*` 头并按
+账号代理由宿主处理）。loopback 免密钥，`x-api-key` 固定为 `magpie`。
+
+## 热保存（无需重启 Magpie）
+
+Fusion 面板是**启动器**：先通过 Magpie 的 Fusion provider 授权门，再让自身 iframe
+导航到 `127.0.0.1:39427` 的 loopback 控制页；桌面端 Sandbox 不能 fetch，这条
+导航是唯一通道（Web 模式优先使用 `magpie.service`，没有则回退控制端口）。
+控制页复用同一份 `panel.js`，从 `GET /state` 读权威组合，保存走
+`POST /pairs {pairs, expectedRevision}`，「重新读取」走 `POST /reset`。
+
+- **迁移**：第一次热保存把整张表原子写成
+  `{"schemaVersion":2,"hot":true,"pairs":[...]}`。
+  `hot:true` 优先于非空 `options.pairs` 和旧 `leadModel`/`workerModel`；
+  热保存不写 Magpie 选项。旧 `{pairs:[...]}` 文件行为不变。
+- **生效**：下一条请求使用新组合；正在进行的请求继续用旧 engine，等其响应流
+  结束后才关闭。控制页保存后请在 Magpie 点**一次「重新获取模型」**，让模型
+  列表立即出现新增 id；已删 id 仍会留到下次 Magpie 启动。
+- **客户端**：改组合不需要重启 Magpie。已经打开的会话
+  若仍持有旧上下文窗口，新开一个会话即可使用新声明。
+- **并发**：服务内写队列 + 同目录 `.lock`（30 秒 stale 回收）+ 原始字节 SHA-256
+  revision + 同目录临时文件 fsync/rename。两个并发保存一个成功、一个 409；
+  409 保留未保存编辑并拉取权威 revision。CLI 热模式直接走同一把锁，不调用服务、
+  不读 token/端口元数据。非合作的手工编辑只受 revision 检查保护。
+- **安全**：服务只绑定 `127.0.0.1`，严格校验 Host；只接受 `Origin: null`（CLI
+  可无 Origin）。每进程 32 字节 token 只出现在一次性、60 秒 bootstrap nonce
+  授权后的 HTML `<meta>` 里；bootstrap/UI 只接受浏览器导航（拒绝 CORS fetch），
+  固定脚本、feed、URL、历史和 `.generated/control.js` 都没有 token。实际端点用
+  `timingSafeEqual` 校验 `X-Fusion-Token`，body 上限
+  64 KiB，响应 `no-store`。
+- **失败关闭**：端口占用（尤其 `EADDRINUSE`）不换端口，
+  `.generated/control.js` 保持 `{ready:false, hot:<持久化状态>, port:null}`。
+  已知 hot 的启动器禁用保存/重置，绝不回退 `options.set`。hot 文件缺失或损坏
+  进入显式错误态，不复活旧选项；修复文件后用「重新读取」恢复。401 表示 token
+  已轮换，控制页显示「返回 Magpie 重新打开」，不会自行铸造 token。
+
+## 切换大脑 / 执行者
+
+「一个预设对 = 一个模型 id」：pairs 里有几条，供应商下就多出几个模型，
+在模型列表里换一个 id 就是换一组 Lead/Worker。选 `fusion/auto` 的那一组
+还可以直接在**供应商编辑页的 Fusion 面板**里改（两个下拉 + 保存，见下文
+「供应商面板」）。
+
+文件是 `~/.magpie-fusion/pairs.json`（可用 `FUSION_PAIRS_FILE` 覆盖路径），
+格式：
+
+```json
+{
+  "pairs": [
+    { "id": "auto", "name": "Fusion · kimi+hy4flash", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" },
+    { "id": "voyager", "name": "Fusion · 远航", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" }
+  ]
+}
+```
+
+`id` 只允许 `[A-Za-z0-9._-]`、1–40 字符，`lead`/`worker` 必须是
+`provider/model` 形式的非空 id，最多 12 条。`auto` 可以省略：插件会用
+`leadModel`/`workerModel` 两个选项自动注入，所以老的 `fusion/auto` 一直可用。
+provider 段是 `fusion` 的条目会被跳过（自环，和 options 里填 `fusion/...`
+同样拒绝）。完全不填插件选项也可以：只要文件里有可用配对，插件就直接用
+文件里的配置；只有「没填 `leadModel` 且文件里也没有可用配对」时才走历史上
+的 400。
+
+### 优先级：hot > 旧版选项 pairs > 旧版文件
+
+优先级（高到低）：
+
+1. **`pairs.json` 的 schema-v2 `hot:true` = 热保存事实源**：优先于所有插件选项；
+   缺失/损坏则明确报错，绝不回退旧选项。见「热保存」。
+2. **插件选项 `pairs`（非空数组）= 旧版运行时事实源**：只有旧版回退
+   「保存组合」写它。非空时**整体遮蔽旧版
+   `pairs.json`**；schema-v2 `hot:true` 文件始终先检查并优先，CLI 在 hot 模式
+   的编辑仍然有效。旧版文件不被读取时，`leadModel`/`workerModel` 也不再覆盖
+   组合里的 auto（面板每次保存都会把这两个旧键同步成 auto 行的值；两边
+   不一致 = 手改过设置，以组合为准并打一行 log）。组合里缺 auto 行时按
+   两个旧选项注入。手编进 `pairs` 的坏行会在面板上显示**行内错误**并阻止
+   保存，不会无声丢行。
+3. **`pairs: []`（空数组）= 旧版显式回到文件侧**：只有旧版面板角落的
+   「回到 pairs.json」小链接会写它（CLI 和删除键都不会）。写后宿主重启，
+   `loadPairs` 回落到 `pairs.json`，遮蔽解除。
+4. **旧版 `pairs.json` 文件**：`leadModel`/`workerModel` 非空时继续按
+   「选项覆盖文件 auto」的老规则生效（见下节）。**reset（「回到 pairs.json」）
+   只清 `pairs`、不动这两个旧键**，所以 reset 后 auto 仍钉在最后一次面板
+   保存时同步进来的 `leadModel`/`workerModel` 上——想让文件里 auto 的原值
+   重新生效，需在 magpie 插件设置里把这两个键清空（或改回文件值）。
+
+**`[]` 与 `[auto 行]` 的区别**：把组合删到只剩 auto 后保存，写的是
+**一行 `[auto]`** 而不是 `[]`——空数组会让 `config()` 把文件侧 feed 原样
+写回选项、刚删的行全部复活；一行 auto 才是真正的「只剩默认车道」。
+想回到文件就用「回到 pairs.json」，不要手工把 pairs 改成 `[]` 之外的
+任何东西来「取消」组合。
+
+**旧版遮蔽期间 CLI 的边界**：`pairs-cli` 编辑的是文件侧。旧版面板保存过
+（`pairs` 非空）之后，CLI 的 `set`/`remove` 不再影响实际路由，`list`
+也读不到遮蔽态；要先在面板点「回到 pairs.json」解除遮蔽，或直接用面板
+管理。反向陈旧性见「组合列表管理器」一节的 feed 说明。
+
+**magpie 原生设置入口的显示**：magpie 插件设置的选项编辑器是**原始
+JSON textarea**，`pairs` 数组会原文整段显示在里面。要改组合请用 Fusion
+面板（下拉选择、删除键、保存校验），不要在这里手编——手编的坏行虽然
+不会 400，但会在面板上挂着行内错误直到修正。
+
+### 选项覆盖文件 auto（`pairs` 未设时的老规则）
+
+- **选项非空 → 覆盖文件**：面板写的就是 `leadModel`/`workerModel`，所以
+  `pairs.json` 里手写的 `auto` 不能反过来压掉用户在面板里的选择。
+- 被覆盖时，`auto` 的显示名按**生效的 lead** 重算（不再沿用
+  「Fusion · 旧模型」），并打一行 log 说明覆盖了哪两个值。
+- 被覆盖时 **不继承** 文件 auto 的 `contextLimit`/`outputLimit` —— 那两个
+  上限是按旧模型算的，继续声明会让客户端发出新模型接不下的长度；改由解析器
+  按「Lead 的目录窗口 → 默认 200000/8192」重算。`leadFallbacks`/`leadTimeoutMs`/`maxLeadSteps`/`leadCooldownMs`/`leadContextBudgetBytes` 属于编排与成本策略
+  （换 lead、循环步预算、路由冷却、上下文老化），照文件保留。
+- **选项为空 → 文件原样生效**（包括自定义 `name` 与两个上限）。
+- 只填了其中一个选项时按 key 各自覆盖：另一个仍用文件值。
+- 选项值不是 `provider/model` 形式 → 忽略该值并 log；两个都非法则完全按文件。
+  注意 `fusion/...` 是合法形状，**不在加载期丢弃**：它会在每次出站前被
+  `routes.mjs` 断言拒绝（文案「lead/worker 不能指向 fusion 自身」），这比
+  静默忽略后继续用别的 lead 更容易发现。
+
+### Lead 保险丝、步预算与自动换 lead（failover）
+
+每个组合还有五个可选字段：
+
+```json
+{
+  "pairs": [
+    { "id": "kimi31", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash",
+      "leadFallbacks": ["dumate/kimi-k3", "glm/glm-5.3"],
+      "leadTimeoutMs": 180000, "maxLeadSteps": 8, "leadCooldownMs": 60000,
+      "leadContextBudgetBytes": 1000000 }
+  ]
+}
+```
+
+- **`leadFallbacks`**：备用 lead 的全限定 id 列表，**按序尝试**。校验：去重、
+  排除本组合自己的 lead、拒绝 `fusion/...` 段（自环）、最多 **4** 条。
+  **未配置时默认 = 文件里其它组合的 lead，按文件顺序**——「卡住就换，正好
+  换到另一组的 lead」。没有文件（只有 options 派生的 auto）时自然没有备用。
+  显式列表会被清洗后原样使用；写了但全部非法时回落到派生默认。
+- **`leadTimeoutMs`**：lead 单次出站调用的保险丝，毫秒，钳 5000–600000，
+  **默认 180000（3 分钟）**。烧断即 abort 出站请求（顺带掐掉 magpie 自身
+  的重试链），按超时处理走换 lead 路径。
+- **`maxLeadSteps`**（2026-11-19）：Lead **单段内部循环的步数预算**，整数，
+  钳 1–64，**默认 8**。Worker 续推不占预算；Worker 报告落定后重启的 Lead
+  循环拿全新预算。一段内烧穿（例如编排工具与普通工具混用被拒、每次拒绝吃
+  一步）会暂停本轮并记 `task/paused(lead_step_limit)`，提示文案里注明「步
+  上限可通过组合配置调整」；死循环任务把它调大即可继续。改这个字段会重建
+  该组合的引擎（缓存签名含步预算）。
+- **`leadCooldownMs`**（2026-11-26）：lead 路由失败（可切换错误，或 degraded
+  被切走）后的冷却窗口，毫秒，钳 **0–600000**，**默认 60000**，**`0` = 关闭**。
+  冷却期内（含全新回合）先跳过该路由，改走上次成功回答的；全部路由都在冷却
+  时回落原始顺序照常尝试。改这个字段会重建该组合的引擎（缓存签名含冷却值）。
+- **`leadContextBudgetBytes`**（2026-11-26，阶段 3）：发往 Lead 的 **messages 数组**体积上限
+  （字节；**不含 system/tools**），钳 **0–20000000**，**默认 1000000（1MB）**，**`0` = 关闭**。这是
+  **成本上限，不是模型窗口**（两个 lead 实测窗口都是 1M tokens）。超预算时
+  网关从**最旧的 tool_result** 开始，把内容换成固定占位符
+  `[已省略的历史工具输出：<n> 字符；如仍需要请重新读取]`，直到请求回到预算内；
+  `fusion_*` 编排结果、`is_error` 结果和**最近 12 条** tool_result 永不省略，
+  消息与 tool_use/tool_result 配对也永不删改。占位符只含该块自身字符数（不含
+  步数等变化量），所以同一块的省略结果是稳定的、可缓存的；省略只发生在
+  **边界之后的历史**，稳定的前缀仍能命中 prompt cache。模型需要细节时可重读。
+  `session.leadMessages` 永远保留全文（只改发给 Lead 的请求副本）；改这个字段
+  会重建该组合的引擎（缓存签名含预算值）。
+
+### 上下文 / 输出上限（contextLimit / outputLimit）
+
+每个组合声明的窗口按**三级**解析：① 显式 `contextLimit`（上下文，钳
+8000–4000000）/ `outputLimit`（输出，钳 256–65536）；② 目录快照
+（`.generated/models.js`）里该组合 **Lead** 的真实窗口（同样经过钳制，
+取不到或不是正数则跳过）；③ 历史默认 **200000 / 8192**。解析结果就是
+Magpie 里 `fusion/<id>` 模型条目的 `limit`：客户端按声明的上下文算预算与
+压缩时机，声明小了会过早压缩。
+
+- **声明反映的是主 Lead 的窗口，`leadFallbacks` 的窗口不反映**：客户端
+  发来的整根历史落在 Lead 上，Worker 只收简报、从不承接客户端历史（旧规则
+  取 `min(lead, worker)` 只会把 1M 的 Lead 误压到 Worker 的窗口，保护不到
+  任何真实请求）。
+- 快照由宿主**本地读取**（`config()` / `provider.models()` 都不发请求，见
+  `models.mjs` 的死锁注释）；快照自身由 TTL 刷新（约 10 分钟）维护，所以
+  成员窗口变化后，声明值要等**目录刷新 + 下一次宿主启动**才更新。
+- **显式值永远赢**：面板保存的值或 CLI `--context 960000` / `--output
+  32000` 写在组合上时直接采用，不再看目录。`list` 的 context/output 列里
+  带 `*` 的表示文件没有显式设置（走目录或默认）。
+
+### 输入模态与图片转发（视网膜）
+
+`fusion/<id>` 声明的 `modalities.input` 不再硬编码 `["text"]`，而是按**数据
+路径**派生（`pairs.mjs` 的 `resolveInputModalities` / `resolveImageForward`）：
+
+- **基础 = 主 Lead 的输入模态**（客户端内容全部流向 Lead；目录里查不到时
+  为 `["text"]`；`leadFallbacks` 不反映）。
+- **图片转发开关**：主 Lead **已知**只收文本、且 Worker 收图片时为开。Lead
+  一侧要求「已知」：目录条目没有 `input` 数组就不算「不收图片」——从一个
+  模态未知的 Lead 上剥离像素，可能把它们发给一个纯文本模型。
+- 开关为开时，声明里追加 `"image"`（`["text","image"]`）；此时图片是经
+  Worker 路径进入组合的。
+- **Lead 自己收图片 ⇒ 不转发**（无论 Worker 是否收图片）：图片原样留在
+  Lead 路径，不剥离、不暂存，Worker 提示词不加视觉段。
+
+**转发行为**（仅在开关为开时，`coordinator.mjs` + `session-bridge.mjs`）：
+
+1. **新一轮用户回合**：把客户端消息里**用户消息自身的** `image` 块从 Lead
+   路径剥离，暂存到会话的 `parkedImages`（**按回合赋值，绝不合并**）。
+2. **Lead 路径留一段文字桩**，Lead 不会「看不见」：
+   `[图片提示] 用户本轮附了 N 张图片，已转发给 Sidekick 视觉通道；需要视觉
+   内容请通过 fusion_delegate 委派描述。` Lead 因此知道有图、可以主动委派。
+3. **首次 `fusion_delegate`**：Worker 的开场消息从字符串升级为块数组
+   `[{type:"text",text:简报}, ...图片]`，图片块紧随简报文本、原样透传；Worker
+   系统提示词追加一段视觉说明。
+4. **返工（rework）重新附带**：`worker.start()` 会**重置** Worker 上下文，
+   所以带 `reworkFeedback` 再次启动时同一批暂存图片会再挂一次——返工的
+   Worker 仍然看得到图，不必把视觉事实塞进反馈文字里。
+5. **暂存的生命周期**：保留到**下一个新回合替换**它为止；未委派的回合不会
+   把图片漏给之后的回合。中止路径（`abortSession`：新回合取代挂起的
+   Worker、用户 Stop、客户端断开）同样清空暂存。
+6. **不转发的部分**：`tool_result` 块**内部**的图片和 assistant 消息里的图片
+   原样留在 Lead 路径，与没有本特性时完全一致。Lead 自己的工具回合
+   （tool_result 续轮）不经过剥离步骤。
+
+**旧快照的保守退化**：没有目录快照、或快照是旧格式（条目里没有 `input`
+数组，由旧版插件写出）时，开关一律为关、每个组合声明 `["text"]`——即引入
+本特性之前的行为。新快照落地后（目录 TTL 刷新）：**转发**在下一条请求时
+跟上（转发开关是引擎缓存签名的一部分，目录翻转会让引擎按新开关重建，无需
+重启宿主）；**声明**（`modalities.input`）要等 `provider.models()`（「重新获取
+模型」）或 `config()`（宿主启动）重算后才更新。无目录时 `fusion/auto` 仍回落
+到内置的 `AUTO_MODEL`（`["text"]`）。
+
+🔴 **客户端侧运维注意**：客户端配置里 `fusion/auto` 规则的
+`supportsImage` 是**按配对成立的事实**，不是常量。auto 组合以后若换到纯文本
+Lead，这条规则必须再翻回去（否则客户端会给一个不收图片的 Lead 发图，由成员
+API 直接拒绝）。换组合后核对：`magpie provider refresh fusion` 后看
+`/v1/models` 里 `fusion/auto` 的 `modalities.input`，再同步规则。
+
+🔴 **信任边界（转发开启时）**：图片像素改走 **Worker 的供应商**。当 Lead 与
+Worker 属于不同厂商时，用户的图片会流向一个客户端本没有直接投递的第三方
+（此前纯文本 Lead 只是拒绝图片，图片并不出网到第二个供应商）。需要图片只在
+单一厂商内流转时，把 Lead 与 Worker 配成同一供应商，或让 Lead 自己收图片
+（Lead 收图片即不转发）。
+
+**图片累积（转发开启时的成本账）**：剥离取自客户端**每轮重发的完整历史**里
+所有用户消息的图片块，返工又整批重附，所以长会话里每次 delegate/rework 都会
+把本会话累计的图片再发给 Worker 一遍，请求体积与 token 随历史增长。这是设计
+使然（保证 Worker 任何时候都看得见图），但重度贴图会话要留意成本。
+
+**failover 语义**（只作用于 lead，Worker 路由不变）：
+
+- 可切换的错误码：`llm_upstream_status`（HTTP 错）、`llm_upstream_unreachable`
+  （连不上）、`llm_upstream_invalid_json`（返回不是 JSON）、`llm_timeout`
+  （保险丝烧断）。命中即 log 一行 `lead failover A → B after <ms>: …`、记一条
+  `lead_failover` 收据，然后试下一个路由。
+- **软限流/退化响应（空 thinking 或无 text 块）也会触发换 lead**：上游返回
+  HTTP 200 但 content 里没有任何可读文本（例如限流时只剩一个空 thinking 块、
+  或 content 是空数组且 stop_reason 不是 tool_use）时，记 `lead_degraded`
+  收据并走下一个路由；只有最后一条路由也退化时才把空响应原样透传（不编造）。
+- **`llm_aborted`（客户端主动中止）不换路由**，按原样返回 502。
+- **全部路由失败** → 502，消息里列出试过的每一个路由和各自错误。
+- **回合内粘性**：本轮一旦某个备用 lead 成功接管，本轮后续步骤直接沿用
+  它（不再每步重付主 lead 的整根保险丝）；下一个新回合重新从主 lead 开始。
+- 每轮 `turn` 收据记录**实际使用**的 lead 路由（任务创建时的 `selection`
+  记的是静态主 lead）。
+
+🔴 **保险丝别调小**：`leadTimeoutMs` 太小会把健康的慢思考 lead 在回合中途
+掐断，然后 failover 落到下一个 lead 上——症状是「换模型才出结果」，根因是
+你把 fuse 剪短了。默认 180 s 就是为了避开健康长轮；确有把握再调。
+
+四种切换方式（面板是首选）：
+
+1. **用面板的组合列表管理器**（见下文「组合列表管理器」）：下拉改、
+   删除键删、「＋ 新建」加，「保存组合」原子写入 hot `pairs.json`，不重启宿主。
+   旧版服务不可用且非 hot 时才回退写 `pairs` 选项并重启。
+2. **直接编辑**上面的 `pairs.json`（hot 模式直接生效；旧版非空 `pairs` 仍会遮蔽它）。
+3. **用 CLI**（`set` 会原子写入：先写同目录临时文件再 rename）：
+
+   ```bash
+   node gateway/plugin/pairs-cli.mjs list
+   node gateway/plugin/pairs-cli.mjs set voyager --lead dumate/kimi-k31 --worker workbuddy/hy4flash --name "Fusion · 远航"
+   node gateway/plugin/pairs-cli.mjs set voyager --lead dumate/kimi-k31 --worker workbuddy/hy4flash \
+     --fallback dumate/kimi-k3 --fallback glm/glm-5.3 --timeout 180000
+   node gateway/plugin/pairs-cli.mjs set voyager --lead dumate/kimi-k31 --worker workbuddy/hy4flash --lead-steps 16
+   node gateway/plugin/pairs-cli.mjs remove voyager   # auto 不能删
+   ```
+
+   `--fallback` 可重复、按给出顺序**替换**整条列表（不填 = 回到派生默认）；
+   `--timeout` 是毫秒保险丝（钳 5000–600000）；`--lead-steps` 是 Lead 循环
+   步预算（钳 1–64，默认 8；不填 = 回到默认）。`list` 会显示每组的
+   fallback 链、timeout 与 steps（steps 带 `*` = 文件未显式设置）。
+   退出码：0 成功、1 用法错误、2 IO/校验错误。
+4. 到供应商页面点**「重新获取模型」**：`provider.models()` 会当场重读 pairs
+   文件并合并新 id，新模型立刻出现在列表里，**不需要重启 Magpie**（`config()`
+   只在宿主启动时跑一次，刷新按钮走的是 `models()` 这条同样的读取路径）。
+   改已有 id 的 `lead`/`worker` 也**只要点一次刷新**、不需要重启：`models()`
+   重读文件后配对缓存已更新，下一个请求的引擎签名检查会重建引擎。签名按
+   **解析后的有效 lead 路由列表 + timeout + 步预算（maxLeadSteps） + leadTools
+   + workerTools + 图片转发开关** 计算（不是显式配置），所以改**其它**组合的
+   lead（会改变本组合派生的默认
+   fallback）也会重建本组合的引擎。请求前和 `provider.models()` 都会检查文件
+   内容 SHA-256；外部编辑在下一条请求/刷新时生效。**只有改插件代码本身才必须
+   重启 Magpie。**
+
+   两个边界：`models()` 只增不删（绝不丢掉已注册的模型），所以从文件里删掉
+   一个配对后，旧模型 id 会一直留在列表里直到下次 Magpie 启动，此时请求落到
+   该 id 会按未知 id 回落到 `auto`；pairs 文件损坏也不会让模型列表报错，旧的
+   模型继续返回。
+
+## 组合列表管理器（供应商面板）
+
+`package.json` 的 `magpie.panels` 在**供应商编辑页**（`slot: "provider"`）
+里挂了一块标题为「Fusion」的面板（`panel.html`），由 `panel.js` 提供
+**组合列表管理器**：
+
+- **每行一组**：行头是组合名 + id 徽章（auto 行标「默认车道」，不渲染删除
+  键）+「删除」按钮；下面 Lead 与 Sidekick 两个下拉**顺排**（窄面板不并排）。
+  行内 label 与控件一一对应（a11y）。增删只是本地状态，「保存组合」才落盘
+  （按钮旁注明）；「＋ 新建组合」生成 `p-<base36 时间戳>` 形式的新 id，
+  **同面板会话内永不复用**（已删的 id 不回炉——`config()` 的旧模型合并按
+  id 认人，复用会让新行顶上旧幽灵的名字与上限）。最多 **12 行（含 auto）**，
+  到顶后新建自拒、保存自拒。
+- **它写什么**：热模式写 schema-v2 `pairs.json`（整张表 + `expectedRevision`），
+  不写 `pairs`/`leadModel`/`workerModel` 选项。旧版回退仍把整份 options map
+  合并后发回，并受 Magpie 的 1 次写/秒限制。热保存**下一条请求生效**；进行中的
+  请求沿用原组合，旧 engine 等响应流结束后才关闭。
+- **往返无损**：没动过的行按载入对象**原样透传**——手工名、CLI 设的
+  `contextLimit`/`outputLimit`/`leadFallbacks`/`leadTimeoutMs`/`maxLeadSteps`/`leadCooldownMs`/`leadContextBudgetBytes`
+  全保留。改了 lead/worker 的行才重建：名字按生效角色重算；**lead 变了或
+  全新行都不写 `contextLimit`**——显式值会压过解析器按 Lead 目录窗口的声明
+  （改一次 Lead 不应把声明悄悄降级），声明交给解析器（Lead 目录窗口 →
+  200000），`outputLimit` 无从重算、同样不沿用；
+  **只改 Sidekick 保留旧 limit**（limit 描述的是 lead，lead 没变）。
+  `leadFallbacks`/`leadTimeoutMs`/`maxLeadSteps`/`leadCooldownMs`/`leadContextBudgetBytes` 是编排与成本策略，任何改动都
+  照搬。Sidekick 留空 = 同 Lead（保存时物化成 lead）。no-op 判定使用
+  **权威 revision + `id/lead/worker` 签名**；旧版迁移态仍恒视为改动。
+- **渲染源**：控制页用 `GET /state` 的权威 pairs/revision；旧版回退才是
+  `options.pairs`（非空）→ `.generated/pairs.js` feed → 单行 auto 兜底。
+  **双缺态**
+  （`pairs` 缺 + feed 重试完毕仍无）：渲染单行 auto 但**保存禁用**，状态栏
+  持续警告「文件侧组合未加载，保存将只写 auto 一行并遮蔽 pairs.json」——
+  不许在看不见文件的情况下盲写。
+- **模型清单从哪来**：面板沙箱 `connect-src 'none'`，读不到网关；宿主侧
+  `models.mjs` 定时（TTL ~10 分钟、单飞、fire-and-forget）从
+  `http://127.0.0.1:3425/v1/models` 取目录，过滤 `fusion/*`（自环），按
+  provider 分组排序后原子写入插件目录 `.generated/` 下的 `models.js`
+  （`window.MAGPIE_FUSION_MODELS`）。刷新**不经过** `provider.models()`
+  那条供应商列表路径，避免和网关互等。`models.js` 是运行时产物：落在
+  点开头的 `.generated/` 子目录里，是因为 Magpie 的 pathsStamp 热重载
+  巡检会跳过点开头目录（yetone/magpie#7198），避免 TTL 写盘触发宿主
+  重启循环；`.generated/` 已在仓库 `.gitignore` 里，也不进 package.json
+  的 `files` 打包清单。旧位置（插件根目录的 `models.js`/`pairs.js`）由
+  插件加载时一次性迁移删除（预期内触发一次宿主重启）。
+- **组合 feed（`pairs.js`）从哪来**：`config()` 与 `provider.models()` 每次
+  重读组合后，宿主把**解析后的生效列表**原子写进插件目录 `.generated/`
+  下的 `pairs.js`
+  （`window.MAGPIE_FUSION_PAIRS`，本地写盘、不 fetch、失败只记一行 log）。
+  **feed 陈旧性**：CLI 或手工改了 `pairs.json` 之后，控制页的 `GET /state`
+  直接读权威文件，不依赖 feed；Magpie 模型列表仍需点一次「重新获取模型」。
+  旧版回退面板仍应刷新后再保存，避免把旧 feed 固化进 `options.pairs`。
+- **清单没生成时**：面板重试（带 cache-bust），仍失败就退化成每行两个
+  可编辑文本框（提示填 `provider/model`），「已改为手填」文案聚合一次显示，
+  不会留死下拉；坏行给**行内可见错误**，修正或删除前保存被拒。
+- **删除的边界**：已删组合的 id 可能仍留在 magpie 模型列表（已注册模型
+  不 drop）；选它会自动落到 auto。删到只剩 auto 时保存写**一行 `[auto]`**
+  （绝不写空数组，见「优先级」）。
+- **与 DSH 的差异**：我们**没有独立的上下文压缩模型**——压缩由客户端按
+  模型条目声明的上下文上限驱动，所以面板里没有那一栏，只有一行静态说明。
+
+## 数据目录
+
+插件数据独立落在 `~/.magpie-fusion/`：
+
+- `gateway-fusion.db`（SQLite 任务状态，可用 `FUSION_MAGPIE_DATA_DIR` 覆盖目录）
+- `gateway-samples/`（保留位，插件不写样本）
+
+插件数据只落在 `~/.magpie-fusion/`，不读写任何其他数据目录。
+
+## 状态在哪看
+
+Fusion 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/Worker 调用事件
+在数据库 `~/.magpie-fusion/gateway-fusion.db`，运行日志（含
+`[fusion-plugin]` 前缀行）写入 Magpie 自己的日志。旧的 3426 `/admin` 页面
+属于已弃用的独立网关，插件里不存在。
+
+## 已知限制
+
+- **共享宿主爆炸半径**：插件异常是单请求级的，但 Magpie 宿主 OOM/崩溃会
+  连坐全部 Magpie 插件模型，Fusion 的内存态（挂起的 Worker）随之丢失。
+  这类「归属表外」的 `tool_result` 有三种来源：宿主/进程重启、组合热保存时
+  `retireReplacedEngines` 退役旧引擎、以及挂起条目 10 分钟
+  （`PENDING_TIMEOUT_DEFAULT_MS`）过期。它们不再命中硬 400：协调器记一行
+  `orphaned tool_result (N) treated as a fresh turn: <ids>` 后按新回合处理
+  ——已死回合的编排态丢失，但 Lead 能看到完整消息历史并自行重定向。恢复的回合
+  还会往 Lead 路径注入一行「执行状态已丢失」的提示块，让它确定性重定向而不是
+  靠猜。代价是外来/畸形的 `tool_result` 形状同样会降级放行，结果取决于上游回答
+  （可能是 502），而不是本地确定性的 400。
+- **代码仍需重启**：改插件代码必须重启 Magpie；组合热保存不受此限制。
+- **长轮次首字节**：每轮返回的 SSE 先发 `event: ping`，避免模型长时间思考时
+  客户端一个字节都收不到；真正的正文仍在完整聚合后一次写出（引擎沿用
+  非流式上游调用）。
+- **会话键**：优先请求头 `x-magpie-session`，其次
+  `metadata.session_id` / `metadata.user_id`，最后按「system + 首条 user 文本」
+  做 digest。宿主不保留 metadata 时，两个 system 与首条 user 文本都相同的
+  并发会话会撞同一个键——这是文档化的降级条件。
+- **并发**：`magpie.maxConcurrency = 2`，按 2 个并发会话保守设置。
+- **客户端方言**：Anthropic 是默认且恒等方言（字节不变）。Magpie 生产
+  路径上方言翻译由网关承担（`/v1/chat/completions` 双向、全回路实测通畅），
+  插件内 `gateway/client-codec.mjs` 是直插/前向代理宿主的防御层；两类部署的
+  会话钉扎通道、识别规则与 is_error 约定见 `gateway/UPSTREAM.md`。
+- **仅 Fusion 模式**：旧网关的 echo / lead 模式不再提供（那是 Magpie 自身
+  能力与测试开关），3426 独立网关在迁移验收后退役。
+- **图片转发不改变 Lead 的工具回合**：转发开启时，Lead 自己的工具返回的
+  `tool_result` 里若带图片，仍走原有的续轮路径（`buildToolResultBlocks` →
+  `toolResultText` 把内容拍平成文本），不会作为图片块送给 Lead，也不会被
+  转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
+  把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
+
+## 冒烟（M3）
+
+```bash
+# 流式一次纯文本
+curl -N http://127.0.0.1:3425/v1/messages \
+  -H 'content-type: application/json' \
+  -H 'x-magpie-session: smoke-1' \
+  -d '{"model":"fusion/auto","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"你好"}]}'
+```
+
+首包应为 `event: ping`，随后是
+`message_start` → `content_block_*` → `message_delta` → `message_stop`。
