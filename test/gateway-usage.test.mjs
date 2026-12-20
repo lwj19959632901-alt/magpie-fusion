@@ -203,6 +203,61 @@ test("store: recordUsage/usageForTask stay silent on a closed database", () => {
   assert.deepEqual(store.usageForTask("t-closed"), zeroSummary());
 });
 
+test("store: telemetry:false disables telemetry writes and hides read models while task state persists", () => {
+  const store = createGatewayStore({ file: ":memory:", telemetry: false });
+  try {
+    assert.equal(store.telemetryEnabled, false);
+    const task = store.createTask({ taskId: "task-notel", sessionKey: "sess-notel" });
+    assert.equal(store.recordUsage({ taskId: task.taskId, role: "lead", usage: USAGE }), true);
+    assert.equal(store.recordReceipt({ taskId: task.taskId, kind: "worker_report", payload: {} }), null);
+    assert.equal(store.recordWorkerCall({ taskId: task.taskId, role: "worker", step: 1 }), null);
+    assert.equal(usageRows(store).length, 0);
+    for (const table of ["gateway_worker_calls", "gateway_receipts"]) {
+      assert.equal(Number(store.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n), 0, `${table} stays empty`);
+    }
+    assert.deepEqual(store.usageForTask(task.taskId), zeroSummary());
+    assert.deepEqual(store.usageByRole(task.taskId), {});
+    assert.deepEqual(store.listWorkerCalls(task.taskId), []);
+    assert.deepEqual(store.listReceipts(task.taskId), []);
+    assert.equal(store.getTask(task.taskId).taskId, task.taskId, "task persistence still works");
+    assert.equal(store.recordUsage({ taskId: "task-other", role: "lead", usage: USAGE }), true);
+    assert.equal(usageRows(store).length, 0, "disabled writes never reach the table");
+  } finally {
+    store.close();
+  }
+});
+
+test("store: telemetry:false keeps pre-existing telemetry rows but returns empty read models", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-telemetry-rows-"));
+  const file = path.join(dir, "gateway.db");
+  try {
+    const writer = createGatewayStore({ file, telemetry: true });
+    const task = writer.createTask({ taskId: "task-hist", sessionKey: "sess-historical" });
+    assert.equal(writer.recordUsage({ taskId: task.taskId, role: "lead", step: 1, usage: USAGE }), true);
+    writer.recordReceipt({ taskId: task.taskId, kind: "worker_report", payload: { summary: "old" } });
+    writer.recordWorkerCall({ taskId: task.taskId, role: "worker", step: 1 });
+    writer.close();
+
+    const reader = createGatewayStore({ file, telemetry: false });
+    try {
+      assert.equal(reader.telemetryEnabled, false);
+      assert.equal(usageRows(reader).length, 1, "historical rows are not deleted");
+      assert.equal(Number(reader.db.prepare("SELECT COUNT(*) AS n FROM gateway_worker_calls").get().n), 1);
+      assert.equal(Number(reader.db.prepare("SELECT COUNT(*) AS n FROM gateway_receipts").get().n), 1);
+      assert.deepEqual(reader.usageForTask(task.taskId), zeroSummary());
+      assert.deepEqual(reader.usageByRole(task.taskId), {});
+      assert.deepEqual(reader.listWorkerCalls(task.taskId), []);
+      assert.deepEqual(reader.listReceipts(task.taskId), []);
+      assert.equal(reader.recordUsage({ taskId: task.taskId, role: "lead", usage: USAGE }), true);
+      assert.equal(usageRows(reader).length, 1, "no new row is appended");
+    } finally {
+      reader.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---- store hardening (2026-11-26) -------------------------------------------
 
 test("store: gateway_usage carries the (session_key, at DESC) index", () => {

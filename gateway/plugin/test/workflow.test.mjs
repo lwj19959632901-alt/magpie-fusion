@@ -421,8 +421,8 @@ test("pairs-cli: --workflow/--workflow-options/--verifier-model round-trip and l
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^id\s+name\s+workflow\s+lead\s+worker\s+fallbacks\s+timeout\s+steps\s+context\s+output$/m);
   assert.match(result.stdout, /^sw\s+Swarm · kimi-k31\s+swarm\s/m);
-  assert.match(result.stdout, /^auto\s+—\s+fusion\s/m);
   assert.match(result.stdout, /^plain\s+Fusion · kimi-k31\s+fusion\s/m);
+  assert.doesNotMatch(result.stdout, /^auto\s/m, "no default auto row is listed");
 
   // Validation errors exit 2 and leave the file untouched.
   const before = fs.readFileSync(file, "utf8");

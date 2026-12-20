@@ -1,6 +1,6 @@
 // Magpie plugin pair tests: preset lead/worker pairs loaded from
-// ~/.magpie-fusion/pairs.json (or FUSION_PAIRS_FILE), the built-in auto
-// fallback, validation/skip/dedup/cap rules, the lead failover extension
+// ~/.magpie-fusion/pairs.json (or FUSION_PAIRS_FILE), no built-in default
+// pair, validation/skip/dedup/cap rules, the lead failover extension
 // (leadFallbacks / leadTimeoutMs / leadTools / workerTools / resolveLeadRoutes / engineCacheKey), the
 // CLI round-trip, the config() model registration and the model-id -> pair
 // resolution.
@@ -180,7 +180,8 @@ test("missing pairs file: worker defaults to lead, and an unset lead keeps an em
   assert.deepEqual(withLead.pairs, [{ id: "auto", name: "Fusion · kimi-k31", lead: LEAD, worker: LEAD }]);
 
   const empty = loadPairs({ file });
-  assert.deepEqual(empty.pairs, [{ id: "auto", name: "", lead: "", worker: "" }]);
+  assert.equal(empty.source, "empty");
+  assert.deepEqual(empty.pairs, []);
 });
 
 test("malformed JSON falls back once instead of throwing", (t) => {
@@ -204,15 +205,14 @@ test("a file without a pairs array falls back once instead of throwing", (t) => 
 
 // ---- the file wins, auto is injected --------------------------------------
 
-test("the file wins when present and auto is injected from the options", (t) => {
+test("the file wins when present; legacy options do not inject auto", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [{ id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER }],
   });
   const loaded = loadPairs({ file, leadModel: "other/pilot", workerModel: "other/crew" });
   assert.equal(loaded.source, "file");
-  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["auto", "voyager"]);
-  assert.deepEqual(loaded.pairs[0], { id: "auto", name: "Fusion · pilot", lead: "other/pilot", worker: "other/crew" });
-  assert.deepEqual(loaded.pairs[1], { id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER });
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["voyager"]);
+  assert.deepEqual(loaded.pairs[0], { id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER });
 });
 
 test("a file-defined auto is overridden by non-empty plugin options (P1-2)", (t) => {
@@ -370,7 +370,7 @@ test("self-loop pairs (fusion provider segment) are skipped and logged", (t) => 
   });
   const lines = [];
   const loaded = loadPairs({ file, leadModel: LEAD, workerModel: WORKER, log: (line) => lines.push(line) });
-  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["auto", "fine"]);
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fine"]);
   assert.equal(lines.filter((line) => /不能指向 fusion 自身/.test(line)).length, 2);
 });
 
@@ -460,25 +460,26 @@ test("the list is capped at MAX_PAIRS", (t) => {
   const lines = [];
   const loaded = loadPairs({ file, leadModel: LEAD, workerModel: WORKER, log: (line) => lines.push(line) });
   assert.equal(loaded.pairs.length, MAX_PAIRS);
-  assert.equal(loaded.pairs[0].id, "auto");
+  assert.equal(loaded.pairs[0].id, "pair0");
   assert.ok(lines.some((line) => /已截断|已忽略/.test(line)));
 });
 
 // ---- pure resolver --------------------------------------------------------
 
-test("resolvePair: exact ids, fusion/ prefix stripping, unknown -> auto", () => {
+test("resolvePair: exact ids, fusion/ prefix stripping, unknown -> first pair", () => {
   const pairs = [
-    { id: "auto", name: "A", lead: LEAD, worker: WORKER },
-    { id: "alt", name: "B", lead: "p/alt", worker: "p/alt2" },
+    { id: "alt", name: "A", lead: "p/alt", worker: "p/alt2" },
+    { id: "auto", name: "B", lead: LEAD, worker: WORKER },
   ];
   assert.equal(resolvePair(pairs, "alt").id, "alt");
   assert.equal(resolvePair(pairs, "fusion/alt").id, "alt");
-  assert.equal(resolvePair(pairs, "nope").id, "auto");
-  assert.equal(resolvePair(pairs, "").id, "auto");
-  assert.equal(resolvePair(pairs, undefined).id, "auto");
+  assert.equal(resolvePair(pairs, "auto").id, "auto", "an explicit auto row is still reachable by id");
+  assert.equal(resolvePair(pairs, "nope").id, "alt", "unknown ids pick the first row, not auto");
+  assert.equal(resolvePair(pairs, "").id, "alt");
+  assert.equal(resolvePair(pairs, undefined).id, "alt");
   assert.equal(resolvePair(null, "alt"), null);
   assert.equal(normalizePairId("fusion/alt"), "alt");
-  assert.equal(normalizePairId("  "), "auto");
+  assert.equal(normalizePairId("  "), "");
 });
 
 // ---- CLI ------------------------------------------------------------------
@@ -508,17 +509,19 @@ test("pairs-cli set/list/remove round-trip against FUSION_PAIRS_FILE", (t) => {
   result = run("list");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^id\s+name\s+workflow\s+lead\s+worker\s+fallbacks\s+timeout\s+steps\s+context\s+output$/m);
-  assert.match(result.stdout, /^auto\s/m);
   assert.match(result.stdout, /^voyager\s/m);
   assert.match(result.stdout, /dumate\/kimi-k32/);
   assert.ok(result.stdout.includes(file), "list must print the resolved file path");
   assert.match(result.stdout, /source: file/);
 
-  result = run("remove", "auto");
-  assert.equal(result.status, 2);
-  assert.match(result.stderr, /auto 是内置配对，不能删除/);
-
   result = run("remove", "voyager");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { pairs: [] });
+
+  // "auto" is an ordinary id now: it can be created and deleted like any row.
+  result = run("set", "auto", "--lead", LEAD, "--worker", WORKER);
+  assert.equal(result.status, 0, result.stderr);
+  result = run("remove", "auto");
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { pairs: [] });
 
@@ -536,7 +539,7 @@ test("pairs-cli set/list/remove round-trip against FUSION_PAIRS_FILE", (t) => {
 
 // ---- plugin surface -------------------------------------------------------
 
-test("config() exposes one model per pair and keeps the auto default name", async (t) => {
+test("config() exposes one model per pair and keeps its declared name", async (t) => {
   const dir = tempDir(t);
   const file = writePairsFile(dir, {
     pairs: [{ id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER }],
@@ -550,11 +553,10 @@ test("config() exposes one model per pair and keeps the auto default name", asyn
   const config = {};
   await plugin.config(config);
   const provider = config.provider[PROVIDER_ID];
-  assert.deepEqual(Object.keys(provider.models).sort(), ["auto", "voyager"]);
+  assert.deepEqual(Object.keys(provider.models).sort(), ["voyager"]);
   assert.equal(provider.models.voyager.name, "Fusion · 远航");
   assert.deepEqual(provider.models.voyager.limit, AUTO_MODEL.limit);
   assert.equal(provider.models.voyager.tool_call, true);
-  assert.equal(provider.models.auto.name, "Fusion · kimi-k31");
 
   // P1-1: a stale registered model under a LIVE id is recomputed (the fresh
   // computed value wins), while ids no pair produces any more linger as ghosts.
@@ -562,7 +564,6 @@ test("config() exposes one model per pair and keeps the auto default name", asyn
     provider: {
       [PROVIDER_ID]: {
         models: {
-          auto: { name: "stale-auto", limit: { context: 200_000, output: 8_192 } },
           voyager: { name: "stale-voyager" },
           ghost: { name: "ghost" },
         },
@@ -570,22 +571,18 @@ test("config() exposes one model per pair and keeps the auto default name", asyn
     },
   };
   await plugin.config(config2);
-  assert.equal(config2.provider[PROVIDER_ID].models.auto.name, "Fusion · kimi-k31");
-  assert.deepEqual(config2.provider[PROVIDER_ID].models.auto.limit, AUTO_MODEL.limit);
   assert.equal(config2.provider[PROVIDER_ID].models.voyager.name, "Fusion · 远航");
   assert.deepEqual(config2.provider[PROVIDER_ID].models.ghost, { name: "ghost" }, "a deleted pair id still lingers");
 });
 
-test("config() keeps the historical auto model name when no pair name exists", async (t) => {
+test("config() registers no auto model when nothing is configured", async (t) => {
   const dir = tempDir(t);
   usePairsFile(t, path.join(dir, "missing.json"));
   const plugin = await FusionPlugin({ magpie: {}, pairsFeed: false, modelsCatalogFile: absentCatalog(dir) }, {});
   const config = {};
   await plugin.config(config);
   const provider = config.provider[PROVIDER_ID];
-  assert.deepEqual(Object.keys(provider.models), ["auto"]);
-  assert.deepEqual(provider.models.auto, AUTO_MODEL);
-  assert.equal(provider.models.auto.name, "Fusion (Lead+Worker)");
+  assert.deepEqual(provider.models, {});
 });
 
 test("provider.models() returns the file pairs after config()", async (t) => {
@@ -604,10 +601,9 @@ test("provider.models() returns the file pairs after config()", async (t) => {
   const provider = config.provider[PROVIDER_ID];
   const models = await plugin.provider.models(provider);
   assert.equal(models, provider.models, "models() mutates and returns the same map");
-  assert.deepEqual(Object.keys(models).sort(), ["auto", "voyager"]);
+  assert.deepEqual(Object.keys(models).sort(), ["voyager"]);
   assert.equal(models.voyager.name, "Fusion · 远航");
   assert.deepEqual(models.voyager.limit, AUTO_MODEL.limit);
-  assert.equal(models.auto.name, "Fusion · kimi-k31");
 });
 
 test("provider.models() re-reads the file: a pair added later appears without config()", async (t) => {
@@ -639,7 +635,7 @@ test("provider.models() re-reads the file: a pair added later appears without co
   assert.ok(models.late, "the new id must appear without another config() call");
   assert.equal(models.late.name, "Fusion · 迟到");
   assert.equal(models.voyager.name, "Fusion · kimi-k31");
-  assert.ok(models.auto);
+  assert.equal(models.auto, undefined);
 });
 
 test("a malformed pairs file at models() time keeps registered models (no throw)", async (t) => {
@@ -699,9 +695,9 @@ test("contract: a pairs file alone can serve (no leadModel option); 400 needs no
   assert.doesNotMatch(JSON.stringify(served.body), /未配置 leadModel/);
 
   // No options and the file defines no auto: the legacy id stays unconfigured.
-  const unconfigured = await ask("nope");
-  assert.equal(unconfigured.status, 400);
-  assert.match(unconfigured.body.error.message, /未配置 leadModel/);
+  const unknown = await ask("nope");
+  assert.equal(unknown.status, 200, "unknown ids fall back to the first available pair");
+  assert.deepEqual(unknown.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
 });
 
 test("no leadModel and no usable pairs file keeps the historical 400", async (t) => {
@@ -719,7 +715,7 @@ test("no leadModel and no usable pairs file keeps the historical 400", async (t)
   assert.match(body.error.message, /未配置 leadModel/);
 });
 
-test("provider fetch routes a model id to its pair; unknown ids fall back to auto", async (t) => {
+test("provider fetch routes a model id to its pair; unknown ids fall back to the first pair", async (t) => {
   const dir = tempDir(t);
   const file = writePairsFile(dir, {
     pairs: [
@@ -728,9 +724,6 @@ test("provider fetch routes a model id to its pair; unknown ids fall back to aut
     ],
   });
   usePairsFile(t, file);
-  // P1-4: malformed option values are IGNORED at load (with a notice), so
-  // the injected auto pair stays unconfigured and the fallback 400 names the
-  // missing lead before any SQLite open or outbound HTTP write.
   const lines = [];
   const log = (line) => lines.push(line);
   const plugin = await FusionPlugin(
@@ -749,37 +742,25 @@ test("provider fetch routes a model id to its pair; unknown ids fall back to aut
   };
   const bogusToolResult = [{ type: "tool_result", tool_use_id: "toolu_never_issued", content: "x" }];
 
-  // The qualified pair builds an engine and reaches the turn: the orphaned
-  // tool_result degrades into a fresh turn the fake answers (still offline).
   const other = await ask("other", bogusToolResult);
   assert.equal(other.status, 200);
   assert.deepEqual(other.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
-
-  // P1-4's notice reaches the plugin's log on the first pair load.
   assert.ok(lines.some((line) => /leadModel auto-lead\/ 不是 provider\/model 或路由组名形式，已忽略/.test(line)));
 
   const prefixed = await ask("fusion/other", bogusToolResult);
   assert.equal(prefixed.status, 200);
   assert.deepEqual(prefixed.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
 
-  // "broken" carries a malformed lead, so the pair is skipped at load and
-  // the request is simply unknown: it must fall back to auto, not blow up.
-  const broken = await ask("broken");
-  assert.equal(broken.status, 400);
-  assert.match(broken.body.error.message, /未配置 leadModel/);
+  // "broken" is skipped at load; unknown ids fall back to the first pair.
+  for (const model of ["broken", "does-not-exist", undefined]) {
+    const fallback = await ask(model);
+    assert.equal(fallback.status, 200, `fallback for ${String(model)}`);
+    assert.deepEqual(fallback.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
+  }
 
-  const unknown = await ask("does-not-exist");
-  assert.equal(unknown.status, 400);
-  assert.match(unknown.body.error.message, /未配置 leadModel/);
-
-  const missing = await ask(undefined);
-  assert.equal(missing.status, 400);
-  assert.match(missing.body.error.message, /未配置 leadModel/);
-
-  // The malformed entry is gone from the loaded list, the sibling stays.
   const loaded = loadPairs({ file, leadModel: "auto-lead/", workerModel: "auto-worker/" });
-  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["auto", "other"]);
-  assert.equal(loaded.pairs[0].lead, "");
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["other"]);
+  assert.equal(loaded.pairs[0].lead, "p/other-lead");
 });
 
 // ---- lead failover: leadFallbacks validation ---------------------------------
@@ -1602,7 +1583,7 @@ test("contagion: a malformed sibling lead is skipped and other pairs stay clean"
   });
   const lines = [];
   const loaded = loadPairs({ file, log: (line) => lines.push(line) });
-  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["auto", "alpha", "gamma"]);
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["alpha", "gamma"]);
   assert.ok(lines.some((line) => /lead kimi-k31\/ 不是 provider\/model 或路由组名形式/.test(line)));
   // The skipped sibling's raw lead never enters anyone's derived fallbacks.
   assert.deepEqual(resolveLeadRoutes(loaded.pairs.find((pair) => pair.id === "alpha"), loaded.pairs), ["p/a", "p/g"]);
@@ -1728,7 +1709,6 @@ test("pairs-cli set --fallback/--timeout round-trip; list shows the chain and ti
   assert.match(result.stdout, /kimi31/);
   assert.match(result.stdout, /dumate\/kimi-k3 → glm\/glm-5.3/);
   assert.match(result.stdout, /240000/);
-  assert.match(result.stdout, /180000/);
 
   // A repeated set without the flags drops the explicit fallbacks and timeout.
   result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER);
@@ -1759,10 +1739,12 @@ test("pairs-cli set --fallback/--timeout round-trip; list shows the chain and ti
   result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER, "--lead-steps", "16");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pairs[0].maxLeadSteps, 16);
+  result = run("set", "other", "--lead", LEAD, "--worker", WORKER);
+  assert.equal(result.status, 0, result.stderr);
   result = run("list");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /180000\s+16\s/m, "the explicit budget shows without a star");
-  assert.match(result.stdout, /180000\s+8\*/m, "the injected auto shows the 8 default with a star");
+  assert.match(result.stdout, /^kimi31\s+.*180000\s+16\s/m, "the explicit budget shows without a star");
+  assert.match(result.stdout, /^other\s+.*180000\s+8\*\s/m, "a row without an explicit budget shows the default with a star");
 
   // A repeated set without the flag drops the explicit budget.
   result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER);
@@ -1796,29 +1778,28 @@ test("pairs-cli set --context/--output round-trip; list marks defaults with *", 
     { id: "wide", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER, contextLimit: 960_000, outputLimit: 32_000 },
   ]);
 
+  result = run("set", "plain", "--lead", LEAD, "--worker", WORKER);
+  assert.equal(result.status, 0, result.stderr);
+
   result = run("list");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^wide\s+.*960000\s+32000$/m);
-  // auto is injected with no override: the defaults are shown with a marker.
-  assert.match(result.stdout, /^auto\s+.*200000\*\s+8192\*$/m);
+  assert.match(result.stdout, /^plain\s+.*200000\*\s+8192\*$/m);
 
-  // Out-of-range values clamp (with a notice) instead of failing.
   result = run("set", "wide", "--lead", LEAD, "--worker", WORKER, "--context", "100", "--output", "1");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /contextLimit 100 已钳制到 8000/);
   assert.match(result.stderr, /outputLimit 1 已钳制到 256/);
-  const clamped = JSON.parse(fs.readFileSync(file, "utf8")).pairs[0];
+  const clamped = JSON.parse(fs.readFileSync(file, "utf8")).pairs.find((pair) => pair.id === "wide");
   assert.equal(clamped.contextLimit, 8_000);
   assert.equal(clamped.outputLimit, 256);
 
-  // A repeated set without the flags drops the explicit limits.
   result = run("set", "wide", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
-  const after = JSON.parse(fs.readFileSync(file, "utf8")).pairs[0];
+  const after = JSON.parse(fs.readFileSync(file, "utf8")).pairs.find((pair) => pair.id === "wide");
   assert.equal("contextLimit" in after, false);
   assert.equal("outputLimit" in after, false);
 
-  // Non-numeric values are hard validation errors.
   result = run("set", "wide", "--lead", LEAD, "--worker", WORKER, "--context", "huge");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /--context 必须是整数/);
@@ -1826,7 +1807,6 @@ test("pairs-cli set --context/--output round-trip; list marks defaults with *", 
   assert.equal(result.status, 2);
   assert.match(result.stderr, /--output 必须是整数/);
 
-  // --help documents both flags and the * marker.
   result = run("--help");
   assert.equal(result.status, 0);
   assert.match(result.stdout, /--context/);
@@ -1869,11 +1849,8 @@ test("options.pairs: a non-empty array is the list; the file is not read for it"
   const loaded = loadPairs({ file, pairs: [{ id: "solo", lead: "p/l", worker: "p/w" }], log: (line) => lines.push(line) });
   assert.equal(loaded.source, "options");
   assert.equal(loaded.file, path.resolve(file));
-  // auto is injected from the (empty) legacy options; the file row never appears.
-  assert.deepEqual(loaded.pairs, [
-    { id: "auto", name: "", lead: "", worker: "" },
-    { id: "solo", name: "Fusion · l", lead: "p/l", worker: "p/w" },
-  ]);
+  // The saved table is the whole list: no injected auto, no file row.
+  assert.deepEqual(loaded.pairs, [{ id: "solo", name: "Fusion · l", lead: "p/l", worker: "p/w" }]);
   assert.equal(lines.length, 0, "nothing was wrong, nothing was logged");
 });
 
@@ -1952,14 +1929,14 @@ test("options.pairs: sanitize keeps hand names and CLI-set fields verbatim", () 
   assert.deepEqual(loaded.pairs.find((pair) => pair.id === "kimi31"), raw);
 });
 
-test("options.pairs: the list is capped at MAX_PAIRS including the injected auto", (t) => {
-  const twelve = Array.from({ length: MAX_PAIRS }, (_, index) => ({ id: `p${index}`, lead: `p/l${index}`, worker: `p/w${index}` }));
+test("options.pairs: the list is capped at MAX_PAIRS and injects no auto", (t) => {
+  const thirteen = Array.from({ length: MAX_PAIRS + 1 }, (_, index) => ({ id: `p${index}`, lead: `p/l${index}`, worker: `p/w${index}` }));
   const lines = [];
-  const loaded = loadPairs({ file: path.join(tempDir(t), "missing.json"), pairs: twelve, leadModel: "p/lead", log: (line) => lines.push(line) });
+  const loaded = loadPairs({ file: path.join(tempDir(t), "missing.json"), pairs: thirteen, leadModel: "p/lead", log: (line) => lines.push(line) });
   assert.equal(loaded.pairs.length, MAX_PAIRS);
-  assert.equal(loaded.pairs[0].id, "auto");
-  assert.equal(loaded.pairs[0].lead, "p/lead");
-  assert.ok(lines.some((line) => /注入 auto 后超过 12 条，已截断/.test(line)));
+  assert.equal(loaded.pairs[0].id, "p0");
+  assert.ok(loaded.pairs.every((pair) => pair.id !== "auto"));
+  assert.ok(lines.some((line) => /超过 12 条/.test(line)));
 });
 
 // ---- the pairs.js feed (the host -> panel mirror) ---------------------------
@@ -2047,27 +2024,33 @@ test("config()/models() register by options.pairs when the file disagrees, and w
   assert.match(fs.readFileSync(feedFile, "utf8"), /"id":"fromOptions"/, "the feed still mirrors the options list");
 });
 
-test("a deleted pair id is a ghost: unknown ids resolve to auto", () => {
+test("a deleted pair id is a ghost: unknown ids resolve to the first pair", () => {
   const pairs = [
+    { id: "other", lead: "p/o", worker: "p/w" },
     { id: "auto", lead: "p/a", worker: "p/w" },
     { id: "gone", lead: "p/g", worker: "p/w" },
   ];
   const afterDelete = pairs.filter((pair) => pair.id !== "gone");
   // config() keeps already-registered models (was.models merge), so the id
-  // stays in magpie's list: a request for it must fall to the default lane.
-  assert.equal(resolvePair(afterDelete, "gone").id, "auto");
-  assert.equal(resolvePair(afterDelete, "fusion/gone").id, "auto");
+  // stays in magpie's list: a request for it falls to the first available pair.
+  assert.equal(resolvePair(afterDelete, "gone").id, "other");
+  assert.equal(resolvePair(afterDelete, "fusion/gone").id, "other");
+  assert.equal(resolvePair(afterDelete, "auto").id, "auto");
 });
 
 // ---- schema-v2 hot save ------------------------------------------------------
 
-test("validatePairsStrict rejects bad rows, duplicates, overflow and missing auto", () => {
+test("validatePairsStrict rejects bad rows, duplicates and overflow; empty and no-auto are valid", () => {
   const auto = { id: "auto", lead: LEAD, worker: WORKER };
   assert.deepEqual(validatePairsStrict([auto]).pairs.map((pair) => pair.id), ["auto"]);
+  assert.deepEqual(validatePairsStrict([]), { pairs: [], error: "" });
+  assert.deepEqual(
+    validatePairsStrict([{ id: "other", lead: LEAD, worker: WORKER }]).pairs.map((pair) => pair.id),
+    ["other"],
+  );
   assert.match(validatePairsStrict([auto, "bad"]).error, /条目必须是对象/);
   assert.match(validatePairsStrict([auto, auto]).error, /重复 id auto/);
-  assert.match(validatePairsStrict([{ id: "other", lead: LEAD, worker: WORKER }]).error, /缺少 auto/);
-  const many = Array.from({ length: 13 }, (_, index) => ({ id: index ? `p${index}` : "auto", lead: LEAD, worker: WORKER }));
+  const many = Array.from({ length: 13 }, (_, index) => ({ id: `p${index}`, lead: LEAD, worker: WORKER }));
   assert.match(validatePairsStrict(many).error, /最多 12 条/);
 });
 
@@ -2082,6 +2065,19 @@ test("hot:true outranks non-empty options.pairs and legacy lead/worker options",
   assert.equal(loaded.hot, true);
   assert.equal(loaded.pairs[0].lead, "file/lead");
   assert.equal(loaded.revision, readPairsRevision(file));
+});
+
+test("hot empty pairs table loads as a valid empty list", (t) => {
+  const file = writePairsFile(tempDir(t), { schemaVersion: HOT_SCHEMA_VERSION, hot: true, pairs: [] });
+  const loaded = loadPairs({
+    file,
+    leadModel: LEAD,
+    workerModel: WORKER,
+    pairs: [{ id: "auto", lead: "option/lead", worker: "option/worker" }],
+  });
+  assert.equal(loaded.source, "hot");
+  assert.equal(loaded.hot, true);
+  assert.deepEqual(loaded.pairs, []);
 });
 
 test("legacy {pairs:[...]} behavior is unchanged", (t) => {

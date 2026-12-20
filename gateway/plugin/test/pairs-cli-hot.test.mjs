@@ -62,13 +62,12 @@ test("pairs-cli hot set uses the shared lock, preserves schema-v2 and never read
   assert.equal(fs.readFileSync(controlFile, "utf8"), metadata);
 });
 
-test("pairs-cli hot mode rejects a malformed table without changing the file", (t) => {
+test("pairs-cli hot mode accepts a table without auto and preserves other rows", (t) => {
   const { file, env } = fixture(t, [{ id: "other", lead: LEAD, worker: WORKER }]);
-  const before = fs.readFileSync(file, "utf8");
   const result = run(env, "set", "voyager", "--lead", LEAD, "--worker", WORKER);
-  assert.equal(result.status, 2);
-  assert.match(result.stderr, /缺少 auto/);
-  assert.equal(fs.readFileSync(file, "utf8"), before);
+  assert.equal(result.status, 0, result.stderr);
+  const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.deepEqual(doc.pairs.map((pair) => pair.id), ["other", "voyager"]);
   assert.equal(fs.existsSync(pairsLockFile(file)), false);
 });
 

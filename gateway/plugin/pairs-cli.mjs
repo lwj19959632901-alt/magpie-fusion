@@ -36,7 +36,6 @@ import fs from "node:fs";
 import {
   DEFAULT_CONTEXT_LIMIT,
   DEFAULT_MAX_LEAD_STEPS,
-  DEFAULT_PAIR_ID,
   DEFAULT_OUTPUT_LIMIT,
   HOT_SCHEMA_VERSION,
   MAX_CONTEXT_LIMIT,
@@ -75,7 +74,7 @@ function usage() {
   node pairs-cli.mjs --help
 
 pairs 文件: $FUSION_PAIRS_FILE 或 ${resolvePairsFile({})}
-id 规则: ${PAIR_ID_PATTERN.source}（1-40 字符），最多 ${MAX_PAIRS} 条，auto 不能删除
+id 规则: ${PAIR_ID_PATTERN.source}（1-40 字符），最多 ${MAX_PAIRS} 条（没有内置默认车道）
 lead/worker: 必须是 provider/model 形式（如 dumate/kimi-k31）
 workflow: ${WORKFLOWS.join("/")}，缺省 fusion；每条预设对选择一种工作流
 workflow-options: JSON 对象，按工作流校验并钳制（如 swarm 的 maxWorkers；advisor 的 mode）
@@ -289,7 +288,6 @@ function cmdRemove(args) {
   const id = (args[0] ?? "").trim();
   if (!id) usageError("remove 缺少 id");
   if (args.length > 1) usageError("remove 只接受一个 id");
-  if (id === DEFAULT_PAIR_ID) fail("auto 是内置配对，不能删除");
 
   const file = resolvePairsFile({});
   updateDoc(file, (doc) => {

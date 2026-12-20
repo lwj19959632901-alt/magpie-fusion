@@ -24,14 +24,13 @@
 //
 // The three workflow cards link to the same keyed rows the user edits. Adding,
 // switching and deleting are local until 「保存组合」 writes a table snapshot.
-// In legacy mode a non-empty `pairs` shadows pairs.json
-// (see pairs.mjs); the legacy leadModel/workerModel keys are written
-// alongside as the auto row's values for back-compat. `auto` is the default
-// lane: its row is always present and never deletable. Deleting every other
-// row saves a one-row [auto] list — never an empty array, which would let
-// the host write the pairs.json feed back over the option and resurrect the
-// rows the user just deleted. The ONLY way back to the file is the explicit
-// 「回到 pairs.json」 link, which writes `pairs: []`.
+// In legacy mode a non-empty `pairs` shadows pairs.json (see pairs.mjs); the
+// legacy leadModel/workerModel keys are cleared on save so they never override
+// an explicitly listed auto row. There is no implicit default lane: rows are
+// exactly the saved combinations, and any row (including a legacy "auto") can
+// be deleted. Saving an empty list in hot mode writes an empty pairs array.
+// The explicit 「回到 pairs.json」 link still writes `pairs: []` in legacy mode
+// (which releases the options shadow back to the file).
 //
 // Round-trip losslessness: a row keeps the loaded pair object itself; only a
 // lead/worker the user actually changed is rebuilt, mirroring
@@ -47,10 +46,10 @@
 // limits included.
 //
 // Render source priority: options.pairs (the runtime truth) → the pairs.js
-// feed (the file side, same RETRY_DELAYS_MS backoff as the catalog) → one
-// options-derived auto row. The 双缺 state (no options.pairs AND the feed
-// never loads) renders the auto row but LOCKS saving: writing then would
-// pin a one-row auto list over a pairs.json the panel cannot even see.
+// feed (the file side, same RETRY_DELAYS_MS backoff as the catalog) → an
+// empty table. The 双缺 state (no options.pairs AND the feed never loads)
+// shows an empty table but LOCKS saving: writing then would shadow a
+// pairs.json the panel cannot even see.
 //
 // 🔴 Magpie draws a `provider`-slot panel in EVERY saved provider's editor,
 // while the options written here belong to the Fusion plugin. init() checks
@@ -78,8 +77,6 @@
   const RECHECK_MS = 2000;
   const FUSION_PROVIDER = "fusion";
   const ROUTING_GROUP_PROVIDERS = ["group", "auto"];
-  const DEFAULT_PAIR_ID = "auto";
-  // Mirrors pairs.mjs MAX_PAIRS: the saved table counts the auto row.
   const MAX_PAIRS = 12;
   const PAIR_ID_RE = /^[A-Za-z0-9._-]{1,40}$/;
   // Workflows (0.15): one pair row selects Fusion, Swarm or Advisor. Mirror
@@ -121,8 +118,8 @@
   const VERIFIER_MODEL_ERROR = "验证者模型：";
   const FOREIGN_PROVIDER_NOTE = "此面板只管理 Fusion 供应商的 Lead/Sidekick。";
   const MISSING_FEED_WARNING =
-    "文件侧组合未加载，保存将只写 auto 一行并遮蔽 pairs.json——重试或重启宿主后再保存。";
-  const DELETE_NOTE = "已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到 auto。";
+    "文件侧组合未加载，保存已锁定以免遮蔽 pairs.json——重试或重启宿主后再保存。";
+  const DELETE_NOTE = "已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到当前第一个可用组合。";
   const REFRESH_NOTE = "请在 Magpie 的 Fusion 供应商页点「重新获取模型」，再选择对应组合名或调用 id。";
 
   const els = {};
@@ -700,48 +697,7 @@
     return key;
   }
 
-  /** An option value as a trimmed string (plugins.json is hand-editable). */
-  function currentValue(value) {
-    return typeof value === "string" ? value.trim() : "";
-  }
-
-  /**
-   * The options-derived auto row, mirroring pairs.mjs' built-in pair. It
-   * reuses the key of the auto row already on screen when there is one, so an
-   * authoritative reload does not swap that row's DOM underneath the user.
-   */
-  function autoRowFromOptions(previous = state.rows) {
-    const lead = currentValue(state.options.leadModel);
-    const worker = currentValue(state.options.workerModel) || lead;
-    const held = previous.find((row) => row.id === DEFAULT_PAIR_ID);
-    const key = held ? held.key : `r${state.rowSeq}`;
-    if (!held) state.rowSeq += 1;
-    return {
-      key,
-      id: DEFAULT_PAIR_ID,
-      loaded: { id: DEFAULT_PAIR_ID, name: lead ? `Fusion · ${shortNameOf(lead)}` : "", lead, worker },
-      lead,
-      worker,
-      workflow: DEFAULT_WORKFLOW,
-      workflowOptions: {},
-      workflowOptionsInvalid: false,
-      error: "",
-    };
-  }
-
-  /** Every source needs the auto row present (loadPairs guarantees it). */
-  function withAutoRow(rows, previous = state.rows) {
-    if (rows.some((row) => row.id === DEFAULT_PAIR_ID)) return rows;
-    const auto = autoRowFromOptions(previous);
-    const taken = new Set([auto.key, ...rows.map((row) => row.key)]);
-    // A hand-edited list can hold its own row with the id "auto"; the injected
-    // default must not steal that row's key.
-    if (taken.size !== rows.length + 1) auto.key = `r${state.rowSeq++}`;
-    return [auto, ...rows];
-  }
-
-  /**
-   * The header/card name follows what this row would save: untouched rows
+  /** The header/card name follows what this row would save: untouched rows
    * keep a custom loaded name verbatim, edited ones get the workflow prefix
    * for their current roles.
    */
@@ -969,7 +925,7 @@
     return view;
   }
 
-  /** The delete key exists only on a deletable row (the auto lane never is). */
+  /** The delete key exists only on a deletable row (all user rows are). */
   function syncDeleteKey(view, deletable) {
     if (!deletable) {
       if (view.del) {
@@ -1014,11 +970,11 @@
     const workflow = workflowOf(row);
     const roles = roleLabelsFor(workflow);
     const head = rowHeadName(row);
-    const badge = row.id === DEFAULT_PAIR_ID ? "auto · 默认车道" : row.id;
+    const badge = row.id;
     const modeText = WORKFLOW_DISPLAY_NAMES[workflow];
     const callText = `调用 id: fusion/${row.id || "（无 id）"}`;
     const draft = isRowDraft(row);
-    const deletable = row.id !== DEFAULT_PAIR_ID;
+    const deletable = true;
     const text = row.error ? ERROR_PREFIX + row.error : "";
     const first = view.last === null;
     if (first || view.last.head !== head) view.name.textContent = head;
@@ -1217,15 +1173,21 @@
       return;
     }
     if (state.rows.length >= MAX_PAIRS) {
-      setStatus(`最多 ${MAX_PAIRS} 组（含 auto），已达上限。`, "bad");
+      setStatus(`最多 ${MAX_PAIRS} 组，已达上限。`, "bad");
       return;
     }
-    const auto = state.rows.find((row) => row.id === DEFAULT_PAIR_ID);
-    const firstWithLead = state.rows.find((row) => row !== auto && typeof row.lead === "string" && row.lead.trim());
-    const base = (auto && typeof auto.lead === "string" && auto.lead.trim() ? auto : firstWithLead) || auto || state.rows[0];
-    const lead = base && typeof base.lead === "string" ? base.lead.trim() : "";
+    const base =
+      state.rows.find((row) => typeof row.lead === "string" && row.lead.trim()) || state.rows[0];
+    // Legacy option roles are only a prefill fallback once every row is gone
+    // (e.g. the old auto row was deleted); they are cleared on the next save.
+    const legacyLead =
+      state.options && typeof state.options.leadModel === "string" ? state.options.leadModel.trim() : "";
+    const legacyWorker =
+      state.options && typeof state.options.workerModel === "string" ? state.options.workerModel.trim() : "";
+    const baseLead = base && typeof base.lead === "string" ? base.lead.trim() : "";
+    const lead = baseLead || legacyLead;
     const baseWorker = base && typeof base.worker === "string" ? base.worker.trim() : "";
-    const worker = baseWorker || lead;
+    const worker = baseWorker || (baseLead ? lead : legacyWorker) || lead;
     const id = availableModeId(workflow);
     if (!id) {
       setStatus("没有可用的组合 id，请先删除一个组合。", "bad");
@@ -1264,10 +1226,7 @@
     holder.hidden = false;
     const busy = state.phase === "authorizing" || state.phase === "loading";
     for (const workflow of WORKFLOWS) {
-      // `auto` is the default lane for every mode, not a named mode-specific
-      // combination: keep it out of the three cards so an only-auto table
-      // still offers 「一键创建」 for all three modes.
-      const rows = state.rows.filter((row) => row.id !== DEFAULT_PAIR_ID && workflowOf(row) === workflow);
+      const rows = state.rows.filter((row) => workflowOf(row) === workflow);
       const stateEl = els.modeState ? els.modeState[workflow] : null;
       const links = els.modeLinks ? els.modeLinks[workflow] : null;
       const createButton = els.createButtons ? els.createButtons[workflow] : null;
@@ -1405,7 +1364,7 @@
       return;
     }
     if (state.rows.length >= MAX_PAIRS) {
-      setStatus(`最多 ${MAX_PAIRS} 组（含 auto），已达上限。`, "bad");
+      setStatus(`最多 ${MAX_PAIRS} 组，已达上限。`, "bad");
       return;
     }
     const row = {
@@ -1432,7 +1391,7 @@
   function deleteRow(key) {
     const index = state.rows.findIndex((entry) => entry.key === key);
     const row = index >= 0 ? state.rows[index] : null;
-    if (!row || row.id === DEFAULT_PAIR_ID) return;
+    if (!row) return;
     if (!rowsEditable()) {
       // The rows stay readable (they are the user's unsaved work), but the
       // table is frozen: no delete may reach a save that can no longer happen.
@@ -1757,7 +1716,7 @@
     state.authoritativePairs = Array.isArray(auth.pairs) ? auth.pairs : [];
     state.control = auth;
     if (!preserveRows) {
-      state.rows = auth.error ? [] : withAutoRow(rowsFromRaw(state.authoritativePairs));
+      state.rows = auth.error ? [] : rowsFromRaw(state.authoritativePairs);
       state.baselinePairs = state.rows.map(pairForRow);
       state.requireModels = false;
       state.resetConfirmOpen = false;
@@ -1962,13 +1921,14 @@
     }
 
     const pairs = state.rows.map((row) => pairForRow(row));
-    if (pairs.length > MAX_PAIRS) {
-      setStatus(`最多 ${MAX_PAIRS} 组（含 auto），已拒绝保存。`, "bad");
+    if (!state.controlMode && pairs.length === 0) {
+      // Legacy options.pairs uses [] as the "fall back to pairs.json" sentinel;
+      // refusing here keeps "删空并保存" from silently un-shadowing the file.
+      setStatus("旧版选项保存至少保留一条组合；要回到 pairs.json 请使用「回到 pairs.json」。", "bad");
       return;
     }
-    const auto = pairs.find((pair) => pair.id === DEFAULT_PAIR_ID);
-    if (!auto) {
-      setStatus("缺少 auto 行（默认车道不可删），已拒绝保存。", "bad");
+    if (pairs.length > MAX_PAIRS) {
+      setStatus(`最多 ${MAX_PAIRS} 组，已拒绝保存。`, "bad");
       return;
     }
 
@@ -2071,17 +2031,18 @@
     setStatus("保存中…", "");
     try {
       // 🔴 the map is replaced wholesale on write: send back everything the
-      // host holds, with the pairs table and the auto row's two legacy keys
-      // changed. get() runs HERE, not at init — another editor may have
-      // written since this panel loaded.
+      // host holds, with the pairs table changed and the legacy auto keys
+      // cleared so they can never override an explicitly listed auto row.
+      // get() runs HERE, not at init — another editor may have written since
+      // this panel loaded.
       const current = (await api.options.get()) || {};
-      await api.options.set({ ...current, pairs, leadModel: auto.lead, workerModel: auto.worker });
+      await api.options.set({ ...current, pairs, leadModel: "", workerModel: "" });
       // The persisted baseline is the SNAPSHOT that was actually written.
       // Backfill loaded only on rows unchanged since that snapshot; edits,
       // additions and deletions during the await keep their own state/baseline.
       state.options.pairs = pairs;
-      state.options.leadModel = auto.lead;
-      state.options.workerModel = auto.worker;
+      state.options.leadModel = "";
+      state.options.workerModel = "";
       state.baselinePairs = pairs;
       state.requireModels = false;
       refreshLoadedForSnapshot(snapshot, pairs);
@@ -2122,10 +2083,10 @@
   }
 
   /**
-   * 🔴 `pairs: []` is written ONLY here, on this explicit action: the empty
+   * 🔴 `pairs: []` is written here on this explicit legacy action: the empty
    * array sends loadPairs back to pairs.json and the file stops being
-   * shadowed. Deleting rows in the table never produces it (a one-row [auto]
-   * list is saved instead).
+   * shadowed. Hot-mode saves of an emptied table write `pairs: []` into the
+   * hot file instead, where an empty list is a valid saved state.
    *
    * After the write succeeds, the rendered table is the PRE-RESET shadow:
    * saving it back in the same frame would re-shadow the file the user just
@@ -2508,16 +2469,17 @@
     state.usingTextInputs = !state.catalog;
 
     // Render source priority: options.pairs (the runtime truth) -> the
-    // pairs.js feed (the file side) -> one options-derived auto row.
+    // pairs.js feed (the file side) -> empty table. No implicit auto row: a
+    // fresh panel starts empty and the user creates combinations explicitly.
     let rows;
     if (optionPairs && optionPairs.length) {
-      rows = withAutoRow(rowsFromRaw(optionPairs));
+      rows = rowsFromRaw(optionPairs);
       state.source = "options";
-    } else if (feed && feed.length) {
-      rows = withAutoRow(rowsFromRaw(feed));
+    } else if (Array.isArray(feed)) {
+      rows = rowsFromRaw(feed);
       state.source = "feed";
     } else {
-      rows = [autoRowFromOptions()];
+      rows = [];
       state.source = "missing";
     }
     state.rows = rows;
@@ -2531,15 +2493,18 @@
       const why = catalog ? "模型清单为空（网关里没有可选的 provider/model 或路由组）" : "模型清单尚未生成（models.js 未就绪）";
       notes.push(`${why}，已改为手填：请填 provider/model 或路由组名，例如 dumate/kimi-k31、opus-anywhere。`);
     }
-    if (state.source === "feed") {
+    if (state.source === "feed" && rows.length > 0) {
       notes.push(`已从 pairs.json 载入 ${rows.length} 组；「保存组合」后由面板组合接管（options.pairs 遮蔽文件）。`);
     }
+    if (!rows.length && state.source !== "missing") {
+      notes.push("当前没有组合；点「＋ 新建组合」或上方模式卡片的「一键创建」添加。");
+    }
     if (state.source === "missing") {
-      // Neither channel loaded: writing would pin a one-row auto list over a
-      // pairs.json the panel cannot even see. Lock saving until a retry. The
-      // lock REASON lives in the FIXED note (#feed-note), not the status bar:
-      // row actions overwrite the status all day, but the warning (and its
-      // "do not save" instruction) must stay on screen.
+      // Neither channel loaded: writing would pin a table over a pairs.json
+      // the panel cannot even see. Lock saving until a retry. The lock REASON
+      // lives in the FIXED note (#feed-note), not the status bar: row actions
+      // overwrite the status all day, but the warning (and its "do not save"
+      // instruction) must stay on screen.
       state.saveLocked = true;
       els.feedNote.textContent = MISSING_FEED_WARNING;
       els.feedNote.hidden = false;

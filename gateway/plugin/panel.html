@@ -122,7 +122,7 @@ button:enabled, summary { cursor: pointer; }
     </section>
   </div>
 
-  <p id="intro">选择组合即可定位编辑。auto 是默认车道，不可删，可用任一模式。草稿尚未生效，请先「保存组合」。在 Magpie 的 Fusion 供应商页点「重新获取模型」，再按组合名或调用 id（如 fusion/auto）选择。</p>
+  <p id="intro">选择组合即可定位编辑。每条组合可选 Fusion / Swarm / Advisor 工作流，没有内置默认组合。草稿尚未生效，请先「保存组合」。在 Magpie 的 Fusion 供应商页点「重新获取模型」，再按组合名或调用 id（如 fusion/&lt;组合 id&gt;）选择。</p>
   <p class="tip" id="feed-note" hidden></p>
 
   <!-- The rows are rendered by panel.js (CSP has no inline script). -->
@@ -148,7 +148,7 @@ button:enabled, summary { cursor: pointer; }
     <p>Fusion：选择 Lead 和 Sidekick。Lead 处理日常请求、安排工作并审查结果；Sidekick 执行委派的任务。</p>
     <p>省钱提示：Lead 选强模型，Sidekick 选便宜得多的模型。Swarm 可设置工人并发数和验证者，Advisor 可按需或定期咨询顾问。</p>
     <p>新建与删除先记在本地，「保存组合」才落盘。热保存后下一条请求生效，进行中的请求沿用原组合，不重启 Magpie；仅旧版保存会重启宿主。</p>
-    <p id="delete-note">已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到 auto。</p>
+    <p id="delete-note">已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到当前第一个可用组合。</p>
     <p>没有独立的上下文压缩模型：压缩由客户端按声明的上下文上限驱动。</p>
   </details>
 </section>

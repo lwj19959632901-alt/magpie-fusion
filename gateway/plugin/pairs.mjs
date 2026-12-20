@@ -12,28 +12,22 @@
 // The list lives at ~/.magpie-fusion/pairs.json (override: the
 // FUSION_PAIRS_FILE environment variable) and is read fresh on every
 // loadPairs() call, so editing it needs no code change. Nothing here throws on
-// bad input: a missing, unreadable or malformed file falls back to one built-in
-// "auto" pair derived from the plugin options (leadModel/workerModel), which is
-// also injected when the file omits it so the legacy "fusion/auto" id keeps
-// working.
+// bad input: a missing, unreadable or malformed file falls back to the legacy
+// plugin options leadModel/workerModel as one "auto" pair ONLY when a lead is
+// actually configured; otherwise the list is empty. There is no injected
+// default lane: a pair named "auto" exists only when it is explicitly listed.
 //
 // Option precedence, second tier (2026-11-19, pair manager): a NON-EMPTY
 // plugin option `pairs` array is the runtime source of truth — the panel
 // (panel.js) writes it, and while it holds entries it shadows the legacy
 // pairs.json list (sanitizePairs is the list, and applyOptionOverrides is
-// SKIPPED: the panel already keeps the legacy leadModel/workerModel keys in
-// step with the saved auto row, so a stale option pair must not quietly win
-// over the saved table — a divergence is logged instead). The file is still
-// read on every loadPairs() call: its bytes provide the revision, and a
-// schema-v2 hot document still outranks this option (see below). The auto row
-// is injected from the options when the array omits it. An empty array, a
+// SKIPPED: the saved table wins wholesale; a divergence with legacy
+// leadModel/workerModel options is logged). The file is still read on every
+// loadPairs() call: its bytes provide the revision, and a schema-v2 hot
+// document still outranks this option (see below). An empty array, a
 // non-array value or an array that sanitizes to nothing all mean "not set":
-// the historical file path applies unchanged.
-// `pairs: []` is therefore the explicit way back to pairs.json (the panel's
-// 「回到 pairs.json」 link), and the panel never writes it on its own —
-// deleting rows down to auto writes a one-row [auto] list instead, because an
-// empty array would let config() write the file-derived feed back over the
-// option and resurrect every row the user just deleted.
+// the file path applies unchanged. `pairs: []` in a hot document is a valid
+// empty list (the user deleted every combination).
 //
 // Hot save (schemaVersion:2, hot:true) is the top-precedence source. It is read
 // before options, validated strictly, and fails closed when missing/malformed.
@@ -161,7 +155,7 @@ export const PAIRS_ENV = "FUSION_PAIRS_FILE";
 export const PAIRS_FEED_FILENAME = "pairs.js";
 /** The global the feed assigns (see panel.js loadPairsFeed). */
 export const PAIRS_FEED_GLOBAL = "MAGPIE_FUSION_PAIRS";
-/** The legacy model id; always present in the resolved list. */
+/** Legacy id kept for explicit compatibility; synthesized only from legacy options when no usable table exists. */
 export const DEFAULT_PAIR_ID = "auto";
 export const MAX_PAIRS = 12;
 export const PAIR_ID_PATTERN = /^[A-Za-z0-9._-]{1,40}$/;
@@ -615,7 +609,7 @@ export function providerSegment(modelId) {
   return cut > 0 ? raw.slice(0, cut).trim() : raw;
 }
 
-/** "dumate/kimi-k31" -> "kimi-k31"; used for the built-in pair name. */
+/** "dumate/kimi-k31" -> "kimi-k31"; used for a default pair name. */
 export function pairShortName(modelId) {
   const raw = String(modelId ?? "").trim();
   const cut = raw.indexOf("/");
@@ -697,12 +691,13 @@ export function isFusionSelfRef(modelId) {
 
 /**
  * A requested model id as the pair-list key: trimmed, with one leading
- * "fusion/" provider prefix stripped. Empty input means "auto".
+ * "fusion/" provider prefix stripped. Empty input stays empty so resolvePair
+ * falls back to the first available pair rather than preferring "auto".
  */
 export function normalizePairId(modelId) {
   const raw = String(modelId ?? "").trim();
   const stripped = raw.replace(/^fusion\//i, "").trim();
-  return stripped || DEFAULT_PAIR_ID;
+  return stripped;
 }
 
 /**
@@ -1242,7 +1237,6 @@ export function validatePairsStrict(rawList, { log } = {}) {
     seen.add(pair.id);
     pairs.push(pair);
   }
-  if (!seen.has(DEFAULT_PAIR_ID)) return { pairs: [], error: "缺少 auto 行（默认车道不可删）" };
   return { pairs, error: "" };
 }
 
@@ -1336,14 +1330,14 @@ export function applyOptionOverrides(pairs, { leadModel, workerModel, log } = {}
  * options:
  *   file         explicit pairs file (default: FUSION_PAIRS_FILE or
  *                ~/.magpie-fusion/pairs.json)
- *   leadModel    plugin option; overrides a file auto's lead when non-empty,
- *                and is the built-in "auto" pair's lead when the file has none
- *   workerModel  plugin option; same for the worker (built-in default: lead)
+ *   leadModel    legacy plugin option; overrides a file auto's lead when
+ *                non-empty, and is the fallback "auto" pair's lead when no
+ *                usable file exists (ignored when no auto pair exists)
+ *   workerModel  legacy plugin option; same for the worker (fallback default: lead)
  *   pairs        plugin option (the panel's saved table). A NON-EMPTY array
  *                is the runtime source of truth: sanitizePairs is the list, the
- *                file is not read, and applyOptionOverrides is skipped (the
- *                panel keeps leadModel/workerModel in step with the saved auto
- *                row itself; a divergent legacy pair is logged, not applied).
+ *                file is not read, and applyOptionOverrides is skipped (a
+ *                divergent legacy option pair is logged, not applied).
  *                An empty array, a non-array or a sanitize-to-empty array all
  *                mean "not set" and leave the historical file path untouched.
  *   log          one-line logger for fallbacks and skipped entries
@@ -1359,12 +1353,14 @@ export function loadPairs({ file, leadModel, workerModel, pairs, hot = false, lo
   const resolvedFile = resolvePairsFile({ file });
   const optionLead = readOptionModel("leadModel", leadModel, { log: emit });
   const optionWorker = readOptionModel("workerModel", workerModel, { log: emit });
-  const builtIn = {
-    id: DEFAULT_PAIR_ID,
-    name: optionLead ? `Fusion · ${pairShortName(optionLead)}` : "",
-    lead: optionLead,
-    worker: optionWorker || optionLead,
-  };
+  const builtIn = optionLead
+    ? {
+        id: DEFAULT_PAIR_ID,
+        name: `Fusion · ${pairShortName(optionLead)}`,
+        lead: optionLead,
+        worker: optionWorker || optionLead,
+      }
+    : null;
 
   let disk = { bytes: Buffer.alloc(0), exists: false, file: resolvedFile };
   let parseError = "";
@@ -1408,69 +1404,58 @@ export function loadPairs({ file, leadModel, workerModel, pairs, hot = false, lo
   if (Array.isArray(pairs) && pairs.length > 0) {
     const list = sanitizePairs(pairs, { log: emit });
     if (list.length > 0) {
-      if (!list.some((pair) => pair.id === DEFAULT_PAIR_ID)) {
-        list.unshift(builtIn);
-        if (list.length > MAX_PAIRS) {
-          list.length = MAX_PAIRS;
-          emit(`pairs: 注入 auto 后超过 ${MAX_PAIRS} 条，已截断`);
-        }
-      } else {
-        const auto = list.find((pair) => pair.id === DEFAULT_PAIR_ID);
-        // applyOptionOverrides is deliberately NOT applied here. The panel
-        // syncs the legacy keys to the saved auto row on every write, so the
-        // two disagreeing means a hand-edited options map: the saved table is
-        // the newer truth, and the disagreement is logged, never silent.
-        if ((optionLead && optionLead !== auto.lead) || (optionWorker && optionWorker !== auto.worker)) {
-          emit(
-            `pairs: 插件选项 leadModel/workerModel 与已保存 pairs 组合的 auto（lead ${auto.lead}，worker ${auto.worker}）不一致；以 pairs 组合为准，不覆盖`,
-          );
-        }
+      const auto = list.find((pair) => pair.id === DEFAULT_PAIR_ID);
+      // applyOptionOverrides is deliberately NOT applied here. A disagreement
+      // with legacy plugin options is logged as a hint, never applied.
+      if (auto && ((optionLead && optionLead !== auto.lead) || (optionWorker && optionWorker !== auto.worker))) {
+        emit(
+          `pairs: 插件选项 leadModel/workerModel 与已保存 pairs 组合的 auto（lead ${auto.lead}，worker ${auto.worker}）不一致；以 pairs 组合为准，不覆盖`,
+        );
       }
       return { pairs: list, source: "options", file: resolvedFile, hot: false, revision };
     }
     // A non-empty array that sanitizes to nothing is hand-edited garbage:
-    // fall through to the file instead of serving an options-derived auto.
+    // fall through to the file.
   }
 
   if (!disk.exists || parseError) {
     const reason = !disk.exists ? "文件不存在" : parseError;
-    emit(`pairs: ${resolvedFile} ${reason}，使用内置 auto 配对`);
-    return { pairs: [builtIn], source: "default", file: resolvedFile, hot: false, revision };
+    if (builtIn) {
+      emit(`pairs: ${resolvedFile} ${reason}，使用插件选项 leadModel/workerModel 组成的 auto 配对`);
+      return { pairs: [builtIn], source: "default", file: resolvedFile, hot: false, revision };
+    }
+    emit(`pairs: ${resolvedFile} ${reason}，且未配置 leadModel；组合列表为空`);
+    return { pairs: [], source: "empty", file: resolvedFile, hot: false, revision };
   }
   if (!doc || typeof doc !== "object" || Array.isArray(doc) || !Array.isArray(doc.pairs)) {
-    emit(`pairs: ${resolvedFile} 格式不正确（需要 { "pairs": [...] }），使用内置 auto 配对`);
-    return { pairs: [builtIn], source: "default", file: resolvedFile, hot: false, revision };
+    if (builtIn) {
+      emit(`pairs: ${resolvedFile} 格式不正确（需要 { "pairs": [...] }），使用插件选项 leadModel/workerModel 组成的 auto 配对`);
+      return { pairs: [builtIn], source: "default", file: resolvedFile, hot: false, revision };
+    }
+    emit(`pairs: ${resolvedFile} 格式不正确（需要 { "pairs": [...] }），且未配置 leadModel；组合列表为空`);
+    return { pairs: [], source: "empty", file: resolvedFile, hot: false, revision };
   }
 
   let list = sanitizePairs(doc.pairs, { log: emit });
-  // The legacy "auto" id must keep working when the file does not define it:
-  // inject the options pair. A file-defined auto is overridden BY the options
-  // when they are set (see applyOptionOverrides), not the other way round.
-  if (!list.some((pair) => pair.id === DEFAULT_PAIR_ID)) {
-    list.unshift(builtIn);
-    if (list.length > MAX_PAIRS) {
-      list.length = MAX_PAIRS;
-      emit(`pairs: 注入 auto 后超过 ${MAX_PAIRS} 条，已截断`);
-    }
-  } else {
+  // The legacy "auto" id is only special when the file (or the options table
+  // above) explicitly defines it: plugin options may override its lead/worker.
+  // There is no injected default lane; deleting auto from the file removes it.
+  if (list.some((pair) => pair.id === DEFAULT_PAIR_ID)) {
     list = applyOptionOverrides(list, { leadModel: optionLead, workerModel: optionWorker, log: emit });
   }
   return { pairs: list, source: "file", file: resolvedFile, hot: false, revision };
 }
 
 /**
- * Pure resolver: the pair for a requested model id, falling back to the "auto"
- * pair (then the first pair) for unknown ids. Returns null for an empty list.
+ * Pure resolver: the pair for a requested model id (exact id after stripping
+ * "fusion/"), falling back to the first available pair for unknown ids. An
+ * explicit "auto" row has no special priority here. Returns null for an empty
+ * list.
  */
 export function resolvePair(pairs, requestedId) {
   const list = Array.isArray(pairs) ? pairs.filter((pair) => pair && typeof pair === "object") : [];
   const wanted = normalizePairId(requestedId);
-  return (
-    list.find((pair) => pair.id === wanted) ??
-    list.find((pair) => pair.id === DEFAULT_PAIR_ID) ??
-    list[0] ??
-    null
-  );
+  return list.find((pair) => pair.id === wanted) ?? list[0] ?? null;
 }
 
 /**

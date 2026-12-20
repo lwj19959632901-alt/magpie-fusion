@@ -65,8 +65,8 @@ after(() => {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.20.0");
-  assert.equal(rootManifest.version, "0.20.0");
+  assert.equal(manifest.version, "0.20.1");
+  assert.equal(rootManifest.version, "0.20.1");
   assert.equal(manifest.name, "magpie-fusion");
   assert.equal(manifest.type, "module");
   assert.equal(manifest.main, "./index.mjs");
@@ -100,7 +100,7 @@ test("PROVIDER_WEBSITE matches the root package.json repository URL", () => {
 
 // ---- config / auth / provider hooks ---------------------------------------
 
-test("plugin config registers fusion with an unreachable anthropic sentinel", async () => {
+test("plugin config registers fusion without injecting a default auto model", async () => {
   // pairsFeed:false keeps this test off the pairs.js feed write (config()
   // mirrors the resolved list beside panel.html at runtime).
   const plugin = await FusionPlugin({ magpie: {}, pairsFeed: false }, {});
@@ -112,20 +112,22 @@ test("plugin config registers fusion with an unreachable anthropic sentinel", as
   assert.equal(provider.api, SENTINEL_BASE_URL);
   assert.equal(provider.website, PROVIDER_WEBSITE);
   assert.match(provider.api, /^http:\/\/127\.0\.0\.1:1\//);
-  assert.deepEqual(provider.models.auto, AUTO_MODEL);
-  assert.equal(provider.models.auto.name, "Fusion (Lead+Worker)");
-  assert.deepEqual(provider.models.auto.limit, { context: 200000, output: 8192 });
-  assert.equal(provider.models.auto.tool_call, true);
-  assert.equal(provider.models.auto.reasoning, true);
-  assert.deepEqual(provider.models.auto.variants, { max: {} });
-  assert.equal(provider.models.auto.attachment, false);
-  assert.deepEqual(provider.models.auto.modalities, { input: ["text"], output: ["text"] });
-  // AUTO_MODEL's shape is frozen: no catalog-only maxContext leaks into it.
+  assert.deepEqual(provider.models, {}, "no implicit auto model is injected without configured pairs");
+  assert.equal(provider.models.auto, undefined);
+
+  // The explicit-pair model template keeps its frozen shape.
+  assert.equal(AUTO_MODEL.name, "Fusion (Lead+Worker)");
+  assert.deepEqual(AUTO_MODEL.limit, { context: 200000, output: 8192 });
+  assert.equal(AUTO_MODEL.tool_call, true);
+  assert.equal(AUTO_MODEL.reasoning, true);
+  assert.deepEqual(AUTO_MODEL.variants, { max: {} });
+  assert.equal(AUTO_MODEL.attachment, false);
+  assert.deepEqual(AUTO_MODEL.modalities, { input: ["text"], output: ["text"] });
   assert.deepEqual(
     Object.keys(AUTO_MODEL),
     ["name", "limit", "tool_call", "reasoning", "attachment", "modalities", "variants", "also"],
   );
-  assert.deepEqual(provider.models.auto.also, ["@ai-sdk/openai"]);
+  assert.deepEqual(AUTO_MODEL.also, ["@ai-sdk/openai"]);
   assert.equal("maxContext" in AUTO_MODEL, false);
   assert.equal("compaction" in AUTO_MODEL, false);
   assert.equal("seals" in AUTO_MODEL, false);

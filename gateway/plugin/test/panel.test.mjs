@@ -4,7 +4,7 @@
 // policy, a panel that was never declared in package.json never appears in a
 // provider's editor, the provider gate fails closed, and the shell carries no
 // inline script. The 2026-11-19 rewrite adds the list-manager behaviour:
-// render-source priority (options.pairs -> pairs.js feed -> one auto row),
+// render-source priority (options.pairs -> pairs.js feed -> empty table),
 // the verbatim round-trip, the delete key, the never-reused row ids, the
 // 双缺 save lock and the 回到 pairs.json escape hatch.
 //
@@ -129,7 +129,7 @@ test("panel.html carries the DSH copy: both roles, the saving tip and the foot n
   assert.match(html, /仅旧版保存会重启宿主/);
   assert.match(html, /重新获取模型/);
   // The delete-residue note.
-  assert.match(html, /已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到 auto。/);
+  assert.match(html, /已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到当前第一个可用组合。/);
   // P2: the absent compaction model is stated, not silently missing.
   assert.match(html, /没有独立的上下文压缩模型：压缩由客户端按声明的上下文上限驱动。/);
   assert.doesNotMatch(html, /上下文压缩模型（可选）/, "the DSH optional picker is deliberately not copied");
@@ -153,7 +153,7 @@ test("panel.js loads .generated/models.js and .generated/pairs.js, both retried 
 
 test("panel.js merges the whole option map on save: pairs + the synced legacy keys (P2)", () => {
   assert.match(js, /api\.options\.get\(\)/);
-  assert.match(js, /api\.options\.set\(\{ \.\.\.current, pairs, leadModel: auto\.lead, workerModel: auto\.worker \}\)/);
+  assert.match(js, /api\.options\.set\(\{ \.\.\.current, pairs, leadModel: "", workerModel: "" \}\)/);
   assert.match(js, /已保存，宿主重启中/);
   assert.match(js, /RECHECK_MS/);
   assert.match(js, /429|once a second/);
@@ -161,10 +161,11 @@ test("panel.js merges the whole option map on save: pairs + the synced legacy ke
   assert.match(js, /未改动，未保存/);
 });
 
-test("panel.js writes pairs: [] ONLY from the explicit 回到 pairs.json link", () => {
+test("panel.js has two options.set write sites: save() and the explicit 回到 pairs.json link", () => {
   assert.match(js, /api\.options\.set\(\{ \.\.\.current, pairs: \[\] \}\)/);
   assert.match(js, /回到 pairs\.json/);
-  // Exactly one write site may produce the empty array.
+  // save() may send [] for an emptied hot table; resetToFile() sends [] as the
+  // explicit "fall back to pairs.json" sentinel.
   assert.equal((js.match(/api\.options\.set\(/g) ?? []).length, 2, "two write sites: save() and resetToFile()");
 });
 
@@ -195,8 +196,8 @@ test("panel.js gates the writable form on the bridge's provider id", () => {
   assert.match(js, /if \(state\.foreign\)/);
   assert.match(js, /此面板只管理 Fusion 供应商的 Lead\/Sidekick。/);
   // The 双缺 lock copy and the delete-residue note are part of the contract.
-  assert.match(js, /文件侧组合未加载，保存将只写 auto 一行并遮蔽 pairs\.json/);
-  assert.match(js, /已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到 auto。/);
+  assert.match(js, /文件侧组合未加载，保存已锁定以免遮蔽 pairs\.json/);
+  assert.match(js, /已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到当前第一个可用组合。/);
   // P2-3: the 双缺 warning lives in the FIXED note, never the transient status.
   assert.match(js, /els\.feedNote\.textContent = MISSING_FEED_WARNING/);
   // P2-1: after 回到 pairs.json, the stale table can never re-shadow the file.
@@ -579,12 +580,12 @@ test("render source: options.pairs wins; the pairs.js feed is not even consulted
   assert.equal(nodes.get("foreign").hidden, true);
   const rows = rowNodes(nodes);
   assert.equal(rows.length, 2);
-  assert.equal(badgeOf(rows[0]).textContent, "auto · 默认车道");
+  assert.equal(badgeOf(rows[0]).textContent, "auto");
   assert.equal(pickerOf(rows[0], "lead").value, LEAD);
   assert.equal(pickerOf(rows[0], "worker").value, WORKER);
   assert.equal(walk(nodes.get("pairs-list"), (n) => n.textContent === "ghost").length, 0, "the feed row never renders");
-  // The auto row carries no delete key; the other row does.
-  assert.equal(deleteButtons(nodes).length, 1);
+  // Every row is deletable, including the ordinary auto row.
+  assert.equal(deleteButtons(nodes).length, 2);
   assert.equal(nodes.get("reset-pairs").hidden, false, "the escape hatch is visible in writable mode");
   assert.equal(calls.get, 1, "the panel read its own options once");
 
@@ -615,13 +616,26 @@ test("render source: options.pairs absent -> the pairs.js feed renders (the file
   await settle();
   assert.equal(calls.set.length, 1, "a migration-state save always counts as changed (预期，不背书成 bug)");
   assert.deepEqual(plainClone(calls.set[0]), {
-    leadModel: LEAD,
-    workerModel: WORKER,
+    leadModel: "",
+    workerModel: "",
     pairs: [feedAuto, feedRow],
   });
 });
 
-test("render source: 双缺 (no options.pairs, feed never loads) -> one auto row, save locked", async () => {
+test("render source: an empty feed in legacy mode does not promise overwrite-on-save", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { leadModel: LEAD, workerModel: WORKER },
+    models: CATALOG,
+    feed: [],
+  });
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0);
+  assert.doesNotMatch(nodes.get("status").textContent, /面板组合接管/);
+  assert.match(nodes.get("status").textContent, /当前没有组合/);
+});
+
+test("render source: 双缺 (no options.pairs, feed never loads) -> empty table, save locked", async () => {
   const { nodes, calls } = runPanel({
     provider: { id: "fusion", name: "Fusion" },
     options: { leadModel: LEAD, workerModel: WORKER },
@@ -630,15 +644,12 @@ test("render source: 双缺 (no options.pairs, feed never loads) -> one auto row
   });
   await settle();
   const rows = rowNodes(nodes);
-  assert.equal(rows.length, 1, "one options-derived auto row");
-  assert.equal(badgeOf(rows[0]).textContent, "auto · 默认车道");
-  assert.equal(pickerOf(rows[0], "lead").value, LEAD);
-  assert.equal(pickerOf(rows[0], "worker").value, WORKER);
+  assert.equal(rows.length, 0, "no implicit auto row is synthesized");
   assert.equal(nodes.get("save").disabled, true, "saving would blind-shadow pairs.json: locked");
   // P2-3: the lock reason lives in the FIXED note, not the transient status.
   const note = nodes.get("feed-note");
   assert.equal(note.hidden, false);
-  assert.match(note.textContent, /文件侧组合未加载，保存将只写 auto 一行并遮蔽 pairs\.json/);
+  assert.match(note.textContent, /文件侧组合未加载，保存已锁定以免遮蔽 pairs\.json/);
 
   // Row actions overwrite the status bar all day; the note keeps the warning.
   click(nodes.get("add-pair"));
@@ -679,7 +690,7 @@ test("delete end-to-end: local delete, verbatim passthrough, one-row [auto] neve
 
   // Delete is local until saved; the status is short (no repeated note) and
   // the residue note stays in the fixed notes section.
-  fire(nodes, "click", deleteButtons(nodes)[0]);
+  fire(nodes, "click", deleteButtons(nodes)[1]);
   await settle();
   assert.equal(rowNodes(nodes).length, 1);
   assert.equal(nodes.get("status").textContent, "已本地删除 solo（保存后生效）。");
@@ -693,8 +704,8 @@ test("delete end-to-end: local delete, verbatim passthrough, one-row [auto] neve
   assert.equal(calls.set.length, 1);
   assert.deepEqual(plainClone(calls.set[0]), {
     pairs: [autoRow],
-    leadModel: LEAD,
-    workerModel: WORKER,
+    leadModel: "",
+    workerModel: "",
   });
 });
 
@@ -733,16 +744,16 @@ test("new row: generated p- id, derived name, materialized sidekick, NO contextL
     lead: "dumate/kimi-k3",
     worker: "dumate/kimi-k3", // Sidekick 空 = 同 Lead, materialized before the write
   });
-  assert.equal(payload.leadModel, LEAD);
-  assert.equal(payload.workerModel, WORKER);
+  assert.equal(payload.leadModel, "");
+  assert.equal(payload.workerModel, "");
 
   // A deleted new id is never reused: delete it, add another, ids differ.
-  fire(nodes, "click", deleteButtons(nodes)[0]);
+  fire(nodes, "click", deleteButtons(nodes)[1]);
   await settle();
   click(nodes.get("add-pair"));
   await settle();
   const ids = deleteButtons(nodes).map((button) => button.dataset.rowKey);
-  assert.equal(ids.length, 1);
+  assert.equal(ids.length, 2, "the untouched auto row and the new row remain");
   assert.notEqual(badgeOf(rowNodes(nodes)[1]).textContent, badge, "ids are never recycled within a session");
 });
 
@@ -933,11 +944,11 @@ test("a hand-edited bad row shows an inline error and blocks save", async () => 
   assert.match(nodes.get("status").textContent, /条目不是对象|（无 id 行）/);
 });
 
-test("MAX_PAIRS: the add key refuses beyond 12 including auto", async () => {
-  const many = Array.from({ length: 11 }, (_, index) => ({ id: `row${index}`, lead: LEAD, worker: WORKER }));
+test("MAX_PAIRS: the add key refuses beyond 12", async () => {
+  const many = Array.from({ length: 12 }, (_, index) => ({ id: `row${index}`, lead: LEAD, worker: WORKER }));
   const { nodes } = runPanel({
     provider: { id: "fusion", name: "Fusion" },
-    options: { pairs: many }, // + injected auto = 12
+    options: { pairs: many },
     models: CATALOG,
   });
   await settle();
@@ -978,6 +989,23 @@ test("text fallback: per-row text inputs, one aggregated 手填 notice, save wor
 });
 
 // ---- the 回到 pairs.json escape hatch ---------------------------------------
+
+test("legacy save: an emptied table is refused so [] cannot silently revert to pairs.json", async () => {
+  const onlyRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [onlyRow] },
+    models: CATALOG,
+  });
+  await settle();
+  fire(nodes, "click", deleteButtons(nodes)[0]);
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0);
+  click(nodes.get("save"));
+  await settle();
+  assert.deepEqual(calls.set, [], "an empty legacy options save is refused");
+  assert.match(nodes.get("status").textContent, /至少保留一条组合/);
+});
 
 test("the 回到 pairs.json link writes pairs: [] and nothing else ever does", async () => {
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
@@ -1141,6 +1169,29 @@ test("control page: authoritative no-op, token save with expectedRevision, and r
   assert.equal(posts[1].path, "./reset");
   assert.equal(posts[1].contentType, undefined, "reset POST has no body so no Content-Type");
   assert.deepEqual(calls.set, []);
+});
+
+test("control page: deleting the last row and saving posts an empty hot table", async () => {
+  const posts = [];
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      return Response.json({ ok: true, revision: "b".repeat(64), pairs: [], requiresModelRefresh: true });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  fire(nodes, "click", deleteButtons(nodes)[0]);
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].pairs, []);
+  assert.match(nodes.get("status").textContent, /已热保存/);
 });
 
 test("control page: 401 shows the return-to-Magpie link and never mints a token", async () => {
@@ -1324,11 +1375,11 @@ test("a11y: every delete key is named after its pair, not just 删除", async ()
   });
   await settle();
   const buttons = deleteButtons(nodes);
-  assert.equal(buttons.length, 1);
-  assert.equal(buttons[0].textContent, "删除", "the visible text stays short");
-  assert.equal(buttons[0].getAttribute("aria-label"), "删除组合 solo");
-  // The auto lane has no key at all.
-  assert.equal(rowNodes(nodes)[0].children.some((child) => walk(child, (n) => n.dataset && n.dataset.action === "delete").length), false);
+  assert.equal(buttons.length, 2);
+  assert.deepEqual(buttons.map((button) => button.textContent), ["删除", "删除"]);
+  assert.deepEqual(buttons.map((button) => button.getAttribute("aria-label")), ["删除组合 auto", "删除组合 solo"]);
+  // Every row, including an explicit auto row, carries its own delete key.
+  assert.equal(rowNodes(nodes)[0].children.some((child) => walk(child, (n) => n.dataset && n.dataset.action === "delete").length), true);
 });
 
 test("a11y: the row error is announced, associated with its control and not color-only", async () => {
@@ -1460,7 +1511,7 @@ test("reconciliation: deleting one row keeps the OTHER rows' DOM (focus survives
   // The user is keyboard-focusing the third row's lead select, with the
   // dropdown open, and deletes the SECOND row.
   let focused = duoLead;
-  fire(nodes, "click", deleteButtons(nodes)[0]);
+  fire(nodes, "click", deleteButtons(nodes)[1]);
   await settle();
 
   const after = rowNodes(nodes);
@@ -1474,7 +1525,7 @@ test("reconciliation: deleting one row keeps the OTHER rows' DOM (focus survives
   const optionIds = walk(duoLead, (n) => n.value && n.className !== "pair-row" && n.textContent.includes("/")).length;
   assert.ok(optionIds > 0, "the reused select still holds its options");
   // DOM order matches state order.
-  assert.deepEqual(after.map((row) => badgeOf(row).textContent), ["auto · 默认车道", "duo"]);
+  assert.deepEqual(after.map((row) => badgeOf(row).textContent), ["auto", "duo"]);
 });
 
 test("reconciliation: adding a row creates ONE row node and leaves the others alone", async () => {
@@ -1714,7 +1765,7 @@ test("C1 hot save: additions and deletions made while pending are preserved", as
   assert.equal(posts.length, 1);
 
   // Delete the second row and add a new one while the POST is pending.
-  fire(nodes, "click", deleteButtons(nodes)[0]);
+  fire(nodes, "click", deleteButtons(nodes)[1]);
   await settle();
   click(nodes.get("add-pair"));
   await settle();
@@ -1724,7 +1775,7 @@ test("C1 hot save: additions and deletions made while pending are preserved", as
   await settle();
   const rows = rowNodes(nodes);
   assert.equal(rows.length, 2);
-  assert.deepEqual(rows.map((row) => badgeOf(row).textContent), ["auto · 默认车道", badgeOf(rows[1]).textContent]);
+  assert.deepEqual(rows.map((row) => badgeOf(row).textContent), ["auto", badgeOf(rows[1]).textContent]);
   const newId = badgeOf(rows[1]).textContent;
   assert.match(newId, /^p-/);
   assert.equal(rows.some((row) => badgeOf(row).textContent === "solo"), false, "the deleted row is not resurrected");
@@ -2085,7 +2136,7 @@ test("C2 launcher: 双缺 hydrates ready with add enabled and save locked", asyn
     models: CATALOG,
   });
   await settle();
-  assert.equal(rowNodes(nodes).length, 1);
+  assert.equal(rowNodes(nodes).length, 0);
   assert.equal(nodes.get("add-pair").disabled, false);
   assert.equal(nodes.get("save").disabled, true);
   assert.equal(nodes.get("reset-pairs").disabled, false);
@@ -2318,8 +2369,8 @@ test("workflow save: swarm/advisor rows emit workflow + options, fusion omits th
   });
   assert.equal("workflow" in payload.pairs[3], false, "fusion omits workflow");
   assert.equal("workflowOptions" in payload.pairs[3], false, "empty fusion options are omitted");
-  assert.equal(payload.leadModel, LEAD);
-  assert.equal(payload.workerModel, WORKER);
+  assert.equal(payload.leadModel, "");
+  assert.equal(payload.workerModel, "");
 });
 
 test("workflow options: fusion keeps maxVerifierSteps; unknown and irrelevant fields never leak", async () => {
@@ -2725,7 +2776,7 @@ test("F1 static: three compact mode cards, radio CSS/notes, CSP scripts and heig
     assert.match(html, new RegExp(`<button[^>]*id="create-${workflow}"[^>]*disabled`));
     assert.match(html, new RegExp(`id="links-${workflow}"[^>]*hidden`));
   }
-  assert.match(html, /auto 是默认车道，不可删，可用任一模式/);
+  assert.match(html, /没有内置默认组合/);
   assert.match(html, /草稿尚未生效，请先「保存组合」/);
   assert.match(html, /重新获取模型/);
   assert.match(html, /id="dirty"[^>]*hidden/);
@@ -2739,7 +2790,7 @@ test("F1 static: three compact mode cards, radio CSS/notes, CSP scripts and heig
   assert.doesNotMatch(js, /dataset\.signature|data-signature/, "catalog versions stay out of DOM attributes");
 });
 
-test("F1 mode cards: only-auto leaves all three unconfigured and never auto-writes", async () => {
+test("F1 mode cards: an explicit auto row is an ordinary Fusion row and rendering never writes", async () => {
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   const { nodes, calls, windowHandlers } = runPanel({
     provider: { id: "fusion", name: "Fusion" },
@@ -2748,7 +2799,11 @@ test("F1 mode cards: only-auto leaves all three unconfigured and never auto-writ
   });
   await settle();
   assert.equal(nodes.get("workflow-cards").hidden, false);
-  for (const workflow of ["fusion", "swarm", "advisor"]) {
+  assert.equal(nodes.get("state-fusion").textContent, "已保存");
+  assert.equal(nodes.get("links-fusion").hidden, false);
+  assert.equal(modeLinksOf(nodes, "fusion").length, 1);
+  assert.equal(nodes.get("create-fusion").hidden, true);
+  for (const workflow of ["swarm", "advisor"]) {
     assert.equal(nodes.get(`state-${workflow}`).textContent, "未配置");
     assert.equal(nodes.get(`links-${workflow}`).hidden, true);
     assert.equal(modeLinksOf(nodes, workflow).length, 0);
@@ -2770,11 +2825,12 @@ test("F1 mode cards: configured mode links show name + call id and focus the mat
   });
   await settle();
   assert.equal(nodes.get("workflow-cards").hidden, false);
-  assert.equal(nodes.get("state-fusion").textContent, "未配置");
+  assert.equal(nodes.get("state-fusion").textContent, "已保存");
   assert.equal(nodes.get("state-swarm").textContent, "已保存");
   assert.equal(nodes.get("state-advisor").textContent, "未配置");
   assert.equal(nodes.get("create-swarm").hidden, true, "an existing mode row uses a link, not create");
-  assert.equal(nodes.get("create-fusion").hidden, false);
+  assert.equal(nodes.get("create-fusion").hidden, true);
+  assert.equal(nodes.get("create-advisor").hidden, false);
   assert.equal(nodes.get("links-swarm").hidden, false);
 
   const links = modeLinksOf(nodes, "swarm");
@@ -2792,6 +2848,21 @@ test("F1 mode cards: configured mode links show name + call id and focus the mat
   assert.equal(callIdOf(target).textContent, "调用 id: fusion/sw1");
 });
 
+test("F1 one-click create: a blank base row still uses the legacy worker fallback", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { leadModel: LEAD, workerModel: WORKER, pairs: [{ id: "blank", lead: "", worker: "" }] },
+    models: CATALOG,
+  });
+  await settle();
+  click(nodes.get("create-swarm"));
+  await settle();
+  const rows = rowNodes(nodes);
+  assert.equal(rows.length, 2, "the existing blank row stays and a draft row is appended");
+  assert.equal(pickerOf(rows[1], "lead").value, LEAD);
+  assert.equal(pickerOf(rows[1], "worker").value, WORKER);
+});
+
 test("F1 one-click create: Swarm/Advisor/Fusion are local drafts with preferred ids and save explicitly", async () => {
   const autoRow = {
     id: "auto",
@@ -2802,29 +2873,32 @@ test("F1 one-click create: Swarm/Advisor/Fusion are local drafts with preferred 
   };
   const { nodes, calls, windowHandlers } = runPanel({
     provider: { id: "fusion", name: "Fusion" },
-    options: { pairs: [autoRow] },
+    options: { leadModel: LEAD, workerModel: WORKER, pairs: [autoRow] },
     models: CATALOG,
   });
   await settle();
+  fire(nodes, "click", deleteButtons(nodes)[0]);
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0, "the legacy auto row is deleted locally before creating modes");
 
   click(nodes.get("create-swarm"));
   await settle();
   let rows = rowNodes(nodes);
-  assert.equal(rows.length, 2);
-  assert.equal(badgeOf(rows[1]).textContent, "swarm");
-  assert.equal(callIdOf(rows[1]).textContent, "调用 id: fusion/swarm");
-  assert.equal(modeBadgeOf(rows[1]).textContent, "Swarm");
-  assert.equal(checkedWorkflowOf(rows[1]), "swarm");
-  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "lead")).textContent, "协调者");
-  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "worker")).textContent, "工人");
-  assert.equal(pickerOf(rows[1], "lead").value, LEAD);
-  assert.equal(pickerOf(rows[1], "worker").value, WORKER);
-  assert.equal(optionGroupOf(rows[1], "swarm").hidden, false);
-  assert.equal(optionControlOf(rows[1], "maxWorkers").value, "3", "no workflowOptions inherited from auto");
-  assert.equal(optionControlOf(rows[1], "verifierModel").value, "");
-  assert.equal(draftBadgeOf(rows[1]).hidden, false);
-  assert.equal(draftBadgeOf(rows[1]).textContent, "草稿");
-  assert.equal(pickerOf(rows[1], "lead").focusCount, 1, "the new row's Lead control receives focus");
+  assert.equal(rows.length, 1);
+  assert.equal(badgeOf(rows[0]).textContent, "swarm");
+  assert.equal(callIdOf(rows[0]).textContent, "调用 id: fusion/swarm");
+  assert.equal(modeBadgeOf(rows[0]).textContent, "Swarm");
+  assert.equal(checkedWorkflowOf(rows[0]), "swarm");
+  assert.equal(labelForOf(rows[0], pickerOf(rows[0], "lead")).textContent, "协调者");
+  assert.equal(labelForOf(rows[0], pickerOf(rows[0], "worker")).textContent, "工人");
+  assert.equal(pickerOf(rows[0], "lead").value, LEAD);
+  assert.equal(pickerOf(rows[0], "worker").value, WORKER);
+  assert.equal(optionGroupOf(rows[0], "swarm").hidden, false);
+  assert.equal(optionControlOf(rows[0], "maxWorkers").value, "3", "no workflowOptions inherited from auto");
+  assert.equal(optionControlOf(rows[0], "verifierModel").value, "");
+  assert.equal(draftBadgeOf(rows[0]).hidden, false);
+  assert.equal(draftBadgeOf(rows[0]).textContent, "草稿");
+  assert.equal(pickerOf(rows[0], "lead").focusCount, 1, "the new row's Lead control receives focus");
   assert.equal(nodes.get("state-swarm").textContent, "草稿");
   assert.equal(nodes.get("create-swarm").hidden, true);
   assert.equal(nodes.get("create-advisor").hidden, false);
@@ -2836,27 +2910,27 @@ test("F1 one-click create: Swarm/Advisor/Fusion are local drafts with preferred 
   click(nodes.get("create-advisor"));
   await settle();
   rows = rowNodes(nodes);
-  assert.equal(rows.length, 3);
-  assert.equal(badgeOf(rows[2]).textContent, "advisor");
-  assert.equal(callIdOf(rows[2]).textContent, "调用 id: fusion/advisor");
-  assert.equal(checkedWorkflowOf(rows[2]), "advisor");
-  assert.equal(labelForOf(rows[2], pickerOf(rows[2], "lead")).textContent, "主模型");
-  assert.equal(labelForOf(rows[2], pickerOf(rows[2], "worker")).textContent, "顾问");
-  assert.equal(pickerOf(rows[2], "lead").value, LEAD);
-  assert.equal(pickerOf(rows[2], "worker").value, WORKER);
+  assert.equal(rows.length, 2);
+  assert.equal(badgeOf(rows[1]).textContent, "advisor");
+  assert.equal(callIdOf(rows[1]).textContent, "调用 id: fusion/advisor");
+  assert.equal(checkedWorkflowOf(rows[1]), "advisor");
+  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "lead")).textContent, "主模型");
+  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "worker")).textContent, "顾问");
+  assert.equal(pickerOf(rows[1], "lead").value, LEAD);
+  assert.equal(pickerOf(rows[1], "worker").value, WORKER);
   assert.equal(nodes.get("state-advisor").textContent, "草稿");
   assert.deepEqual(calls.set, []);
 
   click(nodes.get("create-fusion"));
   await settle();
   rows = rowNodes(nodes);
-  assert.equal(rows.length, 4);
-  assert.equal(badgeOf(rows[3]).textContent, "fusion");
-  assert.equal(callIdOf(rows[3]).textContent, "调用 id: fusion/fusion");
-  assert.equal(checkedWorkflowOf(rows[3]), "fusion");
-  assert.equal(labelForOf(rows[3], pickerOf(rows[3], "lead")).textContent, "Lead");
-  assert.equal(labelForOf(rows[3], pickerOf(rows[3], "worker")).textContent, "Sidekick");
-  assert.equal(draftBadgeOf(rows[3]).hidden, false);
+  assert.equal(rows.length, 3);
+  assert.equal(badgeOf(rows[2]).textContent, "fusion");
+  assert.equal(callIdOf(rows[2]).textContent, "调用 id: fusion/fusion");
+  assert.equal(checkedWorkflowOf(rows[2]), "fusion");
+  assert.equal(labelForOf(rows[2], pickerOf(rows[2], "lead")).textContent, "Lead");
+  assert.equal(labelForOf(rows[2], pickerOf(rows[2], "worker")).textContent, "Sidekick");
+  assert.equal(draftBadgeOf(rows[2]).hidden, false);
   assert.equal(nodes.get("state-fusion").textContent, "草稿");
   assert.deepEqual(calls.set, [], "all three one-click rows remain local until the explicit save");
   assert.equal(nodes.get("feed-note").textContent, "");
@@ -2866,24 +2940,23 @@ test("F1 one-click create: Swarm/Advisor/Fusion are local drafts with preferred 
   await settle();
   assert.equal(calls.set.length, 1);
   const payload = plainClone(calls.set[0]);
-  assert.deepEqual(payload.pairs.map((pair) => pair.id), ["auto", "swarm", "advisor", "fusion"]);
-  assert.deepEqual(payload.pairs[0], autoRow, "the untouched auto row passes through verbatim");
-  assert.equal(payload.pairs[1].name, "Swarm · kimi-k31+hy4flash");
-  assert.equal(payload.pairs[1].workflow, "swarm");
-  assert.equal(payload.pairs[1].lead, LEAD);
-  assert.equal(payload.pairs[1].worker, WORKER);
+  assert.deepEqual(payload.pairs.map((pair) => pair.id), ["swarm", "advisor", "fusion"]);
+  assert.equal(payload.pairs[0].name, "Swarm · kimi-k31+hy4flash");
+  assert.equal(payload.pairs[0].workflow, "swarm");
+  assert.equal(payload.pairs[0].lead, LEAD);
+  assert.equal(payload.pairs[0].worker, WORKER);
+  assert.equal("workflowOptions" in payload.pairs[0], false);
+  assert.equal(payload.pairs[1].name, "Advisor · kimi-k31+hy4flash");
+  assert.equal(payload.pairs[1].workflow, "advisor");
   assert.equal("workflowOptions" in payload.pairs[1], false);
-  assert.equal(payload.pairs[2].name, "Advisor · kimi-k31+hy4flash");
-  assert.equal(payload.pairs[2].workflow, "advisor");
+  assert.equal(payload.pairs[2].name, "Fusion · kimi-k31+hy4flash");
+  assert.equal("workflow" in payload.pairs[2], false);
   assert.equal("workflowOptions" in payload.pairs[2], false);
-  assert.equal(payload.pairs[3].name, "Fusion · kimi-k31+hy4flash");
-  assert.equal("workflow" in payload.pairs[3], false);
-  assert.equal("workflowOptions" in payload.pairs[3], false);
-  assert.equal(payload.leadModel, LEAD);
-  assert.equal(payload.workerModel, WORKER);
+  assert.equal(payload.leadModel, "");
+  assert.equal(payload.workerModel, "");
 
   rows = rowNodes(nodes);
-  assert.ok(rows.slice(1).every((row) => draftBadgeOf(row).hidden === true), "saved rows stop being drafts");
+  assert.ok(rows.every((row) => draftBadgeOf(row).hidden === true), "saved rows stop being drafts");
   assert.equal(nodes.get("dirty").hidden, true);
   assert.equal(nodes.get("state-swarm").textContent, "已保存");
   assert.equal(nodes.get("state-advisor").textContent, "已保存");
@@ -2940,7 +3013,7 @@ test("F1 mode ids: conflicts and deleted/used ids use -2/-3, and MAX_PAIRS disab
   await settle();
   let rows = rowNodes(firstRun.nodes);
   assert.equal(badgeOf(rows[2]).textContent, "swarm-2", "existing swarm id forces -2");
-  fire(firstRun.nodes, "click", deleteButtons(firstRun.nodes)[1]);
+  fire(firstRun.nodes, "click", deleteButtons(firstRun.nodes)[2]);
   await settle();
   assert.equal(rowNodes(firstRun.nodes).length, 2);
   assert.equal(firstRun.nodes.get("create-swarm").hidden, false);
@@ -2966,7 +3039,7 @@ test("F1 mode ids: conflicts and deleted/used ids use -2/-3, and MAX_PAIRS disab
   await settle();
   assert.equal(badgeOf(rowNodes(thirdRun.nodes)[3]).textContent, "swarm-3");
 
-  const many = Array.from({ length: 11 }, (_, index) => ({ id: `row${index}`, lead: LEAD, worker: WORKER }));
+  const many = Array.from({ length: 12 }, (_, index) => ({ id: `row${index}`, lead: LEAD, worker: WORKER }));
   const full = runPanel({
     provider: { id: "fusion", name: "Fusion" },
     options: { pairs: many },
@@ -3011,8 +3084,13 @@ test("F1 radio switch updates labels/cards/name/draft, preserves the radio DOM/f
   const radiosBefore = workflowRadiosOf(customRow);
   const swarmRadio = radiosBefore.find((radio) => radio.value === "swarm");
   swarmRadio.focus();
-  assert.equal(modeLinksOf(nodes, "fusion").length, 1);
-  assert.equal(walk(modeLinksOf(nodes, "fusion")[0], (n) => n.className === "mode-name")[0].textContent, "我的自定义");
+  assert.equal(modeLinksOf(nodes, "fusion").length, 2);
+  assert.ok(
+    modeLinksOf(nodes, "fusion").some(
+      (link) => walk(link, (n) => n.className === "mode-name")[0].textContent === "我的自定义",
+    ),
+    "the custom row has its own Fusion link next to the ordinary auto row",
+  );
   assert.equal(draftBadgeOf(customRow).hidden, true);
   assert.equal(nodes.get("dirty").hidden, true);
 
@@ -3030,10 +3108,10 @@ test("F1 radio switch updates labels/cards/name/draft, preserves the radio DOM/f
   assert.equal(modeBadgeOf(rows[1]).textContent, "Swarm");
   assert.match(rowNameOf(rows[1]).textContent, /^Swarm · /);
   assert.equal(draftBadgeOf(rows[1]).hidden, false);
-  assert.equal(nodes.get("state-fusion").textContent, "未配置");
+  assert.equal(nodes.get("state-fusion").textContent, "已保存");
   assert.equal(nodes.get("state-swarm").textContent, "草稿");
   assert.equal(nodes.get("state-advisor").textContent, "未配置");
-  assert.equal(nodes.get("create-fusion").hidden, false, "the moved row leaves Fusion unconfigured");
+  assert.equal(nodes.get("create-fusion").hidden, true, "the untouched auto row still configures Fusion");
   assert.equal(nodes.get("create-swarm").hidden, true);
   assert.equal(walk(modeLinksOf(nodes, "swarm")[0], (n) => n.className === "mode-link-go")[0].textContent, "继续编辑");
   assert.equal(nodes.get("dirty").hidden, false);
@@ -3152,8 +3230,8 @@ test("F1 duplicate id: both rows render, the duplicate carries alert/ARIA wiring
   assert.equal(pickerOf(rows[2], "lead").getAttribute("aria-invalid"), null);
   assert.equal(nodes.get("state-fusion").textContent, "草稿");
   const links = modeLinksOf(nodes, "fusion");
-  assert.equal(links.length, 2);
-  assert.equal(walk(links[1], (n) => n.className === "mode-link-go")[0].textContent, "查看错误");
+  assert.equal(links.length, 3);
+  assert.equal(walk(links[2], (n) => n.className === "mode-link-go")[0].textContent, "查看错误");
   click(nodes.get("save"));
   await settle();
   assert.deepEqual(calls.set, []);
@@ -3189,7 +3267,7 @@ test("F1 add/delete focus: new row focuses Lead, delete moves focus to the neigh
   assert.ok(newLead.scrollCount >= 1);
   assert.equal(badgeOf(rows[3]).textContent.startsWith("p-"), true);
 
-  fire(nodes, "click", deleteButtons(nodes)[2]);
+  fire(nodes, "click", deleteButtons(nodes)[3]);
   await settle();
   rows = rowNodes(nodes);
   assert.equal(rows.length, 3);
@@ -3199,7 +3277,7 @@ test("F1 add/delete focus: new row focuses Lead, delete moves focus to the neigh
   assert.ok(twoLead.focusCount >= 1, "deleting the last row focuses the previous neighbor's Lead");
   assert.ok(twoLead.scrollCount >= 1);
 
-  fire(nodes, "click", deleteButtons(nodes)[0]);
+  fire(nodes, "click", deleteButtons(nodes)[1]);
   await settle();
   rows = rowNodes(nodes);
   assert.equal(rows.length, 2);
@@ -3352,7 +3430,7 @@ test("F1 legacy delayed save: deletes/adds/edits during options.set keep ids/bas
   assert.equal(plainClone(calls.set[0]).pairs[0].worker, "glm/glm-5.3");
 
   // Delete the second row and add a brand-new row while the set is pending.
-  fire(nodes, "click", deleteButtons(nodes)[0]);
+  fire(nodes, "click", deleteButtons(nodes)[1]);
   await settle();
   click(nodes.get("add-pair"));
   await settle();
@@ -3369,7 +3447,7 @@ test("F1 legacy delayed save: deletes/adds/edits during options.set keep ids/bas
   await settle();
   rows = rowNodes(nodes);
   assert.equal(rows.length, 2);
-  assert.deepEqual(rows.map((row) => badgeOf(row).textContent), ["auto · 默认车道", newId]);
+  assert.deepEqual(rows.map((row) => badgeOf(row).textContent), ["auto", newId]);
   assert.equal(rows.some((row) => badgeOf(row).textContent === "solo"), false);
   assert.equal(draftBadgeOf(rows[1]).hidden, false, "the new row stays a draft after the earlier snapshot saved");
   assert.equal(draftBadgeOf(rows[0]).hidden, true, "the unchanged auto row adopts the saved snapshot");
@@ -3527,7 +3605,9 @@ test("F1 control loading: cards show 加载中, status is explicit, and the firs
   catalogPending.resolve();
   await settle();
   assert.equal(rowNodes(nodes).length, 1);
-  for (const workflow of ["fusion", "swarm", "advisor"]) {
+  assert.equal(nodes.get("state-fusion").textContent, "已保存");
+  assert.equal(nodes.get("create-fusion").hidden, true);
+  for (const workflow of ["swarm", "advisor"]) {
     assert.equal(nodes.get(`state-${workflow}`).textContent, "未配置");
     assert.equal(nodes.get(`create-${workflow}`).hidden, false);
     assert.equal(nodes.get(`create-${workflow}`).disabled, false);

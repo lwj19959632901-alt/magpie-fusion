@@ -727,10 +727,10 @@ test("plugin wiring: modelsCatalog:false disables the refresher entirely", async
 // ---- config() model declarations -------------------------------------------
 
 describe("config() model declarations", () => {
-  it("declares the auto model with reasoning and a single max variant", async (t) => {
+  it("declares each configured pair model with reasoning and a single max variant", async (t) => {
     const dir = tempDir(t);
-    // An absent pairs file: the user's real ~/.magpie-fusion/pairs.json
-    // must not change the outcome (and must not be read at all).
+    // An explicit pairs table: the user's real ~/.magpie-fusion/pairs.json
+    // must not change the outcome.
     const previous = process.env.FUSION_PAIRS_FILE;
     process.env.FUSION_PAIRS_FILE = path.join(dir, "pairs.json");
     t.after(() => {
@@ -746,12 +746,14 @@ describe("config() model declarations", () => {
         pairsFeed: false,
         modelsCatalogFile: path.join(dir, "models.js"),
       },
-      {},
+      { pairs: [{ id: "solo", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
     );
     const config = {};
     await plugin.config(config);
-    const auto = config.provider.fusion.models.auto;
-    assert.equal(auto.reasoning, true);
-    assert.deepEqual(auto.variants, { max: {} });
+    const models = config.provider.fusion.models;
+    assert.deepEqual(Object.keys(models), ["solo"]);
+    const solo = models.solo;
+    assert.equal(solo.reasoning, true);
+    assert.deepEqual(solo.variants, { max: {} });
   });
 });

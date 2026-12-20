@@ -2,25 +2,50 @@
 
 **Weave** publishes **three multi-model workflows — Fusion, Swarm and Advisor** —
 as a **Magpie provider plugin**: every preset pair is exposed as one model id
-(built-in `fusion/auto`) and selects its workflow with `workflow`. A request
+(`fusion/<pair id>`; no built-in default pair) and selects its workflow with `workflow`. A request
 enters Magpie, the plugin orchestrates in-process (planning, delegation, shared
 board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.20.0` (user-facing name **Weave**; repo/package name
+- Version: `0.20.1` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `fusion`, model prefix `fusion/*`, data dir
   `~/.magpie-fusion` and SQLite schema stay compatible — no migration for 0.13
   users.)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
 
+## 0.20.1 Built-in auto lane removed and local telemetry off (2026-12-20)
+
+- **No built-in or forced `auto`**: `pairs.mjs` no longer requires or injects an
+  `auto` row; an empty `pairs: []` in a hot file is a valid empty pair table,
+  and a missing/malformed file with no legacy `leadModel` also yields an empty
+  table. `auto` is now just an ordinary explicit id — editable, deletable, with
+  no special badge or protected lane (a legacy non-hot document still keeps the
+  old rule that non-empty `leadModel`/`workerModel` override an explicit auto
+  row); unknown/deleted model ids fall back to the first available pair (an
+  empty table returns HTTP 400: no `leadModel` configured). Every panel row is deletable,
+  legacy options saves clear `leadModel`/`workerModel`, the CLI removes any id,
+  and the three mode cards count actual rows (an explicit auto row counts as Fusion).
+  Legacy options saves refuse an emptied table so `[]` cannot silently mean
+  "reset to pairs.json".
+- **Local telemetry writes off**: the Weave engine creates its store with
+  `telemetry:false` by default, so no new rows go into the local
+  `gateway_usage`, `gateway_worker_calls` or `gateway_receipts` tables and their
+  read models return empty/zero shapes; task state, event history and the Swarm
+  board still persist. Weave still has no outbound telemetry;
+  `createFusionEngine({telemetry:true})` opts back in, while direct
+  `createGatewayStore` keeps its historical `true` default. Existing rows are
+  not deleted automatically.
+- **Verification**: tests cover the no-default-auto behavior, empty pair tables,
+  explicit-auto deletion and telemetry-off by default.
+
 ## 0.20.0 full-stack optimization (2026-12-20)
 
 Checked against Magpie 0.1.6912–0.1.6923 (the only plugin-side change in that range is folder-plugin discovery via `magpie-plugin.json`; the plugin runtime contract, `also` routing and protocol mapping are unchanged; release 0.1.6923 is a TUI-only change (tuidrive screen-read optimization); isolated gateway smoke measured on the latest release 0.1.6923):
 
-- **Native OpenAI Responses API**: every model declares `also: ["@ai-sdk/openai"]` alongside its existing `npm: "@ai-sdk/anthropic"` (Anthropic Messages), so Magpie relays `/v1/responses` straight to the plugin `fetch`; `/v1/models` now lists both `/v1/responses` and `/v1/messages` in `fusion/auto.native_endpoints`. New `gateway/responses-codec.mjs` normalizes requests (`instructions` / `input` / `tools` / `function_call` / `function_call_output` / `max_output_tokens`), produces Responses JSON and SSE events (`response.created` / `in_progress` / `output_item.*` / `content_part.*` / `output_text.*` / `function_call_arguments.*` / `completed` / `failed`, with monotonic `sequence_number`), and returns Responses error envelopes for malformed input, cancel/499, 503 and generic 500. Dialect detection order: explicit header/body → Responses markers → OpenAI markers → endpoint path (`/responses`, `/chat/completions`) → Anthropic default. Hosts without `also` support (or an old plugin) still get Magpie's Anthropic translation path for `/v1/responses` (verified). `compaction` / `seals` are intentionally not declared.
-- **Explicit three-mode panel entry**: the Weave panel now opens with Fusion / Swarm / Advisor mode cards showing each mode's state (unconfigured / saved / draft), its saved or draft pairs with call id `fusion/<id>`, and focus-on-edit links; a one-click create button appears only when that mode has no named pair yet (drafts clone the auto or first usable pair's role models, reuse no id in the session, and take effect only after Save). Each row's workflow selector is now a three-way segmented control; added an unsaved-changes indicator, reset confirmation, loading status and narrow-screen layout.
+- **Native OpenAI Responses API**: every model declares `also: ["@ai-sdk/openai"]` alongside its existing `npm: "@ai-sdk/anthropic"` (Anthropic Messages), so Magpie relays `/v1/responses` straight to the plugin `fetch`; `/v1/models` now lists both `/v1/responses` and `/v1/messages` in `fusion/<id>.native_endpoints`. New `gateway/responses-codec.mjs` normalizes requests (`instructions` / `input` / `tools` / `function_call` / `function_call_output` / `max_output_tokens`), produces Responses JSON and SSE events (`response.created` / `in_progress` / `output_item.*` / `content_part.*` / `output_text.*` / `function_call_arguments.*` / `completed` / `failed`, with monotonic `sequence_number`), and returns Responses error envelopes for malformed input, cancel/499, 503 and generic 500. Dialect detection order: explicit header/body → Responses markers → OpenAI markers → endpoint path (`/responses`, `/chat/completions`) → Anthropic default. Hosts without `also` support (or an old plugin) still get Magpie's Anthropic translation path for `/v1/responses` (verified). `compaction` / `seals` are intentionally not declared.
+- **Explicit three-mode panel entry**: the Weave panel now opens with Fusion / Swarm / Advisor mode cards showing each mode's state (unconfigured / saved / draft), its saved or draft pairs with call id `fusion/<id>`, and focus-on-edit links; a one-click create button appears only when that mode has no named pair yet (drafts clone the first usable pair or legacy option roles, reuse no id in the session, and take effect only after Save). Each row's workflow selector is now a three-way segmented control; added an unsaved-changes indicator, reset confirmation, loading status and narrow-screen layout.
 - **Control service and engine lifecycle**: `probeFusionService` bounds connect/headers/body with one deadline; the control page template is self-checked, `Origin: null` CORS is limited to JSON APIs, errors are sanitized, and aborted/oversized bodies are handled. `dispose()` is idempotent, rejects new leases with 503, aborts active turns and drains with a bounded wait before force-closing; leases release in `onSettled`. The config signature covers `leadModel` / `workerModel` / `pairs`, route derivation is cached by signature, control-service ports fail fast on invalid values, metadata write failures are non-fatal, EADDRINUSE probes health / read-only standby with exponential backoff; SSE boundaries, late JSON errors, 499 aborts, generic 500 text, headers and content-length are hardened.
 - **Backend reliability**: coordinator abort/eviction safety; session-bridge cancel classification and downstream CoW fix; storage idempotent caps, state cache, indexes, `PAUSED` opt-in and `error` column; pairs/models revision TTL caches, collision-free `engineCacheKey`, model-refresh close abort; LLM SSE incremental parsing rewritten as a cursor scan.
 - **Verification**: see Tests below; isolated Magpie 0.1.6923 smoke passed 10/10 (Anthropic non-stream/stream regression, Responses non-stream/stream, multi-block upstream text merge, tool call/result round-trip, streaming tool call, error envelope).
@@ -113,7 +138,7 @@ magpie plugin login fusion
 ```
 
 After installing, `curl http://127.0.0.1:3425/v1/models | grep fusion` should
-list `"id":"fusion/auto"`. Full documentation (Chinese) lives in
+list the corresponding `"id":"fusion/<pair id>"` once at least one pair is configured (there is no built-in `fusion/auto` as of 0.20.1). Full documentation (Chinese) lives in
 [README.md](README.md) and [gateway/plugin/README.md](gateway/plugin/README.md).
 
 ## Configuration (options)
@@ -166,7 +191,9 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
-Measured for 0.20.0 (2026-12-20): engine/workflow layer `412/412` pass, plugin
-layer `331/331` pass, `git diff --check` clean; isolated Magpie 0.1.6923 smoke
-`10/10` pass (Anthropic and native Responses JSON/SSE, multi-block upstream text
-merge, tool round-trip, streaming tool call, error envelope).
+Measured for 0.20.1 (2026-12-20): engine/workflow layer `415/415` pass, plugin
+layer `336/336` pass, `git diff --check` clean; isolated Magpie 0.1.6925 smoke
+`11/11` pass (Anthropic and native Responses JSON/SSE, multi-block upstream text
+merge, tool round-trip, streaming tool call, error envelope, legacy `fusion/auto`
+absent), with `gateway_tasks` rows present and all three local telemetry tables
+at 0 rows during the isolated smoke.

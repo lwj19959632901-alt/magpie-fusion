@@ -18,18 +18,19 @@
 //                pairs.json, but schema-v2 `hot:true` outranks it (see pairs.mjs).
 //   servicePort  loopback control-service port (default 39427; 0 in tests).
 // lead/worker must belong to a Magpie provider; "fusion/..." is refused
-// (self-loop). The panel (panel.js) keeps leadModel/workerModel in step with
-// the saved table's auto row.
+// (self-loop). The panel (panel.js) saves the pair table and clears the
+// legacy leadModel/workerModel options.
 //
 // Magpie's plugin settings edit options as a raw JSON textarea (assets/
 // plugins.js optionsEditor), so there is no model picker there. The provider
 // panel (panel.html) is that picker. Besides it, every preset pair in
 // ~/.magpie-fusion/pairs.json (override: FUSION_PAIRS_FILE) is registered
 // as its own model id; choosing that model in Magpie's model list switches the
-// pair. The built-in "auto" pair is exactly the two options above, so the
-// legacy "fusion/auto" id keeps working. A non-empty option now also overrides
-// a FILE-defined auto pair's lead/worker (pairs.mjs), which is what the
-// provider panel (panel.html) writes. See pairs.mjs / pairs-cli.mjs.
+// pair. There is no built-in default pair: an "auto" row exists only when
+// explicitly listed, a legacy non-hot file keeps the old rule that non-empty
+// leadModel/workerModel override an explicit auto row, and legacy option roles
+// synthesize a fallback auto row only when no usable file/options table exists
+// (pairs.mjs). See pairs.mjs / pairs-cli.mjs.
 //
 // The provider panel's model list lives in .generated/models.js (servable like
 // a sibling of panel.html, but under a dot-prefixed directory the host's
@@ -796,7 +797,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     let lease;
     let pair;
     try {
-      // "auto" (optionally "fusion/auto"), or the id of any preset pair.
+      // Exact pair id ("fusion/" stripped); unknown ids fall back to the first pair.
       pair = pairForRequest(parsed.model);
       lease = acquireEngine(pair);
     } catch (err) {
@@ -835,8 +836,8 @@ export const FusionPlugin = async (input = {}, options = {}) => {
    * Pair list -> Magpie model map, shared by config() (registration at host
    * start) and provider.models() (the 「重新获取模型」 refresh) so the two can
    * never drift. fromEntries keeps ids like "__proto__" as own keys instead of
-   * hitting the prototype setter. The legacy id is always present, under its
-   * historical name when no pair name exists.
+   * hitting the prototype setter. Only actual pairs are registered; ids keep
+   * their historical naming when no pair name exists.
    *
    * Every pair advertises ITS OWN context/output limits, resolved in three
    * steps: the pair's explicit contextLimit/outputLimit, then the catalog
@@ -863,9 +864,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       if (pair?.name) model.name = pair.name;
       return model;
     };
-    const models = Object.fromEntries(pairs.map((pair) => [pair.id, modelFor(pair)]));
-    models[DEFAULT_PAIR_ID] ??= { ...AUTO_MODEL, limit: { ...AUTO_MODEL.limit } };
-    return models;
+    return Object.fromEntries(pairs.map((pair) => [pair.id, modelFor(pair)]));
   };
 
   /** Own-property assignment: an id of "__proto__" must not hit the setter. */

@@ -1,7 +1,7 @@
 # Weave（magpie-fusion）
 
 把 **Fusion / Swarm / Advisor 三种工作流**挂到 Magpie 上，按「一组预设对
-（pair）= 一个模型 id」暴露（内置 `fusion/auto`）。每条对用 `workflow`
+（pair）= 一个模型 id」暴露（`fusion/<pair id>`，没有内置默认组合）。每条对用 `workflow`
 选择工作流（缺省 `fusion`），并复用 `lead` / `worker` 两个模型槽。请求进入
 Magpie 后，插件在本进程内完成编排：规划、委派、共享看板、独立验收、顾问审阅；
 工具调用以 `tool_use` 注入客户端，由客户端原生执行后以 `tool_result` 续请求，
@@ -12,13 +12,30 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 `fusion/*`，所以已有 Magpie 配置、模型选择器里的 `fusion/...` 与数据目录
 `~/.magpie-fusion/` 无需迁移。
 
+## 0.20.1 移除旧 auto 默认车道与关闭本地遥测（2026-12-20）
+
+- **没有内置默认车道**：`pairs.mjs` 不再要求或注入 `auto` 行；hot 文件的
+  `pairs: []` 是合法空组合表；缺失/损坏文件在未设旧 `leadModel` 时也返回空表。
+  `auto` 只是普通显式 id：可编辑、可删除，无特殊徽章，CLI `remove auto` 与
+  其他 id 相同（仅旧式非 hot 文件保留旧选项覆盖显式 auto 行的兼容规则）；
+  未知/已删 id 回落到当前第一个可用组合（空表时请求返回 400：未配置 `leadModel`）。
+  面板每行都可删除；旧版 options 保存清空 `leadModel`/`workerModel`，且拒绝把
+  旧版组合删空后写 `[]`（`[]` 仍是「回到 pairs.json」哨兵；hot 文件空表不受影响）。
+  三张模式卡片按实际行统计，显式 auto 行算 Fusion。
+- **本地遥测默认关闭**：引擎创建 store 时默认 `telemetry:false`，
+  `gateway_usage` / `gateway_worker_calls` / `gateway_receipts` 三张统计表不再
+  写入新行，`usageForTask`/`usageByRole`/`listWorkerCalls`/`listReceipts`
+  返回空/全零；任务状态、事件溯源、Swarm 看板照常持久化。插件仍无任何外发遥测；
+  `createFusionEngine({telemetry:true})` 可显式开启，直接 `createGatewayStore`
+  默认仍为 `true` 兼容库调用；旧数据库里已有的统计行不会自动删除。
+
 ## 0.20.0 全栈优化（2026-12-20）
 
 针对 Magpie 0.1.6912–0.1.6923 复核（该区间插件侧仅新增文件夹型插件发现 `magpie-plugin.json`，插件运行时契约、`also` 路由与协议映射无变化；0.1.6923 release 仅 TUI 渲染改动（tuidrive 屏幕读取优化）；隔离网关按最新 release 0.1.6923 实测）：
 
 - **原生 OpenAI Responses API**：模型在原有 `npm: "@ai-sdk/anthropic"` 之上声明
   `also: ["@ai-sdk/openai"]`，`/v1/responses` 原样 relay 到插件 `fetch`；
-  `/v1/models` 的 `fusion/auto.native_endpoints` 同时列出 `/v1/responses` 与
+  `/v1/models` 的 `fusion/<id>.native_endpoints` 同时列出 `/v1/responses` 与
   `/v1/messages`。新增 `gateway/responses-codec.mjs`：请求归一化
   （`instructions` / `input` / `tools` / `function_call` / `function_call_output` /
   `max_output_tokens`）、Responses JSON、SSE 事件流（`response.created` /
@@ -30,7 +47,7 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
   （兼容路径已实测）。不声明 `compaction` / `seals`。
 - **三模式显式面板入口**：顶部 Fusion / Swarm / Advisor 三张模式卡片显示各模式
   状态（未配置 / 已保存 / 草稿）、已有组合与调用 id `fusion/<id>`，点击定位；
-  该模式尚无具名组合时提供「一键创建」草稿（克隆 auto 或首个可用组合的模型，
+  该模式尚无具名组合时提供「一键创建」草稿（克隆首个可用组合或旧选项的角色模型，
   新 id 同会话不复用，保存后生效）。行内 workflow 改为三选一分段控件，新增未保存
   提示、重置二次确认、加载状态与窄屏布局。
 - **控制服务与引擎生命周期**：`probeFusionService` 统一截止时间覆盖连接/头/慢
@@ -100,8 +117,8 @@ magpie plugin login fusion
 Weave 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 `magpie plugin add <仓库根目录或本目录路径>` 原地运行。
 
-安装后 `curl http://127.0.0.1:3425/v1/models | grep fusion` 应出现
-`"id":"fusion/auto"`。
+配置至少一条组合后，`curl http://127.0.0.1:3425/v1/models | grep fusion` 应出现
+对应的 `"id":"fusion/<组合 id>"`（0.20.1 起没有内置 `fusion/auto`）。
 
 > **代码布局依赖（必读）**：`gateway/plugin` 目录**不自包含**。`index.mjs` /
 > `engine.mjs` / `routes.mjs` 用相对路径复用仓库里的 `gateway/*.mjs` 与
@@ -153,12 +170,12 @@ Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切
   CLI 热保存或下一条请求重建 engine，在途请求继续旧 engine 直到流结束。
 - 模型显示名按工作流前缀生成：`Fusion · lead+worker` / `Swarm · ...` /
   `Advisor · ...`；未自定义名字的 pair 默认 `Fusion|Swarm|Advisor · <lead 短名>`。
-  内置 `fusion/auto` 无名字时仍叫 `Fusion (Lead+Worker)` 以兼容旧客户端。
+  0.20.1 起不再注入默认 `auto`；未配置任何组合时不会注册模型。
 
 🔴 **自环拒绝**：`fusion/...` 与裸 `fusion`（含 `:<effort>` / `[1m]` 后缀）一律拒绝
 （Lead 与 Worker 两路、Swarm verifier、leadFallbacks，构造时与每次出站 HTTP 前各
 断言一次），错误文案「lead/worker 不能指向 fusion 自身」。
-把 `leadModel` 配成 `fusion/auto` 等于让插件递归调用自己。选项值若不是合法模型引用
+把 `leadModel` 配成 `fusion/...` 等于让插件递归调用自己。选项值若不是合法模型引用
 （例如手改 `plugins.json` 写成 `kimi-k31/` 或 `/kimi-k31`），加载时会 **忽略该值并打
 一行 log**，不会让每个请求都 400；裸组名/裸模型 id（如 `kimi-k31`、`opus-anywhere`）
 是合法引用，会保留。
@@ -208,8 +225,8 @@ Weave 面板是**启动器**：先通过 Magpie 的 Fusion provider 授权门，
 ## 切换大脑 / 执行者 / 工作流
 
 「一个预设对 = 一个模型 id」：pairs 里有几条，供应商下就多出几个模型，
-在模型列表里换一个 id 就是换一组模型与工作流。选 `fusion/auto` 的那一组
-还可以直接在**供应商编辑页的 Weave 面板**里改（工作流选择 + 两个模型下拉 +
+在模型列表里换一个 id 就是换一组模型与工作流。任意一组（包括显式 id 为 `auto`
+的普通行）都可以直接在**供应商编辑页的 Weave 面板**里改（工作流选择 + 两个模型下拉 +
 按工作流显示的条件字段 + 保存，见下文「组合列表管理器」）。
 
 文件是 `~/.magpie-fusion/pairs.json`（可用 `FUSION_PAIRS_FILE` 覆盖路径），
@@ -218,7 +235,7 @@ Weave 面板是**启动器**：先通过 Magpie 的 Fusion provider 授权门，
 ```json
 {
   "pairs": [
-    { "id": "auto", "name": "Fusion · kimi+hy4flash", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" },
+    { "id": "kimi", "name": "Fusion · kimi+hy4flash", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" },
     { "id": "voyager", "name": "Fusion · 远航", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" },
     { "id": "swarm", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash",
       "workflow": "swarm", "workflowOptions": { "maxWorkers": 2, "verifierModel": "dumate/kimi-k31" } },
@@ -229,12 +246,11 @@ Weave 面板是**启动器**：先通过 Magpie 的 Fusion provider 授权门，
 ```
 
 `id` 只允许 `[A-Za-z0-9._-]`、1–40 字符，`lead`/`worker` 必须是
-`provider/model` 形式的非空 id，最多 12 条。`auto` 可以省略：插件会用
-`leadModel`/`workerModel` 两个选项自动注入，所以老的 `fusion/auto` 一直可用。
-provider 段是 `fusion` 的条目会被跳过（自环，和 options 里填 `fusion/...`
-同样拒绝）。完全不填插件选项也可以：只要文件里有可用配对，插件就直接用
-文件里的配置；只有「没填 `leadModel` 且文件里也没有可用配对」时才走历史上
-的 400。
+`provider/model` 形式的非空 id，最多 12 条。`auto` 不是保留或必需 id：0.20.1 起
+不再注入或要求默认车道，想用这个名字就显式写一条普通组合。provider 段是
+`fusion` 的条目会被跳过（自环，和 options 里填 `fusion/...` 同样拒绝）。
+完全不填插件选项也可以：只要文件里有可用配对，插件就直接用文件里的配置；
+既没填 `leadModel` 也没有可用配对时组合表为空（不注册模型）。
 
 ### 工作流细节（0.15）
 
@@ -314,27 +330,21 @@ provider 段是 `fusion` 的条目会被跳过（自环，和 options 里填 `fu
 1. **`pairs.json` 的 schema-v2 `hot:true` = 热保存事实源**：优先于所有插件选项；
    缺失/损坏则明确报错，绝不回退旧选项。见「热保存」。
 2. **插件选项 `pairs`（非空数组）= 旧版运行时事实源**：只有旧版回退
-   「保存组合」写它。非空时**整体遮蔽旧版
-   `pairs.json`**；schema-v2 `hot:true` 文件始终先检查并优先，CLI 在 hot 模式
-   的编辑仍然有效。旧版文件不被读取时，`leadModel`/`workerModel` 也不再覆盖
-   组合里的 auto（面板每次保存都会把这两个旧键同步成 auto 行的值；两边
-   不一致 = 手改过设置，以组合为准并打一行 log）。组合里缺 auto 行时按
-   两个旧选项注入。手编进 `pairs` 的坏行会在面板上显示**行内错误**并阻止
-   保存，不会无声丢行。
+   「保存组合」写它。非空时**整体遮蔽旧版 `pairs.json`**；schema-v2 `hot:true`
+   文件始终先检查并优先，CLI 在 hot 模式的编辑仍然有效。列表按原样使用，不再
+   注入或同步任何 auto 行；面板保存会把旧版 `leadModel`/`workerModel` 清空，
+   避免它们覆盖显式 auto 行。手编进 `pairs` 的坏行会在面板上显示**行内错误**
+   并阻止保存，不会无声丢行。
 3. **`pairs: []`（空数组）= 旧版显式回到文件侧**：只有旧版面板角落的
-   「回到 pairs.json」小链接会写它（CLI 和删除键都不会）。写后宿主重启，
-   `loadPairs` 回落到 `pairs.json`，遮蔽解除。
-4. **旧版 `pairs.json` 文件**：`leadModel`/`workerModel` 非空时继续按
-   「选项覆盖文件 auto」的老规则生效（见下节）。**reset（「回到 pairs.json」）
-   只清 `pairs`、不动这两个旧键**，所以 reset 后 auto 仍钉在最后一次面板
-   保存时同步进来的 `leadModel`/`workerModel` 上——想让文件里 auto 的原值
-   重新生效，需在 magpie 插件设置里把这两个键清空（或改回文件值）。
+   「回到 pairs.json」小链接会写它；旧版「保存组合」拒绝把组合表删空，避免误写
+   `[]`。写后宿主重启，`loadPairs` 回落到 `pairs.json`，遮蔽解除。
+4. **旧版 `pairs.json` 文件**：不再按旧选项注入 auto。若文件里显式写了 `auto`
+   且旧版 `leadModel`/`workerModel` 非空，仍按兼容规则覆盖该显式行（见下节）；
+   面板保存清空这两个旧键后不再覆盖。
 
-**`[]` 与 `[auto 行]` 的区别**：把组合删到只剩 auto 后保存，写的是
-**一行 `[auto]`** 而不是 `[]`——空数组会让 `config()` 把文件侧 feed 原样
-写回选项、刚删的行全部复活；一行 auto 才是真正的「只剩默认车道」。
-想回到文件就用「回到 pairs.json」，不要手工把 pairs 改成 `[]` 之外的
-任何东西来「取消」组合。
+**空组合表**：hot 文件的 `pairs: []` 是合法空表（不注册模型，请求返回 400：未配置 `leadModel`）；
+旧版 `options.pairs = []` 仍是「回到 pairs.json」哨兵，不是空表。想回到文件就用
+「回到 pairs.json」。
 
 **旧版遮蔽期间 CLI 的边界**：`pairs-cli` 编辑的是文件侧。旧版面板保存过
 （`pairs` 非空）之后，CLI 的 `set`/`remove` 不再影响实际路由，`list`
@@ -346,10 +356,11 @@ JSON textarea**，`pairs` 数组会原文整段显示在里面。要改组合请
 面板（下拉选择、删除键、保存校验），不要在这里手编——手编的坏行虽然
 不会 400，但会在面板上挂着行内错误直到修正。
 
-### 选项覆盖文件 auto（`pairs` 未设时的老规则）
+### 旧选项覆盖显式 auto 行（兼容规则）
 
-- **选项非空 → 覆盖文件**：面板写的就是 `leadModel`/`workerModel`，所以
-  `pairs.json` 里手写的 `auto` 不能反过来压掉用户在面板里的选择。
+- **仅对显式 `auto` 行生效**：0.20.1 起不注入 auto；只有文件里本来就有
+  `id: "auto"` 行且旧版 `leadModel`/`workerModel` 非空时才覆盖该行。面板保存会
+  清空这两个旧键，所以新保存不会再触发覆盖。
 - 被覆盖时，`auto` 的显示名按**生效的 lead** 重算（不再沿用
   「Fusion · 旧模型」），并打一行 log 说明覆盖了哪两个值。
 - 被覆盖时 **不继承** 文件 auto 的 `contextLimit`/`outputLimit` —— 那两个
@@ -468,14 +479,14 @@ Magpie 里 `fusion/<id>` 模型条目的 `limit`：客户端按声明的上下�
 本特性之前的行为。新快照落地后（目录 TTL 刷新）：**转发**在下一条请求时
 跟上（转发开关是引擎缓存签名的一部分，目录翻转会让引擎按新开关重建，无需
 重启宿主）；**声明**（`modalities.input`）要等 `provider.models()`（「重新获取
-模型」）或 `config()`（宿主启动）重算后才更新。无目录时 `fusion/auto` 仍回落
-到内置的 `AUTO_MODEL`（`["text"]`）。
+模型」）或 `config()`（宿主启动）重算后才更新。无目录时每个已配置组合仍回落
+到内置的 `AUTO_MODEL` 默认值（`["text"]`）；没有组合时不注册模型。
 
-🔴 **客户端侧运维注意**：客户端配置里 `fusion/auto` 规则的
-`supportsImage` 是**按配对成立的事实**，不是常量。auto 组合以后若换到纯文本
+🔴 **客户端侧运维注意**：客户端配置里 `fusion/<id>` 规则的
+`supportsImage` 是**按配对成立的事实**，不是常量。该组合以后若换到纯文本
 Lead，这条规则必须再翻回去（否则客户端会给一个不收图片的 Lead 发图，由成员
 API 直接拒绝）。换组合后核对：`magpie provider refresh fusion` 后看
-`/v1/models` 里 `fusion/auto` 的 `modalities.input`，再同步规则。
+`/v1/models` 里 `fusion/<id>` 的 `modalities.input`，再同步规则。
 
 🔴 **信任边界（转发开启时）**：图片像素改走 **Worker 的供应商**。当 Lead 与
 Worker 属于不同厂商时，用户的图片会流向一个客户端本没有直接投递的第三方
@@ -527,7 +538,7 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
      --workflow swarm --workflow-options '{"maxWorkers":2}' --verifier-model dumate/kimi-k31
    node gateway/plugin/pairs-cli.mjs set advisor --lead workbuddy/hy4flash --worker dumate/kimi-k31 \
      --workflow advisor --workflow-options '{"mode":"proactive","reviewEverySteps":8}'
-   node gateway/plugin/pairs-cli.mjs remove voyager   # auto 不能删
+   node gateway/plugin/pairs-cli.mjs remove voyager
    ```
 
    `--fallback` 可重复、按给出顺序**替换**整条列表（不填 = 回到派生默认）；
@@ -553,8 +564,8 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
 
    两个边界：`models()` 只增不删（绝不丢掉已注册的模型），所以从文件里删掉
    一个配对后，旧模型 id 会一直留在列表里直到下次 Magpie 启动，此时请求落到
-   该 id 会按未知 id 回落到 `auto`；pairs 文件损坏也不会让模型列表报错，旧的
-   模型继续返回。
+   该 id 会按未知 id 回落到当前第一个可用组合（空表时返回 400：未配置 `leadModel`）；pairs
+   文件损坏也不会让模型列表报错，旧的模型继续返回。
 
 ## 组合列表管理器（供应商面板）
 
@@ -563,12 +574,12 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
 **组合列表管理器**：
 
 - **三张模式卡片（0.20）**：面板顶部固定展示 Fusion / Swarm / Advisor 三张卡片，
-  每张显示状态（未配置 / 已保存 / 草稿）、已有具名组合及调用 id `fusion/<id>`
-  （`auto` 默认车道不占卡片），点击定位到对应行；该模式没有具名组合时显示「一键
-  创建」按钮，创建本地草稿（克隆 auto 或首个可用组合的 lead/worker，清空不兼容的
+  每张显示状态（未配置 / 已保存 / 草稿）、该模式下的组合及调用 id `fusion/<id>`，
+  点击定位到对应行（显式 auto 行也是普通 Fusion 行）；该模式没有组合时显示「一键
+  创建」按钮，创建本地草稿（克隆首个可用组合或旧选项的 lead/worker，清空不兼容的
   `workflowOptions`，新 id 同会话不复用），需点「保存组合」才落盘。
-- **每行一组**：行头是组合名 + id 徽章（auto 行标「默认车道」，不渲染删除
-  键）+「删除」按钮；接着是 **workflow 三选一分段控件**（Fusion / Swarm / Advisor），
+- **每行一组**：行头是组合名 + id 徽章 +「删除」按钮（每行都可删，含显式 auto
+  行）；接着是 **workflow 三选一分段控件**（Fusion / Swarm / Advisor），
   下面两个模型下拉**顺排**（窄面板不并排），角色标签随工作流切换为
   Lead / Sidekick、协调者 / 工人、主模型 / 顾问。条件字段：advisor 显示模式
   下拉（按需 `on_demand` / 定期 `proactive`）与「每 N 步」（`reviewEverySteps`，
@@ -580,7 +591,7 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
   `workflowOptions`。增删只是本地状态，「保存组合」才落盘（按钮旁注明）；
   「＋ 新建组合」生成 `p-<base36 时间戳>` 形式的新 id，**同面板会话内永不复用**
   （已删的 id 不回炉——`config()` 的旧模型合并按 id 认人，复用会让新行顶上
-  旧幽灵的名字与上限）。最多 **12 行（含 auto）**，到顶后新建自拒、保存自拒。
+  旧幽灵的名字与上限）。最多 **12 行**，到顶后新建自拒、保存自拒。
 - **保存不丢在途编辑（0.15 P0）**：每次保存捕获 `editVersion` 快照；保存期间
   用户继续编辑/新增/删除会推进版本，热保存成功后只刷新与快照一致的行，保留
   更新的本地编辑并提示仍有未保存改动；保存中重复点击被 `state.saving` 拦住。
@@ -593,7 +604,8 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
   保存，而不是静默改名或丢弃。
 - **它写什么**：热模式写 schema-v2 `pairs.json`（整张表 + `expectedRevision`），
   不写 `pairs`/`leadModel`/`workerModel` 选项。旧版回退仍把整份 options map
-  合并后发回，并受 Magpie 的 1 次写/秒限制。热保存**下一条请求生效**；进行中的
+  合并后发回并清空 `leadModel`/`workerModel`，且拒绝删空保存，并受 Magpie 的
+  1 次写/秒限制。热保存**下一条请求生效**；进行中的
   请求沿用原组合，旧 engine 等响应流结束后才关闭。
 - **往返无损**：没动过的行按载入对象**原样透传**——手工名、CLI 设的
   `contextLimit`/`outputLimit`/`leadFallbacks`/`leadTimeoutMs`/`maxLeadSteps`/`leadCooldownMs`/`leadContextBudgetBytes`
@@ -606,11 +618,9 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
   照搬。Sidekick 留空 = 同 Lead（保存时物化成 lead）。no-op 判定使用
   **权威 revision + `id/lead/worker` 签名**；旧版迁移态仍恒视为改动。
 - **渲染源**：控制页用 `GET /state` 的权威 pairs/revision；旧版回退才是
-  `options.pairs`（非空）→ `.generated/pairs.js` feed → 单行 auto 兜底。
-  **双缺态**
-  （`pairs` 缺 + feed 重试完毕仍无）：渲染单行 auto 但**保存禁用**，状态栏
-  持续警告「文件侧组合未加载，保存将只写 auto 一行并遮蔽 pairs.json」——
-  不许在看不见文件的情况下盲写。
+  `options.pairs`（非空）→ `.generated/pairs.js` feed → 空表。**双缺态**
+  （`pairs` 缺 + feed 重试完毕仍无）：渲染空表但**保存禁用**，固定提示行显示
+  「文件侧组合未加载，保存已锁定以免遮蔽 pairs.json」——不许在看不见文件的情况下盲写。
 - **模型清单从哪来**：面板沙箱 `connect-src 'none'`，读不到网关；宿主侧
   `models.mjs` 定时（TTL ~10 分钟、单飞、fire-and-forget）从
   `<MAGPIE_ADDR>/v1/models`（默认 `http://127.0.0.1:3425`）取目录，过滤 `fusion/*`（自环），按
@@ -633,8 +643,8 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
   可编辑文本框（提示填 `provider/model`），「已改为手填」文案聚合一次显示，
   不会留死下拉；坏行给**行内可见错误**，修正或删除前保存被拒。
 - **删除的边界**：已删组合的 id 可能仍留在 magpie 模型列表（已注册模型
-  不 drop）；选它会自动落到 auto。删到只剩 auto 时保存写**一行 `[auto]`**
-  （绝不写空数组，见「优先级」）。
+  不 drop）；选它会自动落到当前第一个可用组合（空表时返回 400：未配置 `leadModel`）。hot 模式
+  可以保存空表；旧版 options 保存至少保留一条组合，避免写出 `[]` 触发回到文件。
 - **与 DSH 的差异**：我们**没有独立的上下文压缩模型**——压缩由客户端按
   模型条目声明的上下文上限驱动，所以面板里没有那一栏，只有一行静态说明；模型也
   不声明 Magpie 的 `compaction` / `seals` 能力。
@@ -643,8 +653,9 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
 
 插件数据独立落在 `~/.magpie-fusion/`：
 
-- `gateway-fusion.db`（SQLite 任务状态、事件溯源记录、Swarm board 与分角色用量，
-  可用 `FUSION_MAGPIE_DATA_DIR` 覆盖目录）
+- `gateway-fusion.db`（SQLite 任务状态、事件溯源记录与 Swarm board；本地
+  `gateway_usage`/`gateway_worker_calls`/`gateway_receipts` 统计表在 0.20.1 起默认
+  不写入、读模型返回空/全零，历史行保留；可用 `FUSION_MAGPIE_DATA_DIR` 覆盖目录）
 - `gateway-samples/`（保留位，插件不写样本）
 
 插件数据只落在 `~/.magpie-fusion/`，不读写任何其他数据目录。Fusion / Swarm /
@@ -652,13 +663,13 @@ Advisor 共用同一个库与 schema，未新增迁移版本。
 
 ## 状态在哪看
 
-Weave 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/Worker 调用事件、
-Swarm 看板消息与 verdict、Advisor 用量在数据库
-`~/.magpie-fusion/gateway-fusion.db`，运行日志（含 `[fusion-plugin]` 前缀行）
-写入 Magpie 自己的日志。控制服务 `GET /state` 暴露各工作流状态
-（`workflow`、Fusion 的验证状态与委派计数、Swarm 的 workers/verifier/board、
-Advisor 的 mode/mainSteps/consultations/deliveryReviews/lastAdviceStatus 与分角色
-usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里不存在。
+Weave 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/事件、Swarm 看板消息与
+verdict 在数据库 `~/.magpie-fusion/gateway-fusion.db`，运行日志（含
+`[fusion-plugin]` 前缀行）写入 Magpie 自己的日志。控制服务 `GET /state` 暴露各
+工作流状态（`workflow`、Fusion 的验证状态与委派计数、Swarm 的
+workers/verifier/board、Advisor 的 mode/mainSteps/consultations/deliveryReviews/
+lastAdviceStatus；分角色 usage 在默认关闭的本地统计下为全零/空）。旧的 3426
+`/admin` 页面属于已弃用的独立网关，插件里不存在。
 
 ## 已知限制
 
@@ -718,18 +729,19 @@ usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里
   转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
   把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
 
-## 测试（0.20.0）
+## 测试（0.20.1）
 
 ```bash
 # 仓库根：引擎/工作流层
-node --test test/*.test.mjs                        # 412/412 pass
+node --test test/*.test.mjs                        # 415/415 pass
 # 本目录：插件层
-node --test test/*.test.mjs                        # 331/331 pass
+node --test test/*.test.mjs                        # 336/336 pass
 ```
 
-2026-12-20 实测，两项全绿，`git diff --check` 干净；隔离 Magpie 0.1.6923 真机冒烟
-`10/10` 通过（Anthropic 非流式/流式、Responses 非流式/流式、多段上游文本合并、
-工具往返、流式工具调用、错误信封）。
+2026-12-20 实测，两项全绿，`git diff --check` 干净；隔离 Magpie 0.1.6925 真机冒烟
+`11/11` 通过（Anthropic 非流式/流式、Responses 非流式/流式、多段上游文本合并、
+工具往返、流式工具调用、错误信封、旧 `fusion/auto` 不出现），且 `gateway_tasks`
+有记录而三张本地统计表均为 0 行。
 
 ## 冒烟（M3）
 
@@ -738,19 +750,19 @@ node --test test/*.test.mjs                        # 331/331 pass
 curl -N http://127.0.0.1:3425/v1/messages \
   -H 'content-type: application/json' \
   -H 'x-magpie-session: smoke-1' \
-  -d '{"model":"fusion/auto","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"你好"}]}'
+  -d '{"model":"fusion/demo","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"你好"}]}'
 
 # 原生 OpenAI Responses（模型声明 also 后）
-curl -s http://127.0.0.1:3425/v1/models | grep -A3 'fusion/auto'
+curl -s http://127.0.0.1:3425/v1/models | grep -A3 'fusion/demo'   # demo = 你的组合 id
 curl -s http://127.0.0.1:3425/v1/responses \
   -H 'content-type: application/json' \
-  -d '{"model":"fusion/auto","stream":false,"input":[{"role":"user","content":[{"type":"input_text","text":"你好"}]}]}'
+  -d '{"model":"fusion/demo","stream":false,"input":[{"role":"user","content":[{"type":"input_text","text":"你好"}]}]}'
 ```
 
 首个输出到达后响应提交，首包为 `event: ping`，随后是
 `message_start` → `content_block_*` → `message_delta` → `message_stop`。
 首个输出前若上游拒绝，得到的是带真实状态码与重试头的 JSON 错误响应。
-`/v1/models` 的 `fusion/auto.native_endpoints` 包含 `/v1/responses` 时，Responses 返回插件原生事件流
+`/v1/models` 的 `fusion/demo.native_endpoints` 包含 `/v1/responses` 时，Responses 返回插件原生事件流
 （`response.created` → `response.output_item.*` → `response.completed`）与原生顶层
 响应 id（`msg_fusion_*`；message item id 形如 `msg_msg_fusion_*`）。多文本块合并为
 同一 message item 的多个 `output_text` content part，`output_item.done` 在回合结束

@@ -334,6 +334,8 @@ function isPlainObject(value) {
  *   leadTimeoutMs             per-call fuse for lead calls (default: the
  *                             180 s pair default, clamped 5000-600000)
  *   dataDir / dbFile          explicit data locations (tests, overrides)
+ *   telemetry                 opt in to local usage/worker_calls/receipts rows
+ *                             (default false; task/session persistence stays on)
  *   store                     injected gateway store (tests)
  *   callLlm                   injected LLM caller (tests)
  *   callMessages / fetchImpl  pass-through for routes.createMagpieCallLlm
@@ -393,7 +395,14 @@ export function createFusionEngine(options = {}) {
   const env = options.env ?? process.env;
   const dataDir = options.dataDir ? path.resolve(options.dataDir) : pluginDataDir(env);
   const dbFile = options.dbFile ? path.resolve(options.dbFile) : path.join(dataDir, PLUGIN_DB_NAME);
-  const store = options.store ?? createGatewayStore({ file: dbFile });
+  const store =
+    options.store ??
+    createGatewayStore({
+      file: dbFile,
+      // Local telemetry (usage / worker_calls / receipts) is off by default;
+      // task and session persistence remains active in the same database.
+      telemetry: options.telemetry === true,
+    });
   const prompts = options.prompts ?? loadPrompts();
   const callLlm =
     options.callLlm ?? createMagpieCallLlm({ callMessages: options.callMessages, fetchImpl: options.fetchImpl });

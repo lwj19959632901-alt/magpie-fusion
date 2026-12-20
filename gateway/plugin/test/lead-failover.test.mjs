@@ -276,7 +276,7 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
   assert.equal(third.status, 200);
   assert.equal(responseText(third.body), "fusion-lead-marker");
   const reloaded = loadPairs({ file });
-  assert.deepEqual(reloaded.pairs.map((pair) => pair.id), ["auto", "alpha", "beta"]);
+  assert.deepEqual(reloaded.pairs.map((pair) => pair.id), ["alpha", "beta"]);
 });
 
 // ---- image forwarding ("retina"): engine cache keying ------------------------

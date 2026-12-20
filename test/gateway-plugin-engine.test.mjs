@@ -3,6 +3,10 @@
 // runtime) and abort propagation through the LLM call and the session bridge.
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { createFusionEngine } from "../gateway/plugin/engine.mjs";
 import { assertNotFusionRoute, assertOutboundRoute, resolveMagpieRoute } from "../gateway/plugin/routes.mjs";
@@ -388,4 +392,51 @@ test("abort: signal aborts the in-flight LLM call and the pending session, not a
   } finally {
     engine.close();
   }
+});
+test("engine-created store disables local telemetry by default (opt-in telemetry:true writes usage)", async () => {
+  const runTurn = async (extra = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-engine-telemetry-"));
+    const dbFile = path.join(dir, "gateway-fusion.db");
+    const engine = createFusionEngine({
+      leadModel: LEAD,
+      workerModel: WORKER,
+      dataDir: dir,
+      callLlm: textLlm("no telemetry"),
+      log: () => {},
+      ...extra,
+    });
+    try {
+      const response = await engine.respond({
+        body: { model: "auto", stream: false, max_tokens: 16, messages: [{ role: "user", content: "hi" }] },
+        sessionKey: extra.sessionKey ?? "telemetry-off",
+      });
+      assert.equal(response.status, 200);
+      await response.text();
+    } finally {
+      engine.close();
+    }
+    const db = new DatabaseSync(dbFile);
+    const count = (table) => Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n);
+    try {
+      return {
+        tasks: count("gateway_tasks"),
+        usage: count("gateway_usage"),
+        workerCalls: count("gateway_worker_calls"),
+        receipts: count("gateway_receipts"),
+      };
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  const off = await runTurn();
+  assert.ok(off.tasks > 0, "task persistence still runs");
+  assert.equal(off.usage, 0, "usage is not written by default");
+  assert.equal(off.workerCalls, 0, "worker calls are not written by default");
+  assert.equal(off.receipts, 0, "receipts are not written by default");
+
+  const on = await runTurn({ telemetry: true, sessionKey: "telemetry-on" });
+  assert.ok(on.tasks > 0);
+  assert.ok(on.usage > 0, "telemetry:true opts back into usage rows");
 });
