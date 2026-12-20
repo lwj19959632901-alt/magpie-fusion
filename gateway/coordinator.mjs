@@ -1000,16 +1000,18 @@ export function createCoordinator(options = {}) {
 
   /**
    * Would evicting this session drop something live? An in-flight (or queued)
-   * turn always protects it; so does a Worker that is still running/suspended
-   * and (for the LRU/max sweep only) bridge pending entries belonging to a
-   * tool round trip the client has not answered yet. The idle TTL deliberately
-   * ignores stale bridge entries: a session idle beyond TTL is dead, and the
-   * entries are cleaned up by evictSession.
+   * turn always protects it; so does a Worker that has not yet handed in its
+   * work-order report (still running/suspended), and (for the LRU/max sweep
+   * only) bridge pending entries belonging to a tool round trip the client has
+   * not answered yet. A reported Worker waiting in REVIEWING does not pin the
+   * session — the idle TTL deliberately ignores stale bridge entries: a
+   * session idle beyond TTL is dead, and the entries are cleaned up by
+   * evictSession.
    */
   function sessionProtected(session, { includePending = true } = {}) {
     if (!session) return false;
     if ((session.activeTurns ?? 0) > 0) return true;
-    if (session.worker) return true;
+    if (session.worker && !session.workOrderHasReport) return true;
     if (session.verifier) return true;
     if (!includePending) return false;
     const key = session.key;
@@ -1152,7 +1154,10 @@ export function createCoordinator(options = {}) {
   // so the elision cache (cachedElideOldToolResults) is always invalidated.
 
   function setLeadMessages(session, messages) {
-    session.leadMessages = Array.isArray(messages) ? messages : [];
+    // Shallow-copy the outer list: sanitizeClientMessages is copy-on-write
+    // and may hand back the caller's own parsed.messages array. Later
+    // appendLeadMessage() pushes must never grow the client's request.
+    session.leadMessages = Array.isArray(messages) ? messages.slice() : [];
     session.leadMessagesVersion = (session.leadMessagesVersion ?? 0) + 1;
     session.elisionCache = null;
   }
@@ -1279,6 +1284,24 @@ export function createCoordinator(options = {}) {
       if (recorded === false) log(`usage record failed: ${entry?.role ?? "unknown"} step ${entry?.step ?? "-"} not stored`);
     } catch (err) {
       log(`usage record failed: ${err?.message ?? err}`);
+    }
+  }
+
+  /** Best-effort receipt write: a failure is logged once, never rethrown. */
+  function recordReceiptBestEffort(receipt) {
+    try {
+      store.recordReceipt(receipt);
+    } catch (err) {
+      log(`${receipt?.kind ?? "receipt"} receipt failed: ${err?.message ?? err}`);
+    }
+  }
+
+  /** Best-effort worker-call telemetry: a failure is logged once, never rethrown. */
+  function recordWorkerCallBestEffort(call) {
+    try {
+      store.recordWorkerCall(call);
+    } catch (err) {
+      log(`worker call record failed (${call?.role ?? "worker"} step ${call?.step ?? "-"}): ${err?.message ?? err}`);
     }
   }
 
@@ -1410,7 +1433,7 @@ export function createCoordinator(options = {}) {
       // when a failover succeeded, else the primary (the task's `selection`
       // at creation time names the primary before any call was made).
       const usedRoute = session.leadStickyRoute ?? leadRoute;
-      store.recordReceipt({
+      recordReceiptBestEffort({
         taskId: session.taskId,
         kind: "turn",
         payload: {
@@ -1524,7 +1547,7 @@ export function createCoordinator(options = {}) {
         const next = order[index + 1];
         log(`lead failover ${routeLabel(route)} → ${routeLabel(next)} after ${durationMs} ms: ${err?.message ?? err}`);
         if (session.taskId) {
-          store.recordReceipt({
+          recordReceiptBestEffort({
             taskId: session.taskId,
             kind: "lead_failover",
             payload: { from: routeLabel(route), to: routeLabel(next), afterMs: durationMs, code },
@@ -1549,7 +1572,7 @@ export function createCoordinator(options = {}) {
         if (config.leadCooldownMs > 0) routeCooldown.set(routeLabel(route), nowMs() + config.leadCooldownMs);
         log(`lead failover ${routeLabel(route)} → ${routeLabel(next)} after ${durationMs} ms: degraded response (empty thinking or no text)`);
         if (session.taskId) {
-          store.recordReceipt({
+          recordReceiptBestEffort({
             taskId: session.taskId,
             kind: "lead_degraded",
             payload: { from: routeLabel(route), to: routeLabel(next), afterMs: durationMs },
@@ -1651,7 +1674,7 @@ export function createCoordinator(options = {}) {
       } catch (err) {
         log(`lead LLM error: ${err?.message ?? err}`);
         if (session.taskId) {
-          store.recordReceipt({ taskId: session.taskId, kind: "lead_error", payload: { message: String(err?.message ?? err), code: err?.code ?? null } });
+          recordReceiptBestEffort({ taskId: session.taskId, kind: "lead_error", payload: { message: String(err?.message ?? err), code: err?.code ?? null } });
         }
         // Streaming turn with bytes already on the wire (a delta or message_start
         // went out): a JSON 502 is impossible now — close the SSE with
@@ -1839,7 +1862,7 @@ export function createCoordinator(options = {}) {
       readState: () => stateInfo(session),
       onCall: (call) => {
         if (!session.taskId) return;
-        store.recordWorkerCall({
+        recordWorkerCallBestEffort({
           taskId: session.taskId,
           sessionKey: session.key,
           step: call.step,
@@ -2087,7 +2110,7 @@ export function createCoordinator(options = {}) {
       readState: () => stateInfo(session),
       onCall: (call) => {
         if (!session.taskId) return;
-        store.recordWorkerCall({
+        recordWorkerCallBestEffort({
           taskId: session.taskId,
           sessionKey: session.key,
           step: call.step,
@@ -2249,12 +2272,18 @@ export function createCoordinator(options = {}) {
    * the Worker produced a report / stopped / errored.
    */
   async function advanceWorker({ session, parsed, emit, signal, writer = null }) {
+    const worker = session.worker;
     const state = sessionState(session);
     const order = state?.currentWorkOrder;
-    if (!session.worker || !order) {
+    if (!worker || !order) {
       return { kind: "result", isError: true, content: "内部错误：没有可推进的 Worker 或工单" };
     }
-    const outcome = await session.worker.step(signal);
+    if (signal?.aborted) return { kind: "aborted" };
+    const outcome = await worker.step(signal);
+    // abortSession / eviction may clear or replace session.worker while the
+    // step is awaiting: stop here instead of driving a Worker that is no
+    // longer installed (and never dereference the cleared session.worker).
+    if (session.worker !== worker || signal?.aborted) return { kind: "aborted" };
     switch (outcome.kind) {
       case "tools": {
         if (outcome.text) {
@@ -2265,7 +2294,14 @@ export function createCoordinator(options = {}) {
           writeSealedText(writer, outcome.text);
         }
         const ids = [];
-        for (const call of outcome.calls) {
+        for (let index = 0; index < outcome.calls.length; index += 1) {
+          // Re-check before registering: an abort that landed while the
+          // earlier calls were emitted must not hang new pending bridge entries.
+          if (session.worker !== worker) {
+            if (ids.length) bridge.take(ids);
+            return { kind: "aborted" };
+          }
+          const call = outcome.calls[index];
           const id = bridge.nextId("worker");
           bridge.register({
             id,
@@ -2273,14 +2309,14 @@ export function createCoordinator(options = {}) {
             sessionKey: session.key,
             name: call.name,
             workerToolUseId: call.workerToolUseId,
-            step: outcome.calls.indexOf(call) + 1,
+            step: index + 1,
           });
           ids.push(id);
           pushToolUse(emit, { id, name: call.name, input: call.input ?? {} }, writer);
         }
         session.workerFlow = true;
         if (session.taskId) {
-          store.recordReceipt({
+          recordReceiptBestEffort({
             taskId: session.taskId,
             kind: "worker_tools",
             payload: { tools: outcome.calls.map((call) => call.name), ids },
@@ -2296,7 +2332,7 @@ export function createCoordinator(options = {}) {
           status: outcome.report.status,
           summary: outcome.report.summary,
           unresolved: outcome.report.unresolved,
-          snapshot: `worker:step-${session.worker.info().steps}`,
+          snapshot: `worker:step-${worker.info().steps}`,
           changeManifest: null,
           coverage: [],
           verification: [],
@@ -2309,7 +2345,7 @@ export function createCoordinator(options = {}) {
           return { kind: "result", isError: true, content: `报告入库失败：${err?.message ?? err}` };
         }
         session.workOrderHasReport = true;
-        store.recordReceipt({ taskId: session.taskId, kind: "worker_report", payload: report });
+        recordReceiptBestEffort({ taskId: session.taskId, kind: "worker_report", payload: report });
         if (shouldVerifyReport(order, report)) {
           return beginVerification({ session, order, report, parsed, emit, signal, writer });
         }
@@ -2412,7 +2448,7 @@ export function createCoordinator(options = {}) {
           return { kind: "result", isError: true, content: "Worker 仍在执行；先等报告或用 fusion_delegate + reworkFeedback。" };
         }
         session.takeover = true;
-        if (session.taskId) store.recordReceipt({ taskId: session.taskId, kind: "takeover", payload: { reason } });
+        if (session.taskId) recordReceiptBestEffort({ taskId: session.taskId, kind: "takeover", payload: { reason } });
         return {
           kind: "result",
           content:
@@ -2584,25 +2620,50 @@ export function createCoordinator(options = {}) {
           return outcome;
         };
 
-        // Rework path: a Worker exists and has already submitted a report.
-        if (session.worker && session.workOrderHasReport) {
-          const feedback = String(input.reworkFeedback ?? "").trim();
-          if (!feedback) {
+        // Rework path: a Worker exists and has already submitted a report; or
+        // an aborted task (abortSession clears session.worker) still has its
+        // persisted current work order — rebuild the Worker on that order
+        // instead of creating a new work order or dereferencing a null worker.
+        const reworkOrder = state?.currentWorkOrder ?? null;
+        const reworkFeedback = String(input.reworkFeedback ?? "").trim();
+        const reworkRequested =
+          (session.worker && session.workOrderHasReport) ||
+          (!session.worker && (session.workOrderHasReport || Boolean(reworkFeedback)));
+        if (reworkRequested) {
+          if (!reworkFeedback) {
             return complete({
               kind: "result",
               isError: true,
               content: "已有 Worker 报告；继续同一个 Worker 请把具体反馈放在 reworkFeedback（对应 DSH fusion_rework）。",
             });
           }
+          if (!session.worker && !reworkOrder) {
+            return complete({
+              kind: "result",
+              isError: true,
+              content: "没有可返工的工单，无法重建 Worker；请重新发起 fusion_delegate。",
+            });
+          }
           try {
-            applyRework(session, feedback, input);
+            applyRework(session, reworkFeedback, input);
           } catch (err) {
             return complete({ kind: "result", isError: true, content: String(err?.message ?? err) });
+          }
+          if (!session.worker) {
+            const order = sessionState(session)?.currentWorkOrder ?? reworkOrder;
+            if (!order) {
+              return complete({
+                kind: "result",
+                isError: true,
+                content: "没有可返工的工单，无法重建 Worker；请重新发起 fusion_delegate。",
+              });
+            }
+            session.worker = makeWorker(session, order, parsed);
           }
           session.workOrderHasReport = false;
           // Rework restarts the Worker's context (worker.start resets it), so
           // this turn's forwarded images ride along again.
-          session.worker.start(feedback, session.parkedImages ?? []);
+          session.worker.start(reworkFeedback, session.parkedImages ?? []);
           const reworkedOrder = sessionState(session)?.currentWorkOrder;
           try {
             store.append(session.taskId, "child/accepted", {
@@ -2709,7 +2770,7 @@ export function createCoordinator(options = {}) {
       store.recordWorkOrder(nextOrder);
     }
     store.append(session.taskId, "work-order/reworked", { workOrderId: nextOrder.id, feedback: feedback.slice(0, 500) });
-    store.recordReceipt({ taskId: session.taskId, kind: "rework", payload: { feedback: feedback.slice(0, 500), rounds: rounds + 1 } });
+    recordReceiptBestEffort({ taskId: session.taskId, kind: "rework", payload: { feedback: feedback.slice(0, 500), rounds: rounds + 1 } });
     return nextOrder;
   }
 
@@ -2844,6 +2905,9 @@ export function createCoordinator(options = {}) {
     // sends none); driveLead resolves the Lead prompt with it each step.
     session.clientLabel = typeof clientLabel === "string" && clientLabel.trim() ? clientLabel.trim() : dialect === "openai" ? "客户端" : "Anthropic";
     touchSession(session);
+    // A new request reopens the session: a previous turn's abort marker
+    // describes that turn, not this incoming continuation.
+    session.aborted = null;
     const resultBlocks = lastToolResults(parsed.messages);
     const ids = resultBlocks.map((block) => block.tool_use_id);
     const classification = bridge.classify({ sessionKey, toolResultIds: ids });
@@ -2908,7 +2972,7 @@ export function createCoordinator(options = {}) {
       }
       session.worker.ingest(results);
       if (session.taskId) {
-        store.recordReceipt({
+        recordReceiptBestEffort({
           taskId: session.taskId,
           kind: "tool_result",
           payload: { count: results.length, tools: entries.map((entry) => entry.name) },
@@ -2916,7 +2980,7 @@ export function createCoordinator(options = {}) {
       }
       const emit = { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
       const outcome = await advanceWorker({ session, parsed, emit, signal });
-      if (session.aborted) return abortedTurnResult();
+      if (session.aborted || outcome.kind === "aborted") return abortedTurnResult();
       if (outcome.kind === "suspend") return writeResponse({ session, parsed, sink, emit });
       // Report (or failure) resolves the suspended fusion_delegate call and any
       // fusion calls that were deferred behind it.
@@ -3005,11 +3069,22 @@ export function createCoordinator(options = {}) {
         type: "text",
         text: "[提示] 上一回合的执行状态已丢失（网关重启、配置热保存或挂起超时），上方 tool_result 来自已结束的回合，请作为新请求处理；部分工具结果可能已被过滤。",
       };
-      const lastUser = [...session.leadMessages].reverse().find((message) => message?.role === "user" && Array.isArray(message.content));
-      if (lastUser) {
-        lastUser.content.push(hint);
-        // In-place mutation of an already-installed message: bump the version
-        // so the elision cache can never serve the pre-hint copy.
+      let hintIndex = -1;
+      for (let index = session.leadMessages.length - 1; index >= 0; index -= 1) {
+        const message = session.leadMessages[index];
+        if (message?.role === "user" && Array.isArray(message.content)) {
+          hintIndex = index;
+          break;
+        }
+      }
+      if (hintIndex !== -1) {
+        // Copy-on-write: the surviving message/content array may still be
+        // shared with parsed.messages, so replace the internal transcript
+        // entry with a new message + new content array instead of mutating it.
+        const message = session.leadMessages[hintIndex];
+        session.leadMessages[hintIndex] = { ...message, content: [...message.content, hint] };
+        // Replaced an already-installed message: bump the version so the
+        // elision cache can never serve the pre-hint copy.
         touchLeadMessages(session);
       } else {
         appendLeadMessage(session, { role: "user", content: [hint] });

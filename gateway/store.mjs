@@ -57,6 +57,15 @@ export const PHASES = Object.freeze([
 
 export const TERMINAL_PHASES = new Set(["COMPLETED", "CANCELLED", "FAILED"]);
 
+/**
+ * How many recent applied event ids `state.appliedEventIds` keeps. The list is
+ * a bounded replay window (most recent ids, in application order) so a
+ * long-running task's state_json cannot grow without limit. Ids that fall out
+ * of the window merely lose the O(1) idempotency shortcut: seq continuity
+ * still rejects their replay as an event conflict.
+ */
+export const APPLIED_EVENT_IDS_LIMIT = 512;
+
 const WAITING_PHASES = new Set([
   "WAITING_APPROVAL",
   "WAITING_USER",
@@ -119,10 +128,12 @@ function need(state, event) {
   if (state.taskId !== event.taskId) throw eventConflict("taskId mismatch", { type: event.type });
   if (event.seq !== state.seq + 1) throw eventConflict(`expected seq ${state.seq + 1}, got ${event.seq}`, { type: event.type });
   if (event.revision < 1) throw eventConflict("revision must be >= 1", { type: event.type });
-  if (TERMINAL_PHASES.has(state.phase) && event.type !== "task/cancelled") {
+  if (TERMINAL_PHASES.has(state.phase)) {
     throw eventConflict(`terminal phase ${state.phase} rejects ${event.type}`, { phase: state.phase });
   }
-  const appliedEventIds = [...(Array.isArray(state.appliedEventIds) ? state.appliedEventIds : []), event.id];
+  const appliedEventIds = [...(Array.isArray(state.appliedEventIds) ? state.appliedEventIds : []), event.id].slice(
+    -APPLIED_EVENT_IDS_LIMIT,
+  );
   return {
     ...state,
     seq: event.seq,
@@ -392,6 +403,7 @@ CREATE TABLE IF NOT EXISTS gateway_tasks (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS gateway_tasks_phase ON gateway_tasks(phase, updated_at DESC);
+CREATE INDEX IF NOT EXISTS gateway_tasks_updated_at ON gateway_tasks(updated_at DESC);
 CREATE TABLE IF NOT EXISTS gateway_events (
   id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL,
@@ -431,6 +443,7 @@ CREATE TABLE IF NOT EXISTS gateway_worker_calls (
   tools_json TEXT,
   status TEXT,
   duration_ms INTEGER,
+  error TEXT,
   at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS gateway_worker_calls_task ON gateway_worker_calls(task_id, at DESC);
@@ -516,6 +529,18 @@ export function createGatewayStore(options = {}) {
   const now = options.now ?? (() => new Date().toISOString());
   const db = openDb(file);
   db.exec(SCHEMA_SQL);
+  // Additive column migration (2026-12-20): `error` records the failure text of
+  // a Worker/Verifier/Advisor call next to the existing columns. New files get
+  // it from SCHEMA_SQL above; files written before the column existed get one
+  // ALTER TABLE, guarded by PRAGMA table_info so reopening is idempotent. The
+  // stored schema_version is not touched (the column is purely additive; old
+  // rows read back error = null).
+  const workerCallColumns = new Set(
+    db.prepare("PRAGMA table_info(gateway_worker_calls)").all().map((row) => String(row.name)),
+  );
+  if (!workerCallColumns.has("error")) {
+    db.exec("ALTER TABLE gateway_worker_calls ADD COLUMN error TEXT");
+  }
   // schema_version guard (2026-11-26): the additive DDL above runs either way,
   // but an EXISTING value is never overwritten. INSERT OR IGNORE makes the
   // first write atomic (one statement, no SELECT->INSERT race between two
@@ -553,9 +578,39 @@ export function createGatewayStore(options = {}) {
     "gateway_swarm_posts",
   ];
 
+  // Parsed-state cache keyed by taskId. Every loadState/getTask read still
+  // queries the row's (seq, state_json) and reuses the cached object only when
+  // both match the current DB values, so a direct SQL edit (same or another
+  // connection) is observed on the next read. Writes below update the entry;
+  // prune/close drop it. State objects are shared read-only within the store.
+  const stateCache = new Map();
+  const cacheKey = (taskId) => String(taskId);
+
+  function cachedState(taskId, seq, stateJson) {
+    const key = cacheKey(taskId);
+    const cached = stateCache.get(key);
+    if (cached && cached.seq === Number(seq) && cached.stateJson === stateJson) return cached.state;
+    const state = parseJson(stateJson);
+    stateCache.set(key, { seq: Number(seq), stateJson, state });
+    return state;
+  }
+
+  // Cache the parsed persisted projection (not the in-memory reducer result):
+  // JSON drops undefined-valued fields, and readers of loadState/getTask have
+  // always seen that persisted shape. Storing the parse result also saves one
+  // parse on the first read after a write.
+  function rememberState(taskId, seq, stateJson) {
+    const state = parseJson(stateJson);
+    stateCache.set(cacheKey(taskId), { seq: Number(seq), stateJson, state });
+  }
+
   function loadState(taskId) {
-    const row = sql("SELECT state_json FROM gateway_tasks WHERE task_id = ?").get(taskId);
-    return row ? parseJson(row.state_json) : null;
+    const row = sql("SELECT seq, state_json FROM gateway_tasks WHERE task_id = ?").get(taskId);
+    if (!row) {
+      stateCache.delete(cacheKey(taskId));
+      return null;
+    }
+    return cachedState(taskId, row.seq, row.state_json);
   }
 
   function bindSession(sessionKey, taskId) {
@@ -576,7 +631,8 @@ export function createGatewayStore(options = {}) {
    * {state, event}. Unknown task => reducer rejects; callers create first.
    */
   function append(taskId, type, payload = {}, meta = {}) {
-    return withTransaction(db, () => {
+    let stateJson = null;
+    const result = withTransaction(db, () => {
       const state = loadState(taskId);
       if (!state) throw fusionError("task_missing", `task ${taskId} does not exist`, { taskId });
       const event = {
@@ -599,11 +655,14 @@ export function createGatewayStore(options = {}) {
         event.createdAt,
         JSON.stringify(event.payload),
       );
+      stateJson = JSON.stringify(next);
       sql(
         `UPDATE gateway_tasks SET phase = ?, seq = ?, revision = ?, state_json = ?, updated_at = ? WHERE task_id = ?`,
-      ).run(next.phase, next.seq, next.revision, JSON.stringify(next), event.createdAt, taskId);
+      ).run(next.phase, next.seq, next.revision, stateJson, event.createdAt, taskId);
       return { state: next, event };
     });
+    rememberState(taskId, result.state.seq, stateJson);
+    return result;
   }
 
   /** Create the task row + task/created event. */
@@ -622,11 +681,12 @@ export function createGatewayStore(options = {}) {
       payload: { parent: parent ?? sessionKey ?? "unknown", selection: selection ?? null },
     };
     const state = reduce(undefined, event);
-    return withTransaction(db, () => {
+    const stateJson = JSON.stringify(state);
+    withTransaction(db, () => {
       sql(
         `INSERT INTO gateway_tasks (task_id, session_key, phase, seq, revision, state_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(id, sessionKey ?? null, state.phase, state.seq, state.revision, JSON.stringify(state), at, at);
+      ).run(id, sessionKey ?? null, state.phase, state.seq, state.revision, stateJson, at, at);
       sql("INSERT INTO gateway_events (id, task_id, seq, type, at, payload_json) VALUES (?, ?, ?, ?, ?, ?)").run(
         event.id,
         id,
@@ -636,8 +696,9 @@ export function createGatewayStore(options = {}) {
         JSON.stringify(event.payload),
       );
       if (sessionKey) bindSession(sessionKey, id);
-      return state;
     });
+    rememberState(id, state.seq, stateJson);
+    return state;
   }
 
   function recordWorkOrder(order) {
@@ -659,9 +720,10 @@ export function createGatewayStore(options = {}) {
 
   function recordWorkerCall(call = {}) {
     const at = now();
+    const error = call.error === undefined || call.error === null ? null : String(call.error);
     sql(
-      `INSERT INTO gateway_worker_calls (id, task_id, session_key, step, role, provider, model, tools_json, status, duration_ms, at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO gateway_worker_calls (id, task_id, session_key, step, role, provider, model, tools_json, status, duration_ms, error, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       randomUUID(),
       call.taskId ?? "",
@@ -673,6 +735,7 @@ export function createGatewayStore(options = {}) {
       JSON.stringify(call.tools ?? []),
       call.status ?? null,
       Number.isFinite(call.durationMs) ? Math.round(call.durationMs) : null,
+      error,
       at,
     );
   }
@@ -908,7 +971,10 @@ export function createGatewayStore(options = {}) {
 
   function getTask(taskId) {
     const row = sql("SELECT task_id, session_key, phase, seq, revision, state_json, created_at, updated_at FROM gateway_tasks WHERE task_id = ?").get(taskId);
-    if (!row) return null;
+    if (!row) {
+      stateCache.delete(cacheKey(taskId));
+      return null;
+    }
     return {
       taskId: row.task_id,
       sessionKey: row.session_key,
@@ -917,12 +983,12 @@ export function createGatewayStore(options = {}) {
       revision: Number(row.revision),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
-      state: parseJson(row.state_json, {}),
+      state: cachedState(row.task_id, row.seq, row.state_json),
     };
   }
 
   function listWorkerCalls(taskId, limit = 100) {
-    return sql("SELECT step, role, provider, model, tools_json, status, duration_ms, at FROM gateway_worker_calls WHERE task_id = ? ORDER BY at DESC LIMIT ?")
+    return sql("SELECT step, role, provider, model, tools_json, status, duration_ms, error, at FROM gateway_worker_calls WHERE task_id = ? ORDER BY at DESC LIMIT ?")
       .all(taskId, limit)
       .map((row) => ({
         step: row.step === null ? null : Number(row.step),
@@ -932,6 +998,7 @@ export function createGatewayStore(options = {}) {
         tools: parseJson(row.tools_json, []),
         status: row.status,
         durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
+        error: row.error ?? null,
         at: row.at,
       }));
   }
@@ -955,7 +1022,11 @@ export function createGatewayStore(options = {}) {
    * gateway_worker_calls / gateway_work_orders / gateway_usage /
    * gateway_swarm_posts used to grow forever. It is deliberately conservative:
    *   * a task is eligible only when its `phase` is TERMINAL (COMPLETED /
-   *     CANCELLED / FAILED) — a running or paused task is never touched;
+   *     CANCELLED / FAILED) — a running or paused task is never touched
+   *     unless the caller explicitly passes `includePaused: true`, which adds
+   *     PAUSED to the eligible set (the opt-in default keeps paused tasks,
+   *     and every other waiting phase — STOPPING, NEEDS_DECISION, WAITING_* —
+   *     is never eligible);
    *   * and only when its `updated_at` is strictly older than the cutoff
    *     (julianday comparison, so it does not depend on the timestamp format
    *     as long as it is a comparable ISO string);
@@ -966,7 +1037,7 @@ export function createGatewayStore(options = {}) {
    * The session row is dropped only when it still points at a deleted task and
    * no surviving task uses that session key.
    *
-   * @param {{olderThanDays?: number, now?: () => string}} [options]
+   * @param {{olderThanDays?: number, includePaused?: boolean, now?: () => string}} [options]
    * @returns {{enabled: boolean, cutoff: string|null, tasks: number, rows: object}}
    */
   function pruneOldTasks(options = {}) {
@@ -976,14 +1047,19 @@ export function createGatewayStore(options = {}) {
     const base = Date.parse(at);
     if (!Number.isFinite(base)) return { enabled: false, cutoff: null, tasks: 0, rows: {} };
     const cutoff = new Date(base - days * 24 * 60 * 60 * 1000).toISOString();
-    const terminals = [...TERMINAL_PHASES];
+    const includePaused = options.includePaused === true;
+    const phases = includePaused ? [...TERMINAL_PHASES, "PAUSED"] : [...TERMINAL_PHASES];
+    let prunedTaskIds = [];
 
-    return withTransaction(db, () => {
+    const result = withTransaction(db, () => {
       const eligible =
         `SELECT task_id FROM gateway_tasks
-          WHERE phase IN (${terminals.map(() => "?").join(", ")})
+          WHERE phase IN (${phases.map(() => "?").join(", ")})
             AND julianday(updated_at) < julianday(?)`;
-      const params = [...terminals, cutoff];
+      const params = [...phases, cutoff];
+      prunedTaskIds = sql(`SELECT task_id FROM gateway_tasks WHERE task_id IN (${eligible})`)
+        .all(...params)
+        .map((row) => String(row.task_id));
       const rows = {};
       for (const table of TASK_CHILD_TABLES) {
         const result = sql(`DELETE FROM ${table} WHERE task_id IN (${eligible})`).run(...params);
@@ -1003,9 +1079,12 @@ export function createGatewayStore(options = {}) {
       rows.gateway_tasks = Number(taskResult?.changes ?? 0);
       return { enabled: true, cutoff, tasks: rows.gateway_tasks, rows };
     });
+    for (const id of prunedTaskIds) stateCache.delete(id);
+    return result;
   }
 
   function close() {
+    stateCache.clear();
     try {
       db.close();
     } catch {

@@ -135,11 +135,22 @@ function errorFrame(raw) {
   } catch {
     parsed = null;
   }
-  const error = parsed?.error ?? {};
-  return `event: error\ndata: ${JSON.stringify({
-    type: "error",
-    error: { type: typeof error.type === "string" ? error.type : "api_error", message: String(error.message ?? raw ?? "Fusion 插件错误") },
-  })}\n\n`;
+  const error = parsed && typeof parsed === "object" ? parsed.error : null;
+  const type =
+    typeof error?.type === "string" && error.type
+      ? error.type
+      : typeof parsed?.type === "string" && parsed.type !== "error"
+        ? parsed.type
+        : "api_error";
+  const message =
+    typeof error?.message === "string" && error.message
+      ? error.message
+      : typeof error === "string" && error
+        ? error
+        : typeof parsed?.message === "string" && parsed.message
+          ? parsed.message
+          : "Fusion 插件错误";
+  return `event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message } })}\n\n`;
 }
 
 /**
@@ -152,15 +163,17 @@ function errorFrame(raw) {
  *
  * A non-SSE JSON error (coordinator.respondError) written while active is
  * translated into an `event: error` frame instead of being spliced raw into
- * the SSE body.
+ * the SSE body. The frame is built ONLY from that JSON error body, never from
+ * earlier buffered SSE chunks.
  */
-export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWrite } = {}) {
+export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWrite, retainBytes = true } = {}) {
   const encoder = new TextEncoder();
   let controller = null;
   let active = false;
   let closed = false;
   let closedBeforeActivate = false;
   let jsonError = false;
+  let jsonErrorBody = "";
   let firstWriteSeen = false;
   let pingTimer = null;
   const buffered = [];
@@ -191,6 +204,17 @@ export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWr
     }
   }
 
+  const enqueue = (bytes) => {
+    if (closed) return false;
+    try {
+      controller?.enqueue(bytes);
+      return true;
+    } catch {
+      close();
+      return false;
+    }
+  };
+
   const sink = {
     headersSent: false,
     writableEnded: false,
@@ -200,14 +224,30 @@ export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWr
     chunks: [],
     bytes: 0,
     writeHead(status, headers = {}) {
+      // A destroyed, ended or closed response has no writable headers left;
+      // recording them would fabricate a response for an aborted request.
+      if (this.destroyed || this.writableEnded || closed) return;
+      const nextStatus = Number.isInteger(status) ? status : 200;
+      const nextHeaders = headers && typeof headers === "object" ? headers : {};
+      const contentType = String(nextHeaders["content-type"] ?? nextHeaders["Content-Type"] ?? "");
+      const nextJsonError = nextStatus >= 400 && contentType.includes("application/json");
+      if (this.headersSent) {
+        // Status/headers are already committed. A late JSON error head must
+        // not rewrite them nor splice raw JSON into the SSE body: switch the
+        // remaining body to a safe error frame built from that body alone.
+        if (nextJsonError && !jsonError) {
+          jsonError = true;
+          jsonErrorBody = "";
+        }
+        return;
+      }
       this.headersSent = true;
-      this.status = Number.isInteger(status) ? status : 200;
-      this.headers = headers && typeof headers === "object" ? headers : {};
-      const contentType = String(this.headers["content-type"] ?? this.headers["Content-Type"] ?? "");
-      if (this.status >= 400 && contentType.includes("application/json")) jsonError = true;
+      this.status = nextStatus;
+      this.headers = nextHeaders;
+      if (nextJsonError) jsonError = true;
     },
     write(chunk) {
-      if (this.destroyed || this.writableEnded) return false;
+      if (this.destroyed || this.writableEnded || closed) return false;
       if (!firstWriteSeen) {
         firstWriteSeen = true;
         try {
@@ -218,15 +258,20 @@ export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWr
       }
       const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
       this.bytes += Buffer.byteLength(text);
+      if (jsonError) {
+        jsonErrorBody += text;
+        if (!active) this.chunks.push(text);
+        return true;
+      }
       const bytes = encoder.encode(text);
-      if (active && !jsonError) {
+      if (active) {
         // Streaming: hand the chunk straight to the web stream. Retaining it in
         // this.chunks as well would grow without bound for the whole turn.
-        controller?.enqueue(bytes);
+        enqueue(bytes);
       } else {
         // Before activate() the body is still buffered for text()/errorFrame().
         this.chunks.push(text);
-        buffered.push(bytes);
+        if (retainBytes) buffered.push(bytes);
       }
       return true;
     },
@@ -235,7 +280,7 @@ export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWr
       if (chunk !== undefined && chunk !== null) this.write(chunk);
       this.writableEnded = true;
       if (active) {
-        if (jsonError) controller?.enqueue(encoder.encode(errorFrame(this.chunks.join(""))));
+        if (jsonError) enqueue(encoder.encode(errorFrame(jsonErrorBody)));
         close();
       } else {
         closedBeforeActivate = true;
@@ -257,21 +302,17 @@ export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWr
     activate() {
       if (active || closed) return;
       active = true;
-      controller?.enqueue(encoder.encode(PING_FRAME));
-      if (jsonError) buffered.length = 0;
-      else for (const bytes of buffered.splice(0)) controller?.enqueue(bytes);
+      enqueue(encoder.encode(PING_FRAME));
+      for (const bytes of buffered.splice(0)) enqueue(bytes);
       if (closedBeforeActivate) {
+        if (jsonError) enqueue(encoder.encode(errorFrame(jsonErrorBody)));
         close();
         return;
       }
       if (!jsonError && Number.isFinite(pingIntervalMs) && pingIntervalMs > 0) {
         pingTimer = setInterval(() => {
           if (closed || jsonError) return;
-          try {
-            controller?.enqueue(encoder.encode(PING_FRAME));
-          } catch {
-            stopPing();
-          }
+          if (!enqueue(encoder.encode(PING_FRAME))) stopPing();
         }, pingIntervalMs);
         // Keepalive must never keep the host process alive.
         pingTimer.unref?.();
@@ -387,9 +428,26 @@ export function createFusionEngine(options = {}) {
 
   function jsonResponse(sse) {
     const status = Number.isInteger(sse.sink.status) ? sse.sink.status : 200;
-    const headers = sse.sink.headers ?? { "content-type": "application/json; charset=utf-8" };
-    return new Response(sse.text(), { status, headers });
+    const body = sse.text();
+    const headers = new Headers();
+    const source =
+      sse.sink.headers && typeof sse.sink.headers === "object"
+        ? sse.sink.headers
+        : { "content-type": "application/json; charset=utf-8" };
+    for (const [key, value] of Object.entries(source)) {
+      if (key.toLowerCase() === "content-length") continue;
+      if (value === undefined || value === null) continue;
+      headers.set(key, String(value));
+    }
+    if (!headers.has("content-type")) headers.set("content-type", "application/json; charset=utf-8");
+    // Recompute from the actual body: a stale sink content-length (e.g. from
+    // a head that was written before the body was dropped) would corrupt the
+    // Response.
+    headers.set("content-length", String(Buffer.byteLength(body)));
+    return new Response(body, { status, headers });
   }
+
+  const activeTurns = new Set();
 
   /**
    * Run one anthropic-messages turn and return the plugin-facing Response.
@@ -403,7 +461,7 @@ export function createFusionEngine(options = {}) {
    * stream:false -> the coordinator's aggregated JSON body.
    * Errors before any SSE byte -> a JSON error Response with the real status.
    */
-  async function respond({ body, sessionKey, signal, headers, dialect, clientLabel } = {}) {
+  async function respond({ body, sessionKey, signal, headers, dialect, clientLabel, onSettled } = {}) {
     const parsed = isPlainObject(body) ? body : {};
     const effectiveKey =
       typeof sessionKey === "string" && sessionKey.trim()
@@ -413,32 +471,109 @@ export function createFusionEngine(options = {}) {
             body: parsed,
             onSource: (source) => log(`session key source: ${source}`),
           });
+    let settledNotified = false;
+    const notifySettled = () => {
+      if (settledNotified) return;
+      settledNotified = true;
+      try {
+        onSettled?.();
+      } catch (err) {
+        log(`onSettled failed: ${err?.message ?? err}`);
+      }
+    };
+    const errorBody = (message, type = "api_error") =>
+      JSON.stringify({ type: "error", error: { type, message } });
+    const genericErrorMessage = "Fusion 插件内部错误";
+    const abortMessage = "请求已中止";
+
+    // A pre-aborted signal must never start a normal turn or produce a 200
+    // empty body: answer with an explicit 499 JSON error.
+    if (signal?.aborted) {
+      try {
+        coordinator.abortSession?.(effectiveKey, "client_aborted");
+      } catch (err) {
+        log(`abortSession failed: ${err?.message ?? err}`);
+      }
+      notifySettled();
+      return new Response(errorBody(abortMessage), {
+        status: 499,
+        headers: { "content-type": "application/json; charset=utf-8" },
+      });
+    }
+
     let markOutput;
     const output = new Promise((resolve) => {
       markOutput = resolve;
     });
-    const sse = createSseSink({ onFirstWrite: markOutput });
+    const sse = createSseSink({ onFirstWrite: markOutput, retainBytes: parsed.stream === true });
     let settled = false;
+    const internalController = new AbortController();
+    const turnSignal = signal
+      ? typeof AbortSignal.any === "function"
+        ? AbortSignal.any([signal, internalController.signal])
+        : signal
+      : internalController.signal;
+    let abortHandled = false;
+    let resolveAbortSettled;
+    const abortSettled = new Promise((resolve) => {
+      resolveAbortSettled = resolve;
+    });
+    let turnEntry = null;
 
+    const sinkContentType = () =>
+      String(sse.sink.headers?.["content-type"] ?? sse.sink.headers?.["Content-Type"] ?? "");
     const finish = () => {
       if (settled) return;
       settled = true;
       if (!sse.sink.writableEnded && !sse.sink.destroyed) sse.sink.end();
     };
-
-    const onAbort = () => {
+    const abortTurn = (reason = "client_aborted") => {
+      if (abortHandled) return;
+      abortHandled = true;
       try {
-        coordinator.abortSession(effectiveKey, "client_aborted");
-      } catch (err) {
-        log(`abortSession failed: ${err?.message ?? err}`);
+        try {
+          coordinator.abortSession?.(effectiveKey, reason);
+        } catch (err) {
+          log(`abortSession failed: ${err?.message ?? err}`);
+        }
+        try {
+          internalController.abort();
+        } catch {
+          // Already aborted or unsupported signal.
+        }
+        if (sse.sink.destroyed || sse.sink.writableEnded) return;
+        if (sse.sink.headersSent) {
+          if (!sinkContentType().includes("application/json")) {
+            sse.sink.write(errorFrame(errorBody(abortMessage)));
+          } else if (sse.sink.bytes === 0) {
+            // A JSON head was committed before any body arrived: still finish
+            // with a valid JSON error body rather than an empty one.
+            sse.sink.write(errorBody(abortMessage));
+          }
+          sse.sink.end();
+          return;
+        }
+        // Headers not committed yet: return an explicit 499 JSON error instead
+        // of a 200 empty/truncated body.
+        const payload = errorBody(abortMessage);
+        sse.sink.writeHead(499, {
+          "content-type": "application/json; charset=utf-8",
+          "content-length": Buffer.byteLength(payload),
+        });
+        sse.sink.end(payload);
+      } finally {
+        resolveAbortSettled?.();
       }
-      sse.sink.destroy();
     };
-
-    if (signal) {
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
+    const abortListener = () => abortTurn("client_aborted");
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", abortListener, { once: true });
     }
+
+    turnEntry = {
+      abort: (reason) => abortTurn(reason),
+    };
+    activeTurns.add(turnEntry);
 
     const turn = (async () => {
       try {
@@ -446,7 +581,7 @@ export function createFusionEngine(options = {}) {
           parsed,
           sink: sse.sink,
           sessionKey: effectiveKey,
-          signal,
+          signal: turnSignal,
           dialect,
           clientLabel,
           streamDeltas: parsed.stream === true,
@@ -454,27 +589,33 @@ export function createFusionEngine(options = {}) {
       } catch (err) {
         log(`turn failed: ${err?.message ?? err}`);
         if (!sse.sink.headersSent) {
-          const payload = JSON.stringify({
-            type: "error",
-            error: { type: "api_error", message: `Fusion 插件内部错误：${err?.message ?? err}` },
-          });
+          const payload = errorBody(genericErrorMessage);
           sse.sink.writeHead(500, { "content-type": "application/json; charset=utf-8" });
           sse.sink.end(payload);
+        } else if (!sse.sink.writableEnded && !sse.sink.destroyed) {
+          if (!sinkContentType().includes("application/json")) {
+            // An SSE response that already committed bytes must not be
+            // silently truncated: append an Anthropic-style error frame.
+            sse.sink.write(errorFrame(errorBody(genericErrorMessage)));
+          }
+          finish();
         } else {
           finish();
         }
       } finally {
         finish();
+        activeTurns.delete(turnEntry);
         try {
-          signal?.removeEventListener?.("abort", onAbort);
+          signal?.removeEventListener?.("abort", abortListener);
         } catch {
           // A non-EventTarget signal is the caller's business.
         }
+        notifySettled();
       }
     })();
 
     if (parsed.stream !== true) {
-      await turn;
+      await Promise.race([turn, abortSettled]);
       return jsonResponse(sse);
     }
 
@@ -484,11 +625,13 @@ export function createFusionEngine(options = {}) {
     // liveness while letting a pre-output refusal reach Magpie with the real
     // status and Retry-After / X-Should-Retry headers (#10269).
     await Promise.race([turn, output]);
-    const contentType = String(sse.sink.headers?.["content-type"] ?? sse.sink.headers?.["Content-Type"] ?? "");
+    const contentType = sinkContentType();
     if (sse.sink.headersSent && contentType.includes("application/json")) {
       // respondError writes head + body synchronously; finish the turn so
-      // text() holds the complete error payload before snapshotting it.
-      await turn;
+      // text() holds the complete error payload before snapshotting it. An
+      // abort path already committed its JSON body, so never wait on a turn
+      // that may ignore its signal.
+      await Promise.race([turn, abortSettled]);
       return jsonResponse(sse);
     }
     if (settled && contentType.includes("application/json")) return jsonResponse(sse);
@@ -498,6 +641,16 @@ export function createFusionEngine(options = {}) {
       status: 200,
       headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
     });
+  }
+
+  function abortActive(reason = "plugin_disposed") {
+    for (const entry of [...activeTurns]) {
+      try {
+        entry.abort(reason);
+      } catch (err) {
+        log(`abort active failed: ${err?.message ?? err}`);
+      }
+    }
   }
 
   return {
@@ -514,6 +667,7 @@ export function createFusionEngine(options = {}) {
     store,
     coordinator,
     respond,
+    abortActive,
     close() {
       // Both halves always get their close attempt: a throwing coordinator
       // close must not leave the store (SQLite handle) open. The first error is

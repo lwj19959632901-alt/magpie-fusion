@@ -226,19 +226,42 @@ export function elideOldToolResults(messages, { budgetBytes, keepRecent = 12, pr
 
 /**
  * Did the client report this call as interrupted by the user rather than as a
- * tool observation? Anthropic clients mark a Stop with `is_error: true` and an
- * explanatory text. The Worker must not keep running on such a result: that is
- * the user's stop, i.e. the coordinator's pause transition
- * (coordinator.ts:1764), not a tool failure the Worker should adapt to.
+ * tool observation? Anthropic clients mark a Stop with `is_error: true` and a
+ * fixed short notice ("Interrupted by user", "操作已取消", ...). The Worker
+ * must not keep running on such a result: that is the user's stop, i.e. the
+ * coordinator's pause transition (coordinator.ts:1764), not a tool failure the
+ * Worker should adapt to.
+ *
+ * Matching is anchored to a whole trimmed line of a SHORT result (<= 512
+ * chars). Ordinary tool output that merely mentions abort/cancel — a test log
+ * such as `expected abort() to be called` or `操作已取消的次数应为 0` — must
+ * stay an observation, never a Stop.
  */
+const CANCELLATION_TEXT_MAX_CHARS = 512;
+
+const CANCELLATION_PATTERNS = Object.freeze([
+  // English client Stop notices.
+  /^(?:request\s+)?interrupted(?:\s+by\s+(?:the\s+)?user)?(?:\s+for\s+tool\s+use)?[.!]?$/i,
+  /^(?:the\s+)?user\s+(?:doesn'?t|does\s+not)\s+want\s+to\s+(?:proceed\s+with\s+this\s+tool\s+use|take\s+this\s+action\s+right\s+now)\b.*$/i,
+  /^(?:the\s+)?user\s+(?:has\s+)?(?:rejected|cancell?ed|aborted|interrupted|stopped)(?:\s+(?:this|the))?(?:\s+(?:tool(?:\s+use)?|action|request|operation|call))?[.!]?$/i,
+  /^(?:this\s+)?(?:tool(?:\s+use)?|action|request|operation|call)\s+(?:was\s+|has\s+been\s+)?(?:cancell?ed|aborted|interrupted|stopped)(?:\s+by\s+(?:the\s+)?user)?[.!]?$/i,
+  /^stopped\s+by\s+(?:the\s+)?user[.!]?$/i,
+  // Chinese client Stop notices.
+  /^(?:用户|使用者)\s*(?:已)?\s*(?:拒绝|取消|中止|中断|打断|停止)(?:了)?\s*(?:这个|该|本次)?\s*(?:工具调用|操作|请求|调用)?[。.!]?$/,
+  /^(?:这个|该|本次)?\s*(?:工具调用|操作|请求|调用)\s*(?:已|被)\s*(?:用户)?\s*(?:取消|中止|中断|打断|停止)(?:了)?[。.!]?$/,
+  /^(?:操作已取消|已被中断|已按用户中止|用户已停止|请求已中断|请求已取消)[。.!]?$/,
+]);
+
 export function isCancellationResult(block) {
   if (!block || block.type !== "tool_result" || block.is_error !== true) return false;
-  const text = toolResultText(block);
-  return (
-    /\b(interrupt(ed)?|cancel(l)?ed|abort(ed)?|stopped by (the )?user|user (doesn'?t|does not) want)\b/i.test(text) ||
-    /(用户|使用者).{0,8}(中止|取消|打断|拒绝|停止)/.test(text) ||
-    /(操作已取消|已被中断|已按用户中止)/.test(text)
-  );
+  const text = toolResultText(block).trim();
+  if (!text || text.length > CANCELLATION_TEXT_MAX_CHARS) return false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (CANCELLATION_PATTERNS.some((pattern) => pattern.test(line))) return true;
+  }
+  return false;
 }
 
 /** The last message must be the user's continuation; that is where results land. */
@@ -277,12 +300,28 @@ export function composeSystem(rolePrompt, clientSystem) {
   return `${role}\n\n---\n\n${client}`;
 }
 
+/** Payload length used in the textless-first-user structural digest. */
+function blockStructureLength(block) {
+  if (typeof block.text === "string") return block.text.length;
+  const source = block.source;
+  if (isPlainObject(source)) {
+    if (typeof source.data === "string") return source.data.length;
+    if (typeof source.url === "string") return source.url.length;
+  }
+  if (typeof block.content === "string") return block.content.length;
+  const serialized = JSON.stringify(block);
+  return typeof serialized === "string" ? serialized.length : 0;
+}
+
 /**
  * Session key used to scope pending entries and the durable task.
  * `metadata.session_id` / `metadata.user_id` win when present, then the
  * OpenAI-style top-level `user` field; otherwise the digest of (system +
  * first user text) — stable for a conversation because both are fixed at
- * turn one.
+ * turn one. When the first user message carries no text (empty or image-only),
+ * a structured digest of its blocks (type + length sequence) joins the seed
+ * so different sessions do not collide; text-bearing seeds stay byte-identical
+ * to the original digest.
  */
 export function deriveSessionKey(parsed) {
   const meta = isPlainObject(parsed?.metadata) ? parsed.metadata : {};
@@ -294,7 +333,16 @@ export function deriveSessionKey(parsed) {
   // between metadata and the digest (client-codec session-key precedence).
   if (typeof parsed?.user === "string" && parsed.user.trim()) return `usr:${parsed.user.trim()}`;
   const firstUser = (Array.isArray(parsed?.messages) ? parsed.messages : []).find((message) => message && message.role === "user");
-  const seed = `${systemText(parsed?.system)}\n${messageText(firstUser)}`;
+  const firstUserText = messageText(firstUser);
+  let seed = `${systemText(parsed?.system)}\n${firstUserText}`;
+  if (!firstUserText) {
+    const shape = contentBlocks(firstUser?.content).map((block) => [
+      typeof block.type === "string" ? block.type : "",
+      blockStructureLength(block),
+    ]);
+    const structure = createHash("sha256").update(JSON.stringify(shape), "utf8").digest("hex");
+    seed += `\n${structure}`;
+  }
   return `conv:${createHash("sha256").update(seed, "utf8").digest("hex").slice(0, 20)}`;
 }
 
@@ -311,28 +359,63 @@ export function deriveSessionKey(parsed) {
  */
 export function sanitizeClientMessages(messages) {
   const list = Array.isArray(messages) ? messages : [];
-  const out = [];
-  for (const message of list) {
-    if (!isPlainObject(message)) continue;
-    const blocks = contentBlocks(message.content);
+  // Copy-on-write: `out` is allocated only once a message is actually dropped,
+  // a user tool_result is stripped, or a legacy string content is normalized
+  // to blocks. A transcript already in clean block-array form with nothing to
+  // strip is returned as the SAME array, and its messages/content/blocks keep
+  // their original references (no per-turn deep clone).
+  let out = null;
+  const copyAt = (index) => {
+    if (out === null) out = list.slice(0, index);
+  };
+  for (let index = 0; index < list.length; index += 1) {
+    const message = list[index];
+    if (!isPlainObject(message)) {
+      copyAt(index);
+      continue;
+    }
+    const rawContent = message.content;
+    const blocks = contentBlocks(rawContent);
+    const cleanArray = Array.isArray(rawContent) && rawContent.length === blocks.length;
     if (message.role === "assistant") {
       const injected = blocks.some((block) => block.type === "tool_use" && typeof block.id === "string" && isInjectedToolUseId(block.id));
-      if (injected) continue;
-      out.push({ role: "assistant", content: blocks.map((block) => ({ ...block })) });
+      if (injected) {
+        copyAt(index);
+        continue;
+      }
+      if (!cleanArray) {
+        // Legacy string content (or malformed entries) still normalizes to
+        // block form exactly as before; only the clean-array path is CoW.
+        copyAt(index);
+        out.push({ role: "assistant", content: blocks.slice() });
+        continue;
+      }
+      if (out !== null) out.push(message);
       continue;
     }
     if (message.role === "user") {
       const kept = blocks.filter(
         (block) => !(block.type === "tool_result" && typeof block.tool_use_id === "string" && isInjectedToolUseId(block.tool_use_id)),
       );
-      if (!kept.length && blocks.length) continue;
-      out.push({ role: "user", content: kept.map((block) => ({ ...block })) });
+      if (kept.length !== blocks.length) {
+        copyAt(index);
+        // A user message whose every block was injected disappears entirely;
+        // otherwise only its content array and wrapper are rebuilt.
+        if (kept.length) out.push({ ...message, content: kept });
+        continue;
+      }
+      if (!cleanArray) {
+        copyAt(index);
+        out.push({ role: "user", content: kept.slice() });
+        continue;
+      }
+      if (out !== null) out.push(message);
       continue;
     }
     // system/tool roles do not appear in anthropic-messages; keep them verbatim.
-    out.push({ ...message });
+    if (out !== null) out.push(message);
   }
-  return out;
+  return out ?? list;
 }
 
 /**
@@ -512,19 +595,26 @@ export function createSessionBridge(options = {}) {
      */
     classify({ sessionKey, toolResultIds = [] } = {}) {
       if (!Array.isArray(toolResultIds) || !toolResultIds.length) return { kind: "new-turn" };
-      const matched = toolResultIds.map((id) => pending.get(id)).filter(Boolean);
+      const key = String(sessionKey ?? "");
+      // Only pending entries of THIS session may be attributed. An id that
+      // belongs to another session is unknown here (the coordinator degrades
+      // unknown to a fresh turn) and never borrows that session's entry.
+      const matched = toolResultIds
+        .map((id) => pending.get(id))
+        .filter((entry) => entry && entry.sessionKey === key);
       if (!matched.length) {
-        // No pending entry of this session owns these ids: a gateway restart or
-        // a foreign client. Never guess an owner.
+        // No pending entry of this session owns these ids: a gateway restart,
+        // a foreign session's id or a foreign client. Never guess an owner.
         return { kind: "unknown", ids: [...new Set(toolResultIds)] };
       }
+      const resultIdSet = new Set(toolResultIds);
       const owners = new Set(matched.map((entry) => entry.owner));
       const ownerList = [...owners];
       if (ownerList.length > 1) {
         // Multi-owner continuation (Swarm wave): wait until every pending id
         // of every matched owner in this session has arrived, then group.
-        const sessionIds = [...(bySession.get(sessionKey) ?? [])].filter((id) => owners.has(pending.get(id)?.owner));
-        const missing = sessionIds.filter((id) => !toolResultIds.includes(id));
+        const sessionIds = [...(bySession.get(key) ?? [])].filter((id) => owners.has(pending.get(id)?.owner));
+        const missing = sessionIds.filter((id) => !resultIdSet.has(id));
         if (missing.length) return { kind: "waiting", missing, owners: ownerList };
         const groups = ownerList.map((owner) => {
           const entries = matched.filter((entry) => entry.owner === owner);
@@ -540,8 +630,8 @@ export function createSessionBridge(options = {}) {
         };
       }
       const owner = ownerList[0];
-      const sessionIds = new Set([...(bySession.get(sessionKey) ?? [])].filter((id) => pending.get(id)?.owner === owner));
-      const missing = [...sessionIds].filter((id) => !toolResultIds.includes(id));
+      const sessionIds = new Set([...(bySession.get(key) ?? [])].filter((id) => pending.get(id)?.owner === owner));
+      const missing = [...sessionIds].filter((id) => !resultIdSet.has(id));
       if (missing.length) return { kind: "waiting", missing, owners: owner };
       return { kind: owner, ids: matched.map((entry) => entry.id), entries: matched };
     },

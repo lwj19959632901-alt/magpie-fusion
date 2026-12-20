@@ -12,6 +12,17 @@
 // `x-fusion-dialect: openai`, or a body field `dialect`/`format` = "openai" —
 // otherwise it is served as Anthropic (see gateway/UPSTREAM.md).
 
+import {
+  DIALECT_RESPONSES,
+  hasResponsesMarkers,
+  normalizeResponsesRequest,
+  responsesErrorBody,
+  responsesResponseBody,
+  responsesStreamFromAnthropic,
+} from "./responses-codec.mjs";
+
+export { DIALECT_RESPONSES, normalizeResponsesRequest };
+
 /** Header that may carry either a dialect token or a free-form client label. */
 export const CLIENT_HEADER = "x-fusion-client";
 export const DIALECT_HEADER = "x-fusion-dialect";
@@ -21,7 +32,7 @@ export const SESSION_HEADERS = ["x-magpie-session", "x-fusion-session", "x-sessi
 export const DIALECT_ANTHROPIC = "anthropic";
 export const DIALECT_OPENAI = "openai";
 
-const DIALECT_TOKENS = new Set([DIALECT_ANTHROPIC, DIALECT_OPENAI]);
+const DIALECT_TOKENS = new Set([DIALECT_ANTHROPIC, DIALECT_OPENAI, DIALECT_RESPONSES]);
 
 /** is_error convention for OpenAI role:'tool' string content (P1-4). */
 const TOOL_ERROR_PREFIX = "[error]";
@@ -89,18 +100,36 @@ function hasOpenAiMarkers(body) {
   return false;
 }
 
+/** Path-only fallback for requests whose body is unreadable or carries no dialect marker. */
+function dialectFromPath(pathValue) {
+  if (pathValue === undefined || pathValue === null) return null;
+  let pathname = String(pathValue);
+  try {
+    pathname = new URL(pathname, "http://127.0.0.1").pathname;
+  } catch {
+    // Keep the raw value; the suffix checks still work for plain paths.
+  }
+  pathname = pathname.replace(/\/+$/, "");
+  if (/\/responses$/i.test(pathname)) return DIALECT_RESPONSES;
+  if (/\/chat\/completions$/i.test(pathname)) return DIALECT_OPENAI;
+  return null;
+}
+
 /**
  * Resolve the request dialect (P1-1). An explicit override always wins; shape
- * detection only ever upgrades to openai; anything ambiguous stays anthropic.
+ * detection only ever upgrades to openai/responses; a known endpoint path is
+ * the last fallback; anything ambiguous stays anthropic.
  */
-export function detectDialect({ headers, body } = {}) {
+export function detectDialect({ headers, body, path } = {}) {
   const explicit =
     dialectToken(headerValue(headers, CLIENT_HEADER)) ??
     dialectToken(headerValue(headers, DIALECT_HEADER)) ??
     dialectToken(body?.dialect) ??
     dialectToken(body?.format);
   if (explicit) return explicit;
-  return hasOpenAiMarkers(body) ? DIALECT_OPENAI : DIALECT_ANTHROPIC;
+  if (hasResponsesMarkers(body)) return DIALECT_RESPONSES;
+  if (hasOpenAiMarkers(body)) return DIALECT_OPENAI;
+  return dialectFromPath(path) ?? DIALECT_ANTHROPIC;
 }
 
 /**
@@ -113,7 +142,7 @@ export function clientLabelFor({ headers, pair, dialect } = {}) {
   if (fromHeader && !dialectToken(fromHeader)) return fromHeader;
   const fromPair = String(pair?.clientLabel ?? "").trim();
   if (fromPair) return fromPair;
-  return dialect === DIALECT_OPENAI ? "客户端" : "Anthropic";
+  return dialect === DIALECT_OPENAI || dialect === DIALECT_RESPONSES ? "客户端" : "Anthropic";
 }
 
 // ---- inbound: OpenAI -> internal anthropic shape ----------------------------
@@ -252,7 +281,9 @@ function normalizeToolChoice(choice) {
  * - max_completion_tokens falls back into max_tokens; every other
  *   OpenAI-only parameter is left on the body (inert — nothing reads it).
  */
-export function normalizeRequest(body) {
+export function normalizeRequest(body, options = {}) {
+  const dialect = typeof options === "string" ? options : options?.dialect;
+  if (dialect === DIALECT_RESPONSES) return normalizeResponsesRequest(body);
   const parsed = isPlainObject(body) ? body : {};
   const out = { ...parsed };
   const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
@@ -519,6 +550,35 @@ export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
  * rather than leaking Anthropic bytes to an OpenAI client.
  */
 export async function adaptResponse({ response, dialect } = {}) {
+  if (dialect === DIALECT_RESPONSES) {
+    const contentType = String(response.headers.get("content-type") ?? "");
+    if (contentType.includes("text/event-stream")) {
+      return new Response(responsesStreamFromAnthropic(response.body), {
+        status: response.status,
+        headers: response.headers,
+      });
+    }
+    if (contentType.includes("application/json")) {
+      const fallback = response.clone();
+      let body;
+      try {
+        body = await response.json();
+      } catch {
+        return fallback;
+      }
+      const out =
+        body?.type === "error" || body?.error ? responsesErrorBody(body) : responsesResponseBody(body);
+      // Preserve the gateway's retry headers (Retry-After, X-Should-Retry) on
+      // the rewritten JSON body; its length and content-type are ours now.
+      const headers = new Headers(response.headers);
+      headers.delete("content-length");
+      headers.set("content-type", "application/json; charset=utf-8");
+      return new Response(JSON.stringify(out), { status: response.status, headers });
+    }
+    throw new Error(
+      `responses dialect cannot adapt response content-type ${contentType || "(none)"}`,
+    );
+  }
   if (dialect !== DIALECT_OPENAI) return response;
   const contentType = String(response.headers.get("content-type") ?? "");
   if (contentType.includes("text/event-stream")) {
@@ -528,11 +588,12 @@ export async function adaptResponse({ response, dialect } = {}) {
     });
   }
   if (contentType.includes("application/json")) {
+    const fallback = response.clone();
     let body;
     try {
       body = await response.json();
     } catch {
-      return response;
+      return fallback;
     }
     const out = body?.type === "error" ? openAiErrorBody(body) : openAiCompletionBody(body);
     // Preserve the gateway's retry headers (Retry-After, X-Should-Retry) on

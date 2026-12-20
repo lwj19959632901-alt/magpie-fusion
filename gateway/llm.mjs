@@ -477,23 +477,68 @@ function createStreamState({ route, url, onTextDelta }) {
  * are read incrementally, so a frame is dispatched the moment its terminating
  * blank line arrives instead of after the whole answer. A throw from onFrame
  * tears the transport down through the iterator's return()/cancel().
+ *
+ * The pending text is scanned incrementally instead of rebuilding the whole
+ * buffer per chunk: the old `(buffer + text).replace(/\r\n/g, "\n")` re-copied
+ * and re-scanned every unframed byte on every chunk (O(n²) on fragmented
+ * streams, e.g. byte-per-chunk transports). The cursor rules, byte-identical
+ * to that whole-buffer pass:
+ *   - each chunk is CRLF-normalized and scanned on its own (a flat string, so
+ *     String#indexOf never re-walks the accumulated buffer);
+ *   - a frame boundary can straddle a chunk seam only as the pending buffer's
+ *     last byte ("\n", tracked in `tail`) plus the chunk's leading "\n";
+ *   - a CR at a chunk tail is held in `pendingCr` until the next chunk decides
+ *     whether it pairs with a leading LF into CRLF or stays a literal CR; a
+ *     lone CR anywhere else is literal content, exactly as before;
+ *   - the buffer is only appended to, and sliced once per dispatched frame.
+ * Frame semantics (strict blank-line boundaries, message_stop early exit, EOF
+ * residual frame, buffered-JSON fallback) are unchanged.
  */
 async function pumpSseBody(body, onFrame, isDone, onRaw) {
   const decoder = new TextDecoder();
-  let buffer = "";
+  let buffer = ""; // normalized text of the unframed tail; appended to, sliced per frame
+  let tail = ""; // last character of buffer ("" when empty), so the rope is never re-read
+  let pendingCr = false; // the previous chunk ended on CR: CRLF half or literal, next chunk decides
+  const emit = (frame) => {
+    if (!isDone()) onFrame(frame); // frames after message_stop are not ours
+  };
   const feed = (text) => {
     if (!text) return;
     onRaw?.(text);
-    // CRLF is normalized on the accumulated buffer, so a \r\n split across two
-    // chunks still collapses (the \r is already in the buffer when \n lands).
-    buffer = (buffer + text).replace(/\r\n/g, "\n");
-    let cut;
-    while ((cut = buffer.indexOf("\n\n")) >= 0) {
-      const frame = buffer.slice(0, cut);
-      buffer = buffer.slice(cut + 2);
-      if (isDone()) continue; // frames after message_stop are not ours
-      onFrame(frame);
+    let piece = text;
+    if (pendingCr) {
+      // The held-back CR is half a CRLF when this chunk starts with its LF;
+      // with anything else it was a literal CR.
+      piece = text.charCodeAt(0) === 10 ? "\n" + text.slice(1) : "\r" + text;
+      pendingCr = false;
     }
+    let rest = piece.replace(/\r\n/g, "\n");
+    if (rest.charCodeAt(rest.length - 1) === 13) {
+      // A CR at the chunk tail: hold it until the next chunk tells whether an
+      // LF follows, so a CRLF split across chunks collapses like an in-chunk
+      // pair (the old accumulated-buffer replace did the same).
+      pendingCr = true;
+      rest = rest.slice(0, -1);
+    }
+    if (tail === "\n" && rest.charCodeAt(0) === 10) {
+      // Blank line across the chunk seam: the pending buffer's last "\n" plus
+      // this chunk's leading "\n" terminate a frame.
+      emit(buffer.slice(0, -1));
+      buffer = "";
+      rest = rest.slice(1);
+    }
+    for (;;) {
+      const cut = rest.indexOf("\n\n");
+      if (cut < 0) break;
+      emit(buffer + rest.slice(0, cut));
+      buffer = "";
+      rest = rest.slice(cut + 2);
+    }
+    if (rest) {
+      buffer += rest;
+      tail = rest[rest.length - 1];
+    }
+    if (!buffer) tail = "";
   };
   const decode = (chunk) =>
     typeof chunk === "string" ? chunk : decoder.decode(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk), { stream: true });
@@ -539,6 +584,11 @@ async function pumpSseBody(body, onFrame, isDone, onRaw) {
     throw new Error("response body is neither async iterable nor a readable stream");
   }
   feed(decoder.decode());
+  if (pendingCr) {
+    // EOF is not an LF: the held-back CR was a literal character, exactly as
+    // the old accumulated-buffer replace left it for the residual frame.
+    buffer += "\r";
+  }
   if (buffer.trim() && !isDone()) onFrame(buffer);
 }
 

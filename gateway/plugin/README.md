@@ -12,6 +12,41 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 `fusion/*`，所以已有 Magpie 配置、模型选择器里的 `fusion/...` 与数据目录
 `~/.magpie-fusion/` 无需迁移。
 
+## 0.20.0 全栈优化（2026-12-20）
+
+针对 Magpie 0.1.6912–0.1.6923 复核（该区间插件侧仅新增文件夹型插件发现 `magpie-plugin.json`，插件运行时契约、`also` 路由与协议映射无变化；0.1.6923 release 仅 TUI 渲染改动（tuidrive 屏幕读取优化）；隔离网关按最新 release 0.1.6923 实测）：
+
+- **原生 OpenAI Responses API**：模型在原有 `npm: "@ai-sdk/anthropic"` 之上声明
+  `also: ["@ai-sdk/openai"]`，`/v1/responses` 原样 relay 到插件 `fetch`；
+  `/v1/models` 的 `fusion/auto.native_endpoints` 同时列出 `/v1/responses` 与
+  `/v1/messages`。新增 `gateway/responses-codec.mjs`：请求归一化
+  （`instructions` / `input` / `tools` / `function_call` / `function_call_output` /
+  `max_output_tokens`）、Responses JSON、SSE 事件流（`response.created` /
+  `in_progress` / `output_item.*` / `content_part.*` / `output_text.*` /
+  `function_call_arguments.*` / `completed` / `failed`，`sequence_number` 递增）、
+  Responses 错误信封与取消/499/503/500 处理；方言识别优先级为显式头/body →
+  Responses 标记 → OpenAI 标记 → 路径（`/responses`、`/chat/completions`）→
+  Anthropic 默认。宿主不支持 `also` 或未声明时仍由 Magpie 翻译回 Anthropic
+  （兼容路径已实测）。不声明 `compaction` / `seals`。
+- **三模式显式面板入口**：顶部 Fusion / Swarm / Advisor 三张模式卡片显示各模式
+  状态（未配置 / 已保存 / 草稿）、已有组合与调用 id `fusion/<id>`，点击定位；
+  该模式尚无具名组合时提供「一键创建」草稿（克隆 auto 或首个可用组合的模型，
+  新 id 同会话不复用，保存后生效）。行内 workflow 改为三选一分段控件，新增未保存
+  提示、重置二次确认、加载状态与窄屏布局。
+- **控制服务与引擎生命周期**：`probeFusionService` 统一截止时间覆盖连接/头/慢
+  响应体；控制页模板自检，`Origin: null` 仅对 JSON API 放开，错误脱敏，请求体
+  中止/过大处理。`dispose()` 幂等、拒绝新租约（503）、中止活跃回合并有界 drain；
+  租约在 `onSettled` 释放；配置签名包含 `leadModel` / `workerModel` / `pairs`，
+  路由缓存按签名复用；非法 `servicePort` fail-fast、元数据写失败不阻断、端口占用
+  健康探测/只读 standby/指数退避；SSE 边界、迟到 JSON 错误、499、通用 500 与
+  content-length 重算。
+- **后端可靠性**：协调器中止/逐出安全、会话桥取消判定与 CoW 下游修复、存储幂等
+  上限/状态缓存/索引/`PAUSED` opt-in/`error` 列、pairs/models 缓存 TTL 与
+  `engineCacheKey` 防碰撞/刷新 close、LLM SSE 游标式增量解析。
+- **验证**：全量测试与隔离 Magpie 0.1.6923 真机冒烟 10/10（Anthropic 非流式/流式
+  回归、Responses 非流式/流式、多段上游文本合并、工具调用/结果往返、流式工具调用、
+  错误信封）。
+
 ## Magpie 网关流式提交适配（0.19.0）
 
 针对 Magpie 0.1.6873（#10269）按候选遵循上游 `X-Should-Retry: false` 与远程 Magpie 会话上限（#10166）的行为：
@@ -90,7 +125,8 @@ Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切
 | `servicePort` | loopback 控制服务端口；只绑定 `127.0.0.1`，冲突时失败关闭 | `39427` |
 
 **图形入口只有一处**：供应商编辑页里的「Weave」面板（`panel.html`）是启动器，
-授权后导航到同一份组合列表 + 「＋ 新建」+「保存组合」。`hot:true` 文件优先于所有
+授权后导航到同一份组合列表 + 顶部三张模式卡片（Fusion / Swarm / Advisor：定位已有
+组合或一键创建草稿）+ 「＋ 新建组合」+「保存组合」。`hot:true` 文件优先于所有
 选项；只有旧版回退仍写 `pairs`/`leadModel`/`workerModel`（见「优先级」）。
 
 ### 工作流字段：`workflow` 与 `workflowOptions`
@@ -526,8 +562,13 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
 里挂了一块标题为「Weave」的面板（`panel.html`），由 `panel.js` 提供
 **组合列表管理器**：
 
+- **三张模式卡片（0.20）**：面板顶部固定展示 Fusion / Swarm / Advisor 三张卡片，
+  每张显示状态（未配置 / 已保存 / 草稿）、已有具名组合及调用 id `fusion/<id>`
+  （`auto` 默认车道不占卡片），点击定位到对应行；该模式没有具名组合时显示「一键
+  创建」按钮，创建本地草稿（克隆 auto 或首个可用组合的 lead/worker，清空不兼容的
+  `workflowOptions`，新 id 同会话不复用），需点「保存组合」才落盘。
 - **每行一组**：行头是组合名 + id 徽章（auto 行标「默认车道」，不渲染删除
-  键）+「删除」按钮；接着是 **workflow 下拉**（Fusion / Swarm / Advisor），
+  键）+「删除」按钮；接着是 **workflow 三选一分段控件**（Fusion / Swarm / Advisor），
   下面两个模型下拉**顺排**（窄面板不并排），角色标签随工作流切换为
   Lead / Sidekick、协调者 / 工人、主模型 / 顾问。条件字段：advisor 显示模式
   下拉（按需 `on_demand` / 定期 `proactive`）与「每 N 步」（`reviewEverySteps`，
@@ -595,7 +636,8 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
   不 drop）；选它会自动落到 auto。删到只剩 auto 时保存写**一行 `[auto]`**
   （绝不写空数组，见「优先级」）。
 - **与 DSH 的差异**：我们**没有独立的上下文压缩模型**——压缩由客户端按
-  模型条目声明的上下文上限驱动，所以面板里没有那一栏，只有一行静态说明。
+  模型条目声明的上下文上限驱动，所以面板里没有那一栏，只有一行静态说明；模型也
+  不声明 Magpie 的 `compaction` / `seals` 能力。
 
 ## 数据目录
 
@@ -641,10 +683,16 @@ usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里
   pair 模型请求进入/释放时以 `input.magpie.load("fusion", {<pair id>: 百分比})`
   上报并发占用（2 个在途为 100%，空闲 0%），供 Magpie「Busy models last」路由
   读取；无该钩子或上报异常时静默降级，不影响响应。
-- **客户端方言**：Anthropic 是默认且恒等方言（字节不变）。Magpie 生产
-  路径上方言翻译由网关承担（`/v1/chat/completions` 双向、全回路实测通畅），
-  插件内 `gateway/client-codec.mjs` 是直插/前向代理宿主的防御层；两类部署的
+- **客户端方言**：Anthropic 是默认且恒等方言（字节不变）。0.20 起模型声明
+  `also: ["@ai-sdk/openai"]`，支持 `also` 的 Magpie（0.1.6912+/0.1.6923 实测）把
+  `/v1/responses` 原样 relay 到插件原生 Responses 编解码；未声明 `also` 的旧插件/
+  旧宿主或 `/v1/chat/completions` 仍由网关翻译或走 `client-codec` 防御层。两类部署的
   会话钉扎通道、识别规则与 is_error 约定见 `gateway/UPSTREAM.md`。
+- **原生 Responses 的边界**：流式失败时 `response.failed.response.output` 固定为
+  空数组（规范允许）；多个文本块合并进同一 message item 的多个 `output_text`
+  content part；不声明 `compaction` / `seals`（Weave 不实现），宿主不会为
+  `fusion/*` 模型提供该能力。调用工具时工具仍由客户端执行，插件只转发
+  `function_call`/`function_call_output` 并保留 `call_id`。
 - **仅插件工作流模式**：旧网关的 echo / lead 模式不再提供（那是 Magpie 自身
   能力与测试开关），3426 独立网关在迁移验收后退役。三种工作流全部复用客户端
   原生工具面，插件不创建 worktree、不启动子进程、不执行本地命令（验收器与
@@ -670,16 +718,18 @@ usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里
   转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
   把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
 
-## 测试（0.19.0）
+## 测试（0.20.0）
 
 ```bash
 # 仓库根：引擎/工作流层
-node --test test/*.test.mjs                        # 350/350 pass
+node --test test/*.test.mjs                        # 412/412 pass
 # 本目录：插件层
-node --test test/*.test.mjs                        # 269/269 pass
+node --test test/*.test.mjs                        # 331/331 pass
 ```
 
-2026-12-20 实测，两项全绿，`git diff --check` 干净。
+2026-12-20 实测，两项全绿，`git diff --check` 干净；隔离 Magpie 0.1.6923 真机冒烟
+`10/10` 通过（Anthropic 非流式/流式、Responses 非流式/流式、多段上游文本合并、
+工具往返、流式工具调用、错误信封）。
 
 ## 冒烟（M3）
 
@@ -689,8 +739,19 @@ curl -N http://127.0.0.1:3425/v1/messages \
   -H 'content-type: application/json' \
   -H 'x-magpie-session: smoke-1' \
   -d '{"model":"fusion/auto","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"你好"}]}'
+
+# 原生 OpenAI Responses（模型声明 also 后）
+curl -s http://127.0.0.1:3425/v1/models | grep -A3 'fusion/auto'
+curl -s http://127.0.0.1:3425/v1/responses \
+  -H 'content-type: application/json' \
+  -d '{"model":"fusion/auto","stream":false,"input":[{"role":"user","content":[{"type":"input_text","text":"你好"}]}]}'
 ```
 
 首个输出到达后响应提交，首包为 `event: ping`，随后是
 `message_start` → `content_block_*` → `message_delta` → `message_stop`。
 首个输出前若上游拒绝，得到的是带真实状态码与重试头的 JSON 错误响应。
+`/v1/models` 的 `fusion/auto.native_endpoints` 包含 `/v1/responses` 时，Responses 返回插件原生事件流
+（`response.created` → `response.output_item.*` → `response.completed`）与原生顶层
+响应 id（`msg_fusion_*`；message item id 形如 `msg_msg_fusion_*`）。多文本块合并为
+同一 message item 的多个 `output_text` content part，`output_item.done` 在回合结束
+时只发一次。

@@ -3205,3 +3205,49 @@ test("a verifier LLM failure marks the batch unverified/verifier_error and still
   h.coordinator.close();
   h.store.close();
 });
+
+test("swarm orphan recovery on a clean transcript leaves parsed.messages untouched and the hint out of session.texts", async () => {
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") return reply("降级后继续");
+      throw new Error("unexpected role");
+    },
+  });
+  try {
+    const originalContent = [
+      { type: "text", text: "新的请求" },
+      tr("toolu_unknown_swarm_clean", "孤立的旧结果"),
+    ];
+    const originalMessage = { role: "user", content: originalContent };
+    const messages = [originalMessage];
+    const snapshot = structuredClone(messages);
+    const turn = await sendTurn(h, { messages });
+    assert.equal(turn.result.status, 200);
+    assert.deepEqual(turn.assistant.content, [{ type: "text", text: "降级后继续" }]);
+    // Fresh turn + orphan hint + coordinator append must never touch parsed.messages.
+    assert.equal(messages.length, 1, "coordinator appends must not grow parsed.messages");
+    assert.equal(messages[0], originalMessage);
+    assert.equal(messages[0].content, originalContent);
+    assert.deepEqual(messages, snapshot, "outer array, message object and content array all keep their bytes");
+    assert.doesNotMatch(JSON.stringify(messages), /上一回合的执行状态已丢失/);
+    const session = h.coordinator.session("sess-swarm");
+    assert.notEqual(session.coordinatorMessages, messages);
+    assert.equal(session.coordinatorMessages.length, 2, "assistant append landed only on the session copy");
+    assert.notEqual(session.coordinatorMessages[0], originalMessage);
+    assert.notEqual(session.coordinatorMessages[0].content, originalContent);
+    assert.equal(session.coordinatorMessages[0].content.length, 3);
+    const hints = session.coordinatorMessages
+      .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+      .filter((block) => block.type === "text" && /上一回合的执行状态已丢失/.test(block.text ?? ""));
+    assert.equal(hints.length, 1);
+    assert.deepEqual(session.texts, ["新的请求"], "the hint must not leak into the client's own words");
+    assert.equal(
+      JSON.stringify(h.calls.find((call) => call.role === "lead").messages).includes("上一回合的执行状态已丢失"),
+      true,
+      "the Lead still receives the hint",
+    );
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});

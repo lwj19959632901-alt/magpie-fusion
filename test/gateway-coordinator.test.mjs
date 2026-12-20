@@ -2066,3 +2066,571 @@ test("lead context elision: the cached wire copy is reused while unchanged and r
   assert.notEqual(afterTouch, afterPush);
   assert.deepEqual(afterTouch, elideOldToolResults(messages, options));
 });
+
+// ---- coordinator abort safety, session eviction, work-order rework ---------
+
+test("advanceWorker: abort during worker.step that resolves with a report aborts the turn without a TypeError", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const key = "abort-during-worker-report";
+  let coordinator;
+  const llm = async (request) => {
+    if (request.route.modelId === "worker-model") {
+      // The stop lands while worker.step is awaiting the provider; the step
+      // still resolves with a report afterwards.
+      coordinator.abortSession(key, "user_stop");
+      const content = [toolUse("fusion_submit_result", { summary: "改好了", status: "completed", unresolved: [] }, "s1")];
+      return {
+        message: { content },
+        content,
+        text: "",
+        toolUses: content,
+        usage: { input_tokens: 1, output_tokens: 1 },
+        stopReason: "tool_use",
+        durationMs: 1,
+      };
+    }
+    const content = [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["修好 rpc 重连"] }, "d1")];
+    return {
+      message: { content },
+      content,
+      text: "",
+      toolUses: content,
+      usage: { input_tokens: 1, output_tokens: 1 },
+      stopReason: "tool_use",
+      durationMs: 1,
+    };
+  };
+  coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const result = await coordinator.handleTurn({ parsed: directParsed("修好 rpc 重连"), res: fakeRes(), sessionKey: key });
+    assert.equal(result.status, 499);
+    assert.equal(result.aborted, true);
+    const session = coordinator.sessions.get(key);
+    assert.equal(session.worker, null);
+    assert.equal(session.aborted, "user_stop");
+    assert.equal(session.workOrderHasReport, false, "the late report is discarded");
+    assert.equal(coordinator.bridge.forSession(key).length, 0, "no pending bridge entries left after the abort");
+    const events = store.listEvents(session.taskId, 50).map((event) => event.type);
+    assert.equal(events.includes("report/submitted"), false);
+    assert.equal(store.listReceipts(session.taskId, 50).some((receipt) => receipt.kind === "worker_report"), false);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("advanceWorker: abort during worker.step that resolves with tool calls hangs no bridge entries", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const key = "abort-during-worker-tools";
+  let coordinator;
+  const llm = async (request) => {
+    if (request.route.modelId === "worker-model") {
+      coordinator.abortSession(key, "user_stop");
+      const content = [toolUse("Read", { path: "x.mjs" }, "r1")];
+      return {
+        message: { content },
+        content,
+        text: "",
+        toolUses: content,
+        usage: { input_tokens: 1, output_tokens: 1 },
+        stopReason: "tool_use",
+        durationMs: 1,
+      };
+    }
+    const content = [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["修好 rpc 重连"] }, "d1")];
+    return {
+      message: { content },
+      content,
+      text: "",
+      toolUses: content,
+      usage: { input_tokens: 1, output_tokens: 1 },
+      stopReason: "tool_use",
+      durationMs: 1,
+    };
+  };
+  coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const res = fakeRes();
+    const result = await coordinator.handleTurn({ parsed: directParsed("修好 rpc 重连"), res, sessionKey: key });
+    assert.equal(result.status, 499);
+    assert.equal(coordinator.bridge.forSession(key).length, 0, "aborted tool calls must not be registered in the bridge");
+    assert.equal(streamedToolUse(res, "Read"), undefined);
+    const session = coordinator.sessions.get(key);
+    assert.equal(store.listReceipts(session.taskId, 50).some((receipt) => receipt.kind === "worker_tools"), false);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("advanceWorker: clearing session.worker right after worker.step returns aborts without a TypeError", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const key = "clear-worker-after-step";
+  const llm = scriptedLlm([
+    delegate("d1", "修好 rpc 重连"),
+    workerToolCall("Read", "r1"),
+    submit("s1", "改好了"),
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const parsed1 = directParsed("修好 rpc 重连");
+    const res1 = fakeRes();
+    const turn1 = await coordinator.handleTurn({ parsed: parsed1, res: res1, sessionKey: key });
+    assert.equal(turn1.status, 200);
+    const injected = streamedToolUse(res1, "Read");
+    assert.ok(injected);
+    const session = coordinator.sessions.get(key);
+    const worker = session.worker;
+    const originalStep = worker.step.bind(worker);
+    worker.step = async (signal) => {
+      const outcome = await originalStep(signal);
+      // session.worker is cleared between step's resolution and advanceWorker
+      // reading it again (e.g. an abort racing the continuation).
+      session.worker = null;
+      return outcome;
+    };
+    const parsed2 = {
+      ...parsed1,
+      messages: [
+        ...parsed1.messages,
+        { role: "assistant", content: [toolUse("Read", { path: "x" }, injected.id)] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: injected.id, content: "ok" }] },
+      ],
+    };
+    const res2 = fakeRes();
+    const turn2 = await coordinator.handleTurn({ parsed: parsed2, res: res2, sessionKey: key });
+    assert.equal(turn2.status, 499);
+    assert.equal(turn2.aborted, true);
+    assert.equal(session.worker, null);
+    assert.equal(session.workOrderHasReport, false);
+    assert.equal(coordinator.bridge.forSession(key).length, 0);
+    const events = store.listEvents(session.taskId, 50).map((event) => event.type);
+    assert.equal(events.includes("report/submitted"), false);
+    assert.equal(llm.calls.filter((call) => call.model === "lead-model").length, 1, "no Lead call after the aborted continuation");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("session map: a REVIEWING session whose Worker already reported is evictable by TTL; an unreported Worker is not", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  let clock = 1000;
+  const lines = [];
+  const llm = scriptedLlm([
+    delegate("d1", "修好 rpc 重连"),
+    submit("s1", "第一次"),
+    answer("完成"),
+    delegate("w1", "补上测试"),
+    workerToolCall("Read", "r1"),
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    config: { sessionTtlMs: 5000 },
+    now: () => clock,
+    log: (line) => lines.push(line),
+  });
+  try {
+    const reported = await coordinator.handleTurn({ parsed: directParsed("修好 rpc 重连"), res: fakeRes(), sessionKey: "ttl-review" });
+    assert.equal(reported.status, 200);
+    const reviewSession = coordinator.sessions.get("ttl-review");
+    assert.ok(reviewSession.worker, "the reported Worker lingers for rework");
+    assert.equal(reviewSession.workOrderHasReport, true);
+    assert.equal(store.listTasks(1)[0].phase, "REVIEWING");
+
+    clock = 1500;
+    const running = await coordinator.handleTurn({ parsed: directParsed("补上测试"), res: fakeRes(), sessionKey: "ttl-worker" });
+    assert.equal(running.status, 200);
+    const workerSession = coordinator.sessions.get("ttl-worker");
+    assert.ok(workerSession.worker);
+    assert.equal(workerSession.workOrderHasReport, false, "the Worker has not submitted its report yet");
+    assert.equal(coordinator.bridge.forSession("ttl-worker").length, 1);
+
+    clock = 8000;
+    assert.equal(coordinator.session("ttl-review"), null, "idle REVIEWING session evicted despite its lingering Worker");
+    assert.equal(coordinator.sessions.has("ttl-review"), false);
+    assert.equal(coordinator.sessions.has("ttl-worker"), true, "unreported Worker session stays protected");
+    assert.equal(coordinator.bridge.forSession("ttl-worker").length, 1);
+    assert.ok(lines.some((line) => line.startsWith("session evicted (session_ttl): ttl-review")));
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("session map: maxSessions evicts a REVIEWING session by LRU but keeps an unreported Worker session", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  let clock = 1000;
+  const lines = [];
+  const llm = scriptedLlm([
+    delegate("d1", "修好 rpc 重连"),
+    submit("s1", "第一次"),
+    answer("完成"),
+    delegate("w1", "补上测试"),
+    workerToolCall("Read", "r1"),
+    answer("好的"),
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    config: { maxSessions: 2 },
+    now: () => clock,
+    log: (line) => lines.push(line),
+  });
+  try {
+    assert.equal(
+      (await coordinator.handleTurn({ parsed: directParsed("修好 rpc 重连"), res: fakeRes(), sessionKey: "lru-review" })).status,
+      200,
+    );
+    assert.equal(store.listTasks(1)[0].phase, "REVIEWING");
+    clock = 2000;
+    assert.equal(
+      (await coordinator.handleTurn({ parsed: directParsed("补上测试"), res: fakeRes(), sessionKey: "lru-worker" })).status,
+      200,
+    );
+    assert.equal(coordinator.sessions.get("lru-worker").workOrderHasReport, false);
+    assert.equal(coordinator.sessions.size, 2);
+
+    clock = 3000;
+    assert.equal(
+      (await coordinator.handleTurn({ parsed: directParsed("好的"), res: fakeRes(), sessionKey: "lru-plain" })).status,
+      200,
+    );
+    assert.equal(coordinator.sessions.size, 2);
+    assert.equal(coordinator.sessions.has("lru-review"), false, "the older REVIEWING session was evicted");
+    assert.equal(coordinator.sessions.has("lru-worker"), true, "the unreported Worker session was not evicted");
+    assert.equal(coordinator.sessions.has("lru-plain"), true);
+    assert.equal(coordinator.bridge.forSession("lru-worker").length, 1);
+    assert.ok(lines.some((line) => line.startsWith("session evicted (session_lru): lru-review")));
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("hot path telemetry: throwing recordReceipt/recordWorkerCall is logged once and never fails the step", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const originalReceipt = store.recordReceipt.bind(store);
+  const failedKinds = [];
+  store.recordReceipt = (receipt) => {
+    if (receipt?.kind === "worker_tools" || receipt?.kind === "worker_report") {
+      failedKinds.push(receipt.kind);
+      throw new Error(`${receipt.kind} boom`);
+    }
+    return originalReceipt(receipt);
+  };
+  store.recordWorkerCall = () => {
+    throw new Error("worker call boom");
+  };
+  const lines = [];
+  const llm = scriptedLlm([
+    delegate("d1", "修好 rpc 重连"),
+    workerToolCall("Read", "r1"),
+    submit("s1", "改好了"),
+    answer("已完成"),
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    log: (line) => lines.push(line),
+  });
+  try {
+    const parsed1 = directParsed("修好 rpc 重连");
+    const res1 = fakeRes();
+    const turn1 = await coordinator.handleTurn({ parsed: parsed1, res: res1, sessionKey: "best-effort-hot" });
+    assert.equal(turn1.status, 200);
+    const injected = streamedToolUse(res1, "Read");
+    assert.ok(injected, "the Worker's tool call is still emitted when telemetry writes throw");
+    const parsed2 = {
+      ...parsed1,
+      messages: [
+        ...parsed1.messages,
+        { role: "assistant", content: [toolUse("Read", { path: "x" }, injected.id)] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: injected.id, content: "ok" }] },
+      ],
+    };
+    const turn2 = await coordinator.handleTurn({ parsed: parsed2, res: fakeRes(), sessionKey: "best-effort-hot" });
+    assert.equal(turn2.status, 200);
+    assert.deepEqual(failedKinds, ["worker_tools", "worker_report"]);
+    assert.equal(lines.filter((line) => /receipt failed/.test(line)).length, 2, "one log line per failed receipt");
+    assert.ok(lines.some((line) => /worker call record failed/.test(line)), "worker call telemetry failure is logged");
+    const task = store.listTasks(1)[0];
+    assert.equal(task.phase, "REVIEWING");
+    assert.equal(task.state.candidateReport?.summary, "改好了");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("advanceWorker: duplicate call objects in one tools outcome get distinct step numbers", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const key = "duplicate-call-steps";
+  const llm = scriptedLlm([delegate("d1", "修好 rpc 重连"), workerToolCall("Read", "r1")]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const parsed1 = directParsed("修好 rpc 重连");
+    const res1 = fakeRes();
+    const turn1 = await coordinator.handleTurn({ parsed: parsed1, res: res1, sessionKey: key });
+    assert.equal(turn1.status, 200);
+    const injected = streamedToolUse(res1, "Read");
+    assert.ok(injected);
+    const session = coordinator.sessions.get(key);
+    const duplicate = { workerToolUseId: "toolu_dup", name: "Read", input: { path: "x.mjs" } };
+    session.worker = {
+      ingest() {},
+      async step() {
+        return { kind: "tools", calls: [duplicate, duplicate], text: "" };
+      },
+      info() {
+        return { steps: 0 };
+      },
+      abort() {},
+    };
+    const parsed2 = {
+      ...parsed1,
+      messages: [
+        ...parsed1.messages,
+        { role: "assistant", content: [toolUse("Read", { path: "x" }, injected.id)] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: injected.id, content: "ok" }] },
+      ],
+    };
+    const res2 = fakeRes();
+    const turn2 = await coordinator.handleTurn({ parsed: parsed2, res: res2, sessionKey: key });
+    assert.equal(turn2.status, 200);
+    const entries = coordinator.bridge.forSession(key, "worker");
+    assert.equal(entries.length, 2);
+    assert.deepEqual(entries.map((entry) => entry.step).sort((a, b) => a - b), [1, 2]);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("rework after abort rebuilds the Worker from the persisted work order", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const key = "rework-after-abort";
+  const llm = scriptedLlm([
+    delegate("d1", "修好 rpc 重连"),
+    submit("s1", "第一次"),
+    answer("完成"),
+    {
+      model: "lead-model",
+      content: [
+        toolUse(
+          "fusion_delegate",
+          { goal: "g", brief: "b", requirements: ["修好 rpc 重连"], mode: "text", reworkFeedback: "补上退避测试" },
+          "d2",
+        ),
+      ],
+    },
+    submit("s2", "第二次"),
+    answer("返工完成"),
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const parsed1 = directParsed("修好 rpc 重连");
+    const first = await coordinator.handleTurn({ parsed: parsed1, res: fakeRes(), sessionKey: key });
+    assert.equal(first.status, 200);
+    const session = coordinator.sessions.get(key);
+    const oldWorker = session.worker;
+    assert.ok(oldWorker);
+    assert.equal(session.workOrderHasReport, true);
+    assert.equal(store.listTasks(1)[0].phase, "REVIEWING");
+
+    coordinator.abortSession(key, "user_stop");
+    assert.equal(session.worker, null, "abort clears the live Worker");
+    assert.equal(oldWorker.info().aborted, "user_stop");
+    assert.equal(session.workOrderHasReport, true);
+    assert.equal(store.listTasks(1)[0].phase, "PAUSED");
+    assert.ok(store.listTasks(1)[0].state.currentWorkOrder, "the work order stays persisted");
+
+    // Continue the same session's Lead transcript (a lead tool_result
+    // continuation does not start a fresh task) with a rework request.
+    coordinator.bridge.register({ id: "toolu_resume_lead", owner: "lead", sessionKey: key, name: "Read" });
+    const parsed2 = {
+      model: "auto",
+      stream: true,
+      tools: CLIENT_TOOLS,
+      messages: [
+        { role: "user", content: [{ type: "text", text: "修好 rpc 重连" }] },
+        { role: "assistant", content: [toolUse("Read", { path: "x" }, "toolu_resume_lead")] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_resume_lead", content: "ok" }] },
+      ],
+    };
+    const res2 = fakeRes();
+    const second = await coordinator.handleTurn({ parsed: parsed2, res: res2, sessionKey: key });
+    assert.equal(second.status, 200);
+    const rebuilt = session.worker;
+    assert.ok(rebuilt, "the Worker was rebuilt on the persisted work order");
+    assert.notEqual(rebuilt, oldWorker);
+    const state = store.listTasks(1)[0];
+    assert.equal(state.state.reworkRounds, 1);
+    assert.equal(state.phase, "REVIEWING");
+    assert.ok(store.listEvents(state.taskId, 50).some((event) => event.type === "work-order/reworked"));
+    const workerCalls = llm.calls.filter((call) => call.model === "worker-model");
+    assert.equal(workerCalls.length, 2, "first run + one rebuilt rework run");
+    assert.equal(workerCalls[1].messages[0].content, "补上退避测试", "rework feedback opens the rebuilt Worker");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("rework without a persisted work order returns a clear error instead of a null dereference", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const key = "rework-without-order";
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [
+        toolUse(
+          "fusion_delegate",
+          { goal: "g", brief: "b", requirements: ["请重做"], mode: "text", reworkFeedback: "补上测试" },
+          "d1",
+        ),
+      ],
+    },
+    answer("好的"),
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+  });
+  try {
+    const turn = await coordinator.handleTurn({ parsed: directParsed("请重做"), res: fakeRes(), sessionKey: key });
+    assert.equal(turn.status, 200);
+    assert.equal(llm.calls.filter((call) => call.model === "worker-model").length, 0, "no Worker was created");
+    const session = coordinator.sessions.get(key);
+    assert.equal(session.worker, null);
+    assert.equal(store.listEvents(session.taskId, 50).some((event) => event.type.startsWith("work-order/")), false);
+    const secondLead = llm.calls.filter((call) => call.model === "lead-model")[1];
+    assert.ok(secondLead, "the Lead got the tool_result error back");
+    const blocks = secondLead.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+    const errorResult = blocks.find((block) => block.type === "tool_result" && block.tool_use_id === "d1");
+    assert.ok(errorResult);
+    assert.equal(errorResult.is_error, true);
+    assert.match(errorResult.content, /没有可返工的工单/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("orphan recovery on a clean transcript leaves parsed.messages untouched and keeps the hint out of session.texts", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([answer("降级后继续")]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, callLlm: llm });
+  try {
+    const originalContent = [
+      { type: "text", text: "新的请求" },
+      { type: "tool_result", tool_use_id: "toolu_unknown_clean_1", content: "孤立的旧结果" },
+    ];
+    const originalMessage = { role: "user", content: originalContent };
+    const messages = [originalMessage];
+    const snapshot = structuredClone(messages);
+    const turn = await coordinator.handleTurn({
+      parsed: { model: "auto", stream: false, messages, tools: CLIENT_TOOLS },
+      res: fakeRes(),
+      sessionKey: "clean-orphan",
+    });
+    assert.equal(turn.status, 200);
+    // The caller's clean transcript is untouched at every level (no CoW leak).
+    assert.equal(messages.length, 1, "setLeadMessages must not share the outer array with parsed.messages");
+    assert.equal(messages[0], originalMessage);
+    assert.equal(messages[0].content, originalContent);
+    assert.deepEqual(messages, snapshot, "outer array, message object and content array all keep their bytes");
+    assert.doesNotMatch(JSON.stringify(messages), /上一回合的执行状态已丢失/);
+    // The hint lives only in the session's internal copy, via copy-on-write.
+    const session = coordinator.session("clean-orphan");
+    assert.notEqual(session.leadMessages, messages);
+    assert.notEqual(session.leadMessages[0], originalMessage);
+    assert.notEqual(session.leadMessages[0].content, originalContent);
+    const hints = session.leadMessages
+      .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+      .filter((block) => block.type === "text" && /上一回合的执行状态已丢失/.test(block.text ?? ""));
+    assert.equal(hints.length, 1);
+    assert.equal(session.leadMessages.at(-1).content.at(-1), hints[0]);
+    assert.deepEqual(session.texts, ["新的请求"], "the hint must not leak into the client's own words");
+    assert.equal(JSON.stringify(llm.calls[0].messages).includes("上一回合的执行状态已丢失"), true, "the Lead still receives the hint");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("fresh turn with a Lead client tool call never grows parsed.messages on appendLeadMessage", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("Read", { path: "a.mjs" }, "toolu_lead_clean_1")] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, callLlm: llm });
+  try {
+    const originalContent = [{ type: "text", text: "读文件" }];
+    const originalMessage = { role: "user", content: originalContent };
+    const messages = [originalMessage];
+    const snapshot = structuredClone(messages);
+    const turn = await coordinator.handleTurn({
+      parsed: { model: "auto", stream: false, messages, tools: CLIENT_TOOLS },
+      res: fakeRes(),
+      sessionKey: "clean-tool-turn",
+    });
+    assert.equal(turn.status, 200);
+    assert.equal(messages.length, 1, "appendLeadMessage must not push into parsed.messages");
+    assert.equal(messages[0], originalMessage);
+    assert.equal(messages[0].content, originalContent);
+    assert.deepEqual(messages, snapshot);
+    const session = coordinator.session("clean-tool-turn");
+    assert.notEqual(session.leadMessages, messages);
+    assert.equal(session.leadMessages.length, 2, "the session transcript received the Lead tool_use message");
+    assert.equal(session.leadMessages[0], originalMessage, "untouched messages still share their reference");
+    assert.equal(session.leadMessages[1].role, "assistant");
+    assert.equal(session.leadMessages[1].content[0].id, "toolu_lead_clean_1");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});

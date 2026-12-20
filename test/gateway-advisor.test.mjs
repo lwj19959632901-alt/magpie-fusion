@@ -1098,3 +1098,35 @@ test("main model refusal: the gateway HTTP status and retry headers reach the re
     coordinator.close();
   }
 });
+
+test("advisor fresh turn shallow-copies mainMessages so appends never modify parsed.messages", async () => {
+  const { coordinator } = makeCoordinator({
+    script: [{ kind: "main", text: "新答复" }],
+  });
+  try {
+    const originalContent = [{ type: "text", text: "新的请求" }];
+    const originalMessage = { role: "user", content: originalContent };
+    const messages = [originalMessage];
+    const snapshot = structuredClone(messages);
+    const res = fakeRes();
+    const result = await coordinator.handleTurn({
+      parsed: { model: "auto", stream: false, tools: CLIENT_TOOLS, messages },
+      sink: res,
+      sessionKey: "s-clean-copy",
+    });
+    assert.equal(result.status, 200);
+    assert.deepEqual(JSON.parse(res.body).content, [{ type: "text", text: "新答复" }]);
+    assert.equal(messages.length, 1, "mainMessages appends must not grow parsed.messages");
+    assert.equal(messages[0], originalMessage);
+    assert.equal(messages[0].content, originalContent);
+    assert.deepEqual(messages, snapshot, "outer array, message object and content array all keep their bytes");
+    const session = coordinator.session("s-clean-copy");
+    assert.notEqual(session.mainMessages, messages);
+    assert.equal(session.mainMessages.length, 2, "the assistant reply landed only on the session copy");
+    assert.equal(session.mainMessages[0], originalMessage, "clean message references stay shared");
+    assert.deepEqual(session.mainMessages[1], { role: "assistant", content: [{ type: "text", text: "新答复" }] });
+    assert.deepEqual(session.texts, ["新的请求"]);
+  } finally {
+    coordinator.close();
+  }
+});

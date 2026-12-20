@@ -64,40 +64,59 @@ export function writeControlMetadata(file, metadata) {
 export function probeFusionService(port, { timeoutMs = 500 } = {}) {
   const targetPort = Number(port);
   if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65_535) return Promise.resolve(false);
+  const parsedTimeout = Number(timeoutMs);
+  const timeout = Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? parsedTimeout : 500;
   return new Promise((resolve) => {
     let settled = false;
+    let timer = null;
+    let req = null;
     const finish = (value) => {
       if (settled) return;
       settled = true;
-      resolve(value);
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      if (req) req.destroy();
+      resolve(Boolean(value));
     };
-    const req = http.get({
-      hostname: "127.0.0.1",
-      port: targetPort,
-      path: "/ping",
-      headers: { host: `127.0.0.1:${targetPort}` },
-    }, (res) => {
-      const chunks = [];
-      let size = 0;
-      res.on("data", (chunk) => {
-        size += chunk.length;
-        if (size > 4 * 1024) {
-          req.destroy();
-          return;
-        }
-        chunks.push(chunk);
+    // This deadline covers connect, response headers and the whole body; the
+    // socket idle timeout below alone cannot stop a server that trickles data.
+    timer = setTimeout(() => finish(false), timeout);
+    try {
+      req = http.get({
+        hostname: "127.0.0.1",
+        port: targetPort,
+        path: "/ping",
+        headers: { host: `127.0.0.1:${targetPort}` },
+      }, (res) => {
+        const chunks = [];
+        let size = 0;
+        res.on("data", (chunk) => {
+          size += chunk.length;
+          if (size > 4 * 1024) {
+            finish(false);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            finish(res.statusCode === 200 && body.ok === true && body.service === SERVICE_ID && body.version === SERVICE_VERSION);
+          } catch {
+            finish(false);
+          }
+        });
+        res.on("error", () => finish(false));
+        res.on("aborted", () => finish(false));
+        res.on("close", () => {
+          if (!res.complete) finish(false);
+        });
       });
-      res.on("end", () => {
-        try {
-          const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-          finish(res.statusCode === 200 && body.ok === true && body.service === SERVICE_ID && body.version === SERVICE_VERSION);
-        } catch {
-          finish(false);
-        }
-      });
-    });
-    req.setTimeout(timeoutMs, () => req.destroy());
-    req.on("error", () => finish(false));
+      req.setTimeout(timeout, () => finish(false));
+      req.on("error", () => finish(false));
+    } catch {
+      finish(false);
+    }
   });
 }
 
@@ -137,12 +156,6 @@ function pairSignature(pairs) {
 
 function readJsonBody(req, { allowEmpty = false } = {}) {
   return new Promise((resolve, reject) => {
-    const declared = Number(req.headers["content-length"] ?? 0);
-    if (declared > BODY_LIMIT) {
-      req.resume();
-      reject(new HttpError(413, "request body exceeds 64 KiB"));
-      return;
-    }
     const chunks = [];
     let size = 0;
     let settled = false;
@@ -151,7 +164,7 @@ function readJsonBody(req, { allowEmpty = false } = {}) {
       settled = true;
       req.removeListener("data", onData);
       req.removeListener("end", onEnd);
-      req.removeListener("error", onError);
+      req.removeListener("close", onClose);
       req.resume();
       reject(err);
     };
@@ -166,7 +179,8 @@ function readJsonBody(req, { allowEmpty = false } = {}) {
     const onEnd = () => {
       if (settled) return;
       settled = true;
-      req.removeListener("error", onError);
+      req.removeListener("data", onData);
+      req.removeListener("close", onClose);
       try {
         const raw = Buffer.concat(chunks).toString("utf8");
         if (allowEmpty && !raw.trim()) {
@@ -176,14 +190,20 @@ function readJsonBody(req, { allowEmpty = false } = {}) {
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("body must be a JSON object");
         resolve(parsed);
-      } catch (err) {
-        reject(new HttpError(400, `invalid JSON body: ${err?.message ?? err}`));
+      } catch {
+        reject(new HttpError(400, "invalid JSON body"));
       }
     };
-    const onError = (err) => fail(new HttpError(400, `request body failed: ${err?.message ?? err}`));
+    const onError = () => fail(new HttpError(400, "request body failed"));
+    const onClose = () => {
+      if (!settled && !req.complete) fail(new HttpError(400, "request body aborted"));
+    };
     req.on("data", onData);
     req.once("end", onEnd);
     req.once("error", onError);
+    req.once("close", onClose);
+    const declared = Number(req.headers["content-length"] ?? 0);
+    if (declared > BODY_LIMIT) fail(new HttpError(413, "request body exceeds 64 KiB"));
   });
 }
 
@@ -191,14 +211,53 @@ function renderErrorPage(message) {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Weave</title></head><body><p>${escapeHtml(message)}</p></body></html>`;
 }
 
+function publicPairsError(error) {
+  const text = String(error ?? "");
+  if (!text) return "";
+  if (text.includes("不存在")) return "hot pairs 文件不存在";
+  if (text.includes("读取失败")) return "hot pairs 读取失败";
+  if (text.includes("格式不正确") || text.includes("文档必须是对象")) return "hot pairs 格式不正确";
+  return "hot pairs 校验失败";
+}
+
 function renderUi(panelHtml, token, port) {
-  const withMeta = panelHtml.replace(
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">\n<meta name="fusion-control-page" content="true">\n<meta name="fusion-token" content="' + escapeHtml(token) + '">',
-  );
-  return withMeta
-    .replace('<script src="_magpie/bridge.js"></script>', '<script src="./ui/session.js"></script>')
-    .replace('<script src="panel.js" defer></script>', '<script src="./ui/panel.js" defer></script>');
+  const viewport = '<meta name="viewport" content="width=device-width, initial-scale=1">';
+  const sessionScript = '<script src="./ui/session.js"></script>';
+  const panelScript = '<script src="./ui/panel.js" defer></script>';
+  const escapedToken = escapeHtml(token);
+  const html = String(panelHtml)
+    .replace(
+      viewport,
+      `${viewport}\n<meta name="fusion-control-page" content="true">\n<meta name="fusion-token" content="${escapedToken}">`,
+    )
+    .replace('<script src="_magpie/bridge.js"></script>', sessionScript)
+    .replace('<script src="panel.js" defer></script>', panelScript);
+
+  const problems = [];
+  const controlMeta = [...html.matchAll(/<meta\b[^>]*\sname\s*=\s*["']fusion-control-page["'][^>]*>/gi)];
+  if (controlMeta.length !== 1 || !/\scontent\s*=\s*["']true["']/i.test(controlMeta[0]?.[0] ?? "")) {
+    problems.push("fusion-control-page");
+  }
+  const tokenMeta = [...html.matchAll(/<meta\b[^>]*\sname\s*=\s*["']fusion-token["'][^>]*>/gi)];
+  const tokenPattern = new RegExp(`\\scontent\\s*=\\s*["']${escapedToken.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']`, "i");
+  if (tokenMeta.length !== 1 || !tokenPattern.test(tokenMeta[0]?.[0] ?? "")) {
+    problems.push("fusion-token");
+  }
+  const sessionTags = html.match(/<script\b[^>]*\ssrc\s*=\s*["']\.\/ui\/session\.js["'][^>]*><\/script>/gi) ?? [];
+  const panelTags = html.match(/<script\b[^>]*\ssrc\s*=\s*["']\.\/ui\/panel\.js["'][^>]*><\/script>/gi) ?? [];
+  if (sessionTags.length !== 1) problems.push("./ui/session.js");
+  if (panelTags.length !== 1) problems.push("./ui/panel.js");
+  for (const match of html.matchAll(/<script\b[^>]*>/gi)) {
+    const src = match[0].match(/\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
+    const value = src?.[1] ?? src?.[2] ?? src?.[3] ?? "";
+    const pathname = value.replace(/^\.\//, "").split(/[?#]/, 1)[0];
+    if (pathname === "_magpie/bridge.js" || pathname === "panel.js" || pathname.endsWith("/_magpie/bridge.js")) {
+      problems.push("launcher script");
+      break;
+    }
+  }
+  if (problems.length) throw new Error(`control page template mismatch: ${problems.join(", ")}`);
+  return html;
 }
 
 export async function createControlService({
@@ -224,18 +283,20 @@ export async function createControlService({
     hot: Boolean(persistedHot || initialState?.hot),
     revision: initialState?.revision ?? readPairsRevision(pairsFile),
     pairs: Array.isArray(initialState?.pairs) ? initialState.pairs : [],
-    error: initialState?.error ?? "",
+    error: publicPairsError(initialState?.error),
   };
   let actualPort = port;
   let closed = false;
+  let closePromise = null;
 
   const reload = (forceHot = runtime.hot) => {
-    const loaded = loadPairs({ file: pairsFile, hot: forceHot, log });
+    const loaded = loadPairs({ file: pairsFile, hot: forceHot });
+    if (loaded.error) log("control service: hot pairs unavailable");
     runtime = {
       hot: loaded.hot,
       revision: loaded.revision,
       pairs: loaded.pairs,
-      error: loaded.error ?? "",
+      error: publicPairsError(loaded.error),
     };
     return runtime;
   };
@@ -265,30 +326,42 @@ export async function createControlService({
     return true;
   };
 
-  const cors = (origin) => origin === "null" ? {
+  const cors = () => ({
     "access-control-allow-origin": "null",
     "access-control-allow-methods": "GET, POST, OPTIONS",
     "access-control-allow-headers": "Content-Type, X-Fusion-Token",
     "access-control-max-age": "600",
     vary: "Origin",
-  } : {};
-  const send = (res, status, body, headers = {}, origin) => {
-    if (closed || res.destroyed) return;
-    res.writeHead(status, { "cache-control": "no-store", ...cors(origin), ...headers });
+  });
+  const isJsonApiPath = (pathname) =>
+    pathname === "/ping" || pathname === "/state" || pathname === "/pairs" || pathname === "/reset";
+  const send = (res, status, body, headers = {}) => {
+    if (closed || res.destroyed || res.writableEnded) return;
+    res.writeHead(status, {
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      ...headers,
+    });
     res.end(body);
   };
-  const sendJson = (res, status, value, origin) => send(res, status, JSON.stringify(value), { "content-type": "application/json; charset=utf-8" }, origin);
-  const sendHtml = (res, status, html, origin) => send(res, status, html, {
+  const sendJson = (res, status, value, origin) => send(res, status, JSON.stringify(value), {
+    "content-type": "application/json; charset=utf-8",
+    ...(origin === "null" ? cors() : {}),
+  });
+  const sendHtml = (res, status, html) => send(res, status, html, {
     "content-type": "text/html; charset=utf-8",
-    "content-security-policy": `default-src 'self'; connect-src 'self' http://127.0.0.1:${actualPort} http://localhost:${actualPort}; script-src 'self'; style-src 'unsafe-inline'`,
-  }, origin);
+    "content-security-policy": `default-src 'self'; connect-src 'self' http://127.0.0.1:${actualPort} http://localhost:${actualPort}; script-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'`,
+  });
 
   const validateHostOrigin = (req) => {
     const host = String(req.headers.host ?? "");
     const allowed = new Set([`127.0.0.1:${actualPort}`, `localhost:${actualPort}`]);
     if (!allowed.has(host)) throw new HttpError(403, "Host not allowed");
     const origin = req.headers.origin;
-    if (origin !== undefined && origin !== "null") throw new HttpError(403, "Origin not allowed");
+    if (origin !== undefined && origin !== "null" && origin !== `http://${host}`) {
+      throw new HttpError(403, "Origin not allowed");
+    }
   };
   const authorizeNavigation = (req) => {
     const mode = String(req.headers["sec-fetch-mode"] ?? "");
@@ -340,13 +413,15 @@ export async function createControlService({
   const server = http.createServer((req, res) => {
     void (async () => {
       const origin = req.headers.origin;
+      let jsonApi = false;
       try {
         validateHostOrigin(req);
+        const url = new URL(req.url ?? "/", `http://127.0.0.1:${actualPort}`);
+        jsonApi = isJsonApiPath(url.pathname);
         if (req.method === "OPTIONS") {
-          send(res, 204, "", {}, origin);
+          send(res, 204, "", jsonApi && origin === "null" ? cors() : {});
           return;
         }
-        const url = new URL(req.url ?? "/", `http://127.0.0.1:${actualPort}`);
         if (req.method === "GET" && url.pathname === "/ping") {
           sendJson(res, 200, { ok: true, service: SERVICE_ID, version: SERVICE_VERSION }, origin);
           return;
@@ -357,35 +432,41 @@ export async function createControlService({
           if (!returned) throw new HttpError(400, "return must be an http(s) URL");
           const nonce = createNonce();
           const location = `/ui?bootstrap=${encodeURIComponent(nonce)}&return=${encodeURIComponent(returned)}`;
-          send(res, 302, "", { location }, origin);
+          send(res, 302, "", { location });
           return;
         }
         if (req.method === "GET" && url.pathname === "/ui") {
           authorizeNavigation(req);
           if (!consumeNonce(String(url.searchParams.get("bootstrap") ?? ""))) {
-            sendHtml(res, 403, renderErrorPage("引导已失效或已使用，请返回 Magpie 重新打开。"), origin);
+            sendHtml(res, 403, renderErrorPage("引导已失效或已使用，请返回 Magpie 重新打开。"));
             return;
           }
           if (!safeReturnUrl(url.searchParams.get("return"))) {
-            sendHtml(res, 400, renderErrorPage("return 必须是有效的 http(s) 地址。"), origin);
+            sendHtml(res, 400, renderErrorPage("return 必须是有效的 http(s) 地址。"));
             return;
           }
-          sendHtml(res, 200, renderUi(panelHtml, token, actualPort), origin);
+          let html;
+          try {
+            html = renderUi(panelHtml, token, actualPort);
+          } catch {
+            throw new HttpError(500, "control page template mismatch");
+          }
+          sendHtml(res, 200, html);
           return;
         }
         if (req.method === "GET" && url.pathname === "/ui/session.js") {
-          send(res, 200, SESSION_JS, { "content-type": "application/javascript; charset=utf-8" }, origin);
+          send(res, 200, SESSION_JS, { "content-type": "application/javascript; charset=utf-8" });
           return;
         }
         if (req.method === "GET" && url.pathname === "/ui/panel.js") {
-          send(res, 200, panelJs, { "content-type": "application/javascript; charset=utf-8" }, origin);
+          send(res, 200, panelJs, { "content-type": "application/javascript; charset=utf-8" });
           return;
         }
         if (req.method === "GET" && (url.pathname === "/ui/models.js" || url.pathname === "/ui/pairs.js")) {
           const name = url.pathname === "/ui/models.js" ? "models.js" : "pairs.js";
           const file = path.join(pluginDir, ".generated", name);
           try {
-            send(res, 200, fs.readFileSync(file), { "content-type": "application/javascript; charset=utf-8" }, origin);
+            send(res, 200, fs.readFileSync(file), { "content-type": "application/javascript; charset=utf-8" });
           } catch {
             throw new HttpError(404, "generated asset not ready");
           }
@@ -411,10 +492,17 @@ export async function createControlService({
         }
         throw new HttpError(404, "not found");
       } catch (err) {
-        const status = err instanceof HttpError ? err.status : err?.code === "PAIRS_LOCK_BUSY" ? 409 : 500;
-        const message = err instanceof HttpError ? err.message : err?.code === "PAIRS_LOCK_BUSY" ? err.message : `internal error: ${err?.message ?? err}`;
+        let status = 500;
+        let message = "internal error";
+        if (err instanceof HttpError) {
+          status = err.status;
+          message = err.message;
+        } else if (err?.code === "PAIRS_LOCK_BUSY") {
+          status = 409;
+          message = "pairs lock busy";
+        }
         if (status === 500) log(`control service error: ${message}`);
-        sendJson(res, status, { ok: false, error: message }, origin);
+        sendJson(res, status, { ok: false, error: message }, jsonApi ? origin : undefined);
       }
     })();
   });
@@ -444,10 +532,14 @@ export async function createControlService({
     },
     getState: state,
     async close() {
-      if (closed) return;
+      if (closePromise) return closePromise;
       closed = true;
       nonces.clear();
-      await new Promise((resolve) => server.close(resolve));
+      closePromise = new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      return closePromise;
     },
   };
 }

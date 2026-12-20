@@ -22,10 +22,9 @@
 // A legacy options write restarts the plugin host (one write per second at
 // most). Hot saves do not restart it; in-flight requests keep their generation.
 //
-// The panel is a LIST manager (2026-11-19): one row per pair — Lead select +
-// Sidekick select + a delete key — 「＋ 新建组合」 to add one, one
-// 「保存组合」 to write the whole table into the plugin option `pairs`.
-// A non-empty `pairs` is the runtime source of truth and shadows pairs.json
+// The three workflow cards link to the same keyed rows the user edits. Adding,
+// switching and deleting are local until 「保存组合」 writes a table snapshot.
+// In legacy mode a non-empty `pairs` shadows pairs.json
 // (see pairs.mjs); the legacy leadModel/workerModel keys are written
 // alongside as the auto row's values for back-compat. `auto` is the default
 // lane: its row is always present and never deletable. Deleting every other
@@ -119,27 +118,12 @@
       maxMainSteps: { kind: "int", min: 1, max: 200 },
     },
   };
-  const INT_OPTION_KEYS = new Set([
-    "maxVerifierSteps",
-    "maxWorkers",
-    "maxWorkerSteps",
-    "maxReverify",
-    "maxReworkRounds",
-    "maxCoordinatorSteps",
-    "reviewEverySteps",
-    "autoOnFailures",
-    "maxConsultations",
-    "advisorTimeoutMs",
-    "maxAdviceChars",
-    "maxSnapshotChars",
-    "maxDeliveryReviews",
-    "maxMainSteps",
-  ]);
   const VERIFIER_MODEL_ERROR = "验证者模型：";
   const FOREIGN_PROVIDER_NOTE = "此面板只管理 Fusion 供应商的 Lead/Sidekick。";
   const MISSING_FEED_WARNING =
     "文件侧组合未加载，保存将只写 auto 一行并遮蔽 pairs.json——重试或重启宿主后再保存。";
   const DELETE_NOTE = "已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到 auto。";
+  const REFRESH_NOTE = "请在 Magpie 的 Fusion 供应商页点「重新获取模型」，再选择对应组合名或调用 id。";
 
   const els = {};
   /** row key -> that row's rendered view (keyed reconciliation, see renderRows). */
@@ -159,45 +143,66 @@
     editVersion: 0, // bumped on every user-visible row mutation
     saving: false,
     resetting: false,
+    resetConfirmOpen: false,
+    requireModels: false,
+    retryVisible: false,
+    loadSeq: 0,
+    recheckSeq: 0,
     catalog: null,
     rowSeq: 0, // internal row keys, unique per panel session
-    usedPairIds: new Set(), // ids handed out this session: never reused
-    idTick: 0,
-    idSeq: 0,
+    usedPairIds: new Set(), // every id seen or handed out this session
     controlMode: false,
     control: null,
     token: "",
     returnUrl: "",
     revision: null,
     authoritativePairs: [],
+    baselinePairs: [], // persisted rows the current draft is compared with
   };
 
   // Transactional readiness: nothing writable is enabled until the page has
   // finished authorizing and hydrating its rows. Every disabled state derives
   // from these predicates so a stale button can never outlive its phase.
   const isReady = () => state.phase === "ready";
-  const rowsEditable = () => isReady() && !state.foreign && !state.deadToken && !state.resetDone;
+  const baseWritable = () => isReady() && !state.foreign && !state.deadToken && !state.resetDone;
+  const rowsEditable = () => baseWritable() && !state.resetConfirmOpen &&
+    !(state.controlMode && state.control && state.control.error);
   const canAdd = () => rowsEditable() && state.rows.length < MAX_PAIRS;
-  const canSave = () => isReady() && !state.foreign && !state.deadToken && !state.saveLocked && !state.resetDone && !state.saving && !(state.control && state.control.error);
-  const canReset = () => isReady() && !state.foreign && !state.deadToken && !state.resetting && !state.saving;
+  const canSave = () => baseWritable() && !state.resetConfirmOpen && !state.saveLocked &&
+    !state.saving && !state.resetting && !(state.control && state.control.error);
+  const canStartReset = () => baseWritable() && !state.resetConfirmOpen && !state.resetting && !state.saving;
+  const canConfirmReset = () => state.resetConfirmOpen && baseWritable() && !state.resetting && !state.saving;
+  const canRetry = () => state.controlMode && state.retryVisible && !state.foreign && !state.deadToken &&
+    !state.saving && !state.resetting && !state.resetConfirmOpen;
 
   function setPhase(phase, reason = "") {
     state.phase = phase;
     state.phaseReason = reason;
+    renderModeCards();
     updateControls();
   }
 
   function updateControls() {
     if (els.add) els.add.disabled = !canAdd();
     if (els.save) els.save.disabled = !canSave();
-    if (els.reset) els.reset.disabled = !canReset();
+    if (els.reset) els.reset.disabled = !canStartReset();
+    if (els.resetConfirm) els.resetConfirm.hidden = !state.resetConfirmOpen;
+    if (els.cancelReset) els.cancelReset.disabled = !(state.resetConfirmOpen && !state.resetting);
+    if (els.confirmReset) els.confirmReset.disabled = !canConfirmReset();
+    if (els.retry) {
+      els.retry.hidden = !state.retryVisible;
+      els.retry.disabled = !canRetry();
+    }
+    for (const button of Object.values(els.createButtons ?? {})) button.disabled = !canAdd();
     const editable = rowsEditable();
+    for (const button of els.modeLinkButtons ?? []) button.disabled = !editable;
     for (const view of rowViews.values()) {
       for (const role of ROLES) {
         const picker = view.pickers[role];
         if (picker && picker.control) picker.control.disabled = !editable;
       }
       if (view.workflowControl) view.workflowControl.disabled = !editable;
+      for (const radio of Object.values(view.workflowRadios ?? {})) radio.disabled = !editable;
       for (const control of Object.values(view.optionControls ?? {})) control.disabled = !editable;
       if (view.del) view.del.disabled = !editable;
     }
@@ -210,10 +215,14 @@
     return String(err.message || err);
   }
 
-  /** A panel is as tall as what it draws; the window sets the frame height. */
+  /** A panel is as tall as what it draws; zero is "not laid out yet". */
   function postSize() {
-    const height = Math.ceil(document.documentElement.getBoundingClientRect().height);
-    if (Number.isFinite(height)) parent.postMessage({ magpie: 1, method: "size", params: { height } }, "*");
+    const root = document.documentElement;
+    if (!root || typeof root.getBoundingClientRect !== "function") return;
+    const measured = Number(root.getBoundingClientRect().height);
+    if (!Number.isFinite(measured) || measured <= 0) return;
+    const height = Math.min(2400, Math.ceil(measured));
+    parent.postMessage({ magpie: 1, method: "size", params: { height } }, "*");
   }
 
   /**
@@ -357,11 +366,12 @@
    */
   async function loadCatalog() {
     if (Array.isArray(window.MAGPIE_FUSION_MODELS)) return normalizeCatalog(window.MAGPIE_FUSION_MODELS);
-    const source = state.controlMode ? CONTROL_MODELS_SRC : MODELS_SRC;
     for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
       if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt - 1]));
       try {
-        await loadScript(attempt === 0 ? source : state.controlMode ? `${CONTROL_MODELS_SRC}?t=${Date.now()}` : `${MODELS_SRC}?t=${Date.now()}`);
+        // Cache-bust the very first attempt too: a stale catalog would hide
+        // rows the user just saved and name them from yesterday's list.
+        await loadScript(state.controlMode ? `${CONTROL_MODELS_SRC}?t=${Date.now()}` : `${MODELS_SRC}?t=${Date.now()}`);
       } catch {
         continue;
       }
@@ -409,21 +419,19 @@
   }
 
   /**
-   * The catalog's identity for a render pass: its option list plus its id set.
-   * Memoized on the array, so the O(n) signature is computed once per catalog
-   * instead of once per select (a 12-row table used to walk the whole catalog
-   * 24 times per render).
+   * Each catalog instance gets one monotonic version from a WeakMap. Selects
+   * remember only that number and their small per-render decorations — never
+   * a concatenated copy of the whole catalog in every DOM attribute.
    */
   const catalogKeys = new WeakMap();
+  const selectRenderState = new WeakMap();
+  let catalogVersion = 0;
   function catalogKey(catalog) {
     let key = catalogKeys.get(catalog);
     if (!key) {
       const ids = new Set();
       for (const model of catalog) ids.add(model.id);
-      key = {
-        ids,
-        options: catalog.map((model) => `${model.id}\u0000${model.provider}\u0000${model.name}\u0000${model.context}`).join("\u0002"),
-      };
+      key = { ids, version: ++catalogVersion };
       catalogKeys.set(catalog, key);
     }
     return key;
@@ -436,16 +444,18 @@
   function populate(select, catalog, current, { placeholder, keepValue } = {}) {
     const value = typeof current === "string" ? current.trim() : "";
     const key = catalogKey(catalog);
-    // Everything the option DOM depends on: the catalog itself, the row's
-    // current value and the two per-role decorations. Unchanged signature =>
-    // the live <select> is left alone, so an open dropdown and the keyboard
-    // focus inside it survive a re-render of the table.
-    const signature = `${key.options}\u0001${placeholder ?? ""}\u0001${keepValue ?? ""}\u0001${value}`;
-    if (select.dataset.signature === signature) {
+    const label = placeholder ?? "";
+    const suffix = keepValue ?? "";
+    // The live <select> is left alone when its catalog version, current value
+    // and decorations are unchanged: an open dropdown and keyboard focus
+    // survive a re-render of the table.
+    const prior = selectRenderState.get(select);
+    if (prior && prior.catalogVersion === key.version && prior.placeholder === label &&
+        prior.keepValue === suffix && prior.value === value) {
       if (select.value !== value) select.value = value;
       return;
     }
-    select.dataset.signature = signature;
+    selectRenderState.set(select, { catalogVersion: key.version, placeholder: label, keepValue: suffix, value });
     select.textContent = "";
     if (placeholder) {
       const blank = document.createElement("option");
@@ -589,7 +599,6 @@
    */
   function rowsFromRaw(rawList, previous = state.rows) {
     const rows = [];
-    const seen = new Set();
     const taken = new Set();
     for (const raw of Array.isArray(rawList) ? rawList : []) {
       const id = raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.id === "string" ? raw.id.trim() : "";
@@ -598,23 +607,17 @@
         rows.push({
           key,
           id: "",
+          rawId: undefined,
+          malformed: true,
           loaded: null,
           lead: "",
           worker: "",
           workflow: DEFAULT_WORKFLOW,
           workflowOptions: {},
           workflowOptionsInvalid: false,
-          error: "条目不是对象，请删除后重建",
+          error: "",
         });
         continue;
-      }
-      let error = "";
-      if (!PAIR_ID_RE.test(id)) {
-        error = `id 不合法（${JSON.stringify(raw.id ?? null)}），只允许 1-40 个 [A-Za-z0-9._-]`;
-      } else if (seen.has(id)) {
-        error = `重复 id ${id}（首个生效）`;
-      } else {
-        seen.add(id);
       }
       // Keep an invalid workflow value as-is (workflowOf renders fusion as a
       // fallback), so save() re-validates and never silently normalizes it.
@@ -627,30 +630,59 @@
       const workflowOptionsInvalid =
         raw.workflowOptions !== undefined && raw.workflowOptions !== null && !isPlainObject(raw.workflowOptions);
       const workflowOptions = workflowOptionsInvalid ? {} : isPlainObject(raw.workflowOptions) ? { ...raw.workflowOptions } : {};
-      const effectiveWorkflow = workflowOf({ workflow });
-      const roles = roleLabelsFor(effectiveWorkflow);
-      if (!error) {
-        const wfProblem = workflowProblemOf(workflow);
-        if (wfProblem) error = wfProblem;
-      }
-      if (!error && workflowOptionsInvalid) error = "workflowOptions 必须是对象";
       const lead = typeof raw.lead === "string" ? raw.lead.trim() : "";
       const worker = typeof raw.worker === "string" ? raw.worker.trim() : "";
-      if (!error && lead) {
-        const leadProblem = validateChoice(lead, { required: false });
-        if (leadProblem) error = `${roles.lead}：${leadProblem}`;
-      }
-      if (!error && worker) {
-        const workerProblem = validateChoice(worker, { required: false });
-        if (workerProblem) error = `${roles.worker}：${workerProblem}`;
-      }
-      if (!error && effectiveWorkflow === "swarm" && !workflowOptionsInvalid) {
-        const verifierProblem = validateVerifierModel(workflowOptions.verifierModel);
-        if (verifierProblem) error = `${VERIFIER_MODEL_ERROR}${verifierProblem}`;
-      }
-      rows.push({ key, id, loaded: raw, lead, worker, workflow, workflowOptions, workflowOptionsInvalid, error });
+      rows.push({
+        key, id, rawId: raw.id, malformed: false, loaded: raw, lead, worker,
+        workflow, workflowOptions, workflowOptionsInvalid, error: "",
+      });
     }
+    refreshRowErrors(rows, false);
     return rows;
+  }
+
+  /**
+   * Recompute every row's validation message from its live state. Empty lead
+   * is allowed until a save has been attempted (`requireModels`), matching
+   * the picker's placeholder; after that, fixing a field clears its message
+   * immediately without rebuilding any control.
+   */
+  function refreshRowErrors(rows, requireModels = false) {
+    const seen = new Set();
+    for (const row of rows) {
+      let error = "";
+      if (row.malformed) {
+        error = "条目不是对象，请删除后重建";
+      } else if (!PAIR_ID_RE.test(row.id)) {
+        const rawId = row.rawId !== undefined ? row.rawId : row.id || null;
+        error = `id 不合法（${JSON.stringify(rawId)}），只允许 1-40 个 [A-Za-z0-9._-]`;
+      } else if (seen.has(row.id)) {
+        error = `重复 id ${row.id}（首个生效）`;
+      } else {
+        seen.add(row.id);
+        const wfProblem = workflowProblemOf(row.workflow);
+        if (wfProblem) error = wfProblem;
+        else if (row.workflowOptionsInvalid) error = "workflowOptions 必须是对象";
+        else {
+          const workflow = workflowOf(row);
+          const roles = roleLabelsFor(workflow);
+          const lead = typeof row.lead === "string" ? row.lead.trim() : "";
+          const worker = typeof row.worker === "string" ? row.worker.trim() : "";
+          const leadProblem = validateChoice(lead, { required: requireModels });
+          if (leadProblem) error = `${roles.lead}：${leadProblem}`;
+          else if (worker) {
+            const workerProblem = validateChoice(worker, { required: requireModels });
+            if (workerProblem) error = `${roles.worker}：${workerProblem}`;
+          }
+          if (!error && workflow === "swarm") {
+            const options = isPlainObject(row.workflowOptions) ? row.workflowOptions : {};
+            const verifierProblem = validateVerifierModel(options.verifierModel);
+            if (verifierProblem) error = `${VERIFIER_MODEL_ERROR}${verifierProblem}`;
+          }
+        }
+      }
+      row.error = error;
+    }
   }
 
   /** Reuse the on-screen row's key for the same pair id; else a fresh one. */
@@ -708,11 +740,15 @@
     return [auto, ...rows];
   }
 
-  /** The row header's name: the loaded name, else derived, else the id. */
+  /**
+   * The header/card name follows what this row would save: untouched rows
+   * keep a custom loaded name verbatim, edited ones get the workflow prefix
+   * for their current roles.
+   */
   function rowHeadName(row) {
-    const loadedName = row.loaded && typeof row.loaded.name === "string" ? row.loaded.name.trim() : "";
-    if (loadedName) return loadedName;
-    const derived = pairDisplayName(row.lead, row.worker, workflowOf(row));
+    const pair = pairForRow(row);
+    if (pair && typeof pair.name === "string" && pair.name.trim()) return pair.name.trim();
+    const derived = pairDisplayName(row.lead, row.worker || row.lead, workflowOf(row));
     if (derived) return derived;
     return row.loaded ? row.id || "（无 id）" : "新组合";
   }
@@ -754,19 +790,31 @@
   function buildRowView(row) {
     const wrap = document.createElement("div");
     wrap.className = "pair-row";
-    // A named group: a screen reader announces WHICH pair the two pickers and
-    // the delete key belong to before reading the control.
+    wrap.tabIndex = -1;
+    wrap.dataset.rowKey = row.key;
+    // A named group: a screen reader announces WHICH pair the controls and
+    // the delete key belong to before reading them.
     wrap.setAttribute("role", "group");
     const head = document.createElement("div");
     head.className = "pair-head";
+    const modeBadge = document.createElement("span");
+    modeBadge.className = "pair-mode";
     const name = document.createElement("span");
     name.className = "pair-name";
     name.id = `pair-name-${row.key}`;
     wrap.setAttribute("aria-labelledby", name.id);
     const badge = document.createElement("span");
     badge.className = "pair-id";
+    const callId = document.createElement("code");
+    callId.className = "pair-call";
+    const draftBadge = document.createElement("span");
+    draftBadge.className = "pair-draft";
+    draftBadge.hidden = true;
+    head.appendChild(modeBadge);
     head.appendChild(name);
     head.appendChild(badge);
+    head.appendChild(callId);
+    head.appendChild(draftBadge);
     wrap.appendChild(head);
 
     const view = {
@@ -774,48 +822,70 @@
       wrap,
       head,
       name,
+      modeBadge,
       badge,
+      callId,
+      draftBadge,
       del: null,
       pickers: {},
       labels: {},
       workflowControl: null,
+      workflowRadios: {},
       optionGroups: {},
       optionControls: {},
       error: null,
       last: null,
     };
 
-    // Workflow selector: Fusion / Swarm / Advisor. Changing it rewrites the
-    // role labels and which conditional option fields are visible.
-    const workflowLabel = document.createElement("label");
-    workflowLabel.textContent = "工作流";
-    const workflowSelect = document.createElement("select");
-    workflowSelect.id = `pair-workflow-${row.key}`;
-    workflowSelect.className = "pair-workflow";
-    workflowSelect.dataset.rowKey = row.key;
-    workflowSelect.dataset.role = "workflow";
+    // Workflow selector: a native radio fieldset segments Fusion / Swarm /
+    // Advisor. Arrow keys move within the group and switching never rebuilds
+    // the row (labels, fields, cards and titles update in place).
+    const workflowFieldset = document.createElement("fieldset");
+    workflowFieldset.className = "pair-workflow";
+    workflowFieldset.id = `pair-workflow-${row.key}`;
+    workflowFieldset.dataset.rowKey = row.key;
+    workflowFieldset.dataset.role = "workflow";
+    const legend = document.createElement("legend");
+    legend.textContent = "协作模式";
+    const segments = document.createElement("div");
+    segments.className = "segments";
     for (const value of WORKFLOWS) {
-      const option = document.createElement("option");
-      option.value = value;
-      option.textContent = WORKFLOW_DISPLAY_NAMES[value];
-      workflowSelect.appendChild(option);
+      const segment = document.createElement("label");
+      segment.className = "segment";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.id = `pair-workflow-${row.key}-${value}`;
+      radio.name = `pair-workflow-${row.key}`;
+      radio.value = value;
+      radio.dataset.rowKey = row.key;
+      radio.dataset.role = "workflow";
+      const text = document.createElement("span");
+      text.textContent = WORKFLOW_DISPLAY_NAMES[value];
+      segment.htmlFor = radio.id;
+      segment.appendChild(radio);
+      segment.appendChild(text);
+      segments.appendChild(segment);
+      view.workflowRadios[value] = radio;
     }
-    workflowLabel.htmlFor = workflowSelect.id;
-    wrap.appendChild(workflowLabel);
-    wrap.appendChild(workflowSelect);
-    view.workflowControl = workflowSelect;
+    workflowFieldset.appendChild(legend);
+    workflowFieldset.appendChild(segments);
+    wrap.appendChild(workflowFieldset);
+    view.workflowControl = workflowFieldset;
 
+    const fields = document.createElement("div");
+    fields.className = "pair-fields";
     for (const role of ROLES) {
       const control = pickerFor(row, role);
       const label = document.createElement("label");
       label.htmlFor = control.id;
       label.dataset.roleLabel = role;
       label.textContent = roleLabelsFor(workflowOf(row))[role];
-      wrap.appendChild(label);
-      wrap.appendChild(control);
+      fields.appendChild(label);
+      fields.appendChild(control);
       view.labels[role] = label;
       view.pickers[role] = { control, kind: state.usingTextInputs ? "input" : "select" };
     }
+    wrap.appendChild(fields);
 
     const makeOptionLabel = (text, control) => {
       const label = document.createElement("label");
@@ -939,30 +1009,38 @@
   }
 
   /** Bring one row's DOM up to date with its row object (only what changed). */
-  function updateRowView(view) {
+  function updateRowView(view, { syncValues = true, skipControl = null } = {}) {
     const row = view.row;
     const workflow = workflowOf(row);
     const roles = roleLabelsFor(workflow);
     const head = rowHeadName(row);
     const badge = row.id === DEFAULT_PAIR_ID ? "auto · 默认车道" : row.id;
+    const modeText = WORKFLOW_DISPLAY_NAMES[workflow];
+    const callText = `调用 id: fusion/${row.id || "（无 id）"}`;
+    const draft = isRowDraft(row);
     const deletable = row.id !== DEFAULT_PAIR_ID;
     const text = row.error ? ERROR_PREFIX + row.error : "";
     const first = view.last === null;
     if (first || view.last.head !== head) view.name.textContent = head;
+    if (first || view.last.mode !== modeText) view.modeBadge.textContent = modeText;
     if (first || view.last.badge !== badge) view.badge.textContent = badge;
-    if (first || view.last.deletable !== deletable || view.last.badge !== badge) {
-      syncDeleteKey(view, deletable);
-      if (view.del) {
-        // "删除" alone is the same name on every row — name the pair instead.
-        view.del.setAttribute("aria-label", `删除组合 ${badge || head || "（未命名）"}`);
-      }
+    if (first || view.last.call !== callText) view.callId.textContent = callText;
+    if (first || view.last.draft !== draft) {
+      view.draftBadge.textContent = draft ? "草稿" : "";
+      view.draftBadge.hidden = !draft;
     }
-    const editable = rowsEditable();
-    if (view.del) view.del.disabled = !editable;
+    if (first || view.last.deletable !== deletable) syncDeleteKey(view, deletable);
+    if (view.del) {
+      // "删除" alone is the same name on every row — name the pair instead.
+      view.del.setAttribute("aria-label", `删除组合 ${badge || head || "（未命名）"}`);
+    }
 
-    // Workflow drives the role labels and the visible conditional fields.
-    if (view.workflowControl.value !== workflow) view.workflowControl.value = workflow;
-    view.workflowControl.disabled = !editable;
+    // Workflow drives the radio choice, role labels and visible fields.
+    for (const value of WORKFLOWS) {
+      const radio = view.workflowRadios[value];
+      const checked = value === workflow;
+      if (radio.checked !== checked) radio.checked = checked;
+    }
     for (const role of ROLES) {
       if (view.labels[role].textContent !== roles[role]) view.labels[role].textContent = roles[role];
     }
@@ -972,6 +1050,7 @@
     for (const role of ROLES) {
       const picker = view.pickers[role];
       const value = role === "lead" ? row.lead : row.worker || row.lead;
+      if (!syncValues && picker.control === skipControl) continue;
       if (picker.kind === "select") {
         populate(picker.control, state.catalog ?? [], value, {
           placeholder: pickerPlaceholder(workflow, role),
@@ -980,9 +1059,6 @@
       } else if (picker.control.value !== value) {
         picker.control.value = value;
       }
-      // Only a ready, authorized page may edit a row: a dead token (401), a
-      // foreign editor, a reset table or an unhydrated page stays read-only.
-      picker.control.disabled = !editable;
     }
 
     const options = isPlainObject(row.workflowOptions) ? row.workflowOptions : {};
@@ -993,8 +1069,8 @@
       verifierModel: typeof options.verifierModel === "string" ? options.verifierModel.trim() : "",
     };
     for (const [key, control] of Object.entries(view.optionControls)) {
+      if (!syncValues && control === skipControl) continue;
       if (control.value !== optionValues[key]) control.value = optionValues[key];
-      control.disabled = !editable;
     }
 
     if (first || view.last.error !== text) {
@@ -1006,8 +1082,9 @@
     // id, not-an-object) blames no single picker, so the whole group describes
     // it and every control points at it for reachability.
     const blamed = blameOf(row);
+    const radios = Object.values(view.workflowRadios);
     const controls = [
-      view.workflowControl,
+      ...Object.values(view.workflowRadios),
       ...ROLES.map((role) => view.pickers[role].control),
       ...Object.values(view.optionControls),
     ];
@@ -1019,18 +1096,218 @@
           : blamed === "verifierModel"
             ? view.optionControls.verifierModel
             : blamed === "workflow"
-              ? view.workflowControl
+              ? radios.find((radio) => radio.value === workflow) || radios[0]
               : null;
     for (const control of controls) {
       if (row.error) control.setAttribute("aria-describedby", view.error.id);
       else control.removeAttribute("aria-describedby");
-      if (row.error && control === invalidControl) control.setAttribute("aria-invalid", "true");
-      else control.removeAttribute("aria-invalid");
+      if (row.error && (control === invalidControl || (blamed === "workflow" && radios.includes(control)))) {
+        control.setAttribute("aria-invalid", "true");
+      } else control.removeAttribute("aria-invalid");
+    }
+    if (row.error) {
+      view.workflowControl.setAttribute("aria-describedby", view.error.id);
+      if (blamed === "workflow") view.workflowControl.setAttribute("aria-invalid", "true");
+      else view.workflowControl.removeAttribute("aria-invalid");
+    } else {
+      view.workflowControl.removeAttribute("aria-describedby");
+      view.workflowControl.removeAttribute("aria-invalid");
     }
     if (row.error && blamed === null) view.wrap.setAttribute("aria-describedby", view.error.id);
     else view.wrap.removeAttribute("aria-describedby");
-    view.last = { head, badge, deletable, error: text };
-    updateControls();
+    view.last = { head, mode: modeText, badge, call: callText, draft, deletable, error: text };
+  }
+
+  function rememberRowIds(rows) {
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const id = row && typeof row.id === "string" ? row.id.trim() : "";
+      if (id) state.usedPairIds.add(id);
+    }
+  }
+
+  /** Does this editable row still have the persisted pair's identity/options? */
+  function rowMatchesPair(row, pair) {
+    if (!pair || typeof pair !== "object" || Array.isArray(pair)) return false;
+    const pairId = String(pair.id ?? "").trim();
+    const lead = typeof pair.lead === "string" ? pair.lead.trim() : "";
+    const worker = (typeof pair.worker === "string" ? pair.worker.trim() : "") || lead;
+    const rowLead = typeof row.lead === "string" ? row.lead.trim() : "";
+    const rowWorker = (typeof row.worker === "string" ? row.worker.trim() : "") || rowLead;
+    if (pairId !== row.id || lead !== rowLead || worker !== rowWorker) return false;
+    const workflow = workflowOf(row);
+    if (JSON.stringify(workflowSigValue(pair.workflow)) !== JSON.stringify(workflowSigValue(row.workflow))) return false;
+    return sameOptions(
+      normalizeWorkflowOptions(workflow, row.workflowOptions),
+      normalizeWorkflowOptions(workflow, pair.workflowOptions),
+    );
+  }
+
+  /** A new row, or a row edited away from what was loaded/last saved. */
+  function isRowDraft(row) {
+    if (!row || !row.loaded || typeof row.loaded !== "object" || Array.isArray(row.loaded)) return true;
+    return !rowMatchesPair(row, row.loaded);
+  }
+
+  /** The table differs from the persisted baseline (unsaved local work). */
+  function isDirty() {
+    if (!state.rows.length && !(Array.isArray(state.baselinePairs) && state.baselinePairs.length)) return false;
+    const current = rowsSignature(state.rows.map(pairForRow));
+    const baseline = baselineSignature(Array.isArray(state.baselinePairs) ? state.baselinePairs : []);
+    return current !== baseline;
+  }
+
+  function updateDirtyIndicator() {
+    if (!els.dirty) return;
+    els.dirty.hidden = !isDirty();
+  }
+
+  function focusElement(element) {
+    if (!element) return;
+    if (typeof element.scrollIntoView === "function") {
+      try { element.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch { /* older engines */ }
+    }
+    if (typeof element.focus === "function") {
+      try { element.focus({ preventScroll: true }); }
+      catch { try { element.focus(); } catch { /* unfocusable */ } }
+    }
+  }
+
+  function focusRowControl(row, role = "lead") {
+    if (!row) return;
+    const view = rowViews.get(row.key);
+    if (!view) return;
+    const picker = view.pickers[role];
+    if (picker && picker.control && !picker.control.disabled) focusElement(picker.control);
+    else focusElement(view.wrap);
+  }
+
+  function revealRow(key) {
+    if (!isReady() || state.foreign || state.deadToken || state.resetConfirmOpen) return;
+    const view = rowViews.get(key);
+    if (view) focusElement(view.wrap);
+  }
+
+  function denyEditFeedback() {
+    if (state.deadToken) setStatus(DEAD_TOKEN_NOTE, "bad");
+    else if (state.foreign) setStatus(FOREIGN_PROVIDER_NOTE, "bad");
+    else if (state.resetConfirmOpen) setStatus("请先确认是否放弃草稿并重置。", "bad");
+    else if (state.resetDone) setStatus("已回到 pairs.json，宿主重启后重新打开本页查看文件侧组合。", "bad");
+    else if (state.controlMode && state.control && state.control.error) {
+      setStatus("hot pairs 文件错误，编辑已锁定；请先重试加载或回到 pairs.json 重新读取。", "bad");
+    } else setStatus("页面尚未就绪，请稍候。", "bad");
+  }
+
+  /** Preferred mode id, with -2/-3 suffixes after an existing or used id. */
+  function availableModeId(workflow) {
+    const base = WORKFLOWS.includes(workflow) ? workflow : DEFAULT_WORKFLOW;
+    const taken = new Set(state.usedPairIds);
+    for (const row of state.rows) if (row && row.id) taken.add(row.id);
+    for (let index = 1; index < 1000; index += 1) {
+      const candidate = index === 1 ? base : `${base}-${index}`;
+      if (PAIR_ID_RE.test(candidate) && !taken.has(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  /** One-click card creation: local draft only, cloned roles, fresh options. */
+  function createMode(workflow) {
+    if (!WORKFLOWS.includes(workflow)) return;
+    if (!rowsEditable()) {
+      denyEditFeedback();
+      return;
+    }
+    if (state.rows.length >= MAX_PAIRS) {
+      setStatus(`最多 ${MAX_PAIRS} 组（含 auto），已达上限。`, "bad");
+      return;
+    }
+    const auto = state.rows.find((row) => row.id === DEFAULT_PAIR_ID);
+    const firstWithLead = state.rows.find((row) => row !== auto && typeof row.lead === "string" && row.lead.trim());
+    const base = (auto && typeof auto.lead === "string" && auto.lead.trim() ? auto : firstWithLead) || auto || state.rows[0];
+    const lead = base && typeof base.lead === "string" ? base.lead.trim() : "";
+    const baseWorker = base && typeof base.worker === "string" ? base.worker.trim() : "";
+    const worker = baseWorker || lead;
+    const id = availableModeId(workflow);
+    if (!id) {
+      setStatus("没有可用的组合 id，请先删除一个组合。", "bad");
+      return;
+    }
+    const row = {
+      key: `r${state.rowSeq}`,
+      id,
+      loaded: null,
+      lead,
+      worker,
+      workflow,
+      workflowOptions: {}, // never copy another workflow's incompatible options
+      workflowOptionsInvalid: false,
+      error: "",
+    };
+    state.rowSeq += 1;
+    state.rows.push(row);
+    state.usedPairIds.add(id);
+    state.editVersion += 1;
+    refreshRowErrors(state.rows, state.requireModels);
+    renderRows();
+    focusRowControl(row, "lead");
+    setStatus(`已本地新建 ${WORKFLOW_DISPLAY_NAMES[workflow]} 草稿 ${id}（保存后生效）。`, "");
+  }
+
+  /** Three mode cards: state, saved/draft combinations and one-click create. */
+  function renderModeCards() {
+    const holder = els.workflowCards;
+    els.modeLinkButtons = [];
+    if (!holder) return;
+    if (state.foreign) {
+      holder.hidden = true;
+      return;
+    }
+    holder.hidden = false;
+    const busy = state.phase === "authorizing" || state.phase === "loading";
+    for (const workflow of WORKFLOWS) {
+      // `auto` is the default lane for every mode, not a named mode-specific
+      // combination: keep it out of the three cards so an only-auto table
+      // still offers 「一键创建」 for all three modes.
+      const rows = state.rows.filter((row) => row.id !== DEFAULT_PAIR_ID && workflowOf(row) === workflow);
+      const stateEl = els.modeState ? els.modeState[workflow] : null;
+      const links = els.modeLinks ? els.modeLinks[workflow] : null;
+      const createButton = els.createButtons ? els.createButtons[workflow] : null;
+      const statusText = !rows.length
+        ? (busy ? "加载中" : "未配置")
+        : (rows.some((row) => isRowDraft(row) || Boolean(row.error)) ? "草稿" : "已保存");
+      if (stateEl && stateEl.textContent !== statusText) stateEl.textContent = statusText;
+      if (links) {
+        links.replaceChildren();
+        links.hidden = !rows.length;
+        for (const row of rows) {
+          const name = rowHeadName(row) || "（未命名）";
+          const call = `fusion/${row.id || "（无 id）"}`;
+          const link = document.createElement("button");
+          link.type = "button";
+          link.className = "mode-link";
+          link.dataset.cardAction = "focus";
+          link.dataset.rowKey = row.key;
+          link.dataset.workflow = workflow;
+          link.setAttribute("aria-label", `定位到组合 ${name}，调用 id: ${call}`);
+          const label = document.createElement("span");
+          label.className = "mode-name";
+          label.textContent = name;
+          const idText = document.createElement("code");
+          idText.className = "mode-link-id";
+          idText.textContent = `调用 id: ${call}`;
+          const go = document.createElement("span");
+          go.className = "mode-link-go";
+          go.textContent = row.error ? "查看错误" : isRowDraft(row) ? "继续编辑" : "定位编辑";
+          link.appendChild(label);
+          link.appendChild(idText);
+          link.appendChild(go);
+          link.disabled = !rowsEditable();
+          link.addEventListener("click", () => revealRow(row.key));
+          links.appendChild(link);
+          els.modeLinkButtons.push(link);
+        }
+      }
+      if (createButton) createButton.hidden = Boolean(rows.length) || !isReady() || state.resetDone;
+    }
   }
 
   /**
@@ -1046,6 +1323,8 @@
       // view, not just the delta.
       rowViews.clear();
       els.pairsList.replaceChildren();
+      renderModeCards();
+      updateDirtyIndicator();
       updateControls();
       postSize();
       return;
@@ -1082,29 +1361,38 @@
       cursor.remove();
       cursor = next;
     }
+    renderModeCards();
+    updateDirtyIndicator();
     updateControls();
     postSize();
   }
 
   /**
-   * `p-<base36 seconds>` plus a same-second sequence. Never reused within a
-   * panel session: handed-out ids stay in the set even after their row is
-   * deleted, because config() merges already-registered models over the new
-   * ones by id — a recycled id would advertise the deleted row's ghost
-   * name/limits. Timestamps advance across restarts, so ids stay unique.
+   * `p-<base36 seconds>-<random>`: the random suffix avoids two windows
+   * creating a row in the same second; usedPairIds avoids reuse in this page.
    */
+  function randomPairSuffix() {
+    const source = globalThis.crypto;
+    if (source && typeof source.getRandomValues === "function") {
+      try {
+        const values = new Uint32Array(2);
+        source.getRandomValues(values);
+        return Array.from(values, (value) => value.toString(36)).join("");
+      } catch { /* non-secure context */ }
+    }
+    return `${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 8)}`.slice(0, 12);
+  }
+
   function newPairId() {
     const tick = Math.floor(Date.now() / 1000);
-    if (tick !== state.idTick) {
-      state.idTick = tick;
-      state.idSeq = 0;
+    const base = `p-${tick.toString(36)}`;
+    let id = `${base}-${randomPairSuffix()}`;
+    let attempts = 0;
+    while (state.usedPairIds.has(id) && attempts < 32) {
+      id = `${base}-${randomPairSuffix()}`;
+      attempts += 1;
     }
-    let id = `p-${tick.toString(36)}`;
-    if (state.idSeq > 0) id = `p-${tick.toString(36)}-${state.idSeq}`;
-    while (state.usedPairIds.has(id)) {
-      state.idSeq += 1;
-      id = `p-${tick.toString(36)}-${state.idSeq}`;
-    }
+    while (state.usedPairIds.has(id)) id = `${base}-${state.rowSeq++}`;
     state.usedPairIds.add(id);
     return id;
   }
@@ -1113,16 +1401,14 @@
     if (!rowsEditable()) {
       // Nothing may be added before the page is ready or once the token is
       // gone: the row could never be saved from this page.
-      if (state.deadToken) setStatus(DEAD_TOKEN_NOTE, "bad");
-      else if (state.foreign) setStatus(FOREIGN_PROVIDER_NOTE, "bad");
-      else setStatus("页面尚未就绪，请稍候。", "bad");
+      denyEditFeedback();
       return;
     }
     if (state.rows.length >= MAX_PAIRS) {
       setStatus(`最多 ${MAX_PAIRS} 组（含 auto），已达上限。`, "bad");
       return;
     }
-    state.rows.push({
+    const row = {
       key: `r${state.rowSeq}`,
       id: newPairId(),
       loaded: null,
@@ -1132,32 +1418,41 @@
       workflowOptions: {},
       workflowOptionsInvalid: false,
       error: "",
-    });
+    };
     state.rowSeq += 1;
+    state.rows.push(row);
+    state.usedPairIds.add(row.id);
     state.editVersion += 1;
+    refreshRowErrors(state.rows, state.requireModels);
     renderRows();
+    focusRowControl(row, "lead");
     setStatus("已本地新建组合（保存后生效）。", "");
   }
 
   function deleteRow(key) {
-    const row = state.rows.find((entry) => entry.key === key);
+    const index = state.rows.findIndex((entry) => entry.key === key);
+    const row = index >= 0 ? state.rows[index] : null;
     if (!row || row.id === DEFAULT_PAIR_ID) return;
     if (!rowsEditable()) {
       // The rows stay readable (they are the user's unsaved work), but the
       // table is frozen: no delete may reach a save that can no longer happen.
-      if (state.deadToken) setStatus(DEAD_TOKEN_NOTE, "bad");
-      else if (state.foreign) setStatus(FOREIGN_PROVIDER_NOTE, "bad");
-      else setStatus("页面尚未就绪，请稍候。", "bad");
+      denyEditFeedback();
       return;
     }
     // The id stays in usedPairIds: it is never handed to a new row again.
+    state.usedPairIds.add(row.id);
     state.rows = state.rows.filter((entry) => entry.key !== key);
     state.editVersion += 1;
+    refreshRowErrors(state.rows, state.requireModels);
     renderRows();
-    setStatus(`已本地删除 ${row.id}（保存后生效）。${DELETE_NOTE}`, "");
+    const neighbor = state.rows[Math.min(index, state.rows.length - 1)];
+    if (neighbor) focusRowControl(neighbor, "lead");
+    else if (els.add && !els.add.disabled) focusElement(els.add);
+    setStatus(`已本地删除 ${row.id}（保存后生效）。`, "");
   }
 
   function sameOptions(a, b) {
+    if (!isPlainObject(a) || !isPlainObject(b)) return false;
     const ak = Object.keys(a).sort();
     const bk = Object.keys(b).sort();
     return ak.length === bk.length && ak.every((key, index) => key === bk[index] && a[key] === b[key]);
@@ -1177,30 +1472,41 @@
     const workflowOptions = normalizeWorkflowOptions(workflow, row.workflowOptions);
     const hasOptions = Object.keys(workflowOptions).length > 0;
     const loaded = row.loaded;
-    if (loaded && typeof loaded === "object") {
-      const loadedWorkflowCanonical =
-        workflow === DEFAULT_WORKFLOW ? loaded.workflow === undefined : loaded.workflow === workflow;
-      const loadedOptionsCanonical = hasOptions
-        ? isPlainObject(loaded.workflowOptions) && sameOptions(loaded.workflowOptions, workflowOptions)
-        : loaded.workflowOptions === undefined;
-      if (loaded.lead === lead && loaded.worker === worker && loadedWorkflowCanonical && loadedOptionsCanonical) {
-        return loaded;
-      }
+    if (loaded && typeof loaded === "object" && !Array.isArray(loaded)) {
+      const loadedLead = typeof loaded.lead === "string" ? loaded.lead.trim() : "";
+      const loadedWorkerRaw = typeof loaded.worker === "string" ? loaded.worker.trim() : "";
+      const loadedWorker = loadedWorkerRaw || loadedLead;
+      const loadedWorkflowRaw = loaded.workflow;
+      const loadedWorkflowValid =
+        loadedWorkflowRaw === undefined || loadedWorkflowRaw === null ||
+        (typeof loadedWorkflowRaw === "string" &&
+          (loadedWorkflowRaw.trim() === "" || WORKFLOWS.includes(loadedWorkflowRaw.trim())));
+      const sameWorkflow = loadedWorkflowValid && normalizeWorkflowValue(loadedWorkflowRaw) === workflow;
+      const rowOptionsEmpty = isPlainObject(row.workflowOptions) && Object.keys(row.workflowOptions).length === 0;
+      const loadedOptionsMissing = loaded.workflowOptions === undefined || loaded.workflowOptions === null ||
+        !isPlainObject(loaded.workflowOptions) || Object.keys(loaded.workflowOptions).length === 0;
+      const sameRawOptions = loadedOptionsMissing
+        ? rowOptionsEmpty
+        : !row.workflowOptionsInvalid && isPlainObject(row.workflowOptions) &&
+          sameOptions(row.workflowOptions, loaded.workflowOptions);
+      const sameRawInvalidWorkflow = !loadedWorkflowValid && row.workflow === loadedWorkflowRaw;
+      // An untouched row passes its ORIGINAL object through, including
+      // hand-written names, unknown workflow options and policy fields. The
+      // comparison uses normalized roles/workflow + raw option contents so
+      // explicit defaults (""/fusion/{}) never count as an edit.
+      if (lead === loadedLead && worker === loadedWorker &&
+          (sameWorkflow || sameRawInvalidWorkflow) && sameRawOptions) return loaded;
       const next = { id: loaded.id, name: pairDisplayName(lead, worker, workflow), lead, worker };
       if (workflow !== DEFAULT_WORKFLOW) next.workflow = workflow;
       if (hasOptions) next.workflowOptions = workflowOptions;
-      if (lead === loaded.lead) {
+      if (lead === loadedLead) {
         // The limits describe the LEAD, and it did not change: a worker-only
         // swap must not lose a CLI-set limit.
         if (loaded.contextLimit !== undefined) next.contextLimit = loaded.contextLimit;
         if (loaded.outputLimit !== undefined) next.outputLimit = loaded.outputLimit;
       } else {
-        // The lead changed: the loaded limits describe the OLD lead and are
-        // not carried over. NO contextLimit is written in their place — the
-        // runtime resolver declares the new lead's catalog window (its own
-        // default when the lead is unknown), and a panel-derived explicit
-        // value would override that declaration. outputLimit has no catalog
-        // figure to recompute from, so it is not carried over either.
+        // The lead changed: loaded limits describe the OLD lead — never copy
+        // them; the runtime resolver declares the new lead's catalog window.
       }
       // Failover/loop policy is not model identity: it survives any edit.
       if (Array.isArray(loaded.leadFallbacks)) next.leadFallbacks = loaded.leadFallbacks;
@@ -1223,6 +1529,18 @@
     return next;
   }
 
+  /** Canonical workflow value for signatures: keep invalid raw values distinct
+   * so repairing a hand-edited row is a save, not a no-op. */
+  function workflowSigValue(value) {
+    if (value === undefined || value === null) return DEFAULT_WORKFLOW;
+    if (typeof value === "string") {
+      const raw = value.trim();
+      if (!raw) return DEFAULT_WORKFLOW;
+      return WORKFLOWS.includes(raw) ? raw : { invalid: value };
+    }
+    return { invalid: value };
+  }
+
   /**
    * The no-op signature of a row table: id/lead/worker plus workflow and the
    * normalized workflowOptions (the panel edits those). contextLimit never
@@ -1232,11 +1550,13 @@
     return JSON.stringify(
       pairs.map((pair) => {
         const workflow = normalizeWorkflowValue(pair?.workflow);
+        const lead = typeof pair?.lead === "string" ? pair.lead.trim() : "";
+        const worker = typeof pair?.worker === "string" ? pair.worker.trim() : "";
         return {
-          id: pair?.id,
-          lead: pair?.lead,
-          worker: pair?.worker,
-          workflow,
+          id: String(pair?.id ?? ""),
+          lead,
+          worker: worker || lead,
+          workflow: workflowSigValue(pair?.workflow),
           workflowOptions: normalizeWorkflowOptions(workflow, pair?.workflowOptions),
         };
       }),
@@ -1246,20 +1566,7 @@
   /** The same normalization applied to an authoritative/options baseline. */
   function baselineSignature(pairs) {
     if (!Array.isArray(pairs)) return null;
-    return JSON.stringify(
-      pairs.map((entry) => {
-        const lead = typeof entry?.lead === "string" ? entry.lead.trim() : "";
-        const worker = typeof entry?.worker === "string" ? entry.worker.trim() : "";
-        const workflow = normalizeWorkflowValue(entry?.workflow);
-        return {
-          id: String(entry?.id ?? ""),
-          lead,
-          worker: worker || lead,
-          workflow,
-          workflowOptions: normalizeWorkflowOptions(workflow, entry?.workflowOptions),
-        };
-      }),
-    );
+    return rowsSignature(pairs);
   }
 
   /**
@@ -1273,15 +1580,17 @@
       const snap = snapshots.get(row.key);
       if (!snap) continue;
       const savedPair = savedPairs[snap.index];
-      if (!savedPair) continue;
+      if (!savedPair || String(savedPair.id ?? "") !== snap.id) continue;
       const workflow = workflowOf(row);
+      const lead = row.lead.trim();
+      const worker = row.worker.trim() || lead;
       if (
         row.id === snap.id &&
-        row.lead === snap.lead &&
-        row.worker === snap.worker &&
+        lead === snap.lead &&
+        worker === snap.worker &&
         workflow === snap.workflow &&
         JSON.stringify(normalizeWorkflowOptions(workflow, row.workflowOptions)) ===
-          JSON.stringify(normalizeWorkflowOptions(snap.workflow, snap.workflowOptions))
+          JSON.stringify(snap.workflowOptions)
       ) {
         row.loaded = savedPair;
       }
@@ -1295,28 +1604,38 @@
    */
   function applyHotSaveSuccess(saved, snapshot) {
     const savedPairs = Array.isArray(saved?.pairs) ? saved.pairs : snapshot.rows.map((r) => r.pair);
-    state.revision = saved.revision;
+    state.revision = typeof saved?.revision === "string" ? saved.revision : state.revision;
     state.authoritativePairs = savedPairs;
-    state.control = { ...(state.control ?? {}), ...saved, hot: true, mode: "hot" };
-    if (saved && saved.error) {
-      els.feedNote.textContent = `hot pairs 文件错误：${saved.error}`;
+    state.baselinePairs = savedPairs;
+    const savedError = typeof saved?.error === "string" ? saved.error : "";
+    state.control = { ...(state.control ?? {}), ...saved, hot: true, mode: "hot", error: savedError };
+    state.retryVisible = Boolean(savedError);
+    state.resetConfirmOpen = false;
+    state.requireModels = false;
+    if (savedError) configureReopen();
+    else els.reopen.hidden = true;
+    if (savedError) {
+      els.feedNote.textContent = `hot pairs 文件错误：${savedError}`;
       els.feedNote.hidden = false;
     } else {
       els.feedNote.textContent = "";
       els.feedNote.hidden = true;
     }
     refreshLoadedForSnapshot(snapshot, savedPairs);
+    rememberRowIds(state.rows);
+    refreshRowErrors(state.rows, false);
     els.reset.hidden = !state.control.hot;
     renderRows();
-    updateControls();
-    const stillDirty = state.editVersion !== snapshot.editVersion ||
-      rowsSignature(state.rows.map((row) => pairForRow(row))) !== baselineSignature(state.authoritativePairs);
-    if (saved && saved.error) {
-      setStatus(`hot pairs 文件错误：${saved.error}`, "bad");
+    const stillDirty = isDirty();
+    const refresh = saved && saved.requiresModelRefresh === false
+      ? "组合列表未变，无需刷新模型列表。"
+      : "请在 Magpie 点一次「重新获取模型」，让组合列表与新增 id 可用。";
+    if (savedError) {
+      setStatus(`hot pairs 文件错误：${savedError}`, "bad");
     } else if (stillDirty) {
-      setStatus("已热保存已捕获的快照；保存期间的新编辑/新增/删除仍未保存，请再次保存。", "bad");
+      setStatus(`已热保存已捕获的快照；保存期间的新编辑/新增/删除仍未保存，请再次保存。${refresh}`, "bad");
     } else {
-      setStatus("已热保存，下一条请求生效；请在 Magpie 点一次「重新获取模型」。", "ok");
+      setStatus(`已热保存，下一条请求生效；${refresh}`, "ok");
     }
   }
 
@@ -1327,6 +1646,8 @@
    */
   function showForeignProvider() {
     state.foreign = true;
+    state.retryVisible = false;
+    state.resetConfirmOpen = false;
     els.foreign.textContent = FOREIGN_PROVIDER_NOTE;
     els.foreign.hidden = false;
     els.intro.hidden = true;
@@ -1337,31 +1658,52 @@
     els.add.hidden = true;
     els.save.hidden = true;
     els.reset.hidden = true;
+    if (els.workflowCards) els.workflowCards.hidden = true;
+    if (els.dirty) els.dirty.hidden = true;
+    if (els.retry) els.retry.hidden = true;
+    if (els.resetConfirm) els.resetConfirm.hidden = true;
     setPhase("error", "foreign");
     setStatus("", "");
+  }
+
+  function configureReopen() {
+    if (!els.reopen) return;
+    els.reopen.hidden = false;
+    els.reopen.href = state.returnUrl || "";
+    els.reopen.target = "_self";
+  }
+
+  function showReopen(message) {
+    configureReopen();
+    setStatus(message, "bad");
   }
 
   /**
    * A 401 means the host rotated its token: this page can never write again,
    * so every writable control stays dead until the page is reopened. Without
    * this, save()'s finally re-enabled the button and the next click just
-   * 401s again.
+   * 401s again. Non-401 errors use the separate retry/reopen path below.
    */
   function lockWritesForDeadToken(message) {
     state.deadToken = true;
-    setPhase("error", "dead_token");
+    state.retryVisible = false;
+    state.resetConfirmOpen = false;
+    state.phase = "error";
+    state.phaseReason = "dead_token";
     showReopen(message);
     renderRows();
-    updateControls();
   }
 
-  function showReopen(message) {
-    if (els.reopen) {
-      els.reopen.hidden = false;
-      els.reopen.href = state.returnUrl || "";
-      els.reopen.target = "_self";
-    }
-    setStatus(message, "bad");
+  /** A non-401 control-page error: keep drafts visible, offer reload/reopen. */
+  function failControlPage(message) {
+    state.phase = "error";
+    state.phaseReason = "control_error";
+    state.retryVisible = true;
+    state.resetConfirmOpen = false;
+    showReopen(message);
+    renderModeCards();
+    updateDirtyIndicator();
+    updateControls();
   }
 
   // Control fetches use fixed same-origin literals: the state/reset helpers
@@ -1410,28 +1752,43 @@
   }
 
   function applyControlState(authoritative, { preserveRows = false } = {}) {
-    state.revision = authoritative.revision;
-    state.authoritativePairs = Array.isArray(authoritative.pairs) ? authoritative.pairs : [];
-    state.control = authoritative;
+    const auth = authoritative && typeof authoritative === "object" ? authoritative : {};
+    state.revision = typeof auth.revision === "string" ? auth.revision : state.revision;
+    state.authoritativePairs = Array.isArray(auth.pairs) ? auth.pairs : [];
+    state.control = auth;
     if (!preserveRows) {
-      state.rows = authoritative.error ? [] : withAutoRow(rowsFromRaw(state.authoritativePairs));
+      state.rows = auth.error ? [] : withAutoRow(rowsFromRaw(state.authoritativePairs));
+      state.baselinePairs = state.rows.map(pairForRow);
+      state.requireModels = false;
+      state.resetConfirmOpen = false;
+      rememberRowIds(state.rows);
       // A programmatic row replacement is a new edit baseline.
       state.editVersion += 1;
-      // state.source is deliberately NOT written here: nothing reads a
-      // "control" source (the control page has no render-source notes), so the
-      // assignment was dead. The three launcher sources keep theirs.
+    } else {
+      // Keep the unsaved rows verbatim; the server's latest table is only the
+      // new baseline to compare against (and adopt where this row already matches).
+      state.baselinePairs = state.authoritativePairs;
+      const byId = new Map();
+      for (const pair of state.authoritativePairs) {
+        const id = pair && typeof pair.id === "string" ? pair.id.trim() : "";
+        if (id) byId.set(id, pair);
+      }
+      for (const row of state.rows) {
+        const pair = byId.get(row.id);
+        if (pair && rowMatchesPair(row, pair)) row.loaded = pair;
+      }
+      rememberRowIds(state.rows);
     }
-    els.reset.hidden = !authoritative.hot;
-    if (authoritative.error) {
-      els.feedNote.textContent = `hot pairs 文件错误：${authoritative.error}`;
+    els.reset.hidden = !auth.hot;
+    if (auth.error) {
+      els.feedNote.textContent = `hot pairs 文件错误：${auth.error}`;
       els.feedNote.hidden = false;
-      setStatus(`hot pairs 文件错误：${authoritative.error}`, "bad");
+      setStatus(`hot pairs 文件错误：${auth.error}`, "bad");
     } else {
       els.feedNote.textContent = "";
       els.feedNote.hidden = true;
     }
     renderRows();
-    updateControls();
   }
 
   function launcherServiceBase(control) {
@@ -1453,6 +1810,59 @@
     window.location.href = target;
   }
 
+  async function loadControlPage({ preserveRows = false } = {}) {
+    if (!state.controlMode || state.deadToken || state.foreign) return;
+    const requestId = ++state.loadSeq;
+    const keepDirty = preserveRows && state.rows.length > 0 && isDirty();
+    state.retryVisible = false;
+    state.resetConfirmOpen = false;
+    const catalogPromise = loadCatalog().catch(() => null);
+    setPhase("loading", "control_load");
+    els.reopen.hidden = true;
+    setStatus("正在加载权威组合与模型…", "");
+    let authoritative;
+    try {
+      authoritative = await fetchControlState();
+    } catch (err) {
+      if (requestId !== state.loadSeq) return;
+      if (err && err.status === 401) {
+        lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开；本页不再保存。");
+        return;
+      }
+      if (state.deadToken || state.foreign) return;
+      failControlPage(`读取权威组合失败：${messageOf(err)}。可点「重试加载」或返回 Magpie 重新打开。`);
+      void catalogPromise;
+      return;
+    }
+    const catalog = await catalogPromise;
+    if (requestId !== state.loadSeq) return;
+    state.catalog = catalog && catalog.length ? catalog : null;
+    state.usingTextInputs = !state.catalog;
+    applyControlState(authoritative, { preserveRows: keepDirty });
+    const stillDraft = keepDirty && isDirty();
+    state.retryVisible = Boolean(authoritative && authoritative.error);
+    if (authoritative && authoritative.error) configureReopen();
+    else els.reopen.hidden = true;
+    setPhase("ready", "control_ready");
+    if (authoritative && authoritative.error) {
+      setStatus(
+        `hot pairs 文件错误：${authoritative.error}。可重试加载、回到 pairs.json 重新读取，或返回 Magpie 重新打开。${stillDraft ? "未保存草稿仍保留（只读）。" : ""}`,
+        "bad",
+      );
+    } else if (stillDraft) {
+      setStatus("已重新读取权威组合；未保存编辑仍保留，请核对后再保存。", "bad");
+    } else if (state.usingTextInputs) {
+      setStatus("模型清单尚未就绪，已改为手填 provider/model 或路由组名。", "");
+    } else {
+      setStatus("", "");
+    }
+  }
+
+  async function retryControlLoad() {
+    if (!canRetry()) return;
+    await loadControlPage({ preserveRows: true });
+  }
+
   async function initControlPage() {
     state.controlMode = true;
     state.token = window.FUSION_TOKEN || "";
@@ -1464,47 +1874,34 @@
       lockWritesForDeadToken("控制页缺少令牌，请返回 Magpie 重新打开。");
       return;
     }
-    setPhase("loading");
-    const catalogPromise = loadCatalog();
-    let authoritative;
-    try {
-      authoritative = await fetchControlState();
-    } catch (err) {
-      if (err.status === 401) lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开。");
-      else {
-        setPhase("error", "control_fetch_failed");
-        setStatus(`读取权威组合失败：${messageOf(err)}`, "bad");
-      }
-      await catalogPromise;
-      return;
-    }
-    const catalog = await catalogPromise;
-    state.catalog = catalog && catalog.length ? catalog : null;
-    state.usingTextInputs = !state.catalog;
-    applyControlState(authoritative);
-    setPhase("ready");
-    if (state.usingTextInputs && !authoritative.error) setStatus("模型清单尚未就绪，已改为手填 provider/model 或路由组名。", "");
+    await loadControlPage();
   }
 
   async function resetControl() {
-    if (!isReady() || state.deadToken || state.foreign || state.resetting) return;
-    if (state.saving) {
-      setStatus("保存进行中…", "");
-      return;
-    }
+    if (!canStartReset()) return;
     state.resetting = true;
+    state.resetConfirmOpen = false;
     updateControls();
+    setStatus("正在重新读取 hot pairs.json…", "");
     try {
       const authoritative = await fetchControlReset();
       applyControlState(authoritative);
-      setStatus("已重新读取 hot pairs.json； Magpie 选项未被修改。", "ok");
+      state.retryVisible = Boolean(authoritative && authoritative.error);
+      if (authoritative && authoritative.error) {
+        configureReopen();
+        setStatus(`hot pairs 文件错误：${authoritative.error}。可重试加载、回到 pairs.json 重新读取，或返回 Magpie 重新打开。`, "bad");
+      } else {
+        els.reopen.hidden = true;
+        setStatus(`已重新读取 hot pairs.json； Magpie 选项未被修改。${REFRESH_NOTE}`, "ok");
+      }
     } catch (err) {
-      if (err.status === 401) lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开。");
-      else setStatus(`重新读取失败：${messageOf(err)}`, "bad");
+      if (err && err.status === 401) {
+        lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开；本页不再保存。");
+      } else if (!state.deadToken && !state.foreign) {
+        failControlPage(`重新读取失败：${messageOf(err)}。可点「重试加载」或返回 Magpie 重新打开。`);
+      }
     } finally {
-      // A dead token stays dead: the finally must not re-enable the link. (An
-      // authoritative ERROR does not disable it — retrying the reload is how
-      // the user recovers from a broken hot pairs file.)
+      // A dead token stays dead: the finally must not re-enable anything.
       state.resetting = false;
       updateControls();
     }
@@ -1530,6 +1927,10 @@
       setStatus("已回到 pairs.json，宿主重启后重新打开本页查看文件侧组合。", "");
       return;
     }
+    if (state.resetConfirmOpen) {
+      setStatus("请先确认是否放弃草稿并重置。", "bad");
+      return;
+    }
     if (state.saveLocked) {
       setStatus(state.control && state.control.hot ? "hot 控制服务不可用；不会回退写入 Magpie 选项。" : MISSING_FEED_WARNING, "bad");
       return;
@@ -1538,50 +1939,22 @@
       setStatus("页面尚未就绪，请稍候。", "bad");
       return;
     }
+    if (state.controlMode && state.control && state.control.error) {
+      setStatus(`hot pairs 文件错误：${state.control.error}。请先重试加载或回到 pairs.json 重新读取。`, "bad");
+      return;
+    }
     if (state.saving) {
       setStatus("保存进行中，请稍候…", "");
       return;
     }
 
-    // Materialize each row's effective sidekick, then re-validate the whole
-    // table with the same rule set used at render time (a hand-edited row
-    // keeps its inline error; an edit the user just made gets a fresh one).
-    const problems = [];
-    const seenIds = new Set();
-    for (const row of state.rows) {
-      row.error = "";
-      const lead = row.lead.trim();
-      const worker = row.worker.trim() || lead;
-      const roles = roleLabelsFor(workflowOf(row));
-      let problem = "";
-      if (!PAIR_ID_RE.test(row.id)) {
-        problem = `id 不合法（${JSON.stringify(row.id || null)}）`;
-      } else if (seenIds.has(row.id)) {
-        problem = `重复 id ${row.id}（首个生效）`;
-      } else {
-        seenIds.add(row.id);
-        const wfProblem = workflowProblemOf(row.workflow);
-        if (wfProblem) problem = wfProblem;
-        else if (row.workflowOptionsInvalid) problem = "workflowOptions 必须是对象";
-        else {
-          const leadProblem = validateChoice(lead, { required: true });
-          if (leadProblem) problem = `${roles.lead}：${leadProblem}`;
-          else {
-            const workerProblem = validateChoice(worker, { required: true });
-            if (workerProblem) problem = `${roles.worker}：${workerProblem}`;
-            else if (workflowOf(row) === "swarm") {
-              const options = isPlainObject(row.workflowOptions) ? row.workflowOptions : {};
-              const verifierProblem = validateVerifierModel(options.verifierModel);
-              if (verifierProblem) problem = `${VERIFIER_MODEL_ERROR}${verifierProblem}`;
-            }
-          }
-        }
-      }
-      if (problem) {
-        row.error = problem;
-        problems.push(`${row.id || "（无 id 行）"}：${problem}`);
-      }
-    }
+    // Validate the WHOLE current table (empty leads are required at save
+    // time; fixing a field clears its message live on the next change).
+    state.requireModels = true;
+    refreshRowErrors(state.rows, true);
+    const problems = state.rows
+      .filter((row) => row.error)
+      .map((row) => `${row.id || "（无 id 行）"}：${row.error}`);
     if (problems.length) {
       renderRows();
       setStatus(problems.join("；"), "bad");
@@ -1601,16 +1974,8 @@
 
     // no-op: the id/lead/worker/workflow/workflowOptions serialization only.
     // contextLimit never enters the comparison — catalog drift must not
-    // restart the host on its own.
-    // A migration-state panel (options.pairs absent, rows from the feed or
-    // the fallback) ALWAYS counts as changed: saving creates the option.
-    //
-    // The signature alone decides. The old revision-equality clause (comparing
-    // state.revision with the revision inside state.control) was tautological:
-    // applyControlState assigns both from the same authoritative payload, so
-    // it could never be false and only suggested a staleness check the client
-    // does not do. Real staleness is the SERVER's 409 on expectedRevision,
-    // which stays exactly as strong as before.
+    // restart the host on its own. A migration-state panel (options.pairs
+    // absent/empty, rows from the feed or fallback) still writes on save.
     const currentSignature = rowsSignature(pairs);
     const baseline = state.controlMode ? state.authoritativePairs : Array.isArray(state.options.pairs) ? state.options.pairs : null;
     const baselineSig = baseline ? baselineSignature(baseline) : null;
@@ -1620,20 +1985,24 @@
     }
 
     // Captured before the POST: any edit/addition/deletion made while the
-    // request is in flight bumps editVersion (or changes the row values), so
-    // applyHotSaveSuccess cannot overwrite or lose it.
+    // request is in flight is compared against THIS snapshot, never indices.
     const snapshot = {
       editVersion: state.editVersion,
-      rows: state.rows.map((row, index) => ({
-        key: row.key,
-        id: row.id,
-        lead: row.lead,
-        worker: row.worker,
-        workflow: workflowOf(row),
-        workflowOptions: { ...row.workflowOptions },
-        index,
-        pair: pairs[index],
-      })),
+      rows: state.rows.map((row, index) => {
+        const workflow = workflowOf(row);
+        const lead = row.lead.trim();
+        const worker = row.worker.trim() || lead;
+        return {
+          key: row.key,
+          id: row.id,
+          lead,
+          worker,
+          workflow,
+          workflowOptions: normalizeWorkflowOptions(workflow, row.workflowOptions),
+          index,
+          pair: pairs[index],
+        };
+      }),
     };
 
     if (state.controlMode) {
@@ -1653,26 +2022,38 @@
         );
         applyHotSaveSuccess(saved, snapshot);
       } catch (err) {
-        if (err.status === 401) {
+        if (err && err.status === 401) {
           // The token is gone for good: keep the unsaved rows on screen (they
           // are the user's work) but freeze every writable control.
-          lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开；未保存编辑仍留在本页（只读）。");
-        } else if (err.status === 409) {
+          lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开；未保存编辑仍留在本页（只读），本页不再保存。");
+        } else if (err && err.status === 409) {
+          let latest = null;
+          let refetchError = null;
           try {
-            const latest = await fetchControlState();
+            latest = await fetchControlState();
+          } catch (failure) {
+            refetchError = failure;
+          }
+          if (refetchError && refetchError.status === 401) {
+            lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开；未保存编辑仍留在本页（只读），本页不再保存。");
+          } else if (refetchError) {
+            failControlPage(`组合已被其它窗口修改；未保存编辑已保留，但重新读取权威组合失败：${messageOf(refetchError)}。可点「重试加载」或返回 Magpie 重新打开。`);
+          } else {
             applyControlState(latest, { preserveRows: true });
-          } catch (refetchError) {
-            // Keep the unsaved rows even when the authoritative refetch fails…
-            // unless it failed because the token died in the meantime, which
-            // freezes the page exactly like a 401 on the save itself.
-            if (refetchError && refetchError.status === 401) {
-              lockWritesForDeadToken("控制令牌已失效，请返回 Magpie 重新打开；未保存编辑仍留在本页（只读）。");
-              return;
+            state.retryVisible = Boolean(latest && latest.error);
+            if (latest && latest.error) {
+              configureReopen();
+              setStatus(
+                `组合已被其它窗口修改；未保存编辑已保留，但 hot pairs 文件错误：${latest.error}。可点「重试加载」或返回 Magpie 重新打开。`,
+                "bad",
+              );
+            } else {
+              els.reopen.hidden = true;
+              setStatus("组合已被其它窗口修改；未保存编辑已保留，请核对后再保存。", "bad");
             }
           }
-          setStatus("组合已被其它窗口修改；未保存编辑已保留，请核对后再保存。", "bad");
-        } else {
-          setStatus(`热保存失败：${messageOf(err)}`, "bad");
+        } else if (!state.deadToken && !state.foreign) {
+          failControlPage(`热保存失败：${messageOf(err)}。可点「重试加载」或返回 Magpie 重新打开。`);
         }
       } finally {
         // A dead token must NOT be re-enabled here: updateControls derives the
@@ -1684,6 +2065,8 @@
     }
 
     state.saving = true;
+    state.recheckSeq += 1;
+    const saveSeq = state.recheckSeq;
     updateControls();
     setStatus("保存中…", "");
     try {
@@ -1693,24 +2076,38 @@
       // written since this panel loaded.
       const current = (await api.options.get()) || {};
       await api.options.set({ ...current, pairs, leadModel: auto.lead, workerModel: auto.worker });
-      // Keep the panel's own baseline in step: a second click is a no-op, and
-      // rows edited once pass their new object through untouched afterwards.
+      // The persisted baseline is the SNAPSHOT that was actually written.
+      // Backfill loaded only on rows unchanged since that snapshot; edits,
+      // additions and deletions during the await keep their own state/baseline.
       state.options.pairs = pairs;
-      state.rows.forEach((row, index) => {
-        if (pairs[index]) row.loaded = pairs[index];
-      });
-      setStatus("已保存，宿主重启中", "ok");
-      setTimeout(async () => {
-        try {
-          const back = (await api.options.get()) || {};
-          const pairsBack = Array.isArray(back.pairs) ? String(back.pairs.length) : "（空）";
-          const leadBack = typeof back.leadModel === "string" && back.leadModel ? back.leadModel : "（空）";
-          const workerBack = typeof back.workerModel === "string" && back.workerModel ? back.workerModel : "（空）";
-          setStatus(`已保存，宿主重启中。宿主回读：组合 ${pairsBack} 组，Lead=${leadBack}，Sidekick=${workerBack}`, "ok");
-        } catch (err) {
-          setStatus(`已保存，宿主重启中（回读失败：${messageOf(err)}）`, "ok");
-        }
-      }, RECHECK_MS);
+      state.options.leadModel = auto.lead;
+      state.options.workerModel = auto.worker;
+      state.baselinePairs = pairs;
+      state.requireModels = false;
+      refreshLoadedForSnapshot(snapshot, pairs);
+      rememberRowIds(state.rows);
+      refreshRowErrors(state.rows, false);
+      renderRows();
+      const stillDirty = isDirty();
+      if (stillDirty) {
+        setStatus("已保存快照（宿主重启中）；保存期间的新编辑/新增/删除仍未保存，请再次保存。", "bad");
+      } else {
+        setStatus(`已保存，宿主重启中。${REFRESH_NOTE}`, "ok");
+        setTimeout(async () => {
+          if (saveSeq !== state.recheckSeq) return;
+          try {
+            const back = (await api.options.get()) || {};
+            if (saveSeq !== state.recheckSeq || isDirty()) return;
+            const pairsBack = Array.isArray(back.pairs) ? String(back.pairs.length) : "（空）";
+            const leadBack = typeof back.leadModel === "string" && back.leadModel ? back.leadModel : "（空）";
+            const workerBack = typeof back.workerModel === "string" && back.workerModel ? back.workerModel : "（空）";
+            setStatus(`已保存，宿主重启中。宿主回读：组合 ${pairsBack} 组，Lead=${leadBack}，Sidekick=${workerBack}。${REFRESH_NOTE}`, "ok");
+          } catch (err) {
+            if (saveSeq !== state.recheckSeq || isDirty()) return;
+            setStatus(`已保存，宿主重启中（回读失败：${messageOf(err)}）。${REFRESH_NOTE}`, "ok");
+          }
+        }, RECHECK_MS);
+      }
     } catch (err) {
       const text = messageOf(err);
       if (/429|too many|once a second|at most|频繁/i.test(text)) {
@@ -1743,6 +2140,14 @@
       setStatus(DEAD_TOKEN_NOTE, "bad");
       return;
     }
+    if (state.resetConfirmOpen) {
+      setStatus("请先确认是否放弃草稿并重置。", "bad");
+      return;
+    }
+    if (state.resetDone) {
+      setStatus("已回到 pairs.json，宿主重启后重新打开本页查看文件侧组合。", "");
+      return;
+    }
     if (!isReady()) {
       setStatus("页面尚未就绪，请稍候。", "bad");
       return;
@@ -1756,18 +2161,23 @@
       return;
     }
     if (!api) return;
-    if (state.saving || state.resetting) {
-      setStatus(state.saving ? "保存进行中，请稍候…" : "页面尚未就绪，请稍候。", "");
+    if (!canStartReset()) {
+      setStatus(state.saving ? "保存进行中，请稍候…" : "正在回到 pairs.json，请稍候…", "");
       return;
     }
     state.resetting = true;
     updateControls();
+    setStatus("正在回到 pairs.json…", "");
     try {
       const current = (await api.options.get()) || {};
       await api.options.set({ ...current, pairs: [] });
       state.options.pairs = [];
       state.resetDone = true;
+      state.resetConfirmOpen = false;
+      state.requireModels = false;
+      state.recheckSeq += 1;
       state.rows = [];
+      state.baselinePairs = [];
       state.editVersion += 1;
       renderRows();
       setStatus("已回到 pairs.json，宿主重启后重新打开本页查看文件侧组合。", "ok");
@@ -1784,6 +2194,66 @@
     }
   }
 
+  /** Reset is destructive: dirty drafts need an explicit inline confirmation. */
+  async function requestReset() {
+    if (state.foreign) return;
+    if (state.deadToken) {
+      setStatus(DEAD_TOKEN_NOTE, "bad");
+      return;
+    }
+    if (state.resetDone) {
+      setStatus("已回到 pairs.json，宿主重启后重新打开本页查看文件侧组合。", "");
+      return;
+    }
+    if (!isReady()) {
+      setStatus("页面尚未就绪，请稍候。", "bad");
+      return;
+    }
+    if (!state.controlMode && state.control && state.control.hot) {
+      setStatus("hot 控制服务不可用；不会回退写入 Magpie 选项。", "bad");
+      return;
+    }
+    if (state.resetting) {
+      setStatus("正在回到 pairs.json，请稍候…", "");
+      return;
+    }
+    if (state.saving) {
+      setStatus("保存进行中，请稍候…", "");
+      return;
+    }
+    if (state.resetConfirmOpen) return;
+    if (isDirty()) {
+      state.resetConfirmOpen = true;
+      updateControls();
+      setStatus("有未保存的更改，请确认「保留草稿」或「放弃草稿并重置」。", "");
+      focusElement(els.cancelReset);
+      return;
+    }
+    await performReset();
+  }
+
+  async function performReset() {
+    state.resetConfirmOpen = false;
+    updateControls();
+    if (state.controlMode) await resetControl();
+    else await resetToFile();
+  }
+
+  function cancelReset() {
+    if (!state.resetConfirmOpen) return;
+    state.resetConfirmOpen = false;
+    updateControls();
+    setStatus("已保留草稿，未重置。", "");
+    focusElement(els.reset);
+  }
+
+  function confirmReset() {
+    if (!canConfirmReset()) return;
+    state.resetConfirmOpen = false;
+    updateControls();
+    void performReset().catch((err) => setStatus(`回到 pairs.json 失败：${messageOf(err)}`, "bad"));
+  }
+
   function bind() {
     els.save.addEventListener("click", () => {
       save().catch((err) => setStatus(`保存失败：${messageOf(err)}`, "bad"));
@@ -1792,8 +2262,27 @@
       addRow();
     });
     els.reset.addEventListener("click", () => {
-      resetToFile().catch((err) => setStatus(`回到 pairs.json 失败：${messageOf(err)}`, "bad"));
+      requestReset().catch((err) => setStatus(`回到 pairs.json 失败：${messageOf(err)}`, "bad"));
     });
+    if (els.cancelReset) els.cancelReset.addEventListener("click", cancelReset);
+    if (els.confirmReset) els.confirmReset.addEventListener("click", confirmReset);
+    if (els.retry) {
+      els.retry.addEventListener("click", () => {
+        retryControlLoad().catch((err) => {
+          if (!state.deadToken && !state.foreign) {
+            failControlPage(`重试加载失败：${messageOf(err)}。可再试或返回 Magpie 重新打开。`);
+          }
+        });
+      });
+    }
+    for (const workflow of WORKFLOWS) {
+      const button = els.createButtons ? els.createButtons[workflow] : null;
+      if (button) {
+        button.addEventListener("click", () => {
+          createMode(workflow);
+        });
+      }
+    }
     // Container-level delegation: re-renders never lose the bindings, and the
     // row identity rides on dataset.rowKey (unique per panel session).
     els.pairsList.addEventListener("click", (event) => {
@@ -1809,10 +2298,8 @@
       if (!rowsEditable()) return;
       const row = state.rows.find((entry) => entry.key === target.dataset.rowKey);
       if (!row) return;
-      // State only: never a re-render here (except a workflow switch, which
-      // changes labels and conditional-field visibility). Rebuilding the table
-      // per keystroke would destroy the very control the user is typing in.
-      const value = String(target.value ?? "").trim();
+      const rawValue = String(target.value ?? "");
+      const value = rawValue.trim();
       let changed = false;
       let workflowChanged = false;
       if (target.dataset.role === "lead" && row.lead !== value) {
@@ -1834,53 +2321,76 @@
       }
       const option = target.dataset.option;
       if (option) {
+        const workflow = workflowOf(row);
+        const spec = WORKFLOW_OPTION_SPECS[workflow] ? WORKFLOW_OPTION_SPECS[workflow][option] : null;
         if (!isPlainObject(row.workflowOptions)) row.workflowOptions = {};
         const options = row.workflowOptions;
-        if (INT_OPTION_KEYS.has(option)) {
+        const optionChangedBefore = changed;
+        if (spec && spec.kind === "int") {
           if (value === "") {
             if (option in options) {
               delete options[option];
               changed = true;
             }
           } else {
-            const numeric = Number(value);
-            if (Number.isFinite(numeric) && options[option] !== numeric && Number(options[option]) !== numeric) {
+            const numeric = Number(rawValue);
+            if (Number.isFinite(numeric) && options[option] !== numeric) {
               options[option] = numeric;
               changed = true;
             }
           }
-        } else if (option === "verifierModel") {
-          const model = String(target.value ?? "").trim();
-          if (model) {
-            if (options.verifierModel !== model) {
-              options.verifierModel = model;
+        } else if (spec && spec.kind === "model") {
+          if (value) {
+            if (options[option] !== value) {
+              options[option] = value;
               changed = true;
             }
-          } else if ("verifierModel" in options) {
-            delete options.verifierModel;
+          } else if (option in options) {
+            delete options[option];
             changed = true;
           }
-        } else if (value) {
-          if (options[option] !== value) {
-            options[option] = value;
+        } else {
+          if (value) {
+            if (options[option] !== value) {
+              options[option] = value;
+              changed = true;
+            }
+          } else if (option in options) {
+            delete options[option];
             changed = true;
           }
-        } else if (option in options) {
-          delete options[option];
-          changed = true;
         }
-        if (changed) row.workflowOptionsInvalid = false;
+        if (changed && !optionChangedBefore) row.workflowOptionsInvalid = false;
       }
-      if (changed) {
-        state.editVersion += 1;
-        if (workflowChanged) renderRows();
+      if (!changed) return;
+      state.editVersion += 1;
+      refreshRowErrors(state.rows, state.requireModels);
+      if (workflowChanged) {
+        // Keyed reconciliation updates labels, visible options, errors, cards
+        // and titles in place: the radio node and its focus stay alive.
+        renderRows();
+        return;
       }
+      const view = rowViews.get(row.key);
+      if (view) {
+        view.row = row;
+        updateRowView(view, { syncValues: false, skipControl: target });
+      }
+      renderModeCards();
+      updateDirtyIndicator();
+      updateControls();
+      postSize();
     };
-    // "change" covers the selects; "input" keeps the text fallback live per
-    // keystroke (a save right after typing must not read a stale value).
+    // "change" covers the selects/radios; "input" keeps the text fallback live
+    // per keystroke (a save right after typing must not read a stale value).
     els.pairsList.addEventListener("change", onRowInput);
     els.pairsList.addEventListener("input", onRowInput);
     window.addEventListener("resize", postSize);
+    window.addEventListener("beforeunload", (event) => {
+      if (!isDirty()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    });
     observeSize();
   }
 
@@ -1896,6 +2406,30 @@
     els.tip = byId("tip");
     els.feedNote = byId("feed-note");
     els.reopen = byId("reopen");
+    els.workflowCards = byId("workflow-cards");
+    els.modeState = {
+      fusion: byId("state-fusion"),
+      swarm: byId("state-swarm"),
+      advisor: byId("state-advisor"),
+    };
+    els.modeLinks = {
+      fusion: byId("links-fusion"),
+      swarm: byId("links-swarm"),
+      advisor: byId("links-advisor"),
+    };
+    els.createButtons = {
+      fusion: byId("create-fusion"),
+      swarm: byId("create-swarm"),
+      advisor: byId("create-advisor"),
+    };
+    els.dirty = byId("dirty");
+    els.retry = byId("retry");
+    els.resetConfirm = byId("reset-confirm");
+    els.resetQuestion = byId("reset-question");
+    els.cancelReset = byId("cancel-reset");
+    els.confirmReset = byId("discard-reset");
+    els.deleteNote = byId("delete-note");
+    if (els.deleteNote) els.deleteNote.textContent = DELETE_NOTE;
     // Synchronously, before any await: even a 0 ms click during authorization
     // meets disabled controls and the phase guards below.
     updateControls();
@@ -1935,7 +2469,8 @@
     }
     // Authorization is complete: hydration starts, and the escape hatch back
     // to pairs.json becomes visible (still disabled until ready).
-    setPhase("loading");
+    setPhase("loading", "launcher_load");
+    setStatus("正在加载组合与模型…", "");
     els.reset.hidden = false;
 
     const control = await loadControlMetadata();
@@ -1986,6 +2521,9 @@
       state.source = "missing";
     }
     state.rows = rows;
+    rememberRowIds(rows);
+    state.baselinePairs = rows.map(pairForRow);
+    state.requireModels = false;
 
     const notes = [];
     if (state.usingTextInputs) {
@@ -2006,11 +2544,10 @@
       els.feedNote.textContent = MISSING_FEED_WARNING;
       els.feedNote.hidden = false;
     }
-    if (notes.length) setStatus(notes.join(" "), "");
+    setStatus(notes.join(" "), "");
     renderRows();
     // Only after hydration is the page writable.
     setPhase("ready");
-    updateControls();
   }
 
   if (document.readyState === "loading") addEventListener("DOMContentLoaded", () => void init());

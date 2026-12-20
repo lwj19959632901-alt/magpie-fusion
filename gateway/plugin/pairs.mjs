@@ -19,14 +19,16 @@
 //
 // Option precedence, second tier (2026-11-19, pair manager): a NON-EMPTY
 // plugin option `pairs` array is the runtime source of truth — the panel
-// (panel.js) writes it, and while it holds entries it shadows pairs.json
-// wholesale (sanitizePairs is the list, the file is not read at all, and
-// applyOptionOverrides is SKIPPED: the panel already keeps the legacy
-// leadModel/workerModel keys in step with the saved auto row, so a stale
-// option pair must not quietly win over the saved table — a divergence is
-// logged instead). The auto row is injected from the options when the array
-// omits it. An empty array, a non-array value or an array that sanitizes to
-// nothing all mean "not set": the historical file path applies unchanged.
+// (panel.js) writes it, and while it holds entries it shadows the legacy
+// pairs.json list (sanitizePairs is the list, and applyOptionOverrides is
+// SKIPPED: the panel already keeps the legacy leadModel/workerModel keys in
+// step with the saved auto row, so a stale option pair must not quietly win
+// over the saved table — a divergence is logged instead). The file is still
+// read on every loadPairs() call: its bytes provide the revision, and a
+// schema-v2 hot document still outranks this option (see below). The auto row
+// is injected from the options when the array omits it. An empty array, a
+// non-array value or an array that sanitizes to nothing all mean "not set":
+// the historical file path applies unchanged.
 // `pairs: []` is therefore the explicit way back to pairs.json (the panel's
 // 「回到 pairs.json」 link), and the panel never writes it on its own —
 // deleting rows down to auto writes a one-row [auto] list instead, because an
@@ -291,8 +293,17 @@ export function readPairsBytes(file) {
   }
 }
 
-/** Per-fsImpl revision cache keyed by resolved path: { stamp, revision }. */
+/** Per-fsImpl revision cache keyed by resolved path: { stamp, revision, checkedAt }. */
 const revisionCaches = new WeakMap();
+
+/**
+ * How long an unchanged stat tuple is trusted before the bytes are re-read and
+ * re-hashed. Windows can keep the same coarse stat tuple across a same-size
+ * in-place write, so without this periodic revalidation the cached revision
+ * would never change. Worst-case staleness is one window (1 s); steady-state
+ * cost is one statSync per call plus one readFileSync per window per file.
+ */
+export const PAIRS_REVISION_REVALIDATE_MS = 1000;
 
 /**
  * The stat identity tuple: a same-size in-place write changes mtimeMs/ctimeMs;
@@ -316,13 +327,17 @@ function revisionCacheFor(fsImpl) {
 }
 
 /**
- * SHA-256 revision of the pairs file, stat-gated: the file bytes are read and
- * hashed only when the stat tuple changes. The per-request revision check in
- * index.mjs therefore costs one statSync in steady state. Signatures and the
- * missing-file (empty-byte) behavior are unchanged; fsImpl is an optional test
- * seam defaulting to node:fs.
+ * SHA-256 revision of the pairs file, stat-gated with periodic revalidation:
+ * every call still stats the path, and the file bytes are read and hashed
+ * immediately when the stat tuple changes. When the tuple is unchanged the
+ * cached revision is returned until revalidateMs has elapsed since the last
+ * content confirmation (checkedAt), at which point the bytes are re-read and
+ * re-hashed anyway so a same-size in-place write hidden behind an identical
+ * stat tuple is discovered within one window. Signatures and the missing-file
+ * (empty-byte) behavior are unchanged; fsImpl and now are optional test seams
+ * defaulting to node:fs and Date.now.
  */
-export function readPairsRevision(file, { fsImpl = fs } = {}) {
+export function readPairsRevision(file, { fsImpl = fs, now = () => Date.now(), revalidateMs = PAIRS_REVISION_REVALIDATE_MS } = {}) {
   const target = path.resolve(file);
   const cache = revisionCacheFor(fsImpl);
   if (!cache || typeof fsImpl?.statSync !== "function") {
@@ -338,7 +353,7 @@ export function readPairsRevision(file, { fsImpl = fs } = {}) {
     }
     stamp = revisionStamp(stat);
     const hit = cache.get(target);
-    if (hit && hit.stamp === stamp) return hit.revision;
+    if (hit && hit.stamp === stamp && now() - hit.checkedAt < revalidateMs) return hit.revision;
   } catch (err) {
     if (err?.code === "ENOENT") {
       cache.delete(target);
@@ -358,7 +373,7 @@ export function readPairsRevision(file, { fsImpl = fs } = {}) {
     throw err;
   }
   const revision = pairsRevision(bytes);
-  cache.set(target, { stamp, revision });
+  cache.set(target, { stamp, revision, checkedAt: now() });
   return revision;
 }
 
@@ -1628,5 +1643,5 @@ export function engineCacheKey(pair, pairs, { log, routes, imageForward } = {}) 
   const workerTools = JSON.stringify(resolvePairWorkerTools(pair));
   const workflow = resolveWorkflow(pair);
   const workflowOptions = JSON.stringify(resolveWorkflowOptions(pair));
-  return `${list.join("|")}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${resolveMaxLeadSteps(pair)}\n${resolveLeadCooldownMs(pair)}\n${resolveLeadContextBudgetBytes(pair)}\n${leadTools}\n${workerTools}\n${imageForward === true ? "1" : "0"}\n${workflow}\n${workflowOptions}`;
+  return `${JSON.stringify(list)}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${resolveMaxLeadSteps(pair)}\n${resolveLeadCooldownMs(pair)}\n${resolveLeadContextBudgetBytes(pair)}\n${leadTools}\n${workerTools}\n${imageForward === true ? "1" : "0"}\n${workflow}\n${workflowOptions}`;
 }

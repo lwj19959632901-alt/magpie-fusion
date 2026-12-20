@@ -11,45 +11,75 @@
 <script src="_magpie/bridge.js"></script>
 <script src="panel.js" defer></script>
 <style>
-:root { color-scheme: light dark; }
-body { margin: 0; padding: 16px 4px 8px; }
-.panel { display: grid; gap: 12px; max-width: 560px; }
-.head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
-.head h2 { margin: 0; font-size: 16px; letter-spacing: -0.01em; }
-.head .where { color: var(--magpie-muted, GrayText); font-size: 12px; }
-.copy { margin: 0; color: var(--magpie-fg, CanvasText); }
-.tip { margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12px;
-  color: var(--magpie-muted, GrayText); background: var(--magpie-card, Canvas);
-  border: 1px solid var(--magpie-line, ButtonBorder); }
-.pairs { display: grid; gap: 12px; }
-.pair-row { display: grid; gap: 6px; padding: 12px; border-radius: 10px;
-  background: var(--magpie-card, Canvas); border: 1px solid var(--magpie-line, ButtonBorder); }
-.pair-row > label { font-weight: 600; }
-.pair-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
-.pair-name { font-weight: 600; }
-.pair-id { color: var(--magpie-muted, GrayText); font-size: 12px; }
-.pair-delete { margin-left: auto; padding: 2px 10px; border-radius: 6px; font-size: 12px; }
-.pair-error { margin: 0; font-size: 12px; color: var(--magpie-danger, #c0392b); }
-/* The message text itself carries the cue (panel.js prefixes it with ⚠) and
-   is bold: the red is decoration, never the only signal. An invalid control
-   gets a thick border, so it is marked without relying on hue either. */
-.pair-error { font-weight: 600; }
-.pair-row select[aria-invalid="true"],
-.pair-row input[aria-invalid="true"] { border: 2px solid currentColor; }
-.pair-row select, .pair-row input[type="text"], .pair-row input[type="number"] { width: 100%; box-sizing: border-box;
-  padding: 6px 8px; border-radius: 8px; }
-.pair-workflow-options { display: grid; gap: 6px; }
-.pair-workflow-options > label { font-weight: 600; }
-.row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-#add-pair, #save { padding: 5px 14px; border-radius: 8px; }
-.linkish { border: none; background: none; color: var(--magpie-muted, GrayText);
-  text-decoration: underline; cursor: pointer; padding: 0; font-size: 12px; }
-#reopen { font-size: 12px; }
-.status { min-height: 1.2em; font-size: 12px; color: var(--magpie-muted, GrayText); }
-.status.ok { color: var(--magpie-fg, CanvasText); }
-.status.bad { color: var(--magpie-danger, #c0392b); }
-.notes { display: grid; gap: 4px; font-size: 12px; color: var(--magpie-muted, GrayText); }
-.notes p { margin: 0; }
+:root { color-scheme: light dark; --line: var(--magpie-line, ButtonBorder);
+  --muted: var(--magpie-muted, GrayText); --card: var(--magpie-card, Canvas); }
+* { box-sizing: border-box; min-width: 0; }
+body { margin: 0; padding: 12px 4px 8px; font: 13px/1.45 system-ui, sans-serif;
+  color: var(--magpie-fg, CanvasText); overflow-wrap: anywhere; }
+h2, h3, p { margin: 0; }
+button, input, select { max-width: 100%; font: inherit; border-radius: 7px; }
+button { padding: 5px 10px; white-space: normal; overflow-wrap: anywhere; }
+button:enabled, summary { cursor: pointer; }
+:focus-visible, .segment:focus-within { outline: 2px solid currentColor; outline-offset: 2px; }
+/* Magpie caps frames at 2400px. Scroll long lists locally, not past Save. */
+.panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px;
+  max-width: 720px; max-height: 2360px; overflow: auto; padding: 4px; }
+.head, .pair-head, .row, .mode-head { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; }
+.head h2 { font-size: 16px; letter-spacing: -0.01em; }
+.where, .notes, .status, .mode-state, .roles, #reopen, .linkish { font-size: 12px; color: var(--muted); }
+.tip, .mode-card, .pair-row { padding: 10px; border-radius: 10px;
+  background: var(--card); border: 1px solid var(--line); }
+.modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.mode-card { display: flex; flex-direction: column; justify-content: space-between; gap: 8px; }
+.mode-head { justify-content: space-between; gap: 2px 6px; margin-bottom: 3px; }
+.mode-head h3 { font-size: 15px; }
+.roles { margin-top: 2px; }
+.mode-links { display: grid; gap: 6px; max-height: 150px; overflow: auto; }
+.mode-link { display: grid; gap: 2px; text-align: left; padding: 6px 8px;
+  background: transparent; color: inherit; border: 1px solid var(--line); }
+.mode-link:enabled:hover, .mode-link:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.mode-name, .pair-name, .pair-row label { font-weight: 600; }
+.mode-action { font-size: 12px; text-decoration: underline; }
+.mode-link code, .pair-id { font-size: 12px; white-space: normal; user-select: text; }
+.pairs { display: grid; gap: 10px; max-height: 600px; overflow: auto; }
+.pair-row { display: grid; gap: 8px; scroll-margin: 4px; }
+.pair-row:focus-within { border-color: currentColor; }
+.pair-mode { padding: 1px 6px; font-weight: 600; font-size: 12px;
+  border-radius: 5px; border: 1px solid currentColor; }
+.pair-draft, #dirty { font-weight: 600; font-size: 12px; }
+.pair-delete { margin-left: auto; padding: 2px 10px; font-size: 12px; }
+.pair-workflow { border: 0; margin: 0; padding: 0; }
+.pair-workflow legend { padding: 0 0 3px; font-size: 12px; color: var(--muted); }
+.segments { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.segments .segment { display: flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 5px 2px; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; font-weight: 400; }
+.segment input { margin: 0; flex: none; }
+.segment input:checked + span { font-weight: 700; }
+.segments .segment:has(:checked) { border-color: currentColor; background: ButtonFace; color: ButtonText; }
+.pair-fields, .pair-workflow-options { display: grid; gap: 3px 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pair-fields > label, .pair-workflow-options > label { grid-row: 1; }
+.pair-row select, .pair-row input[type="text"], .pair-row input[type="number"] { width: 100%; padding: 5px 7px; }
+.pair-row [aria-invalid="true"] { border: 2px solid currentColor; }
+.pair-error, .status.bad { font-size: 12px; font-weight: 600; color: var(--magpie-danger, #b3261e); }
+.linkish { border: none; background: none; text-decoration: underline; padding: 3px; }
+.status { flex-basis: 100%; max-height: 150px; overflow: auto; }
+.status:empty { display: none; }
+.status.ok { color: inherit; }
+.notes p { margin-top: 5px; }
+@media (prefers-color-scheme: dark) {
+  .pair-error, .status.bad { color: var(--magpie-danger, #ffb4ab); }
+}
+@media (max-width: 499px) {
+  .modes { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .mode-card { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); align-items: center; padding: 7px; }
+  .mode-links { max-height: 112px; }
+  .pair-fields, .pair-workflow-options { grid-template-columns: minmax(0, 1fr); }
+  .pair-fields > label, .pair-workflow-options > label { grid-row: auto; }
+}
+@media (max-width: 299px) {
+  .mode-card, .segments { grid-template-columns: minmax(0, 1fr); }
+  .segments .segment { justify-content: flex-start; padding-left: 6px; }
+}
 [hidden] { display: none !important; }
 </style>
 </head>
@@ -62,10 +92,37 @@ body { margin: 0; padding: 16px 4px 8px; }
 
   <p class="tip" id="foreign" hidden></p>
 
-  <p class="copy" id="intro">每行一组「Lead + Sidekick」组合；auto 是默认车道，不可删。选择 Lead 和 Sidekick。Lead 处理日常请求、安排工作并审查结果；Sidekick 执行委派的任务。</p>
-  <p class="tip" id="tip">省钱提示：Lead 选强模型，Sidekick 选便宜得多的模型——两者价格差距越大，省得越多。</p>
+  <div class="modes" id="workflow-cards" role="group" aria-label="协作模式与调用 id" hidden>
+    <section class="mode-card" aria-labelledby="mode-fusion">
+      <div>
+        <div class="mode-head"><h3 id="mode-fusion">Fusion</h3><span class="mode-state" id="state-fusion">加载中</span></div>
+        <p>日常委派，分工执行与验收</p>
+        <p class="roles">Lead + Sidekick</p>
+      </div>
+      <div class="mode-links" id="links-fusion" hidden></div>
+      <button type="button" id="create-fusion" aria-describedby="state-fusion" disabled>一键创建 Fusion</button>
+    </section>
+    <section class="mode-card" aria-labelledby="mode-swarm">
+      <div>
+        <div class="mode-head"><h3 id="mode-swarm">Swarm</h3><span class="mode-state" id="state-swarm">加载中</span></div>
+        <p>拆分任务，多路并行协作</p>
+        <p class="roles">协调者 + 工人</p>
+      </div>
+      <div class="mode-links" id="links-swarm" hidden></div>
+      <button type="button" id="create-swarm" aria-describedby="state-swarm" disabled>一键创建 Swarm</button>
+    </section>
+    <section class="mode-card" aria-labelledby="mode-advisor">
+      <div>
+        <div class="mode-head"><h3 id="mode-advisor">Advisor</h3><span class="mode-state" id="state-advisor">加载中</span></div>
+        <p>主模型动手，顾问只读审阅</p>
+        <p class="roles">主模型 + 顾问</p>
+      </div>
+      <div class="mode-links" id="links-advisor" hidden></div>
+      <button type="button" id="create-advisor" aria-describedby="state-advisor" disabled>一键创建 Advisor</button>
+    </section>
+  </div>
 
-  <!-- The 双缺 lock reason: a FIXED note (the status bar is transient). -->
+  <p id="intro">选择组合即可定位编辑。auto 是默认车道，不可删，可用任一模式。草稿尚未生效，请先「保存组合」。在 Magpie 的 Fusion 供应商页点「重新获取模型」，再按组合名或调用 id（如 fusion/auto）选择。</p>
   <p class="tip" id="feed-note" hidden></p>
 
   <!-- The rows are rendered by panel.js (CSP has no inline script). -->
@@ -74,16 +131,26 @@ body { margin: 0; padding: 16px 4px 8px; }
   <div class="row">
     <button type="button" id="add-pair" disabled>＋ 新建组合</button>
     <button type="button" id="save" disabled>保存组合</button>
+    <span id="dirty" hidden>有未保存的更改</span>
     <button type="button" id="reset-pairs" class="linkish" hidden disabled>回到 pairs.json</button>
+    <button type="button" id="retry" hidden disabled>重试加载</button>
     <a id="reopen" hidden>返回 Magpie 重新打开</a>
-    <span class="status" id="status" role="status" aria-live="polite"></span>
+    <span class="status" id="status" role="status" aria-live="polite">正在加载组合与模型…</span>
+  </div>
+  <div class="row tip" id="reset-confirm" role="group" aria-labelledby="reset-question" hidden>
+    <p id="reset-question">重置会放弃所有未保存的更改，确定继续？</p>
+    <button type="button" id="cancel-reset" disabled>保留草稿</button>
+    <button type="button" id="discard-reset" disabled>放弃草稿并重置</button>
   </div>
 
-  <div class="notes">
-    <p>新建与删除先记在本地，「保存组合」才落盘。热保存后下一条请求生效，进行中的请求沿用原组合，不重启 Magpie；仅旧版保存会重启宿主。保存后请在 Magpie 点一次「重新获取模型」。</p>
-    <p>已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到 auto。</p>
+  <details class="notes" id="tip">
+    <summary>选模型与保存提示</summary>
+    <p>Fusion：选择 Lead 和 Sidekick。Lead 处理日常请求、安排工作并审查结果；Sidekick 执行委派的任务。</p>
+    <p>省钱提示：Lead 选强模型，Sidekick 选便宜得多的模型。Swarm 可设置工人并发数和验证者，Advisor 可按需或定期咨询顾问。</p>
+    <p>新建与删除先记在本地，「保存组合」才落盘。热保存后下一条请求生效，进行中的请求沿用原组合，不重启 Magpie；仅旧版保存会重启宿主。</p>
+    <p id="delete-note">已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到 auto。</p>
     <p>没有独立的上下文压缩模型：压缩由客户端按声明的上下文上限驱动。</p>
-  </div>
+  </details>
 </section>
 </body>
 </html>

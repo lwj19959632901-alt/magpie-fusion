@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { EMPTY_PAIRS_REVISION, pairsRevision, readPairsRevision } from "../pairs.mjs";
+import { EMPTY_PAIRS_REVISION, PAIRS_REVISION_REVALIDATE_MS, pairsRevision, readPairsRevision } from "../pairs.mjs";
 import { readModelsSnapshotFile } from "../models.mjs";
 
 function tempDir(t) {
@@ -100,6 +100,72 @@ test("readPairsRevision: default signature and pairsRevision behavior are unchan
   fs.writeFileSync(file, "bravo", "utf8");
   assert.equal(readPairsRevision(file), pairsRevision(Buffer.from("bravo")));
   assert.equal(pairsRevision(), pairsRevision(""));
+});
+
+test("readPairsRevision: an unchanged stat tuple is revalidated after the TTL window", (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "pairs.json");
+  let content = Buffer.from("aaaa");
+  let mtimeMs = 10;
+  const counts = { reads: 0, stats: 0 };
+  const fsImpl = {
+    statSync() {
+      counts.stats += 1;
+      return { mtimeMs, ctimeMs: mtimeMs, birthtimeMs: mtimeMs, size: content.length, ino: 1, dev: 1, isFile: () => true };
+    },
+    readFileSync() {
+      counts.reads += 1;
+      return Buffer.from(content);
+    },
+  };
+  let clock = 1_000;
+  const now = () => clock;
+
+  const first = readPairsRevision(file, { fsImpl, now });
+  assert.equal(first, pairsRevision("aaaa"));
+  assert.deepEqual(counts, { reads: 1, stats: 1 });
+
+  // Inside the window the same stat tuple serves the cached revision without a read.
+  clock += PAIRS_REVISION_REVALIDATE_MS - 1;
+  assert.equal(readPairsRevision(file, { fsImpl, now }), first);
+  assert.equal(counts.reads, 1, "no read inside the revalidation window");
+  assert.equal(counts.stats, 2, "every call still stats");
+
+  // Same stat tuple, same-size in-place rewrite: discovered when the window expires.
+  content = Buffer.from("bbbb");
+  assert.equal(content.length, 4, "the rewrite keeps the file size");
+  clock += 1;
+  const second = readPairsRevision(file, { fsImpl, now });
+  assert.notEqual(second, first, "TTL expiry re-reads the file and sees the same-size rewrite");
+  assert.equal(second, pairsRevision("bbbb"));
+  assert.equal(counts.reads, 2);
+
+  // The revalidation refreshed checkedAt: inside the next window no read happens.
+  clock += PAIRS_REVISION_REVALIDATE_MS - 1;
+  assert.equal(readPairsRevision(file, { fsImpl, now }), second);
+  assert.equal(counts.reads, 2);
+
+  // Unchanged content at expiry is re-read, keeps the revision and refreshes checkedAt.
+  clock += 1;
+  assert.equal(readPairsRevision(file, { fsImpl, now }), second);
+  assert.equal(counts.reads, 3, "an expired window re-reads even when the content is unchanged");
+  clock += PAIRS_REVISION_REVALIDATE_MS - 1;
+  assert.equal(readPairsRevision(file, { fsImpl, now }), second);
+  assert.equal(counts.reads, 3, "the unchanged revalidation refreshed checkedAt");
+
+  // A stat tuple change is picked up immediately, ignoring the TTL.
+  content = Buffer.from("cccc");
+  mtimeMs = 11;
+  const third = readPairsRevision(file, { fsImpl, now });
+  assert.notEqual(third, second);
+  assert.equal(third, pairsRevision("cccc"));
+  assert.equal(counts.reads, 4, "a stat change reads immediately regardless of TTL");
+
+  // revalidateMs is configurable: 0 disables TTL caching entirely.
+  const readsBefore = counts.reads;
+  content = Buffer.from("dddd");
+  assert.equal(readPairsRevision(file, { fsImpl, now, revalidateMs: 0 }), pairsRevision("dddd"));
+  assert.equal(counts.reads, readsBefore + 1);
 });
 
 // ---- models snapshot -------------------------------------------------------

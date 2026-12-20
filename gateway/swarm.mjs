@@ -2835,17 +2835,32 @@ export function createSwarmCoordinator(options = {}) {
     session.coordinatorSteps = 0;
     session.leadStickyRoute = null;
     session.abortController = new AbortController();
-    session.coordinatorMessages = sanitizeClientMessages(parsed.messages);
+    // Shallow-copy the outer list: sanitizeClientMessages is copy-on-write
+    // and may return the caller's own parsed.messages array; later
+    // appendCoordinatorMessage() pushes must never grow the client's request.
+    const sanitized = sanitizeClientMessages(parsed.messages);
+    session.coordinatorMessages = Array.isArray(sanitized) ? sanitized.slice() : [];
     if (orphan) {
       const hint = {
         type: "text",
         text: "[提示] 上一回合的执行状态已丢失（网关重启、配置热保存或挂起超时），上方 tool_result 来自已结束的回合，请作为新请求处理；部分工具结果可能已被过滤。",
       };
-      const lastUser = [...session.coordinatorMessages]
-        .reverse()
-        .find((message) => message?.role === "user" && Array.isArray(message.content));
-      if (lastUser) lastUser.content.push(hint);
-      else session.coordinatorMessages.push({ role: "user", content: [hint] });
+      let hintIndex = -1;
+      for (let index = session.coordinatorMessages.length - 1; index >= 0; index -= 1) {
+        const message = session.coordinatorMessages[index];
+        if (message?.role === "user" && Array.isArray(message.content)) {
+          hintIndex = index;
+          break;
+        }
+      }
+      if (hintIndex !== -1) {
+        // Copy-on-write: never mutate a message/content array that may be
+        // shared with parsed.messages; replace the internal entry instead.
+        const message = session.coordinatorMessages[hintIndex];
+        session.coordinatorMessages[hintIndex] = { ...message, content: [...message.content, hint] };
+      } else {
+        session.coordinatorMessages.push({ role: "user", content: [hint] });
+      }
     }
     session.texts = userTexts(parsed.messages);
     startTask(session);

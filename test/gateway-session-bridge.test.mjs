@@ -90,6 +90,23 @@ test("deriveSessionKey: metadata wins, otherwise stable across turn growth", () 
   assert.notEqual(deriveSessionKey({ system: "sys", messages: [{ role: "user", content: "different" }] }), deriveSessionKey(first));
 });
 
+test("deriveSessionKey: textless first user folds block structure; text-bearing digest is unchanged", () => {
+  const image = (data) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const emptyText = { system: "sys", messages: [{ role: "user", content: "" }] };
+  const emptyBlocks = { system: "sys", messages: [{ role: "user", content: [] }] };
+  const oneImage = { system: "sys", messages: [{ role: "user", content: [image("AAA=")] }] };
+  const longerImage = { system: "sys", messages: [{ role: "user", content: [image("AAAAAAA=")] }] };
+  const keys = [emptyText, emptyBlocks, oneImage, longerImage].map((parsed) => deriveSessionKey(parsed));
+  for (const key of keys) assert.match(key, /^conv:[0-9a-f]{20}$/);
+  assert.equal(new Set(keys).size, 4, "empty text, empty blocks and different image payload lengths all diverge");
+  // Same block structure/length is stable across different payload bytes (structure hash, not full payload).
+  assert.equal(deriveSessionKey(oneImage), deriveSessionKey({ system: "sys", messages: [{ role: "user", content: [image("BBB=")] }] }));
+  // Text-bearing first user keeps the exact legacy seed (system + "\n" + text), string or block form.
+  const legacy = "conv:b0b4166a4e63e5971153";
+  assert.equal(deriveSessionKey({ system: "sys", messages: [{ role: "user", content: "hi" }] }), legacy);
+  assert.equal(deriveSessionKey({ system: "sys", messages: [{ role: "user", content: [{ type: "text", text: "hi" }, image("AAA=")] }] }), legacy);
+});
+
 test("sanitizeClientMessages drops worker-injected blocks and keeps the Lead's own", () => {
   const messages = [
     { role: "user", content: [{ type: "text", text: "问题" }] },
@@ -105,6 +122,45 @@ test("sanitizeClientMessages drops worker-injected blocks and keeps the Lead's o
   assert.equal(clean[2].content.length, 2);
   // A user message with only injected results disappears entirely.
   assert.deepEqual(sanitizeClientMessages([messages[2]]), []);
+});
+
+test("sanitizeClientMessages: copy-on-write reuses references when clean and copies only filtered paths", () => {
+  const text = { type: "text", text: "hi" };
+  const leadToolUse = { type: "tool_use", id: "toolu_lead_1", name: "Read", input: {} };
+  const leadResult = { type: "tool_result", tool_use_id: "toolu_lead_1", content: "ok" };
+  const clean = [
+    { role: "user", content: [text] },
+    { role: "assistant", content: [leadToolUse] },
+    { role: "user", content: [leadResult, { type: "text", text: "继续" }] },
+  ];
+  const same = sanitizeClientMessages(clean);
+  assert.equal(same, clean, "no stripping: the outer array itself is reused");
+  assert.equal(same[0], clean[0]);
+  assert.equal(same[1], clean[1]);
+  assert.equal(same[2], clean[2]);
+  assert.equal(same[0].content, clean[0].content);
+  assert.equal(same[0].content[0], text, "blocks keep their reference too");
+  assert.equal(same[2].content[0], leadResult);
+
+  const injectedUse = { type: "tool_use", id: `${WORKER_TOOL_ID_PREFIX}w1`, name: "Read", input: {} };
+  const injectedResult = { type: "tool_result", tool_use_id: `${WORKER_TOOL_ID_PREFIX}w1`, content: "worker out" };
+  const survivor = { type: "tool_result", tool_use_id: "toolu_lead_2", content: "lead out" };
+  const dirty = [
+    { role: "user", content: [text] },
+    { role: "assistant", content: [injectedUse] },
+    { role: "user", content: [injectedResult, survivor, { type: "text", text: "保留" }] },
+  ];
+  const filtered = sanitizeClientMessages(dirty);
+  assert.notEqual(filtered, dirty, "filtering allocates a new outer array");
+  assert.equal(filtered.length, 2);
+  assert.equal(filtered[0], dirty[0], "untouched messages keep their reference");
+  assert.equal(filtered[1].role, "user");
+  assert.notEqual(filtered[1], dirty[2], "the filtered user message is rebuilt");
+  assert.notEqual(filtered[1].content, dirty[2].content, "the filtered content array is rebuilt");
+  assert.equal(filtered[1].content.length, 2);
+  assert.equal(filtered[1].content[0], survivor, "surviving blocks are shared, not cloned");
+  assert.equal(filtered[1].content[1].type, "text");
+  assert.equal(dirty[2].content.length, 3, "the input message is never mutated");
 });
 
 // ---- vision passthrough (strip helper) -------------------------------------
@@ -207,6 +263,37 @@ test("isCancellationResult recognises a user Stop result and ignores plain failu
   assert.equal(isCancellationResult({ type: "tool_result", is_error: true, content: "ENOENT: no such file" }), false);
   assert.equal(isCancellationResult({ type: "tool_result", content: "Interrupted by user" }), false, "requires is_error");
   assert.equal(isCancellationResult({ type: "text", text: "Interrupted by user" }), false);
+});
+
+test("isCancellationResult: anchored short Stop notices only; mentions in tool output do not cancel", () => {
+  const errorResult = (content) => ({ type: "tool_result", is_error: true, content });
+  // Real client Stop notices (including the longer Claude Code rejection text) keep cancelling.
+  for (const content of [
+    "Interrupted by user",
+    "Request interrupted by user",
+    "Request interrupted by user for tool use",
+    "The user doesn't want to proceed with this tool use.",
+    "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.",
+    "用户拒绝了这个工具调用",
+    "操作已取消",
+    "已按用户中止",
+    "已被中断",
+  ]) {
+    assert.equal(isCancellationResult(errorResult(content)), true, content);
+  }
+  assert.equal(isCancellationResult(errorResult([{ type: "text", text: "操作已取消" }])), true, "content blocks flatten the same way");
+  // Ordinary tool/test output that merely mentions abort/cancel is a normal observation.
+  for (const content of [
+    "expected abort() to be called",
+    "操作已取消的次数应为 0",
+    "AssertionError: cancel was not called\n  at test.mjs:10:3",
+    "1) it aborts on timeout\n2) it cancels the pending request\n3) stopped by user input validation",
+    "ENOENT: no such file or directory",
+    "abort",
+    `log line: abort() called\n${"x".repeat(600)}\n操作已取消`,
+  ]) {
+    assert.equal(isCancellationResult(errorResult(content)), false, JSON.stringify(content));
+  }
 });
 
 // ---- pending map ----------------------------------------------------------
@@ -798,4 +885,57 @@ test("classify: multi-owner results group by owner and wait for missing ids of m
   assert.equal(bridge.has(v1.id), false);
   assert.equal(bridge.has(w2.id), true);
   assert.equal(bridge.has(other.id), true);
+});
+
+test("classify: cross-session ids are unknown and never borrow another session's pending", () => {
+  const bridge = createSessionBridge({ timeoutMs: 0 });
+  const foreignLead = bridge.register({ owner: "lead", sessionKey: "other", name: "Read" });
+  const foreignWorker = bridge.register({ owner: "worker", sessionKey: "other", name: "Grep" });
+
+  // Cross-session ids alone: unknown (the coordinator degrades unknown to a fresh turn).
+  assert.deepEqual(bridge.classify({ sessionKey: "s", toolResultIds: [foreignLead.id] }), { kind: "unknown", ids: [foreignLead.id] });
+  assert.deepEqual(bridge.classify({ sessionKey: "s", toolResultIds: [foreignWorker.id] }), { kind: "unknown", ids: [foreignWorker.id] });
+
+  // Same-session match ignores foreign ids mixed into the batch (no multi-owner leak).
+  const own = bridge.register({ owner: "worker", sessionKey: "s", name: "Read" });
+  const mixed = bridge.classify({ sessionKey: "s", toolResultIds: [own.id, foreignLead.id] });
+  assert.equal(mixed.kind, "worker");
+  assert.deepEqual(mixed.ids, [own.id]);
+  assert.deepEqual(mixed.entries.map((entry) => entry.id), [own.id]);
+
+  // The foreign session's entries remain pending and untouched.
+  assert.equal(bridge.has(foreignLead.id), true);
+  assert.equal(bridge.has(foreignWorker.id), true);
+  assert.deepEqual(bridge.forSession("other").map((entry) => entry.id).sort(), [foreignLead.id, foreignWorker.id].sort());
+});
+
+test("classify: large pending batches compute missing via Set membership, not Array.includes", () => {
+  const bridge = createSessionBridge({ timeoutMs: 0 });
+  const count = 2000;
+  const ids = [];
+  for (let index = 0; index < count; index += 1) {
+    ids.push(bridge.register({ owner: "worker", sessionKey: "s", name: "Read" }).id);
+  }
+  let includesCalls = 0;
+  const probe = (list) => {
+    const copy = list.slice();
+    Object.defineProperty(copy, "includes", {
+      value(...args) {
+        includesCalls += 1;
+        return Array.prototype.includes.apply(this, args);
+      },
+    });
+    return copy;
+  };
+
+  const all = bridge.classify({ sessionKey: "s", toolResultIds: probe(ids) });
+  assert.equal(all.kind, "worker");
+  assert.equal(all.ids.length, count);
+  assert.equal(all.entries.length, count);
+  assert.equal(includesCalls, 0, "full-batch classification must not call Array.includes");
+
+  const partial = bridge.classify({ sessionKey: "s", toolResultIds: probe(ids.slice(0, -1)) });
+  assert.equal(partial.kind, "waiting");
+  assert.deepEqual(partial.missing, [ids[ids.length - 1]]);
+  assert.equal(includesCalls, 0, "waiting missing calculation must not call Array.includes either");
 });

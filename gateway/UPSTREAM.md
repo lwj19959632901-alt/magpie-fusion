@@ -240,6 +240,30 @@ held-stream keepalive (`keepHeldAfter`, gateway-routing). `gateway/plugin/engine
 defers returning an SSE `Response` until the first real body byte or the turn
 settles, and the tests in `test/gateway-plugin-stream-hold.test.mjs` are original.
 
+## 0.20 full-stack optimization and native Responses — provenance (2026-12-20)
+
+No upstream source files were copied. The provider contract was re-checked
+against Magpie 0.1.6912–0.1.6923 (35 commits): the only plugin-discovery change
+in that range is `dbc9a131` (a tagged repository's `magpie-plugin.json` may
+point at its plugin subdirectory), documented in
+`docs/subsystems/provider-plugins.md`; release 0.1.6923 is a TUI-only change
+(tuidrive screen-read optimization).
+Runtime plugin contracts, `also` protocol mapping and model configuration
+stayed unchanged. The isolated smoke was run on Magpie 0.1.6923 (latest
+release).
+
+`gateway/responses-codec.mjs` and the Responses branches in
+`gateway/client-codec.mjs` / `gateway/plugin/index.mjs` are original,
+implemented from the public OpenAI Responses API request/response and SSE
+event shapes and Magpie's documented `also` relay rule (the host relays listed
+API packages to the plugin `fetch` unchanged). `gateway/plugin/panel.js` /
+`panel.html` three-mode entry, control-service reliability, engine lifecycle,
+and the backend hardening changes are original to this repository, as are the
+new tests (`test/gateway-responses-codec.test.mjs`,
+`gateway/plugin/test/responses-wiring.test.mjs`,
+`gateway/plugin/test/io-robustness.test.mjs`, `test/gateway-store.test.mjs`).
+No Magpie core files were modified.
+
 ## Reference headers
 
 Files carrying adapted material carry a provenance comment in their header

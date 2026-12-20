@@ -547,6 +547,104 @@ test("refresher: the fetch carries an abort timeout and a hung socket clears sta
   assert.equal(seen.length, before + 1, "a timed-out run must not leave `running` stuck");
 });
 
+test("refresher: close() aborts an in-flight fetch and never writes after close", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  fs.writeFileSync(file, "existing", "utf8");
+  let signal;
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  const lines = [];
+  const refresher = createModelsCatalogRefresher({
+    file,
+    log: (line) => lines.push(line),
+    fetchImpl: async (url, init) => {
+      calls += 1;
+      signal = init.signal;
+      await gate;
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  const pending = refresher.refresh({ force: true });
+  assert.equal(calls, 1, "the fetch starts synchronously");
+  assert.ok(signal instanceof AbortSignal, "the fetch receives an AbortSignal");
+  assert.equal(signal.aborted, false);
+  refresher.close();
+  assert.equal(signal.aborted, true, "close() aborts the in-flight fetch signal");
+  release();
+  assert.equal(await pending, null, "the aborted run settles null, never rejects");
+  assert.equal(fs.readFileSync(file, "utf8"), "existing", "close() must not overwrite the existing file");
+  assert.equal(lines.some((line) => /模型清单已更新|模型清单刷新失败/.test(line)), false);
+  refresher.close(); // idempotent
+});
+
+test("refresher: close() between fetch completion and write prevents the write", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  let releaseText;
+  const textGate = new Promise((resolve) => {
+    releaseText = resolve;
+  });
+  const refresher = createModelsCatalogRefresher({
+    file,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: () => textGate,
+    }),
+  });
+  const pending = refresher.refresh({ force: true });
+  // Let the fetch promise resolve so readJson awaits res.text().
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  refresher.close();
+  releaseText(JSON.stringify(sample));
+  assert.equal(await pending, null);
+  assert.equal(fs.existsSync(file), false, "no write after close");
+});
+
+test("refresher: refresh() after close() resolves null without fetching; close() after a completed run is harmless", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  let calls = 0;
+  const refresher = createModelsCatalogRefresher({
+    file,
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  const result = await refresher.refresh({ force: true });
+  assert.deepEqual(result, { changed: true, count: 4 });
+  const written = fs.readFileSync(file, "utf8");
+  refresher.close();
+  refresher.close();
+  assert.equal(fs.readFileSync(file, "utf8"), written, "closing after a completed write leaves the file intact");
+  assert.equal(await refresher.refresh({ force: true }), null);
+  assert.equal(await refresher.refresh(), null);
+  refresher.touch();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(calls, 1, "no fetch after close");
+});
+
+test("refresher: close() cancels a pending touch timer", async (t) => {
+  const dir = tempDir(t);
+  let calls = 0;
+  const refresher = createModelsCatalogRefresher({
+    file: path.join(dir, "models.js"),
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  refresher.touch();
+  refresher.close();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(calls, 0, "the scheduled timer was cleared by close()");
+});
+
 test("refresher: touch() schedules on a timer and never blocks the caller", async (t) => {
   const dir = tempDir(t);
   let calls = 0;

@@ -79,6 +79,7 @@
 import fs from "node:fs";
 
 import { adaptResponse, detectDialect, normalizeRequest, openAiErrorBody } from "../client-codec.mjs";
+import { responsesErrorBody } from "../responses-codec.mjs";
 import { createControlService, defaultControlFile, probeFusionService, readControlMetadata, writeControlMetadata } from "./control-service.mjs";
 import { createFusionEngine, resolveClientLabel } from "./engine.mjs";
 import { createModelsCatalogRefresher, defaultModelsFile, deleteLegacyGeneratedFiles, readModelsSnapshotFile } from "./models.mjs";
@@ -153,18 +154,55 @@ export const AUTO_MODEL = Object.freeze({
   attachment: false,
   modalities: { input: ["text"], output: ["text"] },
   variants: { max: {} },
+  // The provider's own API is Anthropic Messages (npm: @ai-sdk/anthropic).
+  // also lists the extra API this model serves natively through providerFetch:
+  // OpenAI Responses (/v1/responses), verified against an isolated Magpie
+  // gateway before this declaration is kept. Never add compaction/seals here.
+  also: ["@ai-sdk/openai"],
 });
 
 function jsonError(status, message) {
   return Response.json({ type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message } }, { status });
 }
 
-/** jsonError in the caller's dialect (P1-7): OpenAI gets the chat error shape. */
+/** jsonError in the caller's dialect (P1-7): OpenAI Chat and Responses get their own error shapes. */
 function dialectError(status, message, dialect) {
+  const body = { type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message } };
   if (dialect === "openai") {
-    return Response.json(openAiErrorBody({ type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message } }), { status });
+    return Response.json(openAiErrorBody(body), { status });
+  }
+  if (dialect === "responses") {
+    return Response.json(responsesErrorBody(body), { status });
   }
   return jsonError(status, message);
+}
+
+/** Deterministic JSON for option values (object keys sorted, arrays ordered). */
+function stableJson(value) {
+  if (Array.isArray(value)) {
+    return `[${value
+      .map((entry) => (entry === undefined || typeof entry === "function" || typeof entry === "symbol" ? "null" : stableJson(entry)))
+      .join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value)
+      .sort()
+      .filter((key) => {
+        const entry = value[key];
+        return entry !== undefined && typeof entry !== "function" && typeof entry !== "symbol";
+      });
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) return "null";
+  const encoded = JSON.stringify(value);
+  return encoded === undefined ? "null" : encoded;
+}
+
+/** Keep local paths out of operator-facing error log lines. */
+function sanitizeLogText(value) {
+  return String(value ?? "")
+    .replace(/(?:[A-Za-z]:)?[\\/][^\s'"]+/g, "<path>")
+    .slice(0, 200);
 }
 
 /**
@@ -258,7 +296,11 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   const controlRequested = input?.controlService === true ||
     (input?.controlService !== false && (Boolean(input?.controlFile) || typeof magpie.option === "function"));
   const controlMetadata = controlRequested ? readControlMetadata(controlFile) : {};
-  const configuredServicePort = Number(readOption("servicePort") || 39427);
+  const rawServicePort = readOption("servicePort");
+  const parsedServicePort = rawServicePort === "" ? 39427 : Number(rawServicePort);
+  const servicePortValid =
+    Number.isInteger(parsedServicePort) && parsedServicePort >= 0 && parsedServicePort <= 65_535;
+  const configuredServicePort = parsedServicePort;
   let persistedHot = controlMetadata.hot === true;
   let controlService = null;
   let controlRetryTimer = null;
@@ -267,10 +309,45 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   let standbyLogged = false;
   let temporaryHostLogged = false;
   let exitHandler = null;
+  let disposed = false;
+  let disposePromise = null;
+  const drainWaiters = new Set();
+  const notifyDrainWaiters = () => {
+    for (const check of [...drainWaiters]) {
+      try {
+        check();
+      } catch {
+        // A waiter failure must never break lease release.
+      }
+    }
+  };
+  const safeMetadataWrite = (metadata) => {
+    try {
+      writeControlMetadata(controlFile, metadata);
+      return true;
+    } catch (err) {
+      const code = typeof err?.code === "string" && err.code ? ` (${err.code})` : "";
+      log(`control metadata write failed${code}`);
+      return false;
+    }
+  };
   const publishControl = (ready, port = null, bootstrapPath = "") => {
     if (!controlRequested || !controlService) return false;
-    writeControlMetadata(controlFile, { ready: Boolean(ready), hot: persistedHot, port, bootstrapPath });
-    return true;
+    return safeMetadataWrite({ ready: Boolean(ready), hot: persistedHot, port, bootstrapPath });
+  };
+  const publishDisabledControl = () => {
+    if (!controlRequested) return false;
+    return safeMetadataWrite({ ready: false, hot: persistedHot, port: null, bootstrapPath: "" });
+  };
+  const isConservativeDisabledMetadata = (metadata, hot) => {
+    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return false;
+    return (
+      Object.keys(metadata).length === 4 &&
+      metadata.ready === false &&
+      metadata.hot === hot &&
+      metadata.port === null &&
+      metadata.bootstrapPath === ""
+    );
   };
 
   // Preset pairs are read at startup, on model refresh and whenever the file's
@@ -278,7 +355,14 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   // stays an explicit error instead of reviving stale options.
   let pairsState = null;
   let pairsStamp = null;
+  let optionsSignature = null;
   let lastUnknownRefreshAt = -Infinity;
+  const readOptionsSignature = () =>
+    stableJson({
+      leadModel: readOption("leadModel"),
+      workerModel: readOption("workerModel"),
+      pairs: readOptionArray("pairs"),
+    });
   const loadPairState = () => {
     const loaded = loadPairs({
       file: pairsFile,
@@ -310,19 +394,78 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   const readCatalogSnapshot = () => readModelsSnapshotFile(input?.modelsCatalogFile || defaultModelsFile());
 
   /**
-   * The pair's image-forwarding flag, resolved from the catalog snapshot on
-   * disk (a local sync read; absent/old-format snapshot => false). 🔴 The ONLY
-   * place the engine cache key gets the flag from: ensureEngine and
-   * retireReplacedEngines both call it, and they must agree for the same pair
-   * state — the key ends in the flag, so a call site that resolved it
-   * differently would retire every engine on each pairs edit.
+   * The pair's image-forwarding flag, resolved from a catalog snapshot (absent
+   * or old-format snapshot => false). The route cache below computes it once
+   * per pair state/catalog snapshot and hands the SAME value to ensureEngine
+   * and retireReplacedEngines, so the engine cache key's trailing flag can
+   * never disagree between the two call sites.
    */
-  const imageForwardFor = (pair) => {
+  const imageForwardForPair = (pair, catalog) => {
     try {
-      return resolveImageForward(pair, { catalog: readCatalogSnapshot() });
+      return resolveImageForward(pair, { catalog });
     } catch {
       return false;
     }
+  };
+
+  /**
+   * Route cache for the current pairsState: pair id -> { routes, imageForward }.
+   * resolveLeadRoutes() emits derivation notices; resolving it per request (and
+   * again in retireReplacedEngines) replayed those notices and rebuilt lists
+   * needlessly. The cache is recomputed only when the resolved state signature
+   * (options + revision + source/error) changes; when only the catalog snapshot
+   * changed, just imageForward is refreshed so a modality flip still rebuilds
+   * the engine (see lead-failover.test.mjs (h)).
+   */
+  let routeCache = new Map();
+  let routeCacheStateSignature = null;
+  let routeCacheCatalog;
+  const currentRouteStateSignature = () =>
+    `${optionsSignature ?? ""}\n${pairsState?.revision ?? ""}\n${pairsState?.source ?? ""}\n${pairsState?.error ?? ""}`;
+  const buildRouteCache = () => {
+    const pairs = pairsState?.pairs ?? [];
+    const catalog = readCatalogSnapshot();
+    const signature = currentRouteStateSignature();
+    if (routeCacheStateSignature === signature) {
+      if (routeCacheCatalog !== catalog) {
+        for (const pair of pairs) {
+          if (!pair || typeof pair !== "object") continue;
+          const entry = routeCache.get(pair.id);
+          if (entry) entry.imageForward = imageForwardForPair(pair, catalog);
+        }
+        routeCacheCatalog = catalog;
+      }
+      return;
+    }
+    const next = new Map();
+    for (const pair of pairs) {
+      if (!pair || typeof pair !== "object") continue;
+      let routes = [];
+      try {
+        routes = resolveLeadRoutes(pair, pairs, { log });
+      } catch (err) {
+        log(`lead routes failed: ${err?.message ?? err}`);
+      }
+      next.set(pair.id, { routes, imageForward: imageForwardForPair(pair, catalog) });
+    }
+    routeCache = next;
+    routeCacheStateSignature = signature;
+    routeCacheCatalog = catalog;
+  };
+  const routeInfoFor = (pair) => {
+    const id = pair?.id || DEFAULT_PAIR_ID;
+    const cached = routeCache.get(id);
+    if (cached) return cached;
+    const pairs = pairsState?.pairs ?? [];
+    let routes = [];
+    try {
+      routes = resolveLeadRoutes(pair, pairs, { log });
+    } catch (err) {
+      log(`lead routes failed: ${err?.message ?? err}`);
+    }
+    const entry = { routes, imageForward: imageForwardForPair(pair, readCatalogSnapshot()) };
+    routeCache.set(id, entry);
+    return entry;
   };
 
   /**
@@ -339,26 +482,36 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     if (input?.pairsFeed === false) return;
     writePairsJs(pairsState?.pairs ?? [], input?.pairsFeedFile, { log });
   };
-  const refreshPairsState = (force = false) => {
+  const refreshPairsState = (force = false, { checkOptions = true } = {}) => {
     let revision = null;
     try {
       revision = readPairsRevision(pairsFile);
     } catch (err) {
       log(`pairs stamp read failed: ${err?.message ?? err}`);
     }
-    if (pairsState === null || force || revision !== pairsStamp) {
+    const nextOptionsSignature = readOptionsSignature();
+    const optionsChanged = checkOptions && nextOptionsSignature !== optionsSignature;
+    if (pairsState === null || force || revision !== pairsStamp || optionsChanged) {
       const wasHot = persistedHot;
+      optionsSignature = nextOptionsSignature;
       pairsState = loadPairState();
       pairsStamp = pairsState.revision ?? revision;
+      buildRouteCache();
       retireReplacedEngines();
       writePairsFeed();
       if (persistedHot !== wasHot) publishControl(Boolean(controlService), controlService?.port ?? null, "/ui/bootstrap");
+    } else {
+      buildRouteCache();
     }
     return pairsState;
   };
   const pairForRequest = (model) => {
-    refreshPairsState();
     const wanted = normalizePairId(model);
+    // Options-only changes are picked up on the next request for an id the
+    // current state already knows (e.g. "auto"). Unknown ids keep the forced
+    // reload + rate-limit behavior below, so repeated bad ids cannot amplify IO.
+    const known = pairsState !== null && (pairsState.pairs ?? []).some((pair) => pair?.id === wanted);
+    refreshPairsState(false, { checkOptions: known });
     const pair = resolvePair(readPairs().pairs, wanted);
     if (pair && pair.id === wanted) return pair;
     // Unknown (or renamed) id: options may have changed without a file edit.
@@ -403,7 +556,8 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         continue;
       }
       try {
-        const key = engineCacheKey(pair, pairs, { log, imageForward: imageForwardFor(pair) });
+        const info = routeInfoFor(pair);
+        const key = engineCacheKey(pair, pairs, { routes: info.routes, imageForward: info.imageForward });
         if (key !== record.key) retireRecord(id, record);
       } catch (err) {
         retireRecord(id, record);
@@ -436,9 +590,10 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     // pair's engine, and so does a step-budget change (the coordinator reads
     // maxLeadSteps from engine construction, not per turn).
     const pairs = readPairs().pairs;
-    // Resolve the route list ONCE and hand it to engineCacheKey: resolving it
-    // again there would replay the derivation notices twice per request.
-    const leadModels = resolveLeadRoutes(pair, pairs, { log });
+    // Reuse the route list cached for this pairsState: resolving it here would
+    // rebuild the list and replay derivation notices on every request.
+    const routeInfo = routeInfoFor(pair);
+    const leadModels = routeInfo.routes;
     const leadTimeoutMs = resolveLeadTimeoutMs(pair);
     const maxLeadSteps = resolveMaxLeadSteps(pair);
     // The pair's lead route cooldown (2026-11-26): 0 = off, default 60000. It
@@ -461,10 +616,9 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     const workerTools = resolvePairWorkerTools(pair);
     // Image forwarding ("retina"): the pair's Lead is text-only and its Worker
     // takes images, so the coordinator strips image blocks off the Lead path
-    // and hands them to the Worker. Resolved from the catalog snapshot through
-    // the SAME helper retireReplacedEngines uses, so both cache-key call sites
-    // agree (see imageForwardFor).
-    const imageForward = imageForwardFor(pair);
+    // and hands them to the Worker. Taken from the same route cache entry
+    // retireReplacedEngines uses, so both cache-key call sites agree.
+    const imageForward = routeInfo.imageForward;
     const key = engineCacheKey(pair, pairs, { routes: leadModels, imageForward });
     let record = engines.get(id);
     if (record && (record.retired || record.key !== key)) {
@@ -516,6 +670,11 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     return record;
   };
   const acquireEngine = (pair) => {
+    if (disposed) {
+      const err = new Error("Fusion 插件正在关闭，已拒绝新请求");
+      err.code = "plugin_disposed";
+      throw err;
+    }
     const record = ensureEngine(pair);
     record.activeRequests += 1;
     bumpModelLoad(record.modelId, 1);
@@ -525,6 +684,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       released = true;
       record.activeRequests = Math.max(0, record.activeRequests - 1);
       bumpModelLoad(record.modelId, -1);
+      if (record.activeRequests === 0) notifyDrainWaiters();
       if (record.retired && record.activeRequests === 0) {
         closeRecord(record);
         if (engines.get(pair.id) === record) engines.delete(pair.id);
@@ -583,19 +743,25 @@ export const FusionPlugin = async (input = {}, options = {}) => {
    * init)` with a body is not portable across hosts/undici versions.
    */
   const providerFetch = async (requestInput, init = {}) => {
-    touchCatalog();
     const isRequest = requestInput instanceof Request;
+    const requestUrl = isRequest
+      ? requestInput.url
+      : typeof requestInput === "string"
+        ? requestInput
+        : requestInput?.url ?? requestInput?.href ?? "";
     const headers = new Headers(isRequest ? requestInput.headers : undefined);
     if (init?.headers) {
       new Headers(init.headers).forEach((value, key) => headers.set(key, value));
     }
     const signal = init?.signal ?? (isRequest ? requestInput.signal : undefined);
-    // Header-only dialect for errors that fire before the body is readable.
-    const dialectForErrors = detectDialect({ headers });
+    // Header/path dialect for errors that fire before the body is readable.
+    const dialectForErrors = detectDialect({ headers, path: requestUrl });
+    if (disposed) return dialectError(503, "Fusion 插件正在关闭，已拒绝新请求", dialectForErrors);
+    touchCatalog();
     try {
       signal?.throwIfAborted?.();
     } catch (err) {
-      return dialectError(400, `请求已中止：${err?.message ?? err}`, dialectForErrors);
+      return dialectError(499, "请求已中止", dialectForErrors);
     }
     let raw = "";
     try {
@@ -605,6 +771,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       else if (isRequest) raw = await requestInput.clone().text();
       else raw = await new Request(requestInput, init).text();
     } catch (err) {
+      if (signal?.aborted) return dialectError(499, "请求已中止", dialectForErrors);
       return dialectError(400, `Fusion 插件无法读取请求体：${err?.message ?? err}`, dialectForErrors);
     }
     let parsed;
@@ -617,9 +784,15 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       return dialectError(400, "Fusion 插件只接受 JSON 对象请求体", dialectForErrors);
     }
     // The codec decides how this client speaks: anthropic (default,
-    // byte-identical) or openai (normalized into the internal shape).
-    const dialect = detectDialect({ headers, body: parsed });
-    const body = dialect === "openai" ? normalizeRequest(parsed) : parsed;
+    // byte-identical), openai (Chat Completions) or responses (OpenAI
+    // Responses API), both normalized into the internal shape.
+    const dialect = detectDialect({ headers, body: parsed, path: requestUrl });
+    const body =
+      dialect === "openai"
+        ? normalizeRequest(parsed)
+        : dialect === "responses"
+          ? normalizeRequest(parsed, { dialect })
+          : parsed;
     let lease;
     let pair;
     try {
@@ -627,7 +800,12 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       pair = pairForRequest(parsed.model);
       lease = acquireEngine(pair);
     } catch (err) {
+      if (err?.code === "plugin_disposed") return dialectError(503, "Fusion 插件正在关闭，已拒绝新请求", dialect);
       return dialectError(400, String(err?.message ?? err), dialect);
+    }
+    if (disposed) {
+      lease.release();
+      return dialectError(503, "Fusion 插件正在关闭，已拒绝新请求", dialect);
     }
     try {
       const clientLabel = resolveClientLabel({ headers, pair, dialect });
@@ -639,13 +817,17 @@ export const FusionPlugin = async (input = {}, options = {}) => {
           signal,
           dialect,
           clientLabel,
+          // Real engines call this once when the turn settles, releasing the
+          // lease even if the response body is never consumed. Legacy fake
+          // engines that ignore it keep the trackResponse fallback below.
+          onSettled: () => lease.release(),
         }),
       );
       return trackResponse(lease, await adaptResponse({ response, dialect }));
     } catch (err) {
       lease.release();
       log(`respond failed: ${err?.message ?? err}`);
-      return dialectError(500, `Fusion 插件内部错误：${err?.message ?? err}`, dialect);
+      return dialectError(500, "Fusion 插件内部错误", dialect);
     }
   };
 
@@ -693,94 +875,139 @@ export const FusionPlugin = async (input = {}, options = {}) => {
 
   // Load once before publishing control metadata: hot mode must survive a
   // failed bind, and the service needs the authoritative startup snapshot.
+  optionsSignature = readOptionsSignature();
   pairsState = loadPairState();
   pairsStamp = pairsState.revision;
+  buildRouteCache();
   if (controlRequested) {
-    const retryMs = Math.max(25, Number(input?.controlServiceRetryMs) || 2_000);
-    const stopControlRetry = () => {
-      if (controlRetryTimer) clearTimeout(controlRetryTimer);
-      controlRetryTimer = null;
-    };
-    const scheduleControlRetry = () => {
-      if (controlDisposed || controlService || controlRetryTimer) return;
-      controlRetryTimer = setTimeout(() => {
+    if (!servicePortValid) {
+      const shown = JSON.stringify(String(rawServicePort ?? "").slice(0, 64));
+      log(`control service disabled: invalid servicePort ${shown} (expected an integer in 0..65535)`);
+      publishDisabledControl();
+    } else {
+      const retryMs = Math.max(25, Number(input?.controlServiceRetryMs) || 2_000);
+      let controlRetryDelayMs = retryMs;
+      const resetControlRetry = () => {
+        controlRetryDelayMs = retryMs;
+      };
+      const stopControlRetry = () => {
+        if (controlRetryTimer) clearTimeout(controlRetryTimer);
         controlRetryTimer = null;
-        void attemptControlService();
-      }, retryMs);
-      controlRetryTimer.unref();
-    };
-    const attemptControlService = async () => {
-      if (controlDisposed || controlService || controlAttemptRunning) return;
-      controlAttemptRunning = true;
-      try {
-        // A command that serves no pages (magpie plugin add/update …, host.go
-        // hostOptions) gets a fresh free servicePort, while the persistent
-        // host publishes its own port in the shared metadata. When a healthy
-        // Fusion on another port owns the metadata, this is a temporary host:
-        // stay quiet and keep retrying, so a temporary host that wrote the
-        // metadata first (fresh install race) heals once it exits.
-        const metadata = readControlMetadata(controlFile);
-        if (metadata.ready === true && Number.isInteger(metadata.port) && metadata.port > 0 && metadata.port !== configuredServicePort) {
-          const healthy = await probeFusionService(metadata.port);
-          if (controlDisposed) return;
-          if (healthy) {
-            if (!temporaryHostLogged) {
-              log(`control service paused: healthy Fusion on port ${metadata.port} owns the metadata (this host's port ${configuredServicePort})`);
-              temporaryHostLogged = true;
-            }
-            scheduleControlRetry();
-            return;
-          }
-        }
-        let service;
+      };
+      const scheduleControlRetry = () => {
+        if (controlDisposed || controlService || controlRetryTimer) return;
+        const delay = controlRetryDelayMs;
+        controlRetryDelayMs = Math.min(30_000, controlRetryDelayMs * 2);
+        controlRetryTimer = setTimeout(() => {
+          controlRetryTimer = null;
+          void attemptControlService();
+        }, delay);
+        controlRetryTimer.unref();
+      };
+      const retryableBindLogged = new Set();
+      const retryableBindCodes = new Set(["EACCES", "EPERM", "EADDRNOTAVAIL"]);
+      const attemptControlService = async () => {
+        if (controlDisposed || controlService || controlAttemptRunning) return;
+        controlAttemptRunning = true;
         try {
-          service = await createControlService({
-            pairsFile,
-            servicePort: configuredServicePort,
-            persistedHot,
-            initialState: pairsState,
-            onApplied() {
-              refreshPairsState(true);
-              persistedHot = true;
-              publishControl(true, controlService?.port ?? null, "/ui/bootstrap");
-              touchCatalog();
-            },
-            log,
-          });
-        } catch (err) {
-          if (controlDisposed) return;
-          if (err?.code !== "EADDRINUSE") {
-            writeControlMetadata(controlFile, { ready: false, hot: persistedHot, port: null, bootstrapPath: "" });
-            log(`control service disabled: ${err?.message ?? err}`);
+          // A command that serves no pages (magpie plugin add/update …, host.go
+          // hostOptions) gets a fresh free servicePort, while the persistent
+          // host publishes its own port in the shared metadata. When a healthy
+          // Fusion on another port owns the metadata, this is a temporary host:
+          // stay quiet and keep retrying, so a temporary host that wrote the
+          // metadata first (fresh install race) heals once it exits.
+          const metadata = readControlMetadata(controlFile);
+          if (metadata.ready === true && Number.isInteger(metadata.port) && metadata.port > 0 && metadata.port !== configuredServicePort) {
+            const healthy = await probeFusionService(metadata.port);
+            if (controlDisposed) return;
+            if (healthy) {
+              resetControlRetry();
+              if (!temporaryHostLogged) {
+                log(`control service paused: healthy Fusion on port ${metadata.port} owns the metadata (this host's port ${configuredServicePort})`);
+                temporaryHostLogged = true;
+              }
+              scheduleControlRetry();
+              return;
+            }
+          }
+          let service;
+          try {
+            service = await createControlService({
+              pairsFile,
+              servicePort: configuredServicePort,
+              persistedHot,
+              initialState: pairsState,
+              onApplied() {
+                if (disposed) return;
+                refreshPairsState(true);
+                persistedHot = true;
+                publishControl(true, controlService?.port ?? null, "/ui/bootstrap");
+                touchCatalog();
+              },
+              log,
+            });
+          } catch (err) {
+            if (controlDisposed) return;
+            if (err?.code === "EADDRINUSE") {
+              // A long deadline keeps a slow healthy owner (e.g. 700 ms ping)
+              // from being misjudged as unhealthy and its metadata overwritten.
+              const healthy = await probeFusionService(configuredServicePort, { timeoutMs: 1500 });
+              if (controlDisposed) return;
+              if (healthy) {
+                resetControlRetry();
+                if (!standbyLogged) {
+                  log(`port 127.0.0.1:${configuredServicePort} is occupied by healthy Fusion; read-only standby retry enabled`);
+                  standbyLogged = true;
+                }
+              } else {
+                if (!standbyLogged) {
+                  log(`port 127.0.0.1:${configuredServicePort} is occupied (ping unavailable); read-only standby retry enabled`);
+                  standbyLogged = true;
+                }
+                // The port is occupied by a non-Fusion process: write the
+                // conservative disabled metadata so launchers do not treat the
+                // control plane as online, unless that shape is already there.
+                const current = readControlMetadata(controlFile);
+                if (!isConservativeDisabledMetadata(current, persistedHot)) {
+                  publishDisabledControl();
+                }
+              }
+              // EADDRINUSE never proves the existing owner is gone. Only a
+              // future successful bind may publish the online metadata.
+              scheduleControlRetry();
+              return;
+            }
+            if (retryableBindCodes.has(err?.code)) {
+              if (!retryableBindLogged.has(err.code)) {
+                retryableBindLogged.add(err.code);
+                log(`control service bind failed (${err.code}); retrying with backoff`);
+              }
+              scheduleControlRetry();
+              return;
+            }
+            publishDisabledControl();
+            const code = typeof err?.code === "string" && err.code ? ` (${err.code})` : "";
+            log(`control service disabled${code}: ${sanitizeLogText(err?.message ?? err ?? "unknown error")}`);
             return;
           }
-          const healthy = await probeFusionService(configuredServicePort);
-          if (controlDisposed) return;
-          if (!standbyLogged) {
-            log(`port 127.0.0.1:${configuredServicePort} is occupied${healthy ? " by healthy Fusion" : " (ping unavailable)"}; read-only standby retry enabled`);
-            standbyLogged = true;
+          if (controlDisposed) {
+            await service.close();
+            return;
           }
-          // EADDRINUSE never proves the existing owner is gone. Probe is
-          // logging-only; only a future successful bind may publish metadata.
-          scheduleControlRetry();
-          return;
+          controlService = service;
+          resetControlRetry();
+          stopControlRetry();
+          publishControl(true, service.port, "/ui/bootstrap");
+          exitHandler = () => {
+            if (controlService === service) publishControl(false);
+          };
+          process.once("exit", exitHandler);
+        } finally {
+          controlAttemptRunning = false;
         }
-        if (controlDisposed) {
-          await service.close();
-          return;
-        }
-        controlService = service;
-        stopControlRetry();
-        publishControl(true, service.port, "/ui/bootstrap");
-        exitHandler = () => {
-          if (controlService === service) publishControl(false);
-        };
-        process.once("exit", exitHandler);
-      } finally {
-        controlAttemptRunning = false;
-      }
-    };
-    await attemptControlService();
+      };
+      await attemptControlService();
+    }
   }
 
   return {
@@ -886,41 +1113,87 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     get controlService() {
       return controlService;
     },
-    async dispose() {
-      controlDisposed = true;
-      if (controlRetryTimer) clearTimeout(controlRetryTimer);
-      controlRetryTimer = null;
-      if (exitHandler) {
-        process.removeListener("exit", exitHandler);
-        exitHandler = null;
-      }
-      // Drop the catalog refresher's pending timer (it is fire-and-forget, but
-      // a disposed plugin must leave no scheduled fetch behind).
-      catalog.close();
-      // Close every engine we ever constructed, including retired records that
-      // are still draining after being replaced in the cache (they are no
-      // longer in `engines` once a new generation overwrote the id). Close is
-      // guarded per record so one failure never strands the others, and
-      // closeRecord marks the record closed so a later lease release is a
-      // no-op and a second dispose() is safe.
-      for (const record of [...liveRecords]) {
-        record.retired = true;
-        closeRecord(record);
-      }
-      engines.clear();
-      liveRecords.clear();
-      const service = controlService;
-      if (service) {
-        try {
-          publishControl(false);
-        } finally {
-          try {
-            await service.close();
-          } finally {
-            controlService = null;
+    dispose() {
+      if (disposePromise) return disposePromise;
+      disposed = true;
+      disposePromise = (async () => {
+        controlDisposed = true;
+        if (controlRetryTimer) clearTimeout(controlRetryTimer);
+        controlRetryTimer = null;
+        if (exitHandler) {
+          process.removeListener("exit", exitHandler);
+          exitHandler = null;
+        }
+        // Drop the catalog refresher's pending timer (it is fire-and-forget, but
+        // a disposed plugin must leave no scheduled fetch behind).
+        catalog.close();
+        // Stop new leases (disposed is already true) and actively abort
+        // in-flight sessions before waiting for the bounded drain.
+        for (const record of [...liveRecords]) {
+          record.retired = true;
+          if (record.activeRequests > 0) {
+            try {
+              if (typeof record.engine?.abortActive === "function") record.engine.abortActive();
+              else if (typeof record.engine?.abort === "function") record.engine.abort();
+            } catch (err) {
+              log(`engine abort failed: ${err?.message ?? err}`);
+            }
+          } else {
+            closeRecord(record);
           }
         }
-      }
+        const parsedDrainMs = Number(input?.disposeDrainMs);
+        const drainMs = Number.isFinite(parsedDrainMs) && parsedDrainMs >= 0 ? parsedDrainMs : 1_000;
+        const hasActive = () => {
+          for (const record of liveRecords) if (record.activeRequests > 0) return true;
+          return false;
+        };
+        if (hasActive() && drainMs > 0) {
+          await new Promise((resolve) => {
+            let done = false;
+            let timer = null;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              drainWaiters.delete(check);
+              if (timer) clearTimeout(timer);
+              resolve();
+            };
+            const check = () => {
+              if (!hasActive()) finish();
+            };
+            drainWaiters.add(check);
+            timer = setTimeout(finish, drainMs);
+            check();
+          });
+        }
+        // Close every engine we ever constructed, including retired records
+        // still draining after being replaced in the cache (they are no longer
+        // in `engines` once a new generation overwrote the id) and any record
+        // whose bounded drain expired. Close is guarded per record so one
+        // failure never strands the others, and closeRecord marks the record
+        // closed so a later lease release is a no-op and dispose() is safe to
+        // call again or concurrently.
+        for (const record of [...liveRecords]) {
+          record.retired = true;
+          closeRecord(record);
+        }
+        engines.clear();
+        liveRecords.clear();
+        const service = controlService;
+        if (service) {
+          try {
+            publishControl(false);
+          } finally {
+            try {
+              await service.close();
+            } finally {
+              controlService = null;
+            }
+          }
+        }
+      })();
+      return disposePromise;
     },
   };
 };

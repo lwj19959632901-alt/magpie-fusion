@@ -347,8 +347,9 @@ async function readJson(res, url) {
  *
  *   touch()             schedule a refresh (fire-and-forget, never awaited)
  *   refresh({force})    run one now; resolves { changed, count } or null when
- *                       skipped/failed — never rejects
- *   close()             drop a pending scheduled run
+ *                       skipped/failed/closed — never rejects
+ *   close()             drop a pending scheduled run and abort an in-flight
+ *                       fetch; after close nothing is fetched or written
  *
  * Single-flight: touch()s while a fetch is in flight are folded into it.
  * TTL: after a SUCCESS another touch() within ttlMs does nothing; after a
@@ -370,6 +371,7 @@ export function createModelsCatalogRefresher({
 } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   let running = null;
+  let activeController = null;
   let lastAttempt = 0;
   let lastFailed = false;
   let timer = null;
@@ -378,31 +380,41 @@ export function createModelsCatalogRefresher({
   /** Within the window appropriate to the last attempt's outcome. */
   const withinTtl = () => Boolean(lastAttempt) && now() - lastAttempt < (lastFailed ? failureTtlMs : ttlMs);
 
-  const run = async () => {
+  const run = async (controller) => {
+    if (closed) return null;
     lastAttempt = now();
-    const signal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+    const signal =
+      timeoutMs > 0 ? AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]) : controller.signal;
     const res = await fetchImpl(url, { method: "GET", headers: { authorization: "Bearer magpie" }, signal });
+    if (closed) return null;
     const payload = await readJson(res, url);
+    if (closed) return null;
     const models = catalogFromModelsPayload(payload, { fusionProvider });
+    if (closed) return null;
     const { changed } = writeImpl(file, renderModelsJs(models));
     if (changed) emit(`models: 模型清单已更新（${models.length} 个）`);
     return { changed, count: models.length };
   };
 
   const refresh = ({ force = false } = {}) => {
+    if (closed) return Promise.resolve(null);
     if (running) return running;
     if (!force && withinTtl()) return Promise.resolve(null);
-    running = run()
+    const controller = new AbortController();
+    activeController = controller;
+    running = run(controller)
       .then((result) => {
-        lastFailed = false;
+        if (!closed) lastFailed = false;
         return result;
       })
       .catch((err) => {
+        if (closed) return null;
         lastFailed = true;
         emit(`models: 模型清单刷新失败（面板将退化为手填）：${err?.message ?? err}`);
         return null;
       })
       .finally(() => {
+        if (activeController === controller) activeController = null;
         running = null;
       });
     return running;
@@ -423,10 +435,16 @@ export function createModelsCatalogRefresher({
   };
 
   const close = () => {
+    if (closed) return;
     closed = true;
     if (timer) {
       clearTimeout(timer);
       timer = null;
+    }
+    if (activeController) {
+      const controller = activeController;
+      activeController = null;
+      controller.abort();
     }
   };
 

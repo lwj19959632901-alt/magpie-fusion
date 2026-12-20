@@ -1671,6 +1671,30 @@ test("engineCacheKey: the RESOLVED route list + timeout, not the explicit config
   assert.equal(engineCacheKey(beta, loaded.pairs), engineCacheKey({ ...beta, leadFallbacks: ["p/a"] }, loaded.pairs));
 });
 
+test("engineCacheKey: route list encoding cannot collide across '|' boundaries", () => {
+  const pair = { id: "alpha", lead: "p/a", worker: "p/w" };
+  const oneRouteWithBar = engineCacheKey(pair, [pair], { routes: ["x|y"] });
+  const twoRoutes = engineCacheKey(pair, [pair], { routes: ["x", "y"] });
+  assert.notEqual(oneRouteWithBar, twoRoutes, "['x|y'] and ['x','y'] are different route lists");
+
+  // A pair whose resolved routes contain "|" still changes key when a route changes.
+  const barPair = { ...pair, lead: "x|y", leadFallbacks: ["p/c"] };
+  const barKey = engineCacheKey(barPair, [barPair]);
+  assert.notEqual(engineCacheKey({ ...barPair, leadFallbacks: ["p/d"] }, [barPair]), barKey);
+  assert.notEqual(engineCacheKey({ ...barPair, leadFallbacks: [] }, [barPair]), barKey);
+
+  // Normal route lists stay stable and match the resolved form.
+  assert.equal(engineCacheKey(pair, [pair], { routes: ["p/a"] }), engineCacheKey(pair, [pair]));
+  assert.equal(
+    engineCacheKey(pair, [pair], { routes: ["p/a", "p/b"] }),
+    engineCacheKey(pair, [pair], { routes: ["p/a", "p/b"] }),
+  );
+  assert.notEqual(
+    engineCacheKey(pair, [pair], { routes: ["p/a", "p/b"] }),
+    engineCacheKey(pair, [pair], { routes: ["p/a"] }),
+  );
+});
+
 // ---- lead failover: CLI --fallback / --timeout ---------------------------------
 
 test("pairs-cli set --fallback/--timeout round-trip; list shows the chain and timeout", (t) => {

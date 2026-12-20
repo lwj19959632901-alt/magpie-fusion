@@ -718,8 +718,10 @@ export function createAdvisorCoordinator(options = {}) {
     for (let index = session.mainMessages.length - 1; index >= 0; index -= 1) {
       const message = session.mainMessages[index];
       if (!message || message.role !== "user") continue;
-      if (Array.isArray(message.content)) message.content.push(block);
-      else message.content = [...contentBlocks(message.content), block];
+      // Copy-on-write: the user message may still be shared with
+      // parsed.messages; replace the entry instead of mutating it in place.
+      const content = Array.isArray(message.content) ? message.content : contentBlocks(message.content);
+      session.mainMessages[index] = { ...message, content: [...content, block] };
       return;
     }
     session.mainMessages.push({ role: "user", content: [block] });
@@ -1181,7 +1183,10 @@ export function createAdvisorCoordinator(options = {}) {
         );
       }
       const sanitized = sanitizeClientMessages(parsed.messages);
-      session.mainMessages = sanitized;
+      // Shallow-copy the outer list: sanitizeClientMessages may return the
+      // caller's own parsed.messages array, and the main loop appends to
+      // session.mainMessages on every step.
+      session.mainMessages = Array.isArray(sanitized) ? sanitized.slice() : [];
       session.texts = userTexts(parsed.messages);
       session.aborted = null;
       session.pendingLeadIds = [];

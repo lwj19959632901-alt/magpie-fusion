@@ -65,8 +65,8 @@ after(() => {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.19.0");
-  assert.equal(rootManifest.version, "0.19.0");
+  assert.equal(manifest.version, "0.20.0");
+  assert.equal(rootManifest.version, "0.20.0");
   assert.equal(manifest.name, "magpie-fusion");
   assert.equal(manifest.type, "module");
   assert.equal(manifest.main, "./index.mjs");
@@ -121,8 +121,14 @@ test("plugin config registers fusion with an unreachable anthropic sentinel", as
   assert.equal(provider.models.auto.attachment, false);
   assert.deepEqual(provider.models.auto.modalities, { input: ["text"], output: ["text"] });
   // AUTO_MODEL's shape is frozen: no catalog-only maxContext leaks into it.
-  assert.deepEqual(Object.keys(AUTO_MODEL), ["name", "limit", "tool_call", "reasoning", "attachment", "modalities", "variants"]);
+  assert.deepEqual(
+    Object.keys(AUTO_MODEL),
+    ["name", "limit", "tool_call", "reasoning", "attachment", "modalities", "variants", "also"],
+  );
+  assert.deepEqual(provider.models.auto.also, ["@ai-sdk/openai"]);
   assert.equal("maxContext" in AUTO_MODEL, false);
+  assert.equal("compaction" in AUTO_MODEL, false);
+  assert.equal("seals" in AUTO_MODEL, false);
 
   // An existing provider config may override the website (spread ...was wins).
   const overridden = { provider: { [PROVIDER_ID]: { website: "https://example.test/custom" } } };

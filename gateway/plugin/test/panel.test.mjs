@@ -22,7 +22,22 @@ const js = fs.readFileSync(path.join(PLUGIN_DIR, "panel.js"), "utf8");
 const pkg = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
 
 // The static ids the panel shell must carry; the rows themselves are dynamic.
-const PANEL_IDS = ["pairs-list", "add-pair", "save", "reset-pairs", "reopen", "status", "where", "foreign", "intro", "tip", "feed-note"];
+const PANEL_IDS = [
+  "pairs-list", "add-pair", "save", "reset-pairs", "reopen", "status", "where", "foreign", "intro", "tip", "feed-note",
+  "workflow-cards", "state-fusion", "state-swarm", "state-advisor",
+  "links-fusion", "links-swarm", "links-advisor",
+  "create-fusion", "create-swarm", "create-advisor",
+  "dirty", "retry", "reset-confirm", "reset-question", "cancel-reset", "discard-reset", "delete-note",
+];
+const INITIAL_HIDDEN_IDS = [
+  "foreign", "where", "reset-pairs", "reopen", "feed-note",
+  "workflow-cards", "links-fusion", "links-swarm", "links-advisor",
+  "dirty", "retry", "reset-confirm",
+];
+const INITIAL_DISABLED_IDS = [
+  "add-pair", "save", "reset-pairs", "create-fusion", "create-swarm", "create-advisor",
+  "retry", "cancel-reset", "discard-reset",
+];
 
 test("package.json declares the Fusion panel in the provider slot", () => {
   assert.equal(Array.isArray(pkg.magpie.panels), true);
@@ -200,21 +215,41 @@ test("panel.js gates the writable form on the bridge's provider id", () => {
 function fakeNode(id) {
   const node = {
     id,
+    tagName: "",
     hidden: false,
     disabled: false,
+    checked: false,
+    name: "",
+    tabIndex: 0,
     className: "",
     value: "",
     title: "",
     type: "",
     htmlFor: "",
+    href: "",
+    target: "",
+    src: "",
     placeholder: "",
     spellcheck: false,
     autocomplete: "",
+    focusCount: 0,
+    scrollCount: 0,
+    focused: false,
     children: [],
     handlers: {},
     dataset: {},
     attributes: {},
     parentNode: null,
+    focus() {
+      node.focusCount += 1;
+      node.focused = true;
+    },
+    blur() {
+      node.focused = false;
+    },
+    scrollIntoView() {
+      node.scrollCount += 1;
+    },
     appendChild(child) {
       if (child.parentNode) child.remove();
       child.parentNode = node;
@@ -300,20 +335,30 @@ function runPanel({
   locationHref = "http://127.0.0.1:3425/fusion",
   ready = Promise.resolve(),
   optionsGet,
+  optionsSet,
+  setTimeoutRunner,
   bridge = true,
   height = 0,
   body,
   resizeObserver,
   requestAnimationFrame,
+  controlToken = "a".repeat(64),
+  controlReturnUrl = "http://127.0.0.1:3425/fusion",
+  dateNow,
+  crypto: sandboxCrypto,
+  scriptLoader,
 } = {}) {
   const nodes = new Map(PANEL_IDS.map((id) => [id, fakeNode(id)]));
-  // The markup's `hidden` attributes: the foreign note, reset/reopen links,
-  // the 双缺 note and the "which provider" hint all start hidden. The three
-  // write controls start disabled in panel.html; mirror that here.
-  for (const id of ["foreign", "where", "reset-pairs", "reopen", "feed-note"]) nodes.get(id).hidden = true;
-  for (const id of ["add-pair", "save", "reset-pairs"]) nodes.get(id).disabled = true;
+  // The markup's `hidden`/`disabled` attributes and loading copy, mirrored
+  // before panel.js runs.
+  for (const id of INITIAL_HIDDEN_IDS) nodes.get(id).hidden = true;
+  for (const id of INITIAL_DISABLED_IDS) nodes.get(id).disabled = true;
+  nodes.get("status").textContent = "正在加载组合与模型…";
+  nodes.get("dirty").textContent = "有未保存的更改";
+  for (const workflow of ["fusion", "swarm", "advisor"]) nodes.get(`state-${workflow}`).textContent = "加载中";
   const calls = { get: 0, set: [], fetch: [] };
   const messages = [];
+  const scripts = [];
   const windowHandlers = {};
   const heightNow = typeof height === "function" ? height : () => height;
   const documentElement = { getBoundingClientRect: () => ({ height: heightNow() }) };
@@ -324,10 +369,19 @@ function runPanel({
       querySelector: () => null,
       documentElement,
       ...(body ? { body } : {}),
-      createElement: (tag) => fakeNode(tag),
+      createElement: (tag) => {
+        const created = fakeNode("");
+        created.tagName = String(tag).toUpperCase();
+        return created;
+      },
       head: {
         appendChild(child) {
-          if (typeof child.onerror === "function") Promise.resolve().then(() => child.onerror(new Error("404")));
+          scripts.push(child);
+          if (typeof scriptLoader === "function") {
+            Promise.resolve().then(() => scriptLoader(child, sandbox));
+          } else if (typeof child.onerror === "function") {
+            Promise.resolve().then(() => child.onerror(new Error("404")));
+          }
         },
       },
     },
@@ -339,10 +393,12 @@ function runPanel({
     addEventListener(type, fn) {
       (windowHandlers[type] ??= []).push(fn);
     },
-    setTimeout: (fn) => {
-      Promise.resolve().then(fn);
-      return 0;
-    },
+    setTimeout: typeof setTimeoutRunner === "function"
+      ? setTimeoutRunner
+      : (fn) => {
+          Promise.resolve().then(fn);
+          return 0;
+        },
     clearTimeout,
     console,
     location: { href: locationHref },
@@ -354,6 +410,8 @@ function runPanel({
   };
   if (resizeObserver) sandbox.ResizeObserver = resizeObserver;
   if (typeof requestAnimationFrame === "function") sandbox.requestAnimationFrame = requestAnimationFrame;
+  if (typeof dateNow === "function") sandbox.Date = { now: dateNow };
+  if (sandboxCrypto !== undefined) sandbox.crypto = sandboxCrypto;
   if (bridge) {
     sandbox.magpie = {
       ready,
@@ -367,6 +425,7 @@ function runPanel({
         },
         async set(next) {
           calls.set.push(next);
+          if (typeof optionsSet === "function") return optionsSet(next);
         },
       },
     };
@@ -376,13 +435,13 @@ function runPanel({
   if (control) sandbox.MAGPIE_FUSION_CONTROL = control;
   if (controlPage) {
     sandbox.FUSION_CONTROL_PAGE = true;
-    sandbox.FUSION_TOKEN = "a".repeat(64);
-    sandbox.FUSION_RETURN_URL = "http://127.0.0.1:3425/fusion";
+    sandbox.FUSION_TOKEN = controlToken;
+    sandbox.FUSION_RETURN_URL = controlReturnUrl;
   }
   sandbox.window = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(js, sandbox, { filename: "panel.js" });
-  return { nodes, calls, sandbox, messages, windowHandlers, documentElement };
+  return { nodes, calls, sandbox, messages, windowHandlers, documentElement, scripts };
 }
 
 async function settle() {
@@ -397,13 +456,19 @@ function walk(node, pred, out = []) {
 
 const rowNodes = (nodes) => walk(nodes.get("pairs-list"), (n) => n.className === "pair-row");
 const deleteButtons = (nodes) => walk(nodes.get("pairs-list"), (n) => n.dataset && n.dataset.action === "delete");
-const pickerOf = (rowNode, role) => walk(rowNode, (n) => n.dataset && n.dataset.role === role)[0];
-const workflowSelectOf = (rowNode) => walk(rowNode, (n) => n.dataset && n.dataset.role === "workflow")[0];
+const pickerOf = (rowNode, role) => walk(rowNode, (n) => n.dataset && n.dataset.role === role && n.type !== "radio")[0];
+const workflowFieldsetOf = (rowNode) => walk(rowNode, (n) => n.className === "pair-workflow")[0];
+const workflowRadiosOf = (rowNode) => walk(rowNode, (n) => n.dataset && n.dataset.role === "workflow" && n.type === "radio");
+const checkedWorkflowOf = (rowNode) => workflowRadiosOf(rowNode).find((radio) => radio.checked)?.value;
 const optionControlOf = (rowNode, option) => walk(rowNode, (n) => n.dataset && n.dataset.option === option)[0];
 const optionGroupOf = (rowNode, workflow) => walk(rowNode, (n) => n.dataset && n.dataset.workflow === workflow)[0];
 const labelForOf = (rowNode, control) => walk(rowNode, (n) => n.htmlFor && n.htmlFor === control.id)[0];
 const rowErrorOf = (rowNode) => walk(rowNode, (n) => n.className === "pair-error")[0];
 const badgeOf = (rowNode) => walk(rowNode, (n) => n.className === "pair-id")[0];
+const modeBadgeOf = (rowNode) => walk(rowNode, (n) => n.className === "pair-mode")[0];
+const callIdOf = (rowNode) => walk(rowNode, (n) => n.className === "pair-call")[0];
+const draftBadgeOf = (rowNode) => walk(rowNode, (n) => n.className === "pair-draft")[0];
+const rowNameOf = (rowNode) => walk(rowNode, (n) => n.className === "pair-name")[0];
 const click = (node) => {
   for (const fn of node.handlers.click ?? []) fn({ target: node });
 };
@@ -411,6 +476,29 @@ const click = (node) => {
 const fire = (nodes, type, target) => {
   for (const fn of nodes.get("pairs-list").handlers[type] ?? []) fn({ target });
 };
+const chooseWorkflow = (nodes, rowNode, workflow) => {
+  const radios = workflowRadiosOf(rowNode);
+  const radio = radios.find((entry) => entry.value === workflow);
+  assert.ok(radio, `radio ${workflow} exists`);
+  for (const entry of radios) entry.checked = entry === radio;
+  fire(nodes, "change", radio);
+  return radio;
+};
+const fireBeforeUnload = (windowHandlers) => {
+  const event = {
+    defaultPrevented: false,
+    returnValue: undefined,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+  };
+  for (const handler of windowHandlers.beforeunload ?? []) handler(event);
+  return event;
+};
+const modeCardsOf = (nodes) => walk(nodes.get("workflow-cards"), (n) => n.className === "mode-card");
+const modeCardOf = (nodes, workflow) => modeCardsOf(nodes).find((card) => walk(card, (n) => n.id === `mode-${workflow}`).length > 0);
+const modeLinksOf = (nodes, workflow) => walk(nodes.get(`links-${workflow}`), (n) => n.className === "mode-link");
+const modeLinkActionsOf = (nodes, workflow) => walk(nodes.get(`links-${workflow}`), (n) => n.className === "mode-link-go");
 /**
  * A JSON clone of a captured options.set payload: the panel builds objects in
  * the vm realm, whose Object/Array prototypes differ from the test realm's
@@ -589,12 +677,14 @@ test("delete end-to-end: local delete, verbatim passthrough, one-row [auto] neve
   await settle();
   assert.equal(rowNodes(nodes).length, 2);
 
-  // Delete is local until saved; the status carries the residue note.
+  // Delete is local until saved; the status is short (no repeated note) and
+  // the residue note stays in the fixed notes section.
   fire(nodes, "click", deleteButtons(nodes)[0]);
   await settle();
   assert.equal(rowNodes(nodes).length, 1);
-  assert.match(nodes.get("status").textContent, /已本地删除 solo/);
-  assert.match(nodes.get("status").textContent, /已删组合的 id 可能仍留在 magpie 模型列表/);
+  assert.equal(nodes.get("status").textContent, "已本地删除 solo（保存后生效）。");
+  assert.doesNotMatch(nodes.get("status").textContent, /已删组合的 id/);
+  assert.match(nodes.get("delete-note").textContent, /已删组合的 id 可能仍留在 magpie 模型列表/);
 
   // Save: the untouched auto row passes through VERBATIM — hand name, CLI
   // limit, fallback chain and fuse included; and the table is [auto], not [].
@@ -1178,41 +1268,22 @@ test("control page: a 401 on the INITIAL state read never renders a writable tab
 });
 
 test("control page: a control page without a token is locked, not merely warned", async () => {
-  // runPanel always supplies a token; drive the token-less branch by running
-  // the panel body with the globals cleared before init reads them.
-  const nodes = new Map(PANEL_IDS.map((id) => [id, fakeNode(id)]));
-  for (const id of ["foreign", "where", "reset-pairs", "reopen", "feed-note"]) nodes.get(id).hidden = true;
-  const sandbox = {
-    document: {
-      readyState: "complete",
-      getElementById: (id) => nodes.get(id) ?? null,
-      querySelector: () => null,
-      documentElement: { getBoundingClientRect: () => ({ height: 0 }) },
-      createElement: (tag) => fakeNode(tag),
-      head: { appendChild(child) { if (typeof child.onerror === "function") Promise.resolve().then(() => child.onerror(new Error("404"))); } },
-    },
-    parent: { postMessage() {} },
-    addEventListener() {},
-    setTimeout: (fn) => { Promise.resolve().then(fn); return 0; },
-    clearTimeout,
-    console,
-    location: { href: "http://127.0.0.1:3425/fusion" },
-    fetch: async () => { throw new Error("no fetch expected without a token"); },
-    magpie: { ready: Promise.resolve(), context: { provider: { id: "fusion" } }, options: { get: async () => ({}), set: async () => {} } },
-  };
-  sandbox.FUSION_CONTROL_PAGE = true;
-  sandbox.FUSION_TOKEN = "";
-  sandbox.FUSION_RETURN_URL = "http://127.0.0.1:3425/fusion";
-  sandbox.MAGPIE_FUSION_MODELS = CATALOG;
-  sandbox.window = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(js, sandbox, { filename: "panel.js" });
+  const { nodes, calls } = runPanel({
+    controlPage: true,
+    controlToken: "",
+    models: CATALOG,
+    fetchImpl: async () => { throw new Error("no fetch expected without a token"); },
+  });
   await settle();
+  assert.equal(calls.fetch.length, 0, "a tokenless control page never calls fetch");
   assert.equal(nodes.get("reopen").hidden, false, "the way back to Magpie is offered");
+  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/fusion");
+  assert.equal(nodes.get("reopen").target, "_self");
   assert.match(nodes.get("status").textContent, /缺少令牌/);
   assert.equal(nodes.get("save").disabled, true);
   assert.equal(nodes.get("add-pair").disabled, true);
   assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.equal(nodes.get("retry").hidden, true, "a missing token is not a retryable load error");
   assert.equal(rowNodes(nodes).length, 0);
 });
 
@@ -1853,7 +1924,7 @@ test("C2 control page: controls stay disabled until authoritative state arrives"
   assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, false);
 });
 
-test("C2 control page: a non-401 state fetch failure leaves the page in error and non-writable", async () => {
+test("C2 control page: a non-401 state fetch failure stays non-writable with retry and reopen", async () => {
   const { nodes, calls } = runPanel({
     controlPage: true,
     models: CATALOG,
@@ -1864,17 +1935,21 @@ test("C2 control page: a non-401 state fetch failure leaves the page in error an
   });
   await settle();
   assert.match(nodes.get("status").textContent, /读取权威组合失败/);
+  assert.match(nodes.get("status").textContent, /重试加载/);
   assert.equal(rowNodes(nodes).length, 0);
   assert.equal(nodes.get("save").disabled, true);
   assert.equal(nodes.get("add-pair").disabled, true);
   assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.equal(nodes.get("retry").hidden, false, "a non-401 error offers retry");
+  assert.equal(nodes.get("retry").disabled, false);
+  assert.equal(nodes.get("reopen").hidden, false, "and the return-to-Magpie link");
+  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/fusion");
   click(nodes.get("save"));
   click(nodes.get("add-pair"));
   click(nodes.get("reset-pairs"));
   await settle();
   assert.equal(calls.fetch.length, 1, "no write/fetch from an error page");
   assert.equal(rowNodes(nodes).length, 0);
-  assert.equal(nodes.get("reopen").hidden, true, "a 500 is not a dead token");
 });
 
 test("C2 guards: a foreign editor ignores synthetic add/reset/save clicks", async () => {
@@ -2052,17 +2127,28 @@ test("workflow UI: each row renders its selector, role labels and conditional fi
   const rows = rowNodes(nodes);
   assert.equal(rows.length, 5);
 
-  // Workflow select offers Fusion / Swarm / Advisor with enum values.
-  const fusionWf = workflowSelectOf(rows[0]);
-  assert.equal(fusionWf.value, "fusion");
+  // Workflow is a native radio fieldset/legend segment group.
+  const fusionFieldset = workflowFieldsetOf(rows[0]);
+  assert.equal(fusionFieldset.tagName, "FIELDSET");
+  const legend = walk(fusionFieldset, (n) => n.tagName === "LEGEND")[0];
+  assert.equal(legend.textContent, "协作模式");
+  const fusionRadios = workflowRadiosOf(rows[0]);
   assert.deepEqual(
-    fusionWf.children.map((option) => [option.value, option.textContent]),
+    fusionRadios.map((radio) => [radio.value, radio.checked]),
     [
-      ["fusion", "Fusion"],
-      ["swarm", "Swarm"],
-      ["advisor", "Advisor"],
+      ["fusion", true],
+      ["swarm", false],
+      ["advisor", false],
     ],
   );
+  for (const radio of fusionRadios) {
+    assert.equal(radio.type, "radio");
+    assert.equal(radio.name, fusionRadios[0].name);
+    const segment = labelForOf(rows[0], radio);
+    assert.ok(segment, "each radio has a clickable label");
+    assert.equal(segment.children.find((child) => child.type !== "radio").textContent,
+      radio.value[0].toUpperCase() + radio.value.slice(1));
+  }
 
   // fusion: Lead / Sidekick; no conditional fields visible.
   assert.equal(labelForOf(rows[0], pickerOf(rows[0], "lead")).textContent, "Lead");
@@ -2071,7 +2157,7 @@ test("workflow UI: each row renders its selector, role labels and conditional fi
   assert.equal(optionGroupOf(rows[0], "swarm").hidden, true);
 
   // swarm: 协调者 / 工人; maxWorkers defaults to 3, verifierModel defaults empty.
-  assert.equal(workflowSelectOf(rows[1]).value, "swarm");
+  assert.equal(checkedWorkflowOf(rows[1]), "swarm");
   assert.equal(labelForOf(rows[1], pickerOf(rows[1], "lead")).textContent, "协调者");
   assert.equal(labelForOf(rows[1], pickerOf(rows[1], "worker")).textContent, "工人");
   assert.equal(optionGroupOf(rows[1], "swarm").hidden, false);
@@ -2084,7 +2170,7 @@ test("workflow UI: each row renders its selector, role labels and conditional fi
   assert.equal(labelForOf(rows[1], optionControlOf(rows[1], "verifierModel")).textContent, "验证者模型");
 
   // advisor: 主模型 / 顾问; mode defaults on_demand, reviewEverySteps 10.
-  assert.equal(workflowSelectOf(rows[2]).value, "advisor");
+  assert.equal(checkedWorkflowOf(rows[2]), "advisor");
   assert.equal(labelForOf(rows[2], pickerOf(rows[2], "lead")).textContent, "主模型");
   assert.equal(labelForOf(rows[2], pickerOf(rows[2], "worker")).textContent, "顾问");
   assert.equal(optionGroupOf(rows[2], "advisor").hidden, false);
@@ -2102,26 +2188,32 @@ test("workflow UI: each row renders its selector, role labels and conditional fi
   assert.equal(optionControlOf(rows[4], "mode").value, "proactive");
   assert.equal(optionControlOf(rows[4], "reviewEverySteps").value, "5");
 
-  // Switching workflow updates labels and visibility immediately.
-  const wfSelect = workflowSelectOf(rows[0]);
-  wfSelect.value = "advisor";
-  fire(nodes, "change", wfSelect);
+  // Switching workflow updates labels and visibility immediately, keeping the
+  // radio node (and its keyboard focus).
+  const advisorRadio = chooseWorkflow(nodes, rows[0], "advisor");
   await settle();
   const updated = rowNodes(nodes)[0];
-  assert.equal(workflowSelectOf(updated).value, "advisor");
+  assert.equal(updated, rows[0], "the row DOM is reused");
+  assert.equal(workflowFieldsetOf(updated), fusionFieldset, "the fieldset node is reused");
+  assert.equal(checkedWorkflowOf(updated), "advisor");
+  assert.ok(workflowRadiosOf(updated).includes(advisorRadio), "the radio node is reused");
+  assert.equal(advisorRadio.checked, true);
   assert.equal(labelForOf(updated, pickerOf(updated, "lead")).textContent, "主模型");
   assert.equal(labelForOf(updated, pickerOf(updated, "worker")).textContent, "顾问");
   assert.equal(optionGroupOf(updated, "advisor").hidden, false);
   assert.equal(optionGroupOf(updated, "swarm").hidden, true);
   assert.equal(optionControlOf(updated, "mode").value, "on_demand");
   assert.equal(optionControlOf(updated, "reviewEverySteps").value, "10");
+  assert.equal(modeBadgeOf(updated).textContent, "Advisor");
+  assert.match(callIdOf(updated).textContent, /^调用 id: fusion\/auto$/);
 
   // Switching from advisor to swarm hides advisor fields and shows swarm ones.
-  const wf2 = workflowSelectOf(updated);
-  wf2.value = "swarm";
-  fire(nodes, "change", wf2);
+  const swarmRadio = chooseWorkflow(nodes, updated, "swarm");
   await settle();
   const updated2 = rowNodes(nodes)[0];
+  assert.ok(workflowRadiosOf(updated2).includes(swarmRadio));
+  assert.equal(swarmRadio.checked, true);
+  assert.equal(labelForOf(updated2, pickerOf(updated2, "lead")).textContent, "协调者");
   assert.equal(labelForOf(updated2, pickerOf(updated2, "lead")).textContent, "协调者");
   assert.equal(labelForOf(updated2, pickerOf(updated2, "worker")).textContent, "工人");
   assert.equal(optionGroupOf(updated2, "advisor").hidden, true);
@@ -2148,9 +2240,7 @@ test("workflow save: swarm/advisor rows emit workflow + options, fusion omits th
   const worker1 = pickerOf(rows[1], "worker");
   worker1.value = WORKER;
   fire(nodes, "change", worker1);
-  const wf1 = workflowSelectOf(rows[1]);
-  wf1.value = "swarm";
-  fire(nodes, "change", wf1);
+  chooseWorkflow(nodes, rows[1], "swarm");
   await settle();
   rows = rowNodes(nodes);
   const maxWorkers = optionControlOf(rows[1], "maxWorkers");
@@ -2171,9 +2261,7 @@ test("workflow save: swarm/advisor rows emit workflow + options, fusion omits th
   const worker2 = pickerOf(rows[2], "worker");
   worker2.value = WORKER;
   fire(nodes, "change", worker2);
-  const wf2 = workflowSelectOf(rows[2]);
-  wf2.value = "advisor";
-  fire(nodes, "change", wf2);
+  chooseWorkflow(nodes, rows[2], "advisor");
   await settle();
   rows = rowNodes(nodes);
   const mode = optionControlOf(rows[2], "mode");
@@ -2309,9 +2397,9 @@ test("workflow load validation: invalid workflow enum and non-object workflowOpt
   assert.match(rowErrorOf(rows[1]).textContent, /workflow 必须是 fusion\/swarm\/advisor/);
   assert.match(rowErrorOf(rows[2]).textContent, /workflowOptions 必须是对象/);
   assert.match(rowErrorOf(rows[3]).textContent, /验证者模型：必须是 provider\/model 或路由组名字符串/);
-  // The invalid workflow renders the fusion fallback in the selector, but the
+  // The invalid workflow renders the fusion fallback in the radios, but the
   // row stays errored and keeps its raw value.
-  assert.equal(workflowSelectOf(rows[1]).value, "fusion");
+  assert.equal(checkedWorkflowOf(rows[1]), "fusion");
 
   click(nodes.get("save"));
   await settle();
@@ -2440,9 +2528,7 @@ test("workflow switch is dirty and survives the P0 hot-save snapshot path", asyn
 
   // Switching workflow alone marks the row dirty; set maxWorkers too.
   let row = rowNodes(nodes)[0];
-  const wf = workflowSelectOf(row);
-  wf.value = "swarm";
-  fire(nodes, "change", wf);
+  chooseWorkflow(nodes, row, "swarm");
   await settle();
   const maxWorkers = optionControlOf(rowNodes(nodes)[0], "maxWorkers");
   maxWorkers.value = "2";
@@ -2457,9 +2543,7 @@ test("workflow switch is dirty and survives the P0 hot-save snapshot path", asyn
 
   // While the POST is pending, switch to advisor and set reviewEverySteps.
   row = rowNodes(nodes)[0];
-  const wf2 = workflowSelectOf(row);
-  wf2.value = "advisor";
-  fire(nodes, "change", wf2);
+  chooseWorkflow(nodes, row, "advisor");
   await settle();
   const every = optionControlOf(rowNodes(nodes)[0], "reviewEverySteps");
   every.value = "4";
@@ -2468,7 +2552,7 @@ test("workflow switch is dirty and survives the P0 hot-save snapshot path", asyn
 
   pending.resolve(Response.json({ ok: true, revision: "b".repeat(64), pairs: plainClone(posts[0].pairs), requiresModelRefresh: true }));
   await settle();
-  assert.equal(workflowSelectOf(rowNodes(nodes)[0]).value, "advisor", "the in-flight workflow switch is preserved");
+  assert.equal(checkedWorkflowOf(rowNodes(nodes)[0]), "advisor", "the in-flight workflow switch is preserved");
   assert.equal(optionControlOf(rowNodes(nodes)[0], "reviewEverySteps").value, "4");
   assert.match(nodes.get("status").textContent, /仍未保存/);
   assert.equal(nodes.get("save").disabled, false);
@@ -2502,9 +2586,7 @@ test("workflow edit preserves pair-level leadTools, workerTools and clientLabel"
   });
   await settle();
   const rows = rowNodes(nodes);
-  const wf = workflowSelectOf(rows[1]);
-  wf.value = "advisor";
-  fire(nodes, "change", wf);
+  chooseWorkflow(nodes, rows[1], "advisor");
   await settle();
   click(nodes.get("save"));
   await settle();
@@ -2624,4 +2706,1267 @@ test("panel size: a missing ResizeObserver is harmless; window resize still post
   const last = messages[messages.length - 1];
   assert.deepEqual(plainClone(last.message), { magpie: 1, method: "size", params: { height: 260 } });
   assert.equal(last.target, "*");
+});
+
+// ---- F1: three mode cards, one-click drafts, radios, reliability ------------
+
+test("F1 static: three compact mode cards, radio CSS/notes, CSP scripts and height cap stay intact", () => {
+  assert.equal((html.match(/<script\b/g) ?? []).length, 2, "exactly bridge.js + panel.js");
+  assert.match(html, /id="workflow-cards"[^>]*role="group"[^>]*hidden/);
+  for (const [workflow, name, purpose, roles] of [
+    ["fusion", "Fusion", "日常委派，分工执行与验收", "Lead + Sidekick"],
+    ["swarm", "Swarm", "拆分任务，多路并行协作", "协调者 + 工人"],
+    ["advisor", "Advisor", "主模型动手，顾问只读审阅", "主模型 + 顾问"],
+  ]) {
+    assert.match(html, new RegExp(`id="mode-${workflow}"[^>]*>${name}<`));
+    assert.ok(html.includes(purpose), `purpose copy for ${workflow}`);
+    assert.ok(html.includes(roles), `role labels for ${workflow}`);
+    assert.match(html, new RegExp(`id="state-${workflow}"[^>]*>加载中<`));
+    assert.match(html, new RegExp(`<button[^>]*id="create-${workflow}"[^>]*disabled`));
+    assert.match(html, new RegExp(`id="links-${workflow}"[^>]*hidden`));
+  }
+  assert.match(html, /auto 是默认车道，不可删，可用任一模式/);
+  assert.match(html, /草稿尚未生效，请先「保存组合」/);
+  assert.match(html, /重新获取模型/);
+  assert.match(html, /id="dirty"[^>]*hidden/);
+  assert.match(html, /id="retry"[^>]*disabled/);
+  assert.match(html, /id="reset-confirm"[^>]*hidden/);
+  assert.match(html, /@media \(max-width: 499px\)/);
+  assert.match(html, /@media \(prefers-color-scheme: dark\)/);
+  assert.match(html, /overflow-wrap: anywhere/);
+  assert.match(html, /max-height: 2360px; overflow: auto/);
+  assert.match(js, /new WeakMap\(\)/);
+  assert.doesNotMatch(js, /dataset\.signature|data-signature/, "catalog versions stay out of DOM attributes");
+});
+
+test("F1 mode cards: only-auto leaves all three unconfigured and never auto-writes", async () => {
+  const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
+  const { nodes, calls, windowHandlers } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [autoRow] },
+    models: CATALOG,
+  });
+  await settle();
+  assert.equal(nodes.get("workflow-cards").hidden, false);
+  for (const workflow of ["fusion", "swarm", "advisor"]) {
+    assert.equal(nodes.get(`state-${workflow}`).textContent, "未配置");
+    assert.equal(nodes.get(`links-${workflow}`).hidden, true);
+    assert.equal(modeLinksOf(nodes, workflow).length, 0);
+    assert.equal(nodes.get(`create-${workflow}`).hidden, false);
+    assert.equal(nodes.get(`create-${workflow}`).disabled, false);
+  }
+  assert.deepEqual(calls.set, [], "rendering never writes");
+  assert.equal(nodes.get("dirty").hidden, true);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, false);
+  assert.equal(rowNodes(nodes).length, 1, "only the auto row was rendered — no mode row was silently created");
+});
+
+test("F1 mode cards: configured mode links show name + call id and focus the matching row", async () => {
+  const swarmRow = { id: "sw1", name: "Swarm · 快跑", lead: LEAD, worker: WORKER, workflow: "swarm" };
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, swarmRow] },
+    models: CATALOG,
+  });
+  await settle();
+  assert.equal(nodes.get("workflow-cards").hidden, false);
+  assert.equal(nodes.get("state-fusion").textContent, "未配置");
+  assert.equal(nodes.get("state-swarm").textContent, "已保存");
+  assert.equal(nodes.get("state-advisor").textContent, "未配置");
+  assert.equal(nodes.get("create-swarm").hidden, true, "an existing mode row uses a link, not create");
+  assert.equal(nodes.get("create-fusion").hidden, false);
+  assert.equal(nodes.get("links-swarm").hidden, false);
+
+  const links = modeLinksOf(nodes, "swarm");
+  assert.equal(links.length, 1);
+  assert.equal(walk(links[0], (n) => n.className === "mode-name")[0].textContent, "Swarm · 快跑");
+  assert.equal(walk(links[0], (n) => n.tagName === "CODE")[0].textContent, "调用 id: fusion/sw1");
+  assert.equal(walk(links[0], (n) => n.className === "mode-link-go")[0].textContent, "定位编辑");
+  assert.equal(links[0].getAttribute("aria-label"), "定位到组合 Swarm · 快跑，调用 id: fusion/sw1");
+
+  const target = rowNodes(nodes)[1];
+  click(links[0]);
+  assert.equal(target.focusCount, 1, "clicking a mode link focuses the row");
+  assert.ok(target.scrollCount >= 1, "and scrolls it into view");
+  assert.equal(modeBadgeOf(target).textContent, "Swarm");
+  assert.equal(callIdOf(target).textContent, "调用 id: fusion/sw1");
+});
+
+test("F1 one-click create: Swarm/Advisor/Fusion are local drafts with preferred ids and save explicitly", async () => {
+  const autoRow = {
+    id: "auto",
+    name: "面板 auto",
+    lead: LEAD,
+    worker: WORKER,
+    leadFallbacks: ["dumate/kimi-k3"],
+  };
+  const { nodes, calls, windowHandlers } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [autoRow] },
+    models: CATALOG,
+  });
+  await settle();
+
+  click(nodes.get("create-swarm"));
+  await settle();
+  let rows = rowNodes(nodes);
+  assert.equal(rows.length, 2);
+  assert.equal(badgeOf(rows[1]).textContent, "swarm");
+  assert.equal(callIdOf(rows[1]).textContent, "调用 id: fusion/swarm");
+  assert.equal(modeBadgeOf(rows[1]).textContent, "Swarm");
+  assert.equal(checkedWorkflowOf(rows[1]), "swarm");
+  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "lead")).textContent, "协调者");
+  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "worker")).textContent, "工人");
+  assert.equal(pickerOf(rows[1], "lead").value, LEAD);
+  assert.equal(pickerOf(rows[1], "worker").value, WORKER);
+  assert.equal(optionGroupOf(rows[1], "swarm").hidden, false);
+  assert.equal(optionControlOf(rows[1], "maxWorkers").value, "3", "no workflowOptions inherited from auto");
+  assert.equal(optionControlOf(rows[1], "verifierModel").value, "");
+  assert.equal(draftBadgeOf(rows[1]).hidden, false);
+  assert.equal(draftBadgeOf(rows[1]).textContent, "草稿");
+  assert.equal(pickerOf(rows[1], "lead").focusCount, 1, "the new row's Lead control receives focus");
+  assert.equal(nodes.get("state-swarm").textContent, "草稿");
+  assert.equal(nodes.get("create-swarm").hidden, true);
+  assert.equal(nodes.get("create-advisor").hidden, false);
+  assert.equal(nodes.get("create-fusion").hidden, false);
+  assert.deepEqual(calls.set, [], "one-click creation is local only — no write before Save");
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, true);
+
+  click(nodes.get("create-advisor"));
+  await settle();
+  rows = rowNodes(nodes);
+  assert.equal(rows.length, 3);
+  assert.equal(badgeOf(rows[2]).textContent, "advisor");
+  assert.equal(callIdOf(rows[2]).textContent, "调用 id: fusion/advisor");
+  assert.equal(checkedWorkflowOf(rows[2]), "advisor");
+  assert.equal(labelForOf(rows[2], pickerOf(rows[2], "lead")).textContent, "主模型");
+  assert.equal(labelForOf(rows[2], pickerOf(rows[2], "worker")).textContent, "顾问");
+  assert.equal(pickerOf(rows[2], "lead").value, LEAD);
+  assert.equal(pickerOf(rows[2], "worker").value, WORKER);
+  assert.equal(nodes.get("state-advisor").textContent, "草稿");
+  assert.deepEqual(calls.set, []);
+
+  click(nodes.get("create-fusion"));
+  await settle();
+  rows = rowNodes(nodes);
+  assert.equal(rows.length, 4);
+  assert.equal(badgeOf(rows[3]).textContent, "fusion");
+  assert.equal(callIdOf(rows[3]).textContent, "调用 id: fusion/fusion");
+  assert.equal(checkedWorkflowOf(rows[3]), "fusion");
+  assert.equal(labelForOf(rows[3], pickerOf(rows[3], "lead")).textContent, "Lead");
+  assert.equal(labelForOf(rows[3], pickerOf(rows[3], "worker")).textContent, "Sidekick");
+  assert.equal(draftBadgeOf(rows[3]).hidden, false);
+  assert.equal(nodes.get("state-fusion").textContent, "草稿");
+  assert.deepEqual(calls.set, [], "all three one-click rows remain local until the explicit save");
+  assert.equal(nodes.get("feed-note").textContent, "");
+  assert.match(nodes.get("status").textContent, /草稿 fusion（保存后生效）/);
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  const payload = plainClone(calls.set[0]);
+  assert.deepEqual(payload.pairs.map((pair) => pair.id), ["auto", "swarm", "advisor", "fusion"]);
+  assert.deepEqual(payload.pairs[0], autoRow, "the untouched auto row passes through verbatim");
+  assert.equal(payload.pairs[1].name, "Swarm · kimi-k31+hy4flash");
+  assert.equal(payload.pairs[1].workflow, "swarm");
+  assert.equal(payload.pairs[1].lead, LEAD);
+  assert.equal(payload.pairs[1].worker, WORKER);
+  assert.equal("workflowOptions" in payload.pairs[1], false);
+  assert.equal(payload.pairs[2].name, "Advisor · kimi-k31+hy4flash");
+  assert.equal(payload.pairs[2].workflow, "advisor");
+  assert.equal("workflowOptions" in payload.pairs[2], false);
+  assert.equal(payload.pairs[3].name, "Fusion · kimi-k31+hy4flash");
+  assert.equal("workflow" in payload.pairs[3], false);
+  assert.equal("workflowOptions" in payload.pairs[3], false);
+  assert.equal(payload.leadModel, LEAD);
+  assert.equal(payload.workerModel, WORKER);
+
+  rows = rowNodes(nodes);
+  assert.ok(rows.slice(1).every((row) => draftBadgeOf(row).hidden === true), "saved rows stop being drafts");
+  assert.equal(nodes.get("dirty").hidden, true);
+  assert.equal(nodes.get("state-swarm").textContent, "已保存");
+  assert.equal(nodes.get("state-advisor").textContent, "已保存");
+  assert.equal(nodes.get("state-fusion").textContent, "已保存");
+  for (const workflow of ["fusion", "swarm", "advisor"]) {
+    assert.equal(nodes.get(`create-${workflow}`).hidden, true);
+    assert.equal(modeLinksOf(nodes, workflow).length, 1);
+  }
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, false);
+});
+
+test("F1 one-click prefill: falls back to the first row with a Lead and never inherits options", async () => {
+  const first = {
+    id: "base",
+    name: "Swarm · base",
+    lead: "dumate/kimi-k3",
+    worker: WORKER,
+    workflow: "swarm",
+    workflowOptions: { maxWorkers: 2, verifierModel: "glm/glm-5.3" },
+    leadFallbacks: ["glm/glm-5.3"],
+  };
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { leadModel: "", workerModel: "", pairs: [{ id: "auto", lead: "", worker: "" }, first] },
+    models: CATALOG,
+  });
+  await settle();
+  click(nodes.get("create-advisor"));
+  await settle();
+  const rows = rowNodes(nodes);
+  assert.equal(rows.length, 3);
+  const created = rows[2];
+  assert.equal(badgeOf(created).textContent, "advisor");
+  assert.equal(pickerOf(created, "lead").value, "dumate/kimi-k3");
+  assert.equal(pickerOf(created, "worker").value, WORKER);
+  assert.equal(optionGroupOf(created, "advisor").hidden, false);
+  assert.equal(optionControlOf(created, "mode").value, "on_demand");
+  assert.equal(optionControlOf(created, "reviewEverySteps").value, "10");
+  assert.equal(optionGroupOf(created, "swarm").hidden, true);
+  assert.equal(nodes.get("state-advisor").textContent, "草稿");
+  assert.equal(nodes.get("state-swarm").textContent, "已保存");
+  assert.deepEqual(calls.set, []);
+});
+
+test("F1 mode ids: conflicts and deleted/used ids use -2/-3, and MAX_PAIRS disables card creation", async () => {
+  const fusion = (id) => ({ id, name: `Fusion · ${id}`, lead: LEAD, worker: WORKER });
+  const firstRun = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, fusion("swarm")] },
+    models: CATALOG,
+  });
+  await settle();
+  click(firstRun.nodes.get("create-swarm"));
+  await settle();
+  let rows = rowNodes(firstRun.nodes);
+  assert.equal(badgeOf(rows[2]).textContent, "swarm-2", "existing swarm id forces -2");
+  fire(firstRun.nodes, "click", deleteButtons(firstRun.nodes)[1]);
+  await settle();
+  assert.equal(rowNodes(firstRun.nodes).length, 2);
+  assert.equal(firstRun.nodes.get("create-swarm").hidden, false);
+  click(firstRun.nodes.get("create-swarm"));
+  await settle();
+  rows = rowNodes(firstRun.nodes);
+  assert.equal(badgeOf(rows[2]).textContent, "swarm-3", "the deleted session id is never reused");
+  assert.deepEqual(firstRun.calls.set, []);
+
+  const thirdRun = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: LEAD, worker: WORKER },
+        fusion("swarm"),
+        fusion("swarm-2"),
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  click(thirdRun.nodes.get("create-swarm"));
+  await settle();
+  assert.equal(badgeOf(rowNodes(thirdRun.nodes)[3]).textContent, "swarm-3");
+
+  const many = Array.from({ length: 11 }, (_, index) => ({ id: `row${index}`, lead: LEAD, worker: WORKER }));
+  const full = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: many },
+    models: CATALOG,
+  });
+  await settle();
+  assert.equal(rowNodes(full.nodes).length, 12);
+  assert.equal(full.nodes.get("create-swarm").hidden, false, "an unconfigured card remains visible");
+  assert.equal(full.nodes.get("create-swarm").disabled, true, "but MAX_PAIRS disables its one-click create");
+  click(full.nodes.get("create-swarm"));
+  await settle();
+  assert.equal(rowNodes(full.nodes).length, 12);
+  assert.match(full.nodes.get("status").textContent, /最多 12 组/);
+  assert.deepEqual(full.calls.set, []);
+});
+
+test("F1 radio switch updates labels/cards/name/draft, preserves the radio DOM/focus, and keeps untouched loaded rows verbatim", async () => {
+  const custom = {
+    id: "custom",
+    name: "我的自定义",
+    lead: LEAD,
+    worker: WORKER,
+    contextLimit: 777_000,
+    leadFallbacks: ["dumate/kimi-k3"],
+    leadTimeoutMs: 111_000,
+    maxLeadSteps: 9,
+    leadCooldownMs: 0,
+    leadContextBudgetBytes: 0,
+    leadTools: ["Read"],
+    workerTools: ["Grep"],
+    clientLabel: "Codex",
+  };
+  const { nodes, calls, windowHandlers } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, custom] },
+    models: CATALOG,
+  });
+  await settle();
+  let rows = rowNodes(nodes);
+  const customRow = rows[1];
+  const fieldset = workflowFieldsetOf(customRow);
+  const radiosBefore = workflowRadiosOf(customRow);
+  const swarmRadio = radiosBefore.find((radio) => radio.value === "swarm");
+  swarmRadio.focus();
+  assert.equal(modeLinksOf(nodes, "fusion").length, 1);
+  assert.equal(walk(modeLinksOf(nodes, "fusion")[0], (n) => n.className === "mode-name")[0].textContent, "我的自定义");
+  assert.equal(draftBadgeOf(customRow).hidden, true);
+  assert.equal(nodes.get("dirty").hidden, true);
+
+  chooseWorkflow(nodes, customRow, "swarm");
+  await settle();
+  rows = rowNodes(nodes);
+  assert.equal(rows[1], customRow, "switching reuses the row node");
+  assert.equal(workflowFieldsetOf(rows[1]), fieldset, "and the fieldset node");
+  assert.deepEqual(workflowRadiosOf(rows[1]), radiosBefore, "and the exact radio nodes");
+  assert.equal(swarmRadio.checked, true);
+  assert.equal(swarmRadio.focusCount, 1, "focus was not lost to a rebuild");
+  assert.equal(swarmRadio.focused, true);
+  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "lead")).textContent, "协调者");
+  assert.equal(labelForOf(rows[1], pickerOf(rows[1], "worker")).textContent, "工人");
+  assert.equal(modeBadgeOf(rows[1]).textContent, "Swarm");
+  assert.match(rowNameOf(rows[1]).textContent, /^Swarm · /);
+  assert.equal(draftBadgeOf(rows[1]).hidden, false);
+  assert.equal(nodes.get("state-fusion").textContent, "未配置");
+  assert.equal(nodes.get("state-swarm").textContent, "草稿");
+  assert.equal(nodes.get("state-advisor").textContent, "未配置");
+  assert.equal(nodes.get("create-fusion").hidden, false, "the moved row leaves Fusion unconfigured");
+  assert.equal(nodes.get("create-swarm").hidden, true);
+  assert.equal(walk(modeLinksOf(nodes, "swarm")[0], (n) => n.className === "mode-link-go")[0].textContent, "继续编辑");
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, true);
+
+  // Switching back without editing anything is back to the loaded identity:
+  // the custom name/policy are untouched and the table is clean again.
+  chooseWorkflow(nodes, rows[1], "fusion");
+  await settle();
+  rows = rowNodes(nodes);
+  assert.equal(rowNameOf(rows[1]).textContent, "我的自定义");
+  assert.equal(draftBadgeOf(rows[1]).hidden, true);
+  assert.equal(nodes.get("state-fusion").textContent, "已保存");
+  assert.equal(nodes.get("dirty").hidden, true);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, false);
+  click(nodes.get("save"));
+  await settle();
+  assert.deepEqual(calls.set, [], "back at the persisted values is a no-op");
+  assert.match(nodes.get("status").textContent, /未改动/);
+
+  // A real workflow switch is a draft; saving rebuilds the name but carries
+  // limits and policy verbatim (lead unchanged).
+  chooseWorkflow(nodes, rows[1], "swarm");
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  const saved = plainClone(calls.set[0]).pairs[1];
+  assert.deepEqual(saved, {
+    id: "custom",
+    name: "Swarm · kimi-k31+hy4flash",
+    lead: LEAD,
+    worker: WORKER,
+    workflow: "swarm",
+    contextLimit: 777_000,
+    leadFallbacks: ["dumate/kimi-k3"],
+    leadTimeoutMs: 111_000,
+    maxLeadSteps: 9,
+    leadCooldownMs: 0,
+    leadContextBudgetBytes: 0,
+    leadTools: ["Read"],
+    workerTools: ["Grep"],
+    clientLabel: "Codex",
+  });
+});
+
+test("F1 radio validation: switching workflow clears verifier errors and drops incompatible workflowOptions", async () => {
+  const badSwarm = {
+    id: "bad",
+    name: "Swarm · bad",
+    lead: LEAD,
+    worker: WORKER,
+    workflow: "swarm",
+    workflowOptions: { verifierModel: "fusion/auto", maxWorkers: 2 },
+  };
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, badSwarm] },
+    models: CATALOG,
+  });
+  await settle();
+  let rows = rowNodes(nodes);
+  let row = rows[1];
+  assert.match(rowErrorOf(row).textContent, /验证者模型：不能选 fusion 自身/);
+  assert.equal(optionControlOf(row, "verifierModel").getAttribute("aria-invalid"), "true");
+  assert.equal(optionControlOf(row, "verifierModel").getAttribute("aria-describedby"), rowErrorOf(row).id);
+  assert.equal(nodes.get("state-swarm").textContent, "草稿");
+  assert.equal(walk(modeLinksOf(nodes, "swarm")[0], (n) => n.className === "mode-link-go")[0].textContent, "查看错误");
+
+  chooseWorkflow(nodes, row, "fusion");
+  await settle();
+  rows = rowNodes(nodes);
+  row = rows[1];
+  assert.equal(rowErrorOf(row).hidden, true);
+  assert.equal(rowErrorOf(row).textContent, "");
+  assert.equal(optionControlOf(row, "verifierModel").getAttribute("aria-invalid"), null);
+  assert.equal(optionGroupOf(row, "swarm").hidden, true);
+  assert.equal(workflowFieldsetOf(row).getAttribute("aria-describedby"), null);
+  for (const radio of workflowRadiosOf(row)) {
+    assert.equal(radio.getAttribute("aria-invalid"), null);
+    assert.equal(radio.getAttribute("aria-describedby"), null);
+  }
+  assert.equal(nodes.get("state-fusion").textContent, "草稿");
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  const saved = plainClone(calls.set[0]).pairs[1];
+  assert.equal(saved.id, "bad");
+  assert.equal("workflow" in saved, false);
+  assert.equal("workflowOptions" in saved, false, "swarm-only options do not leak into a fusion row");
+});
+
+test("F1 duplicate id: both rows render, the duplicate carries alert/ARIA wiring and blocks save", async () => {
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: LEAD, worker: WORKER },
+        { id: "dup", name: "Fusion · first", lead: LEAD, worker: WORKER },
+        { id: "dup", name: "Fusion · second", lead: LEAD, worker: WORKER },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  const rows = rowNodes(nodes);
+  assert.equal(rows.length, 3);
+  const error = rowErrorOf(rows[2]);
+  assert.equal(error.hidden, false);
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.match(error.textContent, /^⚠ 重复 id dup/);
+  assert.equal(rows[2].getAttribute("aria-describedby"), error.id);
+  assert.equal(workflowFieldsetOf(rows[2]).getAttribute("aria-describedby"), error.id);
+  for (const radio of workflowRadiosOf(rows[2])) assert.equal(radio.getAttribute("aria-describedby"), error.id);
+  assert.equal(pickerOf(rows[2], "lead").getAttribute("aria-describedby"), error.id);
+  assert.equal(pickerOf(rows[2], "lead").getAttribute("aria-invalid"), null);
+  assert.equal(nodes.get("state-fusion").textContent, "草稿");
+  const links = modeLinksOf(nodes, "fusion");
+  assert.equal(links.length, 2);
+  assert.equal(walk(links[1], (n) => n.className === "mode-link-go")[0].textContent, "查看错误");
+  click(nodes.get("save"));
+  await settle();
+  assert.deepEqual(calls.set, []);
+  assert.match(nodes.get("status").textContent, /重复 id dup/);
+});
+
+test("F1 add/delete focus: new row focuses Lead, delete moves focus to the neighbor's Lead, nodes are reused", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: LEAD, worker: WORKER },
+        { id: "one", lead: LEAD, worker: WORKER },
+        { id: "two", lead: "glm/glm-5.3", worker: WORKER },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  const before = rowNodes(nodes);
+  const oneNode = before[1];
+  const twoNode = before[2];
+  const oneLead = pickerOf(oneNode, "lead");
+  const twoLead = pickerOf(twoNode, "lead");
+  click(nodes.get("add-pair"));
+  await settle();
+  let rows = rowNodes(nodes);
+  assert.equal(rows.length, 4);
+  assert.equal(rows[1], oneNode);
+  assert.equal(rows[2], twoNode);
+  const newLead = pickerOf(rows[3], "lead");
+  assert.equal(newLead.focusCount, 1);
+  assert.ok(newLead.scrollCount >= 1);
+  assert.equal(badgeOf(rows[3]).textContent.startsWith("p-"), true);
+
+  fire(nodes, "click", deleteButtons(nodes)[2]);
+  await settle();
+  rows = rowNodes(nodes);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[1], oneNode);
+  assert.equal(rows[2], twoNode);
+  assert.equal(pickerOf(rows[2], "lead"), twoLead);
+  assert.ok(twoLead.focusCount >= 1, "deleting the last row focuses the previous neighbor's Lead");
+  assert.ok(twoLead.scrollCount >= 1);
+
+  fire(nodes, "click", deleteButtons(nodes)[0]);
+  await settle();
+  rows = rowNodes(nodes);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1], twoNode);
+  assert.equal(pickerOf(rows[1], "lead"), twoLead);
+  assert.ok(twoLead.focusCount >= 2);
+  assert.equal(oneLead.focusCount, 0, "the removed row's control is not focused");
+});
+
+// ---- dirty state, beforeunload and reset confirmation -----------------------
+
+test("F1 dirty + reset confirm: beforeunload protects drafts; cancel keeps them; confirm writes pairs: []", async () => {
+  const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
+  const soloRow = { id: "solo", name: "Fusion · solo", lead: "dumate/kimi-k3", worker: WORKER };
+  const { nodes, calls, windowHandlers } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { leadModel: LEAD, workerModel: WORKER, pairs: [autoRow, soloRow] },
+    models: CATALOG,
+  });
+  await settle();
+  assert.equal(nodes.get("dirty").hidden, true);
+  let unload = fireBeforeUnload(windowHandlers);
+  assert.equal(unload.defaultPrevented, false, "an unchanged table does not prompt");
+  assert.equal(unload.returnValue, undefined);
+
+  const worker = pickerOf(rowNodes(nodes)[1], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  await settle();
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.equal(nodes.get("dirty").textContent, "有未保存的更改");
+  unload = fireBeforeUnload(windowHandlers);
+  assert.equal(unload.defaultPrevented, true, "a dirty table prompts before unload");
+  assert.equal(unload.returnValue, "");
+
+  // Reset on a dirty table opens the inline confirmation and writes nothing.
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(nodes.get("reset-confirm").hidden, false);
+  assert.equal(nodes.get("discard-reset").disabled, false);
+  assert.equal(nodes.get("cancel-reset").disabled, false);
+  assert.equal(nodes.get("cancel-reset").focusCount, 1, "focus lands on the safe choice");
+  assert.match(nodes.get("status").textContent, /确认/);
+  assert.deepEqual(calls.set, [], "confirming happens before any write");
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.equal(pickerOf(rowNodes(nodes)[1], "worker").disabled, true);
+  assert.equal(workflowRadiosOf(rowNodes(nodes)[1])[0].disabled, true);
+  assert.equal(deleteButtons(nodes)[0].disabled, true);
+
+  // Cancel: draft and dirty state survive; controls unlock again.
+  click(nodes.get("cancel-reset"));
+  await settle();
+  assert.equal(nodes.get("reset-confirm").hidden, true);
+  assert.equal(nodes.get("cancel-reset").disabled, true);
+  assert.equal(pickerOf(rowNodes(nodes)[1], "worker").value, "glm/glm-5.3");
+  assert.equal(pickerOf(rowNodes(nodes)[1], "worker").disabled, false);
+  assert.equal(nodes.get("add-pair").disabled, false);
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+  assert.equal(nodes.get("reset-pairs").focusCount, 1);
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.match(nodes.get("status").textContent, /已保留草稿，未重置/);
+  assert.deepEqual(calls.set, []);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, true);
+
+  // A second click re-opens the guard; confirm discards and writes pairs: [].
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(nodes.get("reset-confirm").hidden, false);
+  click(nodes.get("discard-reset"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  const payload = plainClone(calls.set[0]);
+  assert.deepEqual(payload, { leadModel: LEAD, workerModel: WORKER, pairs: [] });
+  assert.equal(rowNodes(nodes).length, 0);
+  assert.equal(nodes.get("reset-confirm").hidden, true);
+  assert.equal(nodes.get("dirty").hidden, true);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.match(nodes.get("status").textContent, /已回到 pairs\.json，宿主重启后重新打开本页查看文件侧组合/);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, false);
+});
+
+test("F1 reset failure keeps drafts dirty and guarded; retry reopens the confirmation", async () => {
+  const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
+  let failures = 1;
+  const { nodes, calls, windowHandlers } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [autoRow] },
+    models: CATALOG,
+    optionsSet: async () => {
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error("boom");
+      }
+    },
+  });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  await settle();
+  click(nodes.get("reset-pairs"));
+  await settle();
+  click(nodes.get("discard-reset"));
+  await settle();
+  assert.equal(calls.set.length, 1, "the failed write was attempted once");
+  assert.match(nodes.get("status").textContent, /回到 pairs\.json 失败：boom/);
+  assert.equal(rowNodes(nodes).length, 1);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, "glm/glm-5.3");
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.equal(nodes.get("reset-confirm").hidden, true);
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, false);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, true, "failed reset leaves the draft protected");
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(nodes.get("reset-confirm").hidden, false, "a retry asks again because the draft is still dirty");
+  assert.equal(calls.set.length, 1);
+});
+
+// ---- legacy delayed options.set snapshot (no index backfill) ----------------
+
+test("F1 legacy delayed save: deletes/adds/edits during options.set keep ids/baselines; next save posts the latest table", async () => {
+  const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
+  const soloRow = { id: "solo", name: "Fusion · solo", lead: "dumate/kimi-k3", worker: WORKER };
+  const pending = deferred();
+  let setIndex = 0;
+  const { nodes, calls, windowHandlers } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { leadModel: LEAD, workerModel: WORKER, pairs: [autoRow, soloRow] },
+    models: CATALOG,
+    optionsSet: async () => {
+      setIndex += 1;
+      if (setIndex === 1) await pending.promise;
+    },
+  });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  assert.deepEqual(plainClone(calls.set[0]).pairs.map((pair) => pair.id), ["auto", "solo"]);
+  assert.equal(plainClone(calls.set[0]).pairs[0].worker, "glm/glm-5.3");
+
+  // Delete the second row and add a brand-new row while the set is pending.
+  fire(nodes, "click", deleteButtons(nodes)[0]);
+  await settle();
+  click(nodes.get("add-pair"));
+  await settle();
+  let rows = rowNodes(nodes);
+  assert.equal(rows.length, 2);
+  const newId = badgeOf(rows[1]).textContent;
+  assert.match(newId, /^p-/);
+  const newLead = pickerOf(rows[1], "lead");
+  newLead.value = "dumate/kimi-k3";
+  fire(nodes, "change", newLead);
+  await settle();
+
+  pending.resolve();
+  await settle();
+  rows = rowNodes(nodes);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map((row) => badgeOf(row).textContent), ["auto · 默认车道", newId]);
+  assert.equal(rows.some((row) => badgeOf(row).textContent === "solo"), false);
+  assert.equal(draftBadgeOf(rows[1]).hidden, false, "the new row stays a draft after the earlier snapshot saved");
+  assert.equal(draftBadgeOf(rows[0]).hidden, true, "the unchanged auto row adopts the saved snapshot");
+  assert.equal(pickerOf(rows[0], "worker").value, "glm/glm-5.3");
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.match(nodes.get("status").textContent, /已保存快照/);
+  assert.match(nodes.get("status").textContent, /仍未保存/);
+  assert.match(nodes.get("status").textContent, /再次保存/);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, true);
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 2);
+  const second = plainClone(calls.set[1]);
+  assert.deepEqual(second.pairs.map((pair) => pair.id), ["auto", newId], "the new row keeps its own id; solo is not resurrected");
+  assert.equal(second.pairs[0].worker, "glm/glm-5.3");
+  assert.equal(second.pairs[1].lead, "dumate/kimi-k3");
+  assert.equal(second.pairs[1].worker, "dumate/kimi-k3");
+  assert.equal(second.pairs[1].name, "Fusion · kimi-k3");
+  assert.equal("contextLimit" in second.pairs[1], false);
+  rows = rowNodes(nodes);
+  assert.equal(draftBadgeOf(rows[1]).hidden, true);
+  assert.equal(nodes.get("dirty").hidden, true);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, false);
+});
+
+test("F1 legacy delayed save: editing a row during options.set keeps the later edit dirty and adopts nothing stale", async () => {
+  const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
+  const pending = deferred();
+  let setCount = 0;
+  const { nodes, calls, windowHandlers } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [autoRow] },
+    models: CATALOG,
+    optionsSet: async () => {
+      setCount += 1;
+      if (setCount === 1) await pending.promise;
+    },
+  });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+
+  const secondWorker = pickerOf(rowNodes(nodes)[0], "worker");
+  secondWorker.value = "dumate/kimi-k3";
+  fire(nodes, "change", secondWorker);
+  await settle();
+  pending.resolve();
+  await settle();
+  const row = rowNodes(nodes)[0];
+  assert.equal(pickerOf(row, "worker").value, "dumate/kimi-k3");
+  assert.equal(draftBadgeOf(row).hidden, false);
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.match(nodes.get("status").textContent, /仍未保存/);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, true);
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 2);
+  const payload = plainClone(calls.set[1]);
+  assert.equal(payload.pairs.length, 1);
+  assert.equal(payload.pairs[0].id, "auto");
+  assert.equal(payload.pairs[0].worker, "dumate/kimi-k3");
+  assert.equal(payload.pairs[0].name, "Fusion · kimi-k31+kimi-k3");
+  assert.equal(nodes.get("dirty").hidden, true);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, false);
+});
+
+test("F1 stale legacy recheck never overwrites a later dirty state", async () => {
+  const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
+  let timers = [];
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    control: { hot: false },
+    options: { pairs: [autoRow] },
+    models: CATALOG,
+    setTimeoutRunner: (fn, delay) => {
+      timers.push({ fn, delay });
+      return timers.length;
+    },
+  });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 2000);
+  const savedStatus = nodes.get("status").textContent;
+  assert.match(savedStatus, /已保存，宿主重启中/);
+
+  // Edit after the save response but before the delayed readback.
+  const later = pickerOf(rowNodes(nodes)[0], "worker");
+  later.value = "dumate/kimi-k3";
+  fire(nodes, "change", later);
+  await settle();
+  const dirtyStatus = nodes.get("status").textContent;
+  await timers[0].fn();
+  await settle();
+  assert.equal(nodes.get("status").textContent, dirtyStatus, "the stale readback does not overwrite the newer state");
+  assert.doesNotMatch(nodes.get("status").textContent, /宿主回读/);
+  assert.equal(nodes.get("dirty").hidden, false);
+});
+
+// ---- control-page loading, retry/reopen, dirty reset, refresh guidance ------
+
+test("F1 control loading: cards show 加载中, status is explicit, and the first catalog request is cache-busted", async () => {
+  const statePending = deferred();
+  const catalogPending = deferred();
+  const scripts = [];
+  const { nodes, calls } = runPanel({
+    controlPage: true,
+    fetchImpl: async (path) => {
+      if (path === "./state") return statePending.promise;
+      throw new Error(`unexpected ${path}`);
+    },
+    scriptLoader: (child, sandbox) => {
+      scripts.push(child);
+      catalogPending.promise.then(() => {
+        sandbox.MAGPIE_FUSION_MODELS = CATALOG;
+        if (typeof child.onload === "function") child.onload();
+      });
+    },
+  });
+  await settle();
+  assert.equal(scripts.length, 1, "the control catalog is requested before state resolves");
+  assert.match(scripts[0].src, /^\.\/ui\/models\.js\?t=\d+$/, "the very first catalog request cache-busts");
+  assert.equal(calls.fetch.length, 1);
+  assert.equal(calls.fetch[0].path, "./state");
+  assert.equal(nodes.get("workflow-cards").hidden, false);
+  for (const workflow of ["fusion", "swarm", "advisor"]) {
+    assert.equal(nodes.get(`state-${workflow}`).textContent, "加载中");
+    assert.equal(nodes.get(`create-${workflow}`).hidden, true);
+    assert.equal(nodes.get(`create-${workflow}`).disabled, true);
+  }
+  assert.match(nodes.get("status").textContent, /正在加载权威组合与模型/);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+
+  statePending.resolve(Response.json(CONTROL_STATE));
+  await settle();
+  assert.equal(rowNodes(nodes).length, 0, "rows wait for the catalog as well");
+  assert.equal(nodes.get(`state-fusion`).textContent, "加载中");
+  assert.match(nodes.get("status").textContent, /正在加载权威组合与模型/);
+
+  catalogPending.resolve();
+  await settle();
+  assert.equal(rowNodes(nodes).length, 1);
+  for (const workflow of ["fusion", "swarm", "advisor"]) {
+    assert.equal(nodes.get(`state-${workflow}`).textContent, "未配置");
+    assert.equal(nodes.get(`create-${workflow}`).hidden, false);
+    assert.equal(nodes.get(`create-${workflow}`).disabled, false);
+  }
+  assert.equal(nodes.get("status").textContent, "");
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("add-pair").disabled, false);
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+});
+
+test("F1 legacy catalog retries: every attempt — including the first — carries a cache-busting query", async () => {
+  const scripts = [];
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    control: { hot: false },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    scriptLoader: (child) => {
+      scripts.push(child);
+      if (typeof child.onerror === "function") child.onerror(new Error("404"));
+    },
+  });
+  await settle();
+  assert.equal(scripts.length, 5, "one first attempt + four backoff retries");
+  for (const script of scripts) {
+    assert.match(script.src, /^\.\/\.generated\/models\.js\?t=\d+$/);
+    assert.doesNotMatch(script.src, /pairs\.js$/, "options.pairs present: the feed stays unrequested");
+  }
+  assert.equal(rowNodes(nodes).length, 1);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "lead").type, "text", "no catalog degrades to text inputs");
+  assert.match(nodes.get("status").textContent, /已改为手填/);
+  assert.deepEqual(calls.set, []);
+});
+
+test("F1 control non-401 save failure: drafts stay visible/read-only, retry preserves them, and the next save works", async () => {
+  let pairsPosts = 0;
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      pairsPosts += 1;
+      if (pairsPosts === 1) return Response.json({ ok: false, error: "disk busy" }, { status: 500 });
+      return Response.json({ ok: true, revision: "b".repeat(64), pairs: JSON.parse(init.body).pairs, requiresModelRefresh: true });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes, calls } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(pairsPosts, 1);
+  assert.match(nodes.get("status").textContent, /热保存失败：disk busy/);
+  assert.match(nodes.get("status").textContent, /重试加载/);
+  assert.equal(nodes.get("retry").hidden, false);
+  assert.equal(nodes.get("retry").disabled, false);
+  assert.equal(nodes.get("reopen").hidden, false);
+  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/fusion");
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  let rows = rowNodes(nodes);
+  assert.equal(pickerOf(rows[0], "worker").value, "glm/glm-5.3", "the failed draft stays visible");
+  assert.equal(pickerOf(rows[0], "worker").disabled, true);
+  assert.equal(draftBadgeOf(rows[0]).hidden, false);
+  assert.equal(nodes.get("dirty").hidden, false);
+  const failedNode = rows[0];
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(pairsPosts, 1, "a synthetic save in the error phase does not post");
+
+  const fetchesBefore = calls.fetch.length;
+  click(nodes.get("retry"));
+  await settle();
+  assert.equal(calls.fetch.length, fetchesBefore + 1);
+  assert.equal(calls.fetch.at(-1).path, "./state");
+  assert.match(nodes.get("status").textContent, /已重新读取权威组合；未保存编辑仍保留/);
+  assert.equal(nodes.get("retry").hidden, true);
+  assert.equal(nodes.get("reopen").hidden, true);
+  rows = rowNodes(nodes);
+  assert.equal(rows[0], failedNode, "retry preserves the row DOM");
+  assert.equal(pickerOf(rows[0], "worker").value, "glm/glm-5.3");
+  assert.equal(pickerOf(rows[0], "worker").disabled, false);
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("add-pair").disabled, false);
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.equal(draftBadgeOf(rows[0]).hidden, false);
+
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(pairsPosts, 2);
+  assert.match(nodes.get("status").textContent, /已热保存/);
+  assert.equal(nodes.get("dirty").hidden, true);
+  assert.equal(draftBadgeOf(rowNodes(nodes)[0]).hidden, true);
+  assert.deepEqual(calls.set, []);
+});
+
+test("F1 control catalog version: retry with a new catalog rebuilds options in place without a DOM signature", async () => {
+  const CATALOG2 = [...CATALOG, { id: "mystery/newmodel", name: "New Model", context: 8192 }];
+  let pairsPosts = 0;
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      pairsPosts += 1;
+      if (pairsPosts === 1) return Response.json({ ok: false, error: "busy" }, { status: 500 });
+      return Response.json({ ok: true, revision: "b".repeat(64), pairs: JSON.parse(init.body).pairs, requiresModelRefresh: true });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const panel = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const oldRow = rowNodes(panel.nodes)[0];
+  const oldLead = pickerOf(oldRow, "lead");
+  const oldOptions = [...oldLead.children];
+  assert.equal(oldLead.dataset.signature, undefined);
+  const worker = pickerOf(oldRow, "worker");
+  worker.value = "glm/glm-5.3";
+  fire(panel.nodes, "change", worker);
+  click(panel.nodes.get("save"));
+  await settle();
+  assert.equal(panel.nodes.get("retry").hidden, false);
+
+  panel.sandbox.MAGPIE_FUSION_MODELS = CATALOG2;
+  click(panel.nodes.get("retry"));
+  await settle();
+  const row = rowNodes(panel.nodes)[0];
+  assert.equal(row, oldRow);
+  const lead = pickerOf(row, "lead");
+  assert.equal(lead, oldLead, "the select node is reused");
+  assert.deepEqual(oldOptions.map((node) => node.parentNode), oldOptions.map(() => null), "old option nodes were replaced");
+  assert.ok(walk(lead, (node) => node.tagName === "OPTION" && node.value === "mystery/newmodel").length === 1, "new catalog version is visible");
+  assert.equal(walk(lead, (node) => node.tagName === "OPTION" && node.value === "dumate/kimi-k31").length, 1);
+  assert.equal(pickerOf(row, "worker").value, "glm/glm-5.3");
+  assert.equal(row.dataset.signature, undefined);
+  assert.equal(nodesSignatures(panel.nodes), false, "no DOM node carries a catalog signature");
+  assert.match(panel.nodes.get("status").textContent, /未保存编辑仍保留/);
+  assert.equal(panel.nodes.get("dirty").hidden, false);
+  click(panel.nodes.get("save"));
+  await settle();
+  assert.equal(pairsPosts, 2);
+  assert.equal(panel.nodes.get("dirty").hidden, true);
+});
+
+function nodesSignatures(nodes) {
+  for (const node of nodes.values()) {
+    if (walk(node, (n) => n.dataset && ("signature" in n.dataset || "catalogSignature" in n.dataset)).length) return true;
+  }
+  return false;
+}
+
+test("F1 control 409 whose refetch fails non-401: keeps the draft read-only with retry/reopen; retry reloads", async () => {
+  let stateCalls = 0;
+  const fetchImpl = async (path) => {
+    if (path === "./state") {
+      stateCalls += 1;
+      if (stateCalls === 1) return Response.json(CONTROL_STATE);
+      if (stateCalls === 2) return Response.json({ ok: false, error: "backend down" }, { status: 500 });
+      return Response.json(CONTROL_STATE);
+    }
+    if (path === "./pairs") return Response.json({ ok: false, error: "conflict" }, { status: 409 });
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(stateCalls, 2);
+  assert.match(nodes.get("status").textContent, /组合已被其它窗口修改/);
+  assert.match(nodes.get("status").textContent, /重新读取权威组合失败：backend down/);
+  assert.match(nodes.get("status").textContent, /重试加载/);
+  assert.equal(nodes.get("retry").hidden, false);
+  assert.equal(nodes.get("retry").disabled, false);
+  assert.equal(nodes.get("reopen").hidden, false);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, "glm/glm-5.3");
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, true);
+  assert.equal(nodes.get("dirty").hidden, false);
+
+  click(nodes.get("retry"));
+  await settle();
+  assert.equal(stateCalls, 3);
+  assert.match(nodes.get("status").textContent, /已重新读取权威组合；未保存编辑仍保留/);
+  assert.equal(nodes.get("retry").hidden, true);
+  assert.equal(nodes.get("reopen").hidden, true);
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, "glm/glm-5.3");
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, false);
+  assert.equal(nodes.get("dirty").hidden, false);
+});
+
+test("F1 control retry after a non-401 failure can still 401: the token then locks everything and retry disappears", async () => {
+  let stateCalls = 0;
+  const fetchImpl = async (path) => {
+    if (path === "./state") {
+      stateCalls += 1;
+      if (stateCalls === 1) return Response.json({ ok: false, error: "boom" }, { status: 500 });
+      return Response.json({ ok: false, error: "token rotated" }, { status: 401 });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes, calls } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  assert.equal(nodes.get("retry").hidden, false);
+  assert.equal(nodes.get("retry").disabled, false);
+  click(nodes.get("retry"));
+  await settle();
+  assert.equal(stateCalls, 2);
+  assert.equal(nodes.get("reopen").hidden, false);
+  assert.match(nodes.get("status").textContent, /令牌已失效/);
+  assert.match(nodes.get("status").textContent, /本页不再保存/);
+  assert.equal(nodes.get("retry").hidden, true);
+  assert.equal(nodes.get("retry").disabled, true);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.equal(nodes.get("workflow-cards").hidden, false, "cards are read-only/informational");
+  for (const workflow of ["fusion", "swarm", "advisor"]) {
+    assert.equal(nodes.get(`create-${workflow}`).disabled, true);
+    assert.equal(nodes.get(`create-${workflow}`).hidden, true);
+  }
+  const fetches = calls.fetch.length;
+  click(nodes.get("retry"));
+  click(nodes.get("save"));
+  click(nodes.get("add-pair"));
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(calls.fetch.length, fetches, "a dead token never fetches again");
+});
+
+test("F1 control reset non-401 failure: fails closed with retry/reopen and a later retry reloads", async () => {
+  let resets = 0;
+  const fetchImpl = async (path) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./reset") {
+      resets += 1;
+      return Response.json({ ok: false, error: "reset boom" }, { status: 500 });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes, calls } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(resets, 1);
+  assert.match(nodes.get("status").textContent, /重新读取失败：reset boom/);
+  assert.match(nodes.get("status").textContent, /重试加载/);
+  assert.equal(nodes.get("retry").hidden, false);
+  assert.equal(nodes.get("retry").disabled, false);
+  assert.equal(nodes.get("reopen").hidden, false);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(nodes.get("reset-pairs").disabled, true);
+  assert.equal(rowNodes(nodes).length, 1, "rows remain visible read-only");
+  assert.equal(pickerOf(rowNodes(nodes)[0], "lead").disabled, true);
+
+  const fetches = calls.fetch.length;
+  click(nodes.get("retry"));
+  await settle();
+  assert.equal(calls.fetch.length, fetches + 1);
+  assert.equal(calls.fetch.at(-1).path, "./state");
+  assert.equal(nodes.get("retry").hidden, true);
+  assert.equal(nodes.get("reopen").hidden, true);
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("add-pair").disabled, false);
+  assert.equal(nodes.get("reset-pairs").disabled, false);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "lead").disabled, false);
+});
+
+test("F1 control dirty reset: inline confirm, cancel preserves, confirm resets through the service", async () => {
+  let resets = 0;
+  const fetchImpl = async (path) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./reset") {
+      resets += 1;
+      return Response.json(CONTROL_STATE);
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes, calls, windowHandlers } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  await settle();
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, true);
+
+  click(nodes.get("reset-pairs"));
+  await settle();
+  assert.equal(resets, 0, "dirty reset does not touch the service before confirmation");
+  assert.equal(nodes.get("reset-confirm").hidden, false);
+  assert.equal(nodes.get("cancel-reset").disabled, false);
+  assert.equal(nodes.get("discard-reset").disabled, false);
+  assert.equal(nodes.get("cancel-reset").focusCount, 1);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, true);
+  assert.equal(nodes.get("save").disabled, true);
+
+  click(nodes.get("cancel-reset"));
+  await settle();
+  assert.equal(resets, 0);
+  assert.equal(nodes.get("reset-confirm").hidden, true);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, "glm/glm-5.3");
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, false);
+  assert.equal(nodes.get("save").disabled, false);
+  assert.equal(nodes.get("dirty").hidden, false);
+  assert.match(nodes.get("status").textContent, /已保留草稿/);
+
+  click(nodes.get("reset-pairs"));
+  await settle();
+  click(nodes.get("discard-reset"));
+  await settle();
+  assert.equal(resets, 1);
+  assert.equal(nodes.get("reset-confirm").hidden, true);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").value, WORKER, "reset reloads authoritative rows");
+  assert.equal(nodes.get("dirty").hidden, true);
+  assert.match(nodes.get("status").textContent, /已重新读取 hot pairs\.json/);
+  assert.match(nodes.get("status").textContent, /重新获取模型/);
+  assert.equal(fireBeforeUnload(windowHandlers).defaultPrevented, false);
+  assert.deepEqual(calls.set, []);
+});
+
+test("F1 requiresModelRefresh: false says no refresh is needed; true/omitted guides a refresh", async () => {
+  let posts = 0;
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      posts += 1;
+      const body = JSON.parse(init.body);
+      if (posts === 1) {
+        return Response.json({ ok: true, revision: "b".repeat(64), pairs: body.pairs, requiresModelRefresh: false });
+      }
+      return Response.json({ ok: true, revision: "c".repeat(64), pairs: body.pairs });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts, 1);
+  assert.match(nodes.get("status").textContent, /已热保存/);
+  assert.match(nodes.get("status").textContent, /组合列表未变，无需刷新模型列表/);
+  assert.doesNotMatch(nodes.get("status").textContent, /重新获取模型/);
+
+  const next = pickerOf(rowNodes(nodes)[0], "worker");
+  next.value = "dumate/kimi-k3";
+  fire(nodes, "change", next);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts, 2);
+  assert.match(nodes.get("status").textContent, /已热保存/);
+  assert.match(nodes.get("status").textContent, /请在 Magpie 点一次「重新获取模型」/);
+  assert.doesNotMatch(nodes.get("status").textContent, /无需刷新模型列表/);
+});
+
+test("F1 hot save response with a file error locks edits, shows the error, and offers retry/reopen", async () => {
+  let posts = 0;
+  const fetchImpl = async (path, init) => {
+    if (path === "./state") return Response.json(CONTROL_STATE);
+    if (path === "./pairs") {
+      posts += 1;
+      const body = JSON.parse(init.body);
+      return Response.json({ ok: true, error: "write fsync failed", revision: "b".repeat(64), pairs: body.pairs, requiresModelRefresh: true });
+    }
+    throw new Error(`unexpected ${path}`);
+  };
+  const { nodes } = runPanel({ controlPage: true, models: CATALOG, fetchImpl });
+  await settle();
+  const worker = pickerOf(rowNodes(nodes)[0], "worker");
+  worker.value = "glm/glm-5.3";
+  fire(nodes, "change", worker);
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(posts, 1);
+  assert.match(nodes.get("status").textContent, /hot pairs 文件错误：write fsync failed/);
+  assert.equal(nodes.get("feed-note").hidden, false);
+  assert.match(nodes.get("feed-note").textContent, /write fsync failed/);
+  assert.equal(nodes.get("retry").hidden, false);
+  assert.equal(nodes.get("retry").disabled, false);
+  assert.equal(nodes.get("reopen").hidden, false);
+  assert.equal(nodes.get("save").disabled, true);
+  assert.equal(nodes.get("add-pair").disabled, true);
+  assert.equal(pickerOf(rowNodes(nodes)[0], "worker").disabled, true);
+  assert.equal(nodes.get("dirty").hidden, true, "the returned table is the new baseline");
+});
+
+test("F1 foreign provider hides the mode cards, dirty marker, retry and reset confirmation too", async () => {
+  const { nodes, calls } = runPanel({
+    provider: { id: "dumate", name: "DuMate" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    models: CATALOG,
+  });
+  await settle();
+  assert.equal(nodes.get("foreign").hidden, false);
+  assert.equal(nodes.get("workflow-cards").hidden, true);
+  for (const workflow of ["fusion", "swarm", "advisor"]) {
+    assert.equal(nodes.get(`create-${workflow}`).disabled, true);
+    assert.equal(nodes.get(`links-${workflow}`).hidden, true);
+  }
+  assert.equal(nodes.get("dirty").hidden, true);
+  assert.equal(nodes.get("retry").hidden, true);
+  assert.equal(nodes.get("reset-confirm").hidden, true);
+  assert.deepEqual(calls.set, []);
+});
+
+test("F1 postSize ignores zero/NaN/negative heights and clamps to the 2400px frame cap", async () => {
+  let height = 0;
+  const { messages, windowHandlers } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    models: CATALOG,
+    height: () => height,
+  });
+  await settle();
+  const sizes = () => messages.filter((entry) => entry.message?.method === "size");
+  assert.equal(sizes().length, 0, "a zero-height layout is not reported");
+  for (const bad of [0, -10, Number.NaN, Infinity, undefined]) {
+    height = bad;
+    for (const handler of windowHandlers.resize ?? []) handler();
+    assert.equal(sizes().length, 0, `height ${String(bad)} is ignored`);
+  }
+  height = 3200;
+  for (const handler of windowHandlers.resize ?? []) handler();
+  assert.equal(sizes().length, 1);
+  assert.deepEqual(plainClone(sizes().at(-1).message.params), { height: 2400 });
+  height = 123.2;
+  for (const handler of windowHandlers.resize ?? []) handler();
+  assert.deepEqual(plainClone(sizes().at(-1).message.params), { height: 124 });
+  height = 1;
+  for (const handler of windowHandlers.resize ?? []) handler();
+  assert.deepEqual(plainClone(sizes().at(-1).message.params), { height: 1 });
 });

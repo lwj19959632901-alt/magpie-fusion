@@ -140,6 +140,74 @@ test("detectDialect: ambiguous requests stay anthropic, markers and overrides de
   );
 });
 
+test("detectDialect: Responses dialect via explicit override or Responses-only shapes", () => {
+  const plain = { model: "auto", messages: [{ role: "user", content: "hi" }] };
+  assert.equal(detectDialect({ headers: { "x-fusion-dialect": "responses" }, body: plain }), "responses");
+  assert.equal(detectDialect({ headers: { "x-fusion-client": "responses" }, body: plain }), "responses");
+  assert.equal(detectDialect({ body: { ...plain, dialect: "responses" } }), "responses");
+  assert.equal(detectDialect({ body: { ...plain, format: "responses" } }), "responses");
+
+  for (const body of [
+    { model: "auto", input: "hi" },
+    { input: [] },
+    { input: "hi", instructions: "be terse" },
+    { max_output_tokens: 128, input: [] },
+    { input: [{ type: "message", role: "user", content: "hi" }] },
+    { input: [{ role: "user", content: "hi" }] },
+    { input: [{ type: "function_call", call_id: "c", name: "Read", arguments: "{}" }] },
+    { input: [{ type: "function_call_output", call_id: "c", output: "ok" }] },
+    { input: [{ type: "reasoning", summary: [] }] },
+    { input: [{ type: "message", role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,AA==" }] }] },
+    { input: [], tools: [{ type: "function", name: "Read", parameters: { type: "object" } }] },
+  ]) {
+    assert.equal(detectDialect({ body }), "responses", `Responses marker missed: ${JSON.stringify(body).slice(0, 100)}`);
+  }
+
+  // Existing Anthropic/OpenAI shapes keep their dialect despite the new detector.
+  assert.equal(
+    detectDialect({
+      body: {
+        messages: [{ role: "user", content: "hi" }],
+        system: "sys",
+        tools: [{ name: "Read", input_schema: { type: "object" } }],
+      },
+    }),
+    "anthropic",
+    "Anthropic messages/system/input_schema stay anthropic",
+  );
+  assert.equal(
+    detectDialect({
+      body: {
+        messages: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
+        tools: [{ type: "function", function: { name: "Read", parameters: { type: "object" } } }],
+        max_completion_tokens: 64,
+      },
+    }),
+    "openai",
+    "Chat Completions messages + nested function tools stay openai",
+  );
+});
+
+test("detectDialect: endpoint path is the last-resort fallback below explicit headers and markers", () => {
+  assert.equal(detectDialect({ path: "http://127.0.0.1:1/fusion/v1/responses" }), "responses");
+  assert.equal(detectDialect({ path: "/responses/" }), "responses");
+  assert.equal(detectDialect({ path: "/v1/chat/completions" }), "openai");
+  assert.equal(detectDialect({ path: "/v1/messages" }), "anthropic");
+  assert.equal(detectDialect({ path: "http://127.0.0.1:1/fusion/v1/responses?x=1" }), "responses");
+  // Explicit overrides and body markers outrank the path.
+  assert.equal(
+    detectDialect({ headers: { "x-fusion-dialect": "anthropic" }, path: "/v1/responses" }),
+    "anthropic",
+  );
+  assert.equal(
+    detectDialect({ body: { messages: [{ role: "user", content: "hi" }] }, path: "/v1/responses" }),
+    "responses",
+  );
+  assert.equal(detectDialect({ body: { input: "hi" }, path: "/v1/chat/completions" }), "responses");
+  // Unknown paths keep the historical anthropic default.
+  assert.equal(detectDialect({ path: "/fusion/v1/unknown" }), "anthropic");
+});
+
 // ---- inbound normalization ---------------------------------------------------
 
 test("normalizeRequest: consecutive role:'tool' messages merge into one user message (P1-2)", () => {
@@ -210,6 +278,40 @@ test("normalizeRequest: arguments JSON-string parses; invalid JSON keeps {_raw};
   assert.deepEqual(none.input, {});
   assert.equal(ok.id, "call_ok");
   assert.equal(bad.id, "call_bad", "tool ids are never rewritten — the pending map keys on them");
+});
+
+test("normalizeRequest: dialect responses delegates to the Responses normalizer", () => {
+  const body = {
+    model: "auto",
+    instructions: "be terse",
+    input: [
+      { type: "function_call", call_id: "call_a", name: "Read", arguments: "{\"p\":1}" },
+      { type: "function_call_output", call_id: "call_a", output: "ok" },
+    ],
+    tools: [{ type: "function", name: "Read", parameters: { type: "object" } }],
+    max_output_tokens: 64,
+  };
+  const before = JSON.parse(JSON.stringify(body));
+  const out = normalizeRequest(body, { dialect: "responses" });
+  assert.deepEqual(body, before, "input is never mutated");
+  assert.equal(out.system, "be terse");
+  assert.equal(out.max_tokens, 64);
+  assert.deepEqual(out.tools, [{ name: "Read", input_schema: { type: "object" } }]);
+  assert.deepEqual(out.messages, [
+    { role: "assistant", content: [{ type: "tool_use", id: "call_a", name: "Read", input: { p: 1 } }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_a", content: "ok" }] },
+  ]);
+  assert.equal("input" in out, false);
+  assert.equal("instructions" in out, false);
+  assert.equal("max_output_tokens" in out, false);
+  assert.deepEqual(normalizeRequest({ input: "hi" }, "responses").messages, [
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+  ]);
+
+  // No dialect / openai still use the existing Chat Completions normalizer.
+  const chat = normalizeRequest({ messages: [{ role: "user", content: "hi" }], max_completion_tokens: 5 });
+  assert.equal(chat.max_tokens, 5);
+  assert.equal(chat.messages[0].content[0].text, "hi");
 });
 
 test("normalizeRequest: is_error conventions (P1-4) and tool/param mapping", () => {
@@ -342,6 +444,110 @@ test("adaptResponse: anthropic dialect is identity; openai rewrites JSON and SSE
   assert.deepEqual(body, { error: { message: "仍在等待 1 个", type: "invalid_request_error", code: null } });
 });
 
+test("adaptResponse: responses rewrites JSON and SSE, rejects unknown content types", async () => {
+  const anthropicMessage = new Response(
+    JSON.stringify({
+      id: "msg_r1",
+      type: "message",
+      role: "assistant",
+      model: "auto",
+      content: [{ type: "text", text: "hi" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 3, output_tokens: 1 },
+    }),
+    {
+      status: 200,
+      headers: { "content-type": "application/json", "content-length": "999", "x-request-id": "req-1" },
+    },
+  );
+  const adapted = await adaptResponse({ response: anthropicMessage, dialect: "responses" });
+  assert.equal(adapted.status, 200);
+  assert.equal(adapted.headers.get("x-request-id"), "req-1");
+  assert.equal(adapted.headers.get("content-length"), null);
+  assert.ok(adapted.headers.get("content-type").includes("application/json"));
+  const body = await adapted.json();
+  assert.equal(body.object, "response");
+  assert.equal(body.status, "completed");
+  assert.equal(body.output[0].content[0].text, "hi");
+
+  const errorResponse = new Response(
+    JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "wait" } }),
+    {
+      status: 429,
+      headers: {
+        "content-type": "application/json",
+        "retry-after": "30",
+        "retry-after-ms": "1500",
+        "x-should-retry": "true",
+      },
+    },
+  );
+  const adaptedError = await adaptResponse({ response: errorResponse, dialect: "responses" });
+  assert.equal(adaptedError.status, 429);
+  assert.equal(adaptedError.headers.get("retry-after"), "30");
+  assert.equal(adaptedError.headers.get("retry-after-ms"), "1500");
+  assert.equal(adaptedError.headers.get("x-should-retry"), "true");
+  assert.deepEqual(await adaptedError.json(), {
+    error: { message: "wait", type: "rate_limit_error", param: null, code: null },
+  });
+
+  const sseText = (
+    [
+      { type: "message_start", message: { id: "msg_sse", model: "auto", usage: { input_tokens: 2 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "sse" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+      { type: "message_stop" },
+    ]
+      .map((frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`)
+      .join("")
+  );
+  const adaptedSse = await adaptResponse({
+    response: new Response(sseText, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } }),
+    dialect: "responses",
+  });
+  assert.equal(adaptedSse.status, 200);
+  const streamText = await adaptedSse.text();
+  const completedFrame = streamText.split("\n\n").find((frame) => frame.includes("event: response.completed"));
+  assert.ok(completedFrame, "the SSE stream carries response.completed");
+  const dataLine = completedFrame.split("\n").find((line) => line.startsWith("data: "));
+  const completed = JSON.parse(dataLine.slice("data: ".length));
+  assert.equal(completed.type, "response.completed");
+  assert.equal(completed.response.status, "completed");
+  assert.equal(completed.response.id, "msg_sse");
+  assert.equal(completed.response.output[0].content[0].text, "sse");
+
+  await assert.rejects(
+    () =>
+      adaptResponse({
+        response: new Response("anthropic raw", { headers: { "content-type": "text/plain" } }),
+        dialect: "responses",
+      }),
+    /responses dialect cannot adapt response content-type text\/plain/,
+  );
+
+  // A JSON content-type with an unparseable body must stay readable instead
+  // of returning a Response whose stream was already consumed.
+  for (const dialect of ["responses", "openai"]) {
+    const malformed = await adaptResponse({
+      response: new Response("{not json", {
+        status: 502,
+        headers: { "content-type": "application/json", "x-request-id": "raw-body" },
+      }),
+      dialect,
+    });
+    assert.equal(malformed.status, 502);
+    assert.equal(malformed.headers.get("x-request-id"), "raw-body");
+    assert.equal(await malformed.text(), "{not json");
+  }
+
+  const identity = new Response(JSON.stringify({ type: "message", content: [] }), {
+    headers: { "content-type": "application/json" },
+  });
+  assert.equal(await adaptResponse({ response: identity, dialect: "anthropic" }), identity);
+});
+
 // ---- session-key precedence (P1-5) ----------------------------------------------
 
 test("resolveSessionKey: header order, metadata, user field, then digest", () => {
@@ -378,6 +584,17 @@ test("clientLabelFor: header name > pair label > dialect default; dialect tokens
   assert.equal(clientLabelFor({ pair: { clientLabel: "acme" }, dialect: "openai" }), "acme");
   assert.equal(clientLabelFor({ dialect: "openai" }), "客户端");
   assert.equal(clientLabelFor({ dialect: "anthropic" }), "Anthropic");
+});
+
+test("clientLabelFor: responses uses the openai default and ignores the bare dialect token", () => {
+  assert.equal(clientLabelFor({ dialect: "responses" }), "客户端");
+  assert.equal(clientLabelFor({ headers: { "x-fusion-client": "responses" }, dialect: "responses" }), "客户端");
+  assert.equal(clientLabelFor({ headers: { "x-fusion-client": "codex" }, dialect: "responses" }), "codex");
+  assert.equal(
+    clientLabelFor({ headers: { "x-fusion-client": "responses" }, pair: { clientLabel: "acme" }, dialect: "responses" }),
+    "acme",
+  );
+  assert.equal(clientLabelFor({ pair: { clientLabel: "acme" }, dialect: "responses" }), "acme");
 });
 
 test("leadSystemBase: the no-arg default bytes are unchanged; other labels substitute", () => {

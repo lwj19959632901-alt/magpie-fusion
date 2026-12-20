@@ -8,12 +8,22 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.19.0` (user-facing name **Weave**; repo/package name
+- Version: `0.20.0` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `fusion`, model prefix `fusion/*`, data dir
   `~/.magpie-fusion` and SQLite schema stay compatible — no migration for 0.13
   users.)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
+
+## 0.20.0 full-stack optimization (2026-12-20)
+
+Checked against Magpie 0.1.6912–0.1.6923 (the only plugin-side change in that range is folder-plugin discovery via `magpie-plugin.json`; the plugin runtime contract, `also` routing and protocol mapping are unchanged; release 0.1.6923 is a TUI-only change (tuidrive screen-read optimization); isolated gateway smoke measured on the latest release 0.1.6923):
+
+- **Native OpenAI Responses API**: every model declares `also: ["@ai-sdk/openai"]` alongside its existing `npm: "@ai-sdk/anthropic"` (Anthropic Messages), so Magpie relays `/v1/responses` straight to the plugin `fetch`; `/v1/models` now lists both `/v1/responses` and `/v1/messages` in `fusion/auto.native_endpoints`. New `gateway/responses-codec.mjs` normalizes requests (`instructions` / `input` / `tools` / `function_call` / `function_call_output` / `max_output_tokens`), produces Responses JSON and SSE events (`response.created` / `in_progress` / `output_item.*` / `content_part.*` / `output_text.*` / `function_call_arguments.*` / `completed` / `failed`, with monotonic `sequence_number`), and returns Responses error envelopes for malformed input, cancel/499, 503 and generic 500. Dialect detection order: explicit header/body → Responses markers → OpenAI markers → endpoint path (`/responses`, `/chat/completions`) → Anthropic default. Hosts without `also` support (or an old plugin) still get Magpie's Anthropic translation path for `/v1/responses` (verified). `compaction` / `seals` are intentionally not declared.
+- **Explicit three-mode panel entry**: the Weave panel now opens with Fusion / Swarm / Advisor mode cards showing each mode's state (unconfigured / saved / draft), its saved or draft pairs with call id `fusion/<id>`, and focus-on-edit links; a one-click create button appears only when that mode has no named pair yet (drafts clone the auto or first usable pair's role models, reuse no id in the session, and take effect only after Save). Each row's workflow selector is now a three-way segmented control; added an unsaved-changes indicator, reset confirmation, loading status and narrow-screen layout.
+- **Control service and engine lifecycle**: `probeFusionService` bounds connect/headers/body with one deadline; the control page template is self-checked, `Origin: null` CORS is limited to JSON APIs, errors are sanitized, and aborted/oversized bodies are handled. `dispose()` is idempotent, rejects new leases with 503, aborts active turns and drains with a bounded wait before force-closing; leases release in `onSettled`. The config signature covers `leadModel` / `workerModel` / `pairs`, route derivation is cached by signature, control-service ports fail fast on invalid values, metadata write failures are non-fatal, EADDRINUSE probes health / read-only standby with exponential backoff; SSE boundaries, late JSON errors, 499 aborts, generic 500 text, headers and content-length are hardened.
+- **Backend reliability**: coordinator abort/eviction safety; session-bridge cancel classification and downstream CoW fix; storage idempotent caps, state cache, indexes, `PAUSED` opt-in and `error` column; pairs/models revision TTL caches, collision-free `engineCacheKey`, model-refresh close abort; LLM SSE incremental parsing rewritten as a cursor scan.
+- **Verification**: see Tests below; isolated Magpie 0.1.6923 smoke passed 10/10 (Anthropic non-stream/stream regression, Responses non-stream/stream, multi-block upstream text merge, tool call/result round-trip, streaming tool call, error envelope).
 
 ## Magpie gateway streaming-commit adaptation (0.19.0)
 
@@ -130,8 +140,9 @@ drain on the old engine. Model display names use the workflow prefix
 (`Fusion · ...`, `Swarm · ...`, `Advisor · ...`); non-fusion rows are the only
 ones that write a `workflow` field, keeping legacy pairs byte-compatible.
 
-Switch workflows from the Weave provider panel (per-row workflow select with
-role labels and conditional fields), by editing
+Switch workflows from the Weave provider panel (mode cards at the top locate or
+one-click create a Fusion / Swarm / Advisor draft; each row has a segmented
+workflow control with role labels and conditional fields), by editing
 `~/.magpie-fusion/pairs.json`, or with the CLI:
 
 ```bash
@@ -155,5 +166,7 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
-Measured for 0.19.0 (2026-12-20): engine/workflow layer `350/350` pass, plugin
-layer `269/269` pass, `git diff --check` clean.
+Measured for 0.20.0 (2026-12-20): engine/workflow layer `412/412` pass, plugin
+layer `331/331` pass, `git diff --check` clean; isolated Magpie 0.1.6923 smoke
+`10/10` pass (Anthropic and native Responses JSON/SSE, multi-block upstream text
+merge, tool round-trip, streaming tool call, error envelope).

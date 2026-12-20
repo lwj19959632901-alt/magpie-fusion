@@ -339,6 +339,34 @@ function sseFetch(body, { withBody = false } = {}) {
   return fn;
 }
 
+/**
+ * A fetch that answers with the given SSE chunks streamed in order (strings
+ * are UTF-8 encoded; Uint8Array chunks are passed through verbatim). With
+ * `iterable: true` the body is an async iterable instead of a ReadableStream,
+ * which is the other transport branch pumpSseBody must feed identically.
+ */
+function chunkedSseFetch(chunks, { iterable = false } = {}) {
+  const encoder = new TextEncoder();
+  const payload = chunks.map((chunk) => (typeof chunk === "string" ? encoder.encode(chunk) : chunk));
+  return async () => ({
+    ok: true,
+    status: 200,
+    text: async () => chunks.map((chunk) => (typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk))).join(""),
+    body: iterable
+      ? {
+          async *[Symbol.asyncIterator]() {
+            for (const chunk of chunks) yield chunk;
+          },
+        }
+      : new ReadableStream({
+          start(controller) {
+            for (const chunk of payload) controller.enqueue(chunk);
+            controller.close();
+          },
+        }),
+  });
+}
+
 test("stream: text deltas fire in order and the aggregate is the same shape as the buffered call", async () => {
   const deltas = [];
   const fetchImpl = sseFetch(streamBody());
@@ -846,6 +874,281 @@ test("stream: a throwing onTextDelta is the caller's own error, not an upstream 
       fetchImpl: sseFetch(streamBody()),
     }),
     (err) => err.message === "client sink is gone" && err.code === undefined,
+  );
+});
+
+// ---- incremental SSE parsing: chunk-boundary edge cases --------------------
+
+test("stream: CRLF frame terminators split across chunks collapse like in-chunk CRLF", async () => {
+  const crlfBody = streamBody().replace(/\n/g, "\r\n");
+  // Cut after every CR: every CRLF in the body (line endings and the
+  // "\r\n\r\n" blank line between frames) spans two chunks, with "\r" at the
+  // tail of one chunk and "\n" at the head of the next.
+  const chunks = crlfBody.split(/(?<=\r)/);
+  assert.ok(chunks.length > 20 && chunks.some((c) => c.endsWith("\r")) && chunks.some((c) => c.startsWith("\n")));
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: chunkedSseFetch(chunks),
+  });
+  assert.deepEqual(deltas, ["先", "读文件"]);
+  assert.equal(result.text, "先读文件");
+  assert.equal(result.stopReason, "tool_use");
+  assert.deepEqual(result.content, [
+    { type: "text", text: "先读文件" },
+    { type: "tool_use", id: "toolu_1", name: "Read", input: { path: "a.mjs" } },
+  ]);
+});
+
+test("stream: a lone CR at a chunk tail stays literal content when no LF follows", async () => {
+  // CR is legal JSON whitespace; the chunk cut lands right after it. If the
+  // held-back CR were dropped or turned into a line break, the payload would
+  // split across lines and fail to parse.
+  const deltaFrame = 'event: content_block_delta\ndata: {"index":0,\r"delta":{"type":"text_delta","text":"尾"}}\n\n';
+  const cut = deltaFrame.indexOf("\r") + 1;
+  const chunks = [
+    frame("message_start", { type: "message_start", message: { id: "msg_cr_tail", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    deltaFrame.slice(0, cut),
+    deltaFrame.slice(cut),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ];
+  for (const iterable of [false, true]) {
+    const deltas = [];
+    const result = await callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      onTextDelta: (text) => deltas.push(text),
+      fetchImpl: chunkedSseFetch(chunks, { iterable }),
+    });
+    assert.deepEqual(deltas, ["尾"], `the literal CR survives the chunk seam (iterable=${iterable})`);
+    assert.equal(result.text, "尾");
+    assert.equal(result.stopReason, "end_turn");
+  }
+});
+
+test("stream: a lone CR inside a line is not a line terminator", async () => {
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_cr_mid", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    'event: content_block_delta\ndata: {"index":0,\r"delta":{"type":"text_delta","text":"中"}}\n\n',
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: chunkedSseFetch([body]),
+  });
+  assert.deepEqual(deltas, ["中"]);
+  assert.equal(result.text, "中");
+});
+
+test("stream: a large frame spanning many chunks is reassembled intact", async () => {
+  const big = "大".repeat(50_000);
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_big", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    "event: content_block_delta\ndata: " + JSON.stringify({ index: 0, delta: { type: "text_delta", text: big } }) + "\n\n",
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 20_000 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  const chunks = [];
+  for (let i = 0; i < body.length; i += 101) chunks.push(body.slice(i, i + 101));
+  assert.ok(chunks.length > 500);
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: chunkedSseFetch(chunks),
+  });
+  assert.equal(deltas.length, 1);
+  assert.equal(deltas[0], big);
+  assert.equal(result.text, big);
+});
+
+test("stream: a chunk carrying several complete frames dispatches every frame in order", async () => {
+  const frames = [
+    frame("message_start", { type: "message_start", message: { id: "msg_multi", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "一" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "二" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ];
+  const layouts = [
+    [frames.join("")], // one chunk carrying the whole turn
+    [frames.slice(0, 4).join(""), frames.slice(4).join("")], // two chunks, several frames each
+  ];
+  for (const chunks of layouts) {
+    const deltas = [];
+    const result = await callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      onTextDelta: (text) => deltas.push(text),
+      fetchImpl: chunkedSseFetch(chunks),
+    });
+    assert.deepEqual(deltas, ["一", "二"]);
+    assert.equal(result.text, "一二");
+    assert.equal(result.stopReason, "end_turn");
+  }
+});
+
+test("stream: an EOF residual frame without a terminating blank line is still dispatched", async () => {
+  // The final message_stop frame arrives without its trailing blank line;
+  // EOF flushes the residual buffer as one last frame (existing fallback).
+  const body = streamBody().replace(/\n\n$/, "\n");
+  assert.ok(body.endsWith("\n") && !body.endsWith("\n\n"));
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: chunkedSseFetch([body.slice(0, -7), body.slice(-7)]),
+  });
+  assert.deepEqual(deltas, ["先", "读文件"]);
+  assert.equal(result.text, "先读文件");
+  assert.equal(result.stopReason, "tool_use");
+});
+
+test("stream: an EOF residual frame with unparsable JSON is still a mid-stream error", async () => {
+  const body =
+    frame("message_start", { type: "message_start", message: { id: "msg_res_bad", role: "assistant", model: "m", usage: { input_tokens: 1 } } }) +
+    'event: content_block_delta\ndata: {"index":0,"delta":\n';
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      fetchImpl: chunkedSseFetch([body]),
+    }),
+    (err) => err.code === "llm_upstream_stream_error" && /JSON/.test(err.message),
+  );
+});
+
+test("stream: frames after message_stop are ignored within a chunk and later chunks are never read", async () => {
+  const frames = [
+    frame("message_start", { type: "message_start", message: { id: "msg_early", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "前" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ];
+  const late = frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "后" } });
+  const chunks = [
+    frames.join("") + late, // message_stop and the late frame in the same chunk
+    late + frame("message_stop", { type: "message_stop" }), // a later chunk that must never be read
+  ];
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: chunkedSseFetch(chunks),
+  });
+  assert.deepEqual(deltas, ["前"]);
+  assert.equal(result.text, "前");
+});
+
+test("stream: a no-frame buffered JSON answer delivered as body chunks still takes the fallback", async () => {
+  const message = {
+    id: "msg_buffered_stream",
+    type: "message",
+    role: "assistant",
+    model: "m",
+    content: [{ type: "text", text: "分段缓冲" }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 2, output_tokens: 4 },
+  };
+  const raw = JSON.stringify(message);
+  const chunks = [];
+  for (let i = 0; i < raw.length; i += 37) chunks.push(raw.slice(i, i + 37));
+  const deltas = [];
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    onTextDelta: (text) => deltas.push(text),
+    fetchImpl: chunkedSseFetch(chunks),
+  });
+  assert.deepEqual(deltas, []);
+  assert.equal(result.text, "分段缓冲");
+  assert.equal(result.stopReason, "end_turn");
+  assert.deepEqual(result.usage, { input_tokens: 2, output_tokens: 4 });
+});
+
+test("stream: a large frame delivered byte by byte touches linear characters, not the whole buffer per chunk", async () => {
+  // Regression tripwire for the old per-chunk whole-buffer replace/rescan
+  // (O(n²) on fragmented streams): count the characters handed to the SSE
+  // parser's String#replace(/\r\n/g) and String#indexOf("\n\n") calls — a
+  // whole-buffer rescan per chunk sums to ~n², an incremental scan to ~2n.
+  const big = "x".repeat(30_000);
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_perf", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    "event: content_block_delta\ndata: " + JSON.stringify({ index: 0, delta: { type: "text_delta", text: big } }) + "\n\n",
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 30_000 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  const encoded = new TextEncoder().encode(body);
+  const originalReplace = String.prototype.replace;
+  const originalIndexOf = String.prototype.indexOf;
+  let scanned = 0;
+  String.prototype.replace = function (pattern, ...rest) {
+    if (pattern instanceof RegExp && pattern.source === "\\r\\n" && pattern.flags === "g") scanned += this.length;
+    return originalReplace.call(this, pattern, ...rest);
+  };
+  String.prototype.indexOf = function (search, fromIndex) {
+    if (search === "\n\n") scanned += this.length;
+    return originalIndexOf.call(this, search, fromIndex);
+  };
+  let result;
+  try {
+    result = await callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      stream: true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => body,
+        // An async-iterable transport (the node:http branch of pumpSseBody):
+        // every byte is its own chunk of one growing unframed frame.
+        body: {
+          async *[Symbol.asyncIterator]() {
+            for (let i = 0; i < encoded.length; i++) yield encoded.subarray(i, i + 1);
+          },
+        },
+      }),
+    });
+  } finally {
+    String.prototype.replace = originalReplace;
+    String.prototype.indexOf = originalIndexOf;
+  }
+  assert.equal(result.text, big);
+  assert.ok(
+    scanned < 20 * encoded.length,
+    `SSE scan touched ${scanned} characters for a ${encoded.length}-byte byte-per-chunk frame (quadratic rescan?)`,
   );
 });
 
