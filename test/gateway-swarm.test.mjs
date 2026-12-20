@@ -2814,6 +2814,32 @@ test("non-switchable coordinator LLM error returns a 502 JSON error; switchable 
   h3.store.close();
 });
 
+test("coordinator refusal: the gateway HTTP status and retry headers reach the response", async () => {
+  const h = makeHarness({
+    handler: async () => {
+      throw fusionError("llm_upstream_status", "p-lead/lead-model 返回 HTTP 429", {
+        status: 429,
+        retryAfterMs: 45_000,
+        shouldRetry: false,
+        retryHeaders: { "retry-after": "45", "x-should-retry": "false", "x-internal": "drop-me" },
+      });
+    },
+  });
+  try {
+    const t = await sendTurn(h, { messages: [{ role: "user", content: "hello" }] });
+    assert.equal(t.sink.status, 429);
+    assert.equal(t.result.status, 429);
+    assert.equal(t.sink.headers["content-type"], "application/json; charset=utf-8");
+    assert.equal(t.sink.headers["retry-after"], "45");
+    assert.equal(t.sink.headers["x-should-retry"], "false");
+    assert.equal(t.sink.headers["x-internal"], undefined);
+    assert.match(t.json.error.message, /Swarm coordinator 调用失败/);
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
 test("swarm_spawn workerModel resolves via resolveRoute and rejects self/missing models atomically", async () => {
   const state = { lead: 0, spawnError: null, workerCalls: 0 };
   const resolveRoute = (spec) => {

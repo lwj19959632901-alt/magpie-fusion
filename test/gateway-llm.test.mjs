@@ -8,7 +8,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { DEFAULT_LLM_TIMEOUT_MS, callMessages } from "../gateway/llm.mjs";
+import { fusionError } from "../src/paths.mjs";
+import { DEFAULT_LLM_TIMEOUT_MS, callMessages, gatewayErrorResponse, gatewayRetryHints } from "../gateway/llm.mjs";
 
 const ROUTE = { providerId: "p-lead", modelId: "lead-model", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k" };
 const MESSAGES = [{ role: "user", content: "hi" }];
@@ -107,6 +108,67 @@ test("a non-2xx upstream surfaces llm_upstream_status; a bad body llm_upstream_i
       fetchImpl: async () => ({ ok: true, status: 200, text: async () => "not json" }),
     }),
     (err) => err.code === "llm_upstream_invalid_json",
+  );
+});
+
+test("gatewayRetryHints: parses Retry-After seconds/date, prefers Retry-After-Ms, reads X-Should-Retry", () => {
+  const nowMs = Date.UTC(2026, 11, 20, 0, 0, 0);
+  assert.deepEqual(gatewayRetryHints(undefined), {});
+  assert.deepEqual(gatewayRetryHints({}), {});
+  assert.deepEqual(gatewayRetryHints({ "Retry-After": "120" }, { nowMs }), {
+    retryHeaders: { "retry-after": "120" },
+    retryAfterMs: 120_000,
+  });
+  assert.deepEqual(gatewayRetryHints({ "Retry-After": new Date(nowMs + 90_000).toUTCString() }, { nowMs }), {
+    retryHeaders: { "retry-after": new Date(nowMs + 90_000).toUTCString() },
+    retryAfterMs: 90_000,
+  });
+  assert.deepEqual(
+    gatewayRetryHints(new Headers({ "retry-after": "120", "retry-after-ms": "8000", "x-should-retry": "false" }), { nowMs }),
+    {
+      retryHeaders: { "retry-after": "120", "retry-after-ms": "8000", "x-should-retry": "false" },
+      retryAfterMs: 8000,
+      shouldRetry: false,
+    },
+  );
+  assert.deepEqual(gatewayRetryHints({ "x-should-retry": "TRUE" }, { nowMs }), {
+    retryHeaders: { "x-should-retry": "TRUE" },
+    shouldRetry: true,
+  });
+});
+
+test("gatewayErrorResponse: keeps a real HTTP status and whitelisted retry headers only", () => {
+  const err = fusionError("llm_upstream_status", "returned 404", {
+    status: 404,
+    retryHeaders: { "Retry-After": "45", "X-Should-Retry": "false", "set-cookie": "secret=1" },
+  });
+  assert.deepEqual(gatewayErrorResponse(err), {
+    status: 404,
+    headers: { "retry-after": "45", "x-should-retry": "false" },
+  });
+  assert.deepEqual(gatewayErrorResponse(fusionError("llm_timeout", "slow")), { status: 502, headers: {} });
+  assert.deepEqual(gatewayErrorResponse(fusionError("llm_upstream_status", "bad", { status: 200 })), { status: 502, headers: {} });
+});
+
+test("callMessages non-2xx carries gateway retry hints on the error", async () => {
+  await assert.rejects(
+    callMessages({
+      route: ROUTE,
+      messages: MESSAGES,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 429,
+        headers: new Headers({ "Retry-After": "30", "X-Should-Retry": "false" }),
+        text: async () => "rate limited",
+      }),
+    }),
+    (err) =>
+      err.code === "llm_upstream_status" &&
+      err.details?.status === 429 &&
+      err.details?.retryAfterMs === 30_000 &&
+      err.details?.shouldRetry === false &&
+      err.details?.retryHeaders?.["retry-after"] === "30" &&
+      err.details?.retryHeaders?.["x-should-retry"] === "false",
   );
 });
 

@@ -8,12 +8,23 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.17.0` (user-facing name **Weave**; repo/package name
+- Version: `0.18.0` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `fusion`, model prefix `fusion/*`, data dir
   `~/.magpie-fusion` and SQLite schema stay compatible — no migration for 0.13
   users.)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
+
+## Magpie gateway retry-contract adaptation (0.18.0)
+
+Adapted to Magpie 0.1.6860–0.1.6870 gateway model-unserved refusal caching (#2780) and its unified retry hints:
+
+- **Header passthrough**: `httpJsonFetch` returns the upstream response headers on both buffered and SSE paths; `callMessages` parses `Retry-After` (seconds or HTTP-date), `Retry-After-Ms` (takes priority) and `X-Should-Retry` into `llm_upstream_status` error details as `retryAfterMs` / `shouldRetry` / `retryHeaders` (only that three-header whitelist).
+- **Lead cooldown and terminal errors**: a switchable failure benches the route for `max(leadCooldownMs, Retry-After)` while `leadCooldownMs: 0` still disables the bench entirely. When all Lead routes fail, the terminal error keeps the last route's real upstream HTTP status and retry headers (falls back to 502 when absent).
+- **Advisor / Swarm**: terminal Main and Coordinator call failures also write the real upstream status and retry headers to the response; Swarm multi-route failures propagate the last route's status and retry headers.
+- **Worker retry**: the bounded transport retry honors gateway hints — `X-Should-Retry: false` or a positive `Retry-After` suppresses the retry; unhinted 5xx/timeout/unreachable still retries once.
+- **OpenAI-compatible dialect**: `adaptResponse` preserves response headers (including `Retry-After` / `X-Should-Retry`) when rewriting a JSON error body, only updating `content-type` and dropping `content-length`.
+- **Boundary**: once an SSE stream has started, an error can only end as `event: error` — HTTP status and headers can no longer change. A fast failure before the first SSE byte still returns a JSON error with the real status and retry headers.
 
 ## Magpie 0.1.6852–0.1.6855 compatibility (0.16.0)
 
@@ -136,5 +147,5 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
-Measured for 0.17.0 (2026-12-20): engine/workflow layer `336/336` pass, plugin
+Measured for 0.18.0 (2026-12-20): engine/workflow layer `347/347` pass, plugin
 layer `269/269` pass, `git diff --check` clean.

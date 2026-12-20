@@ -85,7 +85,7 @@ test("httpJsonFetch: without stream the body is buffered and no body field is ex
   const { url } = await startServer(t, (req, res) => {
     readRequest(req).then(() => {
       const raw = JSON.stringify({ id: "msg_json", content: [{ type: "text", text: "ok" }] });
-      res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(raw) });
+      res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(raw), "x-gateway-probe": "buffered" });
       res.end(raw);
     });
   });
@@ -93,6 +93,7 @@ test("httpJsonFetch: without stream the body is buffered and no body field is ex
   assert.equal(res.ok, true);
   assert.equal(res.status, 200);
   assert.equal("body" in res, false, "the buffered path exposes no stream");
+  assert.equal(res.headers["x-gateway-probe"], "buffered", "buffered responses carry the gateway headers");
   assert.deepEqual(JSON.parse(await res.text()), { id: "msg_json", content: [{ type: "text", text: "ok" }] });
 });
 
@@ -103,7 +104,7 @@ test("httpJsonFetch: with stream the promise settles on the headers and body is 
   });
   const { url } = await startServer(t, async (req, res) => {
     await readRequest(req);
-    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.writeHead(200, { "content-type": "text/event-stream", "retry-after": "7", "x-should-retry": "false" });
     res.write(frame("message_start", { type: "message_start", message: { id: "msg_headers_first", role: "assistant", model: "m" } }));
     // The first frame is out, the rest is withheld: a headers-first promise
     // must already have settled by now.
@@ -115,6 +116,8 @@ test("httpJsonFetch: with stream the promise settles on the headers and body is 
   assert.equal(res.ok, true);
   assert.equal(res.status, 200);
   assert.equal(typeof res.body?.[Symbol.asyncIterator], "function", "body is the IncomingMessage");
+  assert.equal(res.headers["retry-after"], "7", "headers-first responses carry the gateway headers");
+  assert.equal(res.headers["x-should-retry"], "false");
   assert.equal(typeof res.text, "function");
 
   const first = await res.body[Symbol.asyncIterator]().next();
@@ -140,13 +143,41 @@ test("httpJsonFetch: a streamed response is fully readable through body", async 
 test("httpJsonFetch: a non-2xx streamed response still reports ok/status", async (t) => {
   const { url } = await startServer(t, async (req, res) => {
     await readRequest(req);
-    res.writeHead(429, { "content-type": "application/json" });
+    res.writeHead(429, { "content-type": "application/json", "retry-after": "9", "x-should-retry": "false" });
     res.end("rate limited");
   });
   const res = await httpJsonFetch(url, { method: "POST", headers: {}, body: "{}", stream: true });
   assert.equal(res.ok, false);
   assert.equal(res.status, 429);
+  assert.equal(res.headers["retry-after"], "9", "non-2xx streamed responses keep retry headers");
+  assert.equal(res.headers["x-should-retry"], "false");
   assert.equal(await res.text(), "rate limited");
+});
+
+test("callMessages over httpJsonFetch: a gateway refusal carries status and retry hints", async (t) => {
+  const { url } = await startServer(t, async (req, res) => {
+    await readRequest(req);
+    res.writeHead(404, {
+      "content-type": "application/json",
+      "retry-after": "42",
+      "x-should-retry": "false",
+    });
+    res.end(JSON.stringify({ type: "error", error: { type: "not_found_error", message: "model not served" } }));
+  });
+  await assert.rejects(
+    callMessages({
+      route: { ...ROUTE, baseUrl: url.replace("/v1/messages", "") },
+      messages: [{ role: "user", content: "hi" }],
+      fetchImpl: httpJsonFetch,
+    }),
+    (err) =>
+      err.code === "llm_upstream_status" &&
+      err.details?.status === 404 &&
+      err.details?.retryAfterMs === 42_000 &&
+      err.details?.shouldRetry === false &&
+      err.details?.retryHeaders?.["retry-after"] === "42" &&
+      err.details?.retryHeaders?.["x-should-retry"] === "false",
+  );
 });
 
 test("callMessages over httpJsonFetch: stream:true delivers deltas and the same aggregate", async (t) => {

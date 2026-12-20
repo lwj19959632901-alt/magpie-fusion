@@ -535,7 +535,12 @@ export async function adaptResponse({ response, dialect } = {}) {
       return response;
     }
     const out = body?.type === "error" ? openAiErrorBody(body) : openAiCompletionBody(body);
-    return Response.json(out, { status: response.status });
+    // Preserve the gateway's retry headers (Retry-After, X-Should-Retry) on
+    // the rewritten JSON body; its length and content-type are ours now.
+    const headers = new Headers(response.headers);
+    headers.delete("content-length");
+    headers.set("content-type", "application/json; charset=utf-8");
+    return new Response(JSON.stringify(out), { status: response.status, headers });
   }
   throw new Error(`openai dialect cannot adapt response content-type ${contentType || "(none)"}`);
 }

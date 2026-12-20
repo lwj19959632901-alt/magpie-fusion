@@ -52,13 +52,18 @@ export const DEFAULT_RETRY_DELAY_MS = 200;
  * network unreachable, the per-call fuse timing out, and an HTTP status >= 500
  * qualify. Client aborts, malformed bodies, stream-protocol failures and 4xx
  * answers are deterministic and must never be retried (a 429 in particular
- * would just burn the rate limit again). Conservative by design: a
- * llm_upstream_status without a numeric status is not retried.
+ * would just burn the rate limit again). A gateway X-Should-Retry: false or a
+ * positive Retry-After also wins over the sub-second bounded retry: the
+ * upstream asked not to be retried or named a wait this budget cannot honor.
+ * Conservative by design: a llm_upstream_status without a numeric status is
+ * not retried.
  */
 function isTransientTransportError(err, signal) {
   if (signal?.aborted) return false;
   const code = err?.code;
   if (code === "AbortError" || code === "llm_aborted" || err?.name === "AbortError") return false;
+  if (err?.details?.shouldRetry === false) return false;
+  if (Number.isFinite(err?.details?.retryAfterMs) && err.details.retryAfterMs > 0) return false;
   if (code === "llm_upstream_unreachable" || code === "llm_timeout") return true;
   if (code === "llm_upstream_status") {
     const status = err?.details?.status ?? err?.status ?? null;

@@ -44,7 +44,7 @@
 import { randomUUID } from "node:crypto";
 
 import { fusionError } from "../src/paths.mjs";
-import { callMessages } from "./llm.mjs";
+import { callMessages, gatewayErrorResponse } from "./llm.mjs";
 import { loadPrompts } from "./prompts.mjs";
 import {
   FUSION_TOOLS,
@@ -445,7 +445,7 @@ function routeLabel(route) {
   return `${route?.providerId ?? "-"}/${route?.modelId ?? "-"}`;
 }
 
-function sendAnthropicError(sink, status, type, message) {
+function sendAnthropicError(sink, status, type, message, headers = {}) {
   if (sink.headersSent) {
     try {
       sink.end();
@@ -455,7 +455,12 @@ function sendAnthropicError(sink, status, type, message) {
     return;
   }
   const body = JSON.stringify({ type: "error", error: { type, message } });
-  sink.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) });
+  const extra = headers && typeof headers === "object" ? headers : {};
+  sink.writeHead(status, {
+    ...extra,
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+  });
   sink.end(body);
 }
 
@@ -2320,6 +2325,7 @@ export function createSwarmCoordinator(options = {}) {
     const sticky = session.leadStickyRoute;
     const ordered = sticky ? [sticky, ...leadRoutes.filter((route) => route !== sticky)] : leadRoutes;
     const failures = [];
+    const failedErrors = [];
     for (let index = 0; index < ordered.length; index += 1) {
       const route = ordered[index];
       try {
@@ -2340,6 +2346,7 @@ export function createSwarmCoordinator(options = {}) {
       } catch (err) {
         if (!SWITCHABLE_ERROR_CODES.has(err?.code)) throw err;
         failures.push({ route: routeLabel(route), message: String(err?.message ?? err) });
+        failedErrors.push(err);
         if (index === ordered.length - 1) break;
         const next = ordered[index + 1];
         log(`swarm lead failover ${routeLabel(route)} → ${routeLabel(next)}: ${err?.message ?? err}`);
@@ -2350,12 +2357,16 @@ export function createSwarmCoordinator(options = {}) {
         });
       }
     }
+    const terminal = gatewayErrorResponse(failedErrors[failedErrors.length - 1], 502);
+    const details = { failures };
+    if (terminal.status !== 502) details.status = terminal.status;
+    if (Object.keys(terminal.headers).length) details.retryHeaders = terminal.headers;
     throw fusionError(
       "lead_all_routes_failed",
       `全部 lead 路由已试尽（${failures.map((failure) => failure.route).join(" → ")}）：${failures
         .map((failure) => `${failure.route}：${failure.message}`)
         .join("；")}`,
-      { failures },
+      details,
     );
   }
 
@@ -2428,8 +2439,8 @@ export function createSwarmCoordinator(options = {}) {
     return { ...result, aborted: false };
   }
 
-  function respondError(sink, parsed, status, type, message) {
-    sendAnthropicError(sink, status, type, message);
+  function respondError(sink, parsed, status, type, message, headers = {}) {
+    sendAnthropicError(sink, status, type, message, headers);
     return { status, events: [], bytes: 0, aborted: false };
   }
 
@@ -2459,7 +2470,8 @@ export function createSwarmCoordinator(options = {}) {
           message: String(err?.message ?? err),
           code: err?.code ?? null,
         });
-        return respondError(sink, parsed, 502, "api_error", `Swarm coordinator 调用失败：${err?.message ?? err}`);
+        const terminal = gatewayErrorResponse(err, 502);
+        return respondError(sink, parsed, terminal.status, "api_error", `Swarm coordinator 调用失败：${err?.message ?? err}`, terminal.headers);
       }
       addUsage(emit.usage, response.usage);
       const content = Array.isArray(response.content) ? response.content : [];

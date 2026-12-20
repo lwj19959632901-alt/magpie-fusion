@@ -76,7 +76,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import { fusionError } from "../src/paths.mjs";
-import { callMessages } from "./llm.mjs";
+import { callMessages, gatewayErrorResponse } from "./llm.mjs";
 import { loadPrompts } from "./prompts.mjs";
 import {
   createSessionBridge,
@@ -704,7 +704,14 @@ function routeLabel(route) {
   return `${route.providerId}/${route.modelId}`;
 }
 
-function sendAnthropicError(sink, status, type, message) {
+/** A gateway Retry-After may outlast leadCooldownMs; never shorten the base bench. */
+function cooldownMsForFailure(err, baseMs) {
+  if (!(baseMs > 0)) return 0;
+  const hinted = Number(err?.details?.retryAfterMs);
+  return Number.isFinite(hinted) && hinted > baseMs ? Math.ceil(hinted) : baseMs;
+}
+
+function sendAnthropicError(sink, status, type, message, headers = {}) {
   if (sink.headersSent) {
     try {
       sink.end();
@@ -714,7 +721,12 @@ function sendAnthropicError(sink, status, type, message) {
     return;
   }
   const body = JSON.stringify({ type: "error", error: { type, message } });
-  sink.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) });
+  const extra = headers && typeof headers === "object" ? headers : {};
+  sink.writeHead(status, {
+    ...extra,
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+  });
   sink.end(body);
 }
 
@@ -1414,8 +1426,8 @@ export function createCoordinator(options = {}) {
     return { ...result, aborted: false };
   }
 
-  function respondError(sink, parsed, status, type, message) {
-    sendAnthropicError(sink, status, type, message);
+  function respondError(sink, parsed, status, type, message, headers = {}) {
+    sendAnthropicError(sink, status, type, message, headers);
     return { status, events: [], bytes: 0, aborted: false };
   }
 
@@ -1470,6 +1482,7 @@ export function createCoordinator(options = {}) {
     // (with one log line) when every route is benched.
     const order = config.leadCooldownMs > 0 ? aliveLeadRoutes(ordered) : ordered;
     const failures = [];
+    const failedErrors = [];
     for (let index = 0; index < order.length; index += 1) {
       const route = order[index];
       const startedMs = Date.now();
@@ -1500,10 +1513,13 @@ export function createCoordinator(options = {}) {
         if (!SWITCHABLE_LEAD_ERROR_CODES.has(code)) throw err;
         const durationMs = Date.now() - startedMs;
         failures.push({ route: routeLabel(route), message: String(err?.message ?? err) });
+        failedErrors.push(err);
         // Switchable failure: bench the route so the NEXT turn does not pay it
         // again. Also applied when it is the last route — the failure is real
-        // even though nothing was switched to.
-        if (config.leadCooldownMs > 0) routeCooldown.set(routeLabel(route), nowMs() + config.leadCooldownMs);
+        // even though nothing was switched to. A gateway Retry-After extends
+        // the bench past the base cooldown rather than being ignored.
+        const cooldownMs = cooldownMsForFailure(err, config.leadCooldownMs);
+        if (cooldownMs > 0) routeCooldown.set(routeLabel(route), nowMs() + cooldownMs);
         if (index === order.length - 1) break;
         const next = order[index + 1];
         log(`lead failover ${routeLabel(route)} → ${routeLabel(next)} after ${durationMs} ms: ${err?.message ?? err}`);
@@ -1552,7 +1568,11 @@ export function createCoordinator(options = {}) {
     }
     const tried = failures.map((failure) => failure.route).join(" → ");
     const detail = failures.map((failure) => `${failure.route}：${failure.message}`).join("；");
-    throw fusionError("lead_all_routes_failed", `全部 lead 路由已试尽（${tried}）：${detail}`, { failures });
+    const terminal = gatewayErrorResponse(failedErrors[failedErrors.length - 1], 502);
+    const details = { failures };
+    if (terminal.status !== 502) details.status = terminal.status;
+    if (Object.keys(terminal.headers).length) details.retryHeaders = terminal.headers;
+    throw fusionError("lead_all_routes_failed", `全部 lead 路由已试尽（${tried}）：${detail}`, details);
   }
 
   async function driveLead({ session, parsed, sink, signal, streamDeltas = false }) {
@@ -1649,7 +1669,8 @@ export function createCoordinator(options = {}) {
           if (sink.destroyed && !sink.writableEnded) abortSession(session.key, "client_aborted");
           return { ...failResult, aborted: false };
         }
-        return respondError(sink, parsed, 502, "api_error", `Fusion lead 调用失败：${err?.message ?? err}`);
+        const terminal = gatewayErrorResponse(err, 502);
+        return respondError(sink, parsed, terminal.status, "api_error", `Fusion lead 调用失败：${err?.message ?? err}`, terminal.headers);
       }
       addUsage(emit.usage, response.usage);
       recordLeadStepUsage({ session, response, step: step + 1 });

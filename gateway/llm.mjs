@@ -76,6 +76,88 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/** The three retry headers Magpie's gateway contract (and vendor SDKs) read. */
+const GATEWAY_RETRY_HEADERS = Object.freeze(["retry-after", "retry-after-ms", "x-should-retry"]);
+
+function responseHeader(headers, name) {
+  if (!headers) return "";
+  if (typeof headers.get === "function") {
+    const value = headers.get(name);
+    return typeof value === "string" ? value.trim() : "";
+  }
+  if (Array.isArray(headers)) {
+    for (const pair of headers) {
+      if (Array.isArray(pair) && String(pair[0] ?? "").toLowerCase() === name) return String(pair[1] ?? "").trim();
+    }
+    return "";
+  }
+  if (typeof headers === "object") {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() !== name) continue;
+      if (Array.isArray(value)) return String(value[0] ?? "").trim();
+      return String(value ?? "").trim();
+    }
+  }
+  return "";
+}
+
+function retryAfterMsOf(value, nowMs) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return undefined;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1000);
+  const date = Date.parse(raw);
+  if (!Number.isFinite(date)) return undefined;
+  return Math.max(0, date - nowMs);
+}
+
+/**
+ * Parse the local Magpie gateway's retry contract out of response headers:
+ * `Retry-After` (seconds or HTTP-date), `Retry-After-Ms` (preferred, as the
+ * vendor SDKs read it first) and `X-Should-Retry`. Returns {} when none is
+ * present; otherwise { retryAfterMs?, shouldRetry?, retryHeaders } where
+ * retryHeaders keeps only the whitelisted raw values for forwarding.
+ */
+export function gatewayRetryHints(headers, { nowMs = Date.now() } = {}) {
+  const retryHeaders = {};
+  for (const name of GATEWAY_RETRY_HEADERS) {
+    const value = responseHeader(headers, name);
+    if (value) retryHeaders[name] = value;
+  }
+  if (!Object.keys(retryHeaders).length) return {};
+  const hints = { retryHeaders };
+  const fromMs = Number(retryHeaders["retry-after-ms"]);
+  if (retryHeaders["retry-after-ms"] !== undefined && Number.isFinite(fromMs) && fromMs >= 0) {
+    hints.retryAfterMs = Math.ceil(fromMs);
+  } else {
+    const after = retryAfterMsOf(retryHeaders["retry-after"], nowMs);
+    if (after !== undefined) hints.retryAfterMs = after;
+  }
+  const should = String(retryHeaders["x-should-retry"] ?? "").trim().toLowerCase();
+  if (should === "false") hints.shouldRetry = false;
+  else if (should === "true") hints.shouldRetry = true;
+  return hints;
+}
+
+/**
+ * The HTTP outcome a failed upstream call should present to its client: the
+ * real upstream status when it is an HTTP error, else fallbackStatus, plus the
+ * whitelisted retry headers (never arbitrary headers from another hop).
+ */
+export function gatewayErrorResponse(err, fallbackStatus = 502) {
+  const details = isPlainObject(err?.details) ? err.details : {};
+  const status =
+    Number.isInteger(details.status) && details.status >= 400 && details.status <= 599 ? details.status : fallbackStatus;
+  const headers = {};
+  if (isPlainObject(details.retryHeaders)) {
+    for (const name of GATEWAY_RETRY_HEADERS) {
+      const value = responseHeader(details.retryHeaders, name);
+      if (value) headers[name] = value;
+    }
+  }
+  return { status, headers };
+}
+
 /** The one return shape both the buffered and the streaming path produce. */
 function aggregateResult(message, { route, url, durationMs }) {
   const content = Array.isArray(message.content) ? message.content : [];
@@ -716,6 +798,7 @@ export async function callMessages(options = {}) {
   // A non-2xx status is the answer whatever the body turned out to be; only
   // the fuse and the caller's abort outrank it.
   if (!res.ok) {
+    const retryHints = gatewayRetryHints(res.headers);
     let raw = "";
     try {
       raw = await read(res.text());
@@ -735,6 +818,7 @@ export async function callMessages(options = {}) {
       model: route.modelId,
       body: raw.slice(0, 2000),
       durationMs,
+      ...retryHints,
     });
   }
 

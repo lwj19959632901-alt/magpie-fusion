@@ -12,6 +12,17 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 `fusion/*`，所以已有 Magpie 配置、模型选择器里的 `fusion/...` 与数据目录
 `~/.magpie-fusion/` 无需迁移。
 
+## Magpie 网关重试契约适配（0.18.0）
+
+针对 Magpie 0.1.6860–0.1.6870 网关的模型未服务拒答缓存（#2780）与统一重试提示：
+
+- **响应头透传**：`httpJsonFetch` 把上游响应的原始 headers 一并返回（缓冲与 SSE 流两条路径），`callMessages` 从 `Retry-After`（秒或 HTTP-date）、`Retry-After-Ms`（优先）与 `X-Should-Retry` 解析重试提示，写入 `llm_upstream_status` 的 `retryAfterMs` / `shouldRetry` / `retryHeaders`（仅白名单三项）。
+- **Lead 冷却与终态错误**：可切换失败的冷却时长取 `max(leadCooldownMs, Retry-After)`；`leadCooldownMs: 0` 仍完全关闭冷却。全部 Lead 路由失败时，终态错误保留最后一条路由的真实上游 HTTP 状态码和重试头（无状态时仍 502）。
+- **Advisor / Swarm**：Main 与 Coordinator 的终态调用失败同样把真实上游状态码与重试头写回响应；Swarm 多路由失败透传最后一条路由的状态码与重试头。
+- **Worker 重试**：有界传输重试遵循网关提示——`X-Should-Retry: false` 或正数 `Retry-After` 时不再重试；无提示的 5xx/超时/不可达仍重试一次。
+- **OpenAI 兼容方言**：`adaptResponse` 改写 JSON 错误体时保留原有响应头（含 `Retry-After` / `X-Should-Retry`），仅更新 `content-type` / 移除 `content-length`。
+- **边界**：SSE 流已启动后的错误只能以 `event: error` 结束，无法再改 HTTP 状态码/响应头；SSE 尚未输出首个字节前的快速失败仍返回带真实状态码与重试头的 JSON 错误。
+
 ## Magpie 0.1.6852–0.1.6855 适配（0.16.0）
 
 - 面板 `titles` 与登录方式 `labels` 本地化（zh / zh-TW / en）；清单新增内嵌 SVG `magpie.icon`，provider 配置带 `website` 链接（`...was` 允许已有配置覆盖）。
@@ -654,11 +665,11 @@ usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里
   转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
   把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
 
-## 测试（0.17.0）
+## 测试（0.18.0）
 
 ```bash
 # 仓库根：引擎/工作流层
-node --test test/*.test.mjs                        # 336/336 pass
+node --test test/*.test.mjs                        # 347/347 pass
 # 本目录：插件层
 node --test test/*.test.mjs                        # 269/269 pass
 ```

@@ -114,6 +114,25 @@ test("worker retry: non-retryable errors are attempted exactly once", async () =
   }
 });
 
+test("worker retry: gateway no-retry and positive Retry-After hints suppress the bounded retry", async () => {
+  const hinted = [
+    ["X-Should-Retry:false on 503", fusionError("llm_upstream_status", "返回 HTTP 503", { status: 503, shouldRetry: false })],
+    ["Retry-After on 503", fusionError("llm_upstream_status", "返回 HTTP 503", { status: 503, retryAfterMs: 120_000 })],
+    ["Retry-After on 429", fusionError("llm_upstream_status", "返回 HTTP 429", { status: 429, retryAfterMs: 1_000 })],
+    ["timeout with Retry-After", fusionError("llm_timeout", "timed out", { retryAfterMs: 500 })],
+  ];
+  for (const [label, err] of hinted) {
+    const { loop, calls } = makeLoop([err, textResponse("must not be reached")]);
+    const outcome = await loop.step();
+    assert.equal(calls.length, 1, label);
+    assert.equal(outcome.kind, "error", label);
+  }
+  const { loop, calls } = makeLoop([fusionError("llm_upstream_status", "返回 HTTP 503", { status: 503, shouldRetry: true }), textResponse("ok")]);
+  const outcome = await loop.step();
+  assert.equal(calls.length, 2, "explicit X-Should-Retry:true does not suppress the retry");
+  assert.equal(outcome.text, "ok");
+});
+
 test("worker retry: abort during backoff stops immediately without a second attempt", async () => {
   const controller = new AbortController();
   let callCount = 0;

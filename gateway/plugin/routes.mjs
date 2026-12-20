@@ -218,7 +218,9 @@ export function assertOutboundRoute(route, { role } = {}) {
 
 /**
  * A minimal fetch() replacement over node:http. callMessages (gateway/llm.mjs)
- * only consumes ok/status/text(), so that is all this returns by default.
+ * consumes ok/status/text(), and the raw response headers ride along as
+ * `headers` so the gateway's Retry-After / X-Should-Retry contract survives
+ * this transport hop (both buffered and streamed paths).
  *
  * `init.stream === true` (contract §2) resolves as soon as the RESPONSE HEADERS
  * arrive and adds `body`, the node:http IncomingMessage itself: an async
@@ -281,7 +283,7 @@ export function httpJsonFetch(url, init = {}) {
               throw err;
             }
           };
-          resolve({ ok, status, text, body: res });
+          resolve({ ok, status, headers: res.headers, text, body: res });
           return;
         }
         const chunks = [];
@@ -289,7 +291,7 @@ export function httpJsonFetch(url, init = {}) {
         res.on("end", () => {
           cleanup();
           const text = Buffer.concat(chunks).toString("utf8");
-          resolve({ ok, status, text: async () => text });
+          resolve({ ok, status, headers: res.headers, text: async () => text });
         });
         res.on("error", (err) => {
           cleanup();

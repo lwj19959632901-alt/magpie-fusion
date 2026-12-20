@@ -330,10 +330,14 @@ test("adaptResponse: anthropic dialect is identity; openai rewrites JSON and SSE
 
   const json = new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "仍在等待 1 个" } }), {
     status: 400,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "retry-after": "30", "retry-after-ms": "1500", "x-should-retry": "false" },
   });
   const adapted = await adaptResponse({ response: json, dialect: "openai" });
   assert.equal(adapted.status, 400);
+  assert.equal(adapted.headers.get("retry-after"), "30", "retry hints survive the OpenAI JSON rewrite");
+  assert.equal(adapted.headers.get("retry-after-ms"), "1500");
+  assert.equal(adapted.headers.get("x-should-retry"), "false");
+  assert.ok(adapted.headers.get("content-type").includes("application/json"));
   const body = await adapted.json();
   assert.deepEqual(body, { error: { message: "仍在等待 1 个", type: "invalid_request_error", code: null } });
 });

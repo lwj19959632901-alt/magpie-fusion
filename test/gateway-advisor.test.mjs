@@ -14,6 +14,7 @@ import {
 } from "../gateway/advisor.mjs";
 import { createGatewayStore } from "../gateway/store.mjs";
 import { loadPrompts } from "../gateway/prompts.mjs";
+import { fusionError } from "../src/paths.mjs";
 
 const MAIN_ROUTE = { providerId: "p-main", modelId: "main-model", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k" };
 const ADVISOR_ROUTE = { providerId: "p-advisor", modelId: "advisor-model", baseUrl: "http://127.0.0.1:2/v1", apiKey: "k" };
@@ -1068,4 +1069,32 @@ test("session TTL sweep evicts idle sessions (basic TTL/LRU)", async () => {
   assert.equal(coordinator.session("s-ttl"), null);
   assert.equal(coordinator.adminSnapshot().sessions.length, 0);
   coordinator.close();
+});
+
+test("main model refusal: the gateway HTTP status and retry headers reach the response", async () => {
+  const { coordinator } = makeCoordinator({
+    script: [
+      {
+        kind: "main",
+        error: fusionError("llm_upstream_status", "p-main/main-model 返回 HTTP 404", {
+          status: 404,
+          retryAfterMs: 60_000,
+          shouldRetry: false,
+          retryHeaders: { "retry-after": "60", "x-should-retry": "false", "x-internal": "drop-me" },
+        }),
+      },
+    ],
+  });
+  try {
+    const res = fakeRes();
+    const result = await coordinator.handleTurn({ parsed: userParsed("任务"), sink: res, sessionKey: "s-main-refusal" });
+    assert.equal(result.status, 404);
+    assert.equal(res.status, 404);
+    assert.equal(res.headers["retry-after"], "60");
+    assert.equal(res.headers["x-should-retry"], "false");
+    assert.equal(res.headers["x-internal"], undefined);
+    assert.equal(JSON.parse(res.body).type, "error");
+  } finally {
+    coordinator.close();
+  }
 });

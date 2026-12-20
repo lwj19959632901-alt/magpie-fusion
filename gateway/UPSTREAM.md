@@ -221,6 +221,16 @@ UI row; Swarm concurrency is LLM-wave concurrency, not concurrent tool execution
 cache keep-alive for waiting Leads is deferred; repo/package name and provider id
 remain `magpie-fusion` / `fusion` for compatibility.
 
+## 0.18 gateway retry-contract adaptation — provenance (2026-12-20)
+
+No upstream source files were copied. The behavior was aligned with Magpie's
+public gateway contract observed in 0.1.6860–0.1.6870 (`docs/subsystems/gateway-routing.md`,
+#2780 model-unserved refusal caching, `far_reset.go` / `key_limit.go` / `session_cap.go`
+`X-Should-Retry: false`, `retry_after_cap.go`, `Retry-After-Ms`). All parsing and
+propagation code in `gateway/llm.mjs`, `gateway/plugin/routes.mjs`,
+`gateway/coordinator.mjs`, `gateway/advisor.mjs`, `gateway/swarm.mjs`,
+`gateway/worker.mjs` and `gateway/client-codec.mjs` is original to this repository.
+
 ## Reference headers
 
 Files carrying adapted material carry a provenance comment in their header

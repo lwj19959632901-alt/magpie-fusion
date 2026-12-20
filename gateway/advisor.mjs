@@ -27,7 +27,7 @@
 import { randomUUID } from "node:crypto";
 
 import { fusionError } from "../src/paths.mjs";
-import { callMessages } from "./llm.mjs";
+import { callMessages, gatewayErrorResponse } from "./llm.mjs";
 import { loadPrompts } from "./prompts.mjs";
 import { isGatewayInternalTool } from "./coordinator.mjs";
 import {
@@ -280,7 +280,7 @@ function responseContentOf(response) {
 // response helpers
 // ---------------------------------------------------------------------------
 
-function sendAnthropicError(sink, status, type, message) {
+function sendAnthropicError(sink, status, type, message, headers = {}) {
   if (sink.headersSent) {
     try {
       sink.end();
@@ -290,7 +290,12 @@ function sendAnthropicError(sink, status, type, message) {
     return;
   }
   const body = JSON.stringify({ type: "error", error: { type, message } });
-  sink.writeHead(status, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(body) });
+  const extra = headers && typeof headers === "object" ? headers : {};
+  sink.writeHead(status, {
+    ...extra,
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+  });
   sink.end(body);
 }
 
@@ -342,8 +347,8 @@ export function createAdvisorCoordinator(options = {}) {
   const abortedResult = () => ({ status: 499, events: [], bytes: 0, aborted: true });
   const isAborted = (session, signal) => session?.aborted != null || signal?.aborted === true;
 
-  function respondError(sink, status, type, message) {
-    sendAnthropicError(sink, status, type, message);
+  function respondError(sink, status, type, message, headers = {}) {
+    sendAnthropicError(sink, status, type, message, headers);
     return { status, events: [], bytes: 0, aborted: false };
   }
 
@@ -844,7 +849,8 @@ export function createAdvisorCoordinator(options = {}) {
           error: String(err?.message ?? err),
           code: err?.code ?? null,
         });
-        return respondError(sink, 502, "api_error", `Advisor 主模型调用失败：${err?.message ?? err}`);
+        const terminal = gatewayErrorResponse(err, 502);
+        return respondError(sink, terminal.status, "api_error", `Advisor 主模型调用失败：${err?.message ?? err}`, terminal.headers);
       }
       if (isAborted(session, signal)) return abortedResult();
       session.mainSteps += 1;

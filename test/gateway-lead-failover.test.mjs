@@ -434,6 +434,106 @@ test("cooldown: mutable clock — skip inside the window, all-cooled falls back 
   }
 });
 
+test("cooldown: gateway Retry-After extends the lead bench past leadCooldownMs", async () => {
+  let clock = 0;
+  const llm = routeLlm({
+    "lead-a": [
+      fusionError("llm_upstream_status", "p-a/lead-a 返回 HTTP 429", {
+        status: 429,
+        retryAfterMs: 60_000,
+        retryHeaders: { "retry-after": "60" },
+      }),
+      { text: "a recovered" },
+    ],
+    "lead-b": [{ text: "b1" }, { text: "b2" }],
+  });
+  const { coordinator } = makeCoordinator({
+    llm,
+    leadRoutes: [ROUTE_A, ROUTE_B],
+    leadCooldownMs: 1000,
+    now: () => clock,
+  });
+  try {
+    clock = 0;
+    let res = fakeRes();
+    let turn = await coordinator.handleTurn({ parsed: userTurn("t1"), res, sessionKey: "hint-cooldown" });
+    assert.equal(turn.status, 200);
+    assert.deepEqual(llm.calls.map((call) => call.route.modelId), ["lead-a", "lead-b"]);
+
+    clock = 30_000;
+    res = fakeRes();
+    turn = await coordinator.handleTurn({ parsed: userTurn("t2"), res, sessionKey: "hint-cooldown" });
+    assert.equal(turn.status, 200);
+    assert.deepEqual(llm.calls.slice(2).map((call) => call.route.modelId), ["lead-b"], "A stays benched past the base 1000 ms");
+
+    clock = 60_001;
+    res = fakeRes();
+    turn = await coordinator.handleTurn({ parsed: userTurn("t3"), res, sessionKey: "hint-cooldown" });
+    assert.equal(turn.status, 200);
+    assert.deepEqual(llm.calls.slice(3).map((call) => call.route.modelId), ["lead-a"], "after Retry-After expires A is dialed first again");
+  } finally {
+    coordinator.close();
+  }
+});
+
+test("cooldown: Retry-After does not revive the bench when leadCooldownMs is 0", async () => {
+  let clock = 0;
+  const llm = routeLlm({
+    "lead-a": [
+      fusionError("llm_upstream_status", "p-a/lead-a 返回 HTTP 429", { status: 429, retryAfterMs: 60_000 }),
+      { text: "a again" },
+    ],
+    "lead-b": [{ text: "b1" }],
+  });
+  const { coordinator } = makeCoordinator({
+    llm,
+    leadRoutes: [ROUTE_A, ROUTE_B],
+    leadCooldownMs: 0,
+    now: () => clock,
+  });
+  try {
+    clock = 0;
+    await coordinator.handleTurn({ parsed: userTurn("t1"), res: fakeRes(), sessionKey: "hint-off" });
+    clock = 10;
+    await coordinator.handleTurn({ parsed: userTurn("t2"), res: fakeRes(), sessionKey: "hint-off" });
+    assert.deepEqual(llm.calls.map((call) => call.route.modelId), ["lead-a", "lead-b", "lead-a"]);
+  } finally {
+    coordinator.close();
+  }
+});
+
+test("all routes fail: the last route's HTTP status and gateway retry headers reach the client", async () => {
+  const llm = routeLlm({
+    "lead-a": fusionError("llm_upstream_status", "p-a/lead-a 返回 HTTP 503", {
+      status: 503,
+      retryAfterMs: 30_000,
+      retryHeaders: { "retry-after": "30" },
+    }),
+    "lead-b": fusionError("llm_upstream_status", "p-b/lead-b 返回 HTTP 429", {
+      status: 429,
+      retryAfterMs: 45_000,
+      shouldRetry: false,
+      retryHeaders: { "retry-after": "45", "x-should-retry": "false", "content-type": "text/plain" },
+    }),
+  });
+  const { coordinator } = makeCoordinator({ llm, leadRoutes: [ROUTE_A, ROUTE_B], leadCooldownMs: 0 });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({ parsed: userTurn("你好"), res, sessionKey: "hint-terminal" });
+    assert.equal(turn.status, 429);
+    assert.equal(res.status, 429);
+    assert.equal(res.headers["content-type"], "application/json; charset=utf-8");
+    assert.equal(res.headers["retry-after"], "45");
+    assert.equal(res.headers["x-should-retry"], "false");
+    assert.equal(res.headers["x-other"], undefined);
+    assert.match(res.body, /Fusion lead 调用失败/);
+    assert.match(res.body, /lead-a/);
+    assert.match(res.body, /lead-b/);
+  } finally {
+    coordinator.close();
+  }
+});
+
 // ---- fuse plumbing -------------------------------------------------------------
 
 test("without leadTimeoutMs the lead call carries no timeoutMs (llm.mjs's own default applies)", async () => {
