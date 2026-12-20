@@ -13,6 +13,19 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 或 UI「本机 Weave（无需密钥）」重新登录一次）；数据目录 `~/.magpie-fusion/`、
 环境变量与 SQLite 结构保持兼容。
 
+## 0.21.1 图片 URL 转发（2026-12-21）
+
+- **图片 URL 交给 Lead**：Responses `input_image` 与 Chat `image_url` 里的公开
+  http(s) 图片 URL（字符串或对象 `{url}`，`detail` 丢弃）现在转成 Anthropic URL
+  图片块 `{type:"image",source:{type:"url",url}}` 交给 Lead，与 Magpie 0.1.6940
+  （#10872）对齐；此前所有非 `data:` URL 都变成文字占位，模型看不到图。base64
+  `data:` URL 的处理不变。
+- **Weave 仍不下载**：插件只把 URL 交给 Magpie 网关 `/v1/messages`，由网关自己的
+  下载防护在取图时判定解析后的地址。
+- **显式占位**：本机、私网与保留地址（`localhost` 及 IPv4/IPv6 字面量，地址表与
+  Magpie `netguard.Public` 一致）、URL 里带用户名或密码、非 http(s) 协议、非
+  base64 的 `data:` URL 继续替换为明确的文字占位，不转发；`file_id` 占位不变。
+
 ## 0.21.0 调用 id 前缀改名（2026-12-20）
 
 - **provider id / 调用 id**：provider id 从 `fusion` 改为 `weave`，模型调用 id 统一为
@@ -472,6 +485,8 @@ Magpie 里 `weave/<id>` 模型条目的 `limit`：客户端按声明的上下文
 
 1. **新一轮用户回合**：把客户端消息里**用户消息自身的** `image` 块从 Lead
    路径剥离，暂存到会话的 `parkedImages`（**按回合赋值，绝不合并**）。
+   URL 图片块（`source.type: "url"`，0.21.1 起由公开 http(s) 图片 URL 转成）与
+   base64 图片一样剥离和转发，`source` 原样交给 Worker，Weave 不下载。
 2. **Lead 路径留一段文字桩**，Lead 不会「看不见」：
    `[图片提示] 用户本轮附了 N 张图片，已转发给 Sidekick 视觉通道；需要视觉
    内容请通过 fusion_delegate 委派描述。` Lead 因此知道有图、可以主动委派。
@@ -743,11 +758,11 @@ lastAdviceStatus；分角色 usage 在默认关闭的本地统计下为全零/�
   转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
   把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
 
-## 测试（0.21.0）
+## 测试（0.21.1）
 
 ```bash
 # 仓库根：引擎/工作流层
-node --test test/*.test.mjs                        # 415/415 pass
+node --test test/*.test.mjs                        # 421/421 pass
 # 本目录：插件层
 node --test test/*.test.mjs                        # 336/336 pass
 ```

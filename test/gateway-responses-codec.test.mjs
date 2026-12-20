@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import {
   DIALECT_RESPONSES,
   hasResponsesMarkers,
+  imageBlockFromUrl,
   normalizeResponsesRequest,
   responsesErrorBody,
   responsesResponseBody,
@@ -162,10 +163,136 @@ test("normalizeResponsesRequest converts content parts and images without fetchi
     type: "image",
     source: { type: "base64", media_type: "image/png", data: "AA==" },
   });
-  assert.deepEqual(blocks[3], { type: "text", text: "[image omitted: remote image_url is not fetched]" });
+  assert.deepEqual(blocks[3], { type: "image", source: { type: "url", url: "https://example.com/cat.png" } });
   assert.deepEqual(blocks[4], { type: "text", text: "cannot" });
   assert.deepEqual(blocks[5], { type: "text", text: "kept text" });
   assert.deepEqual(out.messages[1], { role: "assistant", content: [{ type: "text", text: "done" }] });
+});
+
+// An IPv6 literal spelled from its 16-bit hextets, so the range a case tests
+// (Teredo, benchmarking, 6to4) reads at a glance.
+const v6 = (...hextets) => `[${hextets.map((hextet) => hextet.toString(16)).join(":")}]`;
+// Userinfo is set at runtime so no credential-shaped URL literal sits in the source.
+const withUserInfo = (href, username, password = "") => {
+  const url = new URL(href);
+  url.username = username;
+  url.password = password;
+  return url.href;
+};
+const NOT_PUBLIC = { type: "text", text: "[image omitted: image_url is not a public http(s) URL]" };
+
+test("imageBlockFromUrl passes public http(s) URLs on as URL images, normalized", () => {
+  for (const input of [
+    "https://example.com/cat.png",
+    "http://8.8.8.8/a.png",
+    "https://[2606:4700:4700::1111]/a.png",
+    "http://172.32.0.1/a.png", // just past 172.16.0.0/12
+    "http://100.128.0.1/a.png", // just past 100.64.0.0/10
+    // IPv4-mapped, NAT64 and 6to4 forms of the public 8.8.8.8 are judged by
+    // that address, as Magpie's guard does.
+    "http://[::ffff:8.8.8.8]/a.png",
+    "http://[64:ff9b::808:808]/a.png",
+    `http://${v6(0x2002, 0x0808, 0x0808, 0, 0, 0, 0, 1)}/a.png`,
+  ]) {
+    assert.deepEqual(imageBlockFromUrl(input), { type: "image", source: { type: "url", url: new URL(input).href } }, input);
+  }
+  // The forwarded URL is the normalized href that was checked.
+  assert.deepEqual(imageBlockFromUrl("HTTPS://Example.COM/a.png"), {
+    type: "image",
+    source: { type: "url", url: "https://example.com/a.png" },
+  });
+  assert.equal(imageBlockFromUrl("http://[::ffff:8.8.8.8]/a.png").source.url, "http://[::ffff:808:808]/a.png");
+});
+
+test("imageBlockFromUrl refuses local, private and reserved hosts, other schemes and credentials", () => {
+  for (const input of [
+    "http://localhost/a.png",
+    "http://localhost./a.png",
+    "http://foo.localhost/a.png",
+    // IPv4: one case per non-public range, plus the parser's shorthand forms.
+    "http://0.0.0.0/a.png",
+    "http://10.20.30.40/a.png",
+    "http://100.64.1.2/a.png",
+    "http://127.0.0.1/a.png",
+    "http://127.0.0.2/a.png",
+    "http://127.1/a.png",
+    "http://2130706433/a.png",
+    "http://0x7f000001/a.png",
+    "http://169.254.169.254/latest/meta-data",
+    "http://169.254.1.2/a.png",
+    "http://172.16.5.4/a.png",
+    "http://192.0.0.9/a.png",
+    "http://192.0.2.9/a.png",
+    "http://192.168.77.7/a.png",
+    "http://198.18.0.9/a.png",
+    "http://198.51.100.9/a.png",
+    "http://203.0.113.9/a.png",
+    "http://224.0.0.1/a.png",
+    "http://255.255.255.255/a.png",
+    // IPv6
+    "http://[::1]/a.png",
+    "http://[::]/a.png",
+    "http://[::127.0.0.1]/a.png", // IPv4-compatible
+    "http://[fd00::1]/a.png",
+    "http://[fe80::1]/a.png",
+    "http://[fec0::1]/a.png",
+    "http://[ff02::1]/a.png",
+    "http://[100::1]/a.png",
+    "http://[2001:db8::1]/a.png",
+    "http://[64:ff9b:1::1]/a.png",
+    "http://[::ffff:127.0.0.1]/a.png",
+    "http://[::ffff:10.20.30.40]/a.png",
+    "http://[64:ff9b::7f00:1]/a.png", // NAT64 of 127.0.0.1
+    `http://${v6(0x2001, 0x0000, 0, 0, 0, 0, 0, 1)}/a.png`, // Teredo
+    `http://${v6(0x2001, 0x0002, 0x0000, 0, 0, 0, 0, 1)}/a.png`, // benchmarking
+    `http://${v6(0x2002, 0x7f00, 0x0001, 0, 0, 0, 0, 1)}/a.png`, // 6to4 of 127.0.0.1
+    // Schemes, credentials, garbage
+    "ftp://example.com/a.png",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    withUserInfo("https://example.com/a.png", "user", "pw"),
+    withUserInfo("https://example.com/a.png", "user"),
+    "not a url",
+  ]) {
+    assert.deepEqual(imageBlockFromUrl(input), NOT_PUBLIC, input);
+  }
+});
+
+test("imageBlockFromUrl keeps base64 data: URLs, marks other data: URLs, and returns null without a URL", () => {
+  assert.deepEqual(imageBlockFromUrl("data:image/png;base64,AA=="), {
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: "AA==" },
+  });
+  assert.deepEqual(imageBlockFromUrl("data:text/plain,hello"), {
+    type: "text",
+    text: "[image omitted: only base64 data: URLs are supported]",
+  });
+  for (const input of ["", undefined, null, 42, { url: "https://example.com/a.png" }]) {
+    assert.equal(imageBlockFromUrl(input), null, JSON.stringify(input));
+  }
+});
+
+test("normalizeResponsesRequest input_image: object form drops detail; file_id and private hosts keep placeholders", () => {
+  const out = normalizeResponsesRequest({
+    input: [
+      {
+        role: "user",
+        content: [
+          { type: "input_image", image_url: { url: "https://example.com/x.png", detail: "high" } },
+          { type: "input_image", image_url: "https://example.com/y.png", detail: "low" },
+          { type: "input_image", image_url: "http://192.168.77.7/z.png" },
+          { type: "input_image", file_id: "file_123" },
+          { type: "input_image" },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(out.messages[0].content, [
+    { type: "image", source: { type: "url", url: "https://example.com/x.png" } },
+    { type: "image", source: { type: "url", url: "https://example.com/y.png" } },
+    NOT_PUBLIC,
+    { type: "text", text: "[image omitted: file_id is not fetched]" },
+  ]);
 });
 
 test("normalizeResponsesRequest merges function_call items into assistant tool_use blocks", () => {

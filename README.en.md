@@ -8,13 +8,19 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.21.0` (user-facing name **Weave**; repo/package name
+- Version: `0.21.1` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `weave`, model prefix `weave/*`; data dir
   `~/.magpie-fusion` and SQLite schema stay compatible. Existing `fusion/...`
   model selections must be re-selected as `weave/...`, and the plugin needs a
   fresh login via "Local Weave (no key needed)".)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
+
+## 0.21.1 Image URL forwarding (2026-12-21)
+
+- **Image URLs reach the Lead**: a public http(s) image URL in a Responses `input_image` or Chat `image_url` part (a string or an object `{url}`; `detail` is dropped) now becomes an Anthropic URL image `{type:"image",source:{type:"url",url}}` for the Lead, aligned with Magpie 0.1.6940 (#10872). Before, every non-`data:` URL became a text placeholder and the model never saw the image. Base64 `data:` URLs are handled as before, and with image forwarding on, URL images go to the Worker like base64 ones.
+- **Weave still never downloads**: the plugin only passes the URL on to the Magpie gateway (`/v1/messages`), whose own download guard judges the resolved address when it fetches.
+- **Explicit placeholders**: local, private and reserved addresses (`localhost` and IPv4/IPv6 literals, judged by the same ranges as Magpie's `netguard.Public`), credentials in the URL, non-http(s) schemes and non-base64 `data:` URLs keep an explicit text placeholder and are not passed on; the `file_id` placeholder is unchanged.
 
 ## 0.21.0 call-id prefix rename (2026-12-20)
 
@@ -197,6 +203,17 @@ before every outbound HTTP write. Outbound calls follow the host's
 node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
+
+Measured for 0.21.1 (2026-12-21): engine/workflow layer `421/421` pass, plugin
+layer `336/336` pass, `git diff --check` clean; isolated Magpie 0.1.6944 smoke
+`16/16` pass (the 0.21.0 checks plus five image checks: a Responses `input_image`
+string and `{url, detail}` object, a Chat `image_url` translated by Magpie, and an
+Anthropic URL image all reach the Lead as URL images; a loopback URL leaves only the
+placeholder text and is not forwarded). Magpie decides image support at its gateway:
+`weave/<pair>` declares `image` only when its Lead (or, with image forwarding, its
+Worker) is marked as taking images; otherwise Magpie answers 400. In the measurement,
+a change to a member's mark reached `weave/<pair>` only after Weave refreshed its
+member catalog and Magpie restarted.
 
 Measured for 0.21.0 (2026-12-20): engine/workflow layer `415/415` pass, plugin
 layer `336/336` pass, `git diff --check` clean; isolated Magpie 0.1.6925 smoke

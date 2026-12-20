@@ -336,6 +336,32 @@ test("normalizeRequest: is_error conventions (P1-4) and tool/param mapping", () 
   assert.equal("is_error" in results[3], false, "plain content stays unflagged");
 });
 
+test("normalizeRequest: image_url parts pass public http(s) URLs on as URL images, never fetched", () => {
+  const body = normalizeRequest({
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "image_url", image_url: "https://example.com/a.png" },
+          { type: "image_url", image_url: { url: "https://example.com/b.png", detail: "high" } },
+          { type: "image_url", image_url: { url: "http://192.168.77.7/c.png" } },
+          { type: "image_url" },
+          { type: "image_url", image_url: { url: "" } },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(body.messages[0].content, [
+    { type: "image", source: { type: "url", url: "https://example.com/a.png" } },
+    { type: "image", source: { type: "url", url: "https://example.com/b.png" } },
+    { type: "text", text: "[image omitted: image_url is not a public http(s) URL]" },
+    { type: "text", text: "[image omitted: image_url is missing]" },
+    { type: "text", text: "[image omitted: image_url is missing]" },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } },
+  ]);
+});
+
 // ---- outbound adapters ---------------------------------------------------------
 
 test("openAiCompletionBody: anthropic message -> chat.completion with tool_calls", () => {

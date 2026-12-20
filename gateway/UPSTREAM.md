@@ -277,6 +277,21 @@ the same pair. The workflow enum (`fusion`/`swarm`/`advisor`), data directory
 repo/package name `magpie-fusion` are unchanged. No Magpie core files were
 modified.
 
+## 0.21.1 image URL forwarding — provenance (2026-12-21)
+
+No upstream source files were copied. The behavior follows Magpie v0.1.6940
+commit `7a1c5d51` (#10872): a Responses `input_image` whose `image_url` is a
+string or an object `{url, detail}` is translated, and a remote URL is carried
+on as a URL image. Weave serves `/v1/responses` and Chat Completions natively
+for `weave/<id>`, so its own codecs now do the same: `imageBlockFromUrl` in
+`gateway/responses-codec.mjs` (shared with `gateway/client-codec.mjs`) turns a
+public http(s) URL into an Anthropic `source.type: "url"` image and never
+fetches it. The address rule is borrowed from yetone/magpie v0.1.6946
+`internal/netguard/netguard.go` (`specialNets` and `Public`, lines 12-72, MIT):
+only the list of non-public IPv4/IPv6 ranges and the rule that judges the IPv4
+address inside an IPv4-mapped, NAT64 or 6to4 address were taken, reimplemented
+in JavaScript. The tests are original. No Magpie core files were modified.
+
 ## Reference headers
 
 Files carrying adapted material carry a provenance comment in their header

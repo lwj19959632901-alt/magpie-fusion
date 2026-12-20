@@ -224,6 +224,17 @@ test("stripClientImages: images inside tool_result blocks and assistant messages
   assert.equal(stripped[1], messages[1], "the tool_result observation stays whole for the Lead");
 });
 
+test("stripClientImages: a URL-source image is forwarded unchanged and leaves the stub", () => {
+  const image = { type: "image", source: { type: "url", url: "https://example.com/cat.png" } };
+  const { messages: stripped, images } = stripClientImages([{ role: "user", content: [{ type: "text", text: "看这张" }, image] }]);
+  assert.deepEqual(images, [image], "the URL source rides to the Worker as is");
+  assert.deepEqual(images[0].source, { type: "url", url: "https://example.com/cat.png" });
+  assert.deepEqual(stripped[0].content, [
+    { type: "text", text: "看这张" },
+    { type: "text", text: imageStubText(1) },
+  ]);
+});
+
 test("stripClientImages: no images or non-array input returns the list itself", () => {
   const list = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
   const result = stripClientImages(list);

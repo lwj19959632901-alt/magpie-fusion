@@ -15,6 +15,7 @@
 import {
   DIALECT_RESPONSES,
   hasResponsesMarkers,
+  imageBlockFromUrl,
   normalizeResponsesRequest,
   responsesErrorBody,
   responsesResponseBody,
@@ -154,14 +155,11 @@ function openAiPartToBlock(part) {
   if (part.type === "text" || part.type === "input_text") return { type: "text", text: String(part.text ?? "") };
   if (part.type === "refusal") return { type: "text", text: String(part.refusal ?? part.text ?? "") };
   if (part.type === "image_url") {
-    // Only data: URLs can be honored without a fetch; a remote URL is never
-    // dereferenced — a text marker keeps the position visible instead.
+    // Weave never dereferences the URL: a base64 data: URL becomes an image, a
+    // public http(s) URL is passed on as a URL image for the Magpie gateway to
+    // fetch, and anything else leaves a text marker at the image's position.
     const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
-    const data = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(String(url ?? ""));
-    if (data && data[2]) {
-      return { type: "image", source: { type: "base64", media_type: data[1] || "application/octet-stream", data: data[3] } };
-    }
-    return { type: "text", text: `[image omitted: remote image_url is not fetched]` };
+    return imageBlockFromUrl(url) ?? { type: "text", text: "[image omitted: image_url is missing]" };
   }
   // Already-anthropic blocks (text/image/tool_use/tool_result) pass through.
   if (typeof part.type === "string" && ["image", "tool_use", "tool_result"].includes(part.type)) return { ...part };

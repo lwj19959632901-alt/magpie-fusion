@@ -103,6 +103,141 @@ function imageBlockFromDataUrl(url) {
   };
 }
 
+// Image URLs. Weave never fetches one: a public http(s) URL is passed on as an
+// Anthropic URL image, and the Magpie gateway's download guard judges the
+// resolved address when it fetches. The checks below refuse early, with an
+// explicit placeholder, what must not be passed on. Their IP ranges mirror
+// Magpie's netguard.Public (yetone/magpie v0.1.6946
+// internal/netguard/netguard.go, MIT; see gateway/UPSTREAM.md). DNS names are
+// not resolved: a pure codec cannot, and the gateway's guard does.
+
+/** Dotted-quad IPv4 text -> 4 bytes, or null (not an IPv4 literal). */
+function ipv4Bytes(text) {
+  const parts = text.split(".");
+  if (parts.length !== 4 || !parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) < 256)) return null;
+  return parts.map(Number);
+}
+
+/** IPv6 text (`::` compression, optional trailing dotted IPv4) -> 16 bytes, or null. */
+function ipv6Bytes(text) {
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const [head, tail] = halves.map((half) => (half === "" ? [] : half.split(":")));
+  const last = tail ?? head;
+  if (last.length && last.at(-1).includes(".")) {
+    // A trailing dotted IPv4 fills the last two hextets.
+    const v4 = ipv4Bytes(last.pop());
+    if (!v4) return null;
+    last.push(((v4[0] << 8) | v4[1]).toString(16), ((v4[2] << 8) | v4[3]).toString(16));
+  }
+  const zeros = tail === undefined ? 0 : 8 - head.length - tail.length;
+  if (tail !== undefined && zeros < 1) return null;
+  const hextets = [...head, ...Array(zeros).fill("0"), ...(tail ?? [])];
+  if (hextets.length !== 8 || !hextets.every((hextet) => /^[0-9a-f]{1,4}$/i.test(hextet))) return null;
+  return hextets.flatMap((hextet) => {
+    const value = parseInt(hextet, 16);
+    return [value >> 8, value & 0xff];
+  });
+}
+
+/** "a.b.c.d/n" or "x:y::/n" -> { bytes, bits }. */
+function cidr(text) {
+  const [address, bits] = text.split("/");
+  return { bytes: address.includes(":") ? ipv6Bytes(address) : ipv4Bytes(address), bits: Number(bits) };
+}
+
+function inCidr(bytes, { bytes: prefix, bits }) {
+  if (bytes.length !== prefix.length) return false;
+  for (let index = 0; index * 8 < bits; index += 1) {
+    const mask = (0xff00 >> Math.min(8, bits - index * 8)) & 0xff;
+    if ((bytes[index] & mask) !== (prefix[index] & mask)) return false;
+  }
+  return true;
+}
+
+const NON_PUBLIC_IPV4 = [
+  "0.0.0.0/8", // "this" network
+  "10.0.0.0/8", // private
+  "100.64.0.0/10", // CGNAT
+  "127.0.0.0/8", // loopback
+  "169.254.0.0/16", // link-local, cloud metadata
+  "172.16.0.0/12", // private
+  "192.0.0.0/24", // IETF protocol assignments
+  "192.0.2.0/24", // documentation
+  "192.168.0.0/16", // private
+  "198.18.0.0/15", // benchmarking, fake-IP resolvers
+  "198.51.100.0/24", // documentation
+  "203.0.113.0/24", // documentation
+  "224.0.0.0/4", // multicast
+  "240.0.0.0/4", // reserved, broadcast
+].map(cidr);
+
+const NON_PUBLIC_IPV6 = [
+  "::/96", // unspecified, loopback, IPv4-compatible
+  "64:ff9b:1::/48", // local-use NAT64
+  "100::/64", // discard
+  "2001::/32", // Teredo
+  "2001:2::/48", // benchmarking
+  "2001:db8::/32", // documentation
+  "fc00::/7", // unique local
+  "fe80::/10", // link-local
+  "fec0::/10", // site-local (deprecated)
+  "ff00::/8", // multicast
+].map(cidr);
+
+// IPv6 ranges that carry an IPv4 address, judged in its place: [range, byte offset].
+const IPV4_CARRIERS = [
+  [cidr("::ffff:0:0/96"), 12], // IPv4-mapped
+  [cidr("64:ff9b::/96"), 12], // NAT64
+  [cidr("2002::/16"), 2], // 6to4
+];
+
+function isPublicIpv4(bytes) {
+  return !NON_PUBLIC_IPV4.some((range) => inCidr(bytes, range));
+}
+
+function isPublicIpv6(bytes) {
+  for (const [range, offset] of IPV4_CARRIERS) {
+    if (inCidr(bytes, range)) return isPublicIpv4(bytes.slice(offset, offset + 4));
+  }
+  return !NON_PUBLIC_IPV6.some((range) => inCidr(bytes, range));
+}
+
+/** A WHATWG-parsed URL that may be handed to a third-party provider. */
+function isPublicHttpUrl(url) {
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  // Credentials in the URL must never reach a provider.
+  if (url.username !== "" || url.password !== "") return false;
+  const host = url.hostname.replace(/\.+$/, ""); // "localhost." is localhost
+  if (host === "" || host === "localhost" || host.endsWith(".localhost")) return false;
+  if (host.startsWith("[")) {
+    const bytes = ipv6Bytes(host.slice(1, -1));
+    return bytes !== null && isPublicIpv6(bytes);
+  }
+  // The parser already canonicalized IPv4 shorthand (127.1, 0x7f000001).
+  const bytes = ipv4Bytes(host);
+  return bytes === null || isPublicIpv4(bytes);
+}
+
+/**
+ * An image part's URL (Chat `image_url`, Responses `input_image`) -> one
+ * internal block: a base64 data: URL becomes a base64 image, a public http(s)
+ * URL a URL image (its normalized href; `detail` has no Anthropic equivalent
+ * and is dropped), anything else a text placeholder. Null when the URL is not
+ * a non-empty string, so each caller keeps its own missing-URL handling.
+ */
+export function imageBlockFromUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl === "") return null;
+  if (rawUrl.startsWith("data:")) {
+    return imageBlockFromDataUrl(rawUrl) ?? { type: "text", text: "[image omitted: only base64 data: URLs are supported]" };
+  }
+  const url = URL.parse(rawUrl);
+  if (!url || !isPublicHttpUrl(url)) {
+    return { type: "text", text: "[image omitted: image_url is not a public http(s) URL]" };
+  }
+  return { type: "image", source: { type: "url", url: url.href } };
+}
+
 function copyAnthropicBlock(block) {
   if (!isPlainObject(block)) return null;
   if (block.type === "text") return { ...block, type: "text", text: String(block.text ?? "") };
@@ -144,11 +279,8 @@ function responsesPartToBlock(part) {
   if (type === "input_image" || type === "image_url") {
     const rawUrl = part.image_url;
     const url = typeof rawUrl === "string" ? rawUrl : isPlainObject(rawUrl) ? rawUrl.url : part.url;
-    const image = imageBlockFromDataUrl(url);
+    const image = imageBlockFromUrl(url);
     if (image) return image;
-    if (url !== undefined && url !== null && String(url) !== "") {
-      return { type: "text", text: "[image omitted: remote image_url is not fetched]" };
-    }
     if (part.file_id !== undefined && part.file_id !== null && String(part.file_id) !== "") {
       return { type: "text", text: "[image omitted: file_id is not fetched]" };
     }
