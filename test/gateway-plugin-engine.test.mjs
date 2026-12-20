@@ -364,20 +364,20 @@ test("abort: signal aborts the in-flight LLM call and the pending session, not a
   const engine = engineWith(hangingLlm);
   const controller = new AbortController();
   try {
-    const response = await engine.respond({
+    const pending = engine.respond({
       body: { model: "auto", stream: true, max_tokens: 32, messages: [{ role: "user", content: "hi" }] },
       sessionKey: "abort-1",
       signal: controller.signal,
     });
-    const reader = response.body.getReader();
-    const first = await reader.read();
-    assert.match(new TextDecoder().decode(first.value), /event: ping/);
-
     await waitFor(() => calls > 0, 1000);
     const started = Date.now();
     controller.abort();
-    while (!(await reader.read()).done) {
-      // Drain; the sink closes on abort.
+    const response = await pending;
+    if (response.body) {
+      const reader = response.body.getReader();
+      while (!(await reader.read()).done) {
+        // Drain; the sink closes on abort.
+      }
     }
     const elapsed = Date.now() - started;
 

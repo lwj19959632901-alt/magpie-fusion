@@ -145,19 +145,23 @@ function errorFrame(raw) {
 /**
  * A Node-res-shaped sink over a ReadableStream. Writes are buffered until
  * activate(), which prepends the `event: ping` frame so a long turn produces a
- * first byte immediately. Once active, normal chunks flow straight through.
+ * first byte as soon as the response commits. Once active, normal chunks flow
+ * straight through. `onFirstWrite` fires once when the first body bytes arrive
+ * (or a JSON error body is written), letting respond() hold the HTTP status
+ * open until an outcome is known.
  *
  * A non-SSE JSON error (coordinator.respondError) written while active is
  * translated into an `event: error` frame instead of being spliced raw into
  * the SSE body.
  */
-export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS } = {}) {
+export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWrite } = {}) {
   const encoder = new TextEncoder();
   let controller = null;
   let active = false;
   let closed = false;
   let closedBeforeActivate = false;
   let jsonError = false;
+  let firstWriteSeen = false;
   let pingTimer = null;
   const buffered = [];
   const stopPing = () => {
@@ -204,6 +208,14 @@ export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS } = {}) {
     },
     write(chunk) {
       if (this.destroyed || this.writableEnded) return false;
+      if (!firstWriteSeen) {
+        firstWriteSeen = true;
+        try {
+          onFirstWrite?.();
+        } catch {
+          // The hook only signals respond(); it must never break a write.
+        }
+      }
       const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
       this.bytes += Buffer.byteLength(text);
       const bytes = encoder.encode(text);
@@ -382,7 +394,12 @@ export function createFusionEngine(options = {}) {
   /**
    * Run one anthropic-messages turn and return the plugin-facing Response.
    *
-   * stream:true  -> SSE Response immediately (ping first, then the turn).
+   * stream:true  -> SSE Response (ping first, then the turn), committed when
+   *                 the first body byte is written or the turn settles. Until
+   *                 then the HTTP status stays open, so a pre-output refusal
+   *                 reaches Magpie as a JSON error with its real status and
+   *                 retry headers (Magpie's held-stream keepalive covers the
+   *                 wait on the client side).
    * stream:false -> the coordinator's aggregated JSON body.
    * Errors before any SSE byte -> a JSON error Response with the real status.
    */
@@ -396,7 +413,11 @@ export function createFusionEngine(options = {}) {
             body: parsed,
             onSource: (source) => log(`session key source: ${source}`),
           });
-    const sse = createSseSink();
+    let markOutput;
+    const output = new Promise((resolve) => {
+      markOutput = resolve;
+    });
+    const sse = createSseSink({ onFirstWrite: markOutput });
     let settled = false;
 
     const finish = () => {
@@ -457,10 +478,19 @@ export function createFusionEngine(options = {}) {
       return jsonResponse(sse);
     }
 
-    // Give synchronous error paths (bad tool_result, config refusal) a chance
-    // to finish before committing to a 200 SSE envelope.
-    await Promise.race([turn, new Promise((resolve) => setTimeout(resolve, 0))]);
+    // Hold the HTTP status until the turn produces its first body byte or
+    // settles. Magpie's gateway runs its own held-stream keepalive beside each
+    // streaming try (past keepHeldAfter), so waiting here loses no client
+    // liveness while letting a pre-output refusal reach Magpie with the real
+    // status and Retry-After / X-Should-Retry headers (#10269).
+    await Promise.race([turn, output]);
     const contentType = String(sse.sink.headers?.["content-type"] ?? sse.sink.headers?.["Content-Type"] ?? "");
+    if (sse.sink.headersSent && contentType.includes("application/json")) {
+      // respondError writes head + body synchronously; finish the turn so
+      // text() holds the complete error payload before snapshotting it.
+      await turn;
+      return jsonResponse(sse);
+    }
     if (settled && contentType.includes("application/json")) return jsonResponse(sse);
 
     sse.activate();

@@ -231,6 +231,15 @@ propagation code in `gateway/llm.mjs`, `gateway/plugin/routes.mjs`,
 `gateway/coordinator.mjs`, `gateway/advisor.mjs`, `gateway/swarm.mjs`,
 `gateway/worker.mjs` and `gateway/client-codec.mjs` is original to this repository.
 
+## 0.19 gateway streaming-commit adaptation — provenance (2026-12-20)
+
+No upstream source files were copied. The behavior was aligned with Magpie
+0.1.6873 (#10269: honor an upstream `X-Should-Retry: false` per candidate,
+including remote Magpie session-cap refusals #10166) and the documented
+held-stream keepalive (`keepHeldAfter`, gateway-routing). `gateway/plugin/engine.mjs`
+defers returning an SSE `Response` until the first real body byte or the turn
+settles, and the tests in `test/gateway-plugin-stream-hold.test.mjs` are original.
+
 ## Reference headers
 
 Files carrying adapted material carry a provenance comment in their header

@@ -12,6 +12,14 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 `fusion/*`，所以已有 Magpie 配置、模型选择器里的 `fusion/...` 与数据目录
 `~/.magpie-fusion/` 无需迁移。
 
+## Magpie 网关流式提交适配（0.19.0）
+
+针对 Magpie 0.1.6873（#10269）按候选遵循上游 `X-Should-Retry: false` 与远程 Magpie 会话上限（#10166）的行为：
+
+- **流式响应延迟提交**：`respond(stream: true)` 不再在 0 ms 后抢先提交 SSE 200，而是等首个真实输出字节（首个 `text_delta` / 错误响应体）或回合结束/中止。首个输出前到达的任意延迟拒绝，都会以真实 HTTP 状态码、`Retry-After` / `Retry-After-Ms` / `X-Should-Retry` 与 JSON 错误体返回给外层 Magpie，因此 #10269 的「本候选不原地重试、其他候选仍可接替」对流式请求同样生效。
+- **提交后的流边界不变**：一旦已有 SSE 输出，后续失败仍只能以流内 `event: error` 结束（无法再改状态码/响应头）；正常提交的流仍以 `event: ping` 开头，随后 `message_start` → 内容事件 → `message_stop`。
+- **等待期保活归外层网关**：首个输出前插件不再提前发 ping；Magpie 自己的 held-stream 保活（`keepHeldAfter`，未设置时默认 3 s）会在等待上游响应期间向客户端发送 SSE 注释。若宿主把 `keepHeldAfter` 设为负数（`heldNever`），客户端会等到首个真实输出或终态错误才收到字节。
+
 ## Magpie 网关重试契约适配（0.18.0）
 
 针对 Magpie 0.1.6860–0.1.6870 网关的模型未服务拒答缓存（#2780）与统一重试提示：
@@ -21,7 +29,7 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 - **Advisor / Swarm**：Main 与 Coordinator 的终态调用失败同样把真实上游状态码与重试头写回响应；Swarm 多路由失败透传最后一条路由的状态码与重试头。
 - **Worker 重试**：有界传输重试遵循网关提示——`X-Should-Retry: false` 或正数 `Retry-After` 时不再重试；无提示的 5xx/超时/不可达仍重试一次。
 - **OpenAI 兼容方言**：`adaptResponse` 改写 JSON 错误体时保留原有响应头（含 `Retry-After` / `X-Should-Retry`），仅更新 `content-type` / 移除 `content-length`。
-- **边界**：SSE 流已启动后的错误只能以 `event: error` 结束，无法再改 HTTP 状态码/响应头；SSE 尚未输出首个字节前的快速失败仍返回带真实状态码与重试头的 JSON 错误。
+- **边界**：SSE 流已启动后的错误只能以 `event: error` 结束，无法再改 HTTP 状态码/响应头；0.19.0 起首个输出前的任意延迟失败都返回带真实状态码与重试头的 JSON 错误。
 
 ## Magpie 0.1.6852–0.1.6855 适配（0.16.0）
 
@@ -623,10 +631,7 @@ usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里
   靠猜。代价是外来/畸形的 `tool_result` 形状同样会降级放行，结果取决于上游回答
   （可能是 502），而不是本地确定性的 400。
 - **代码仍需重启**：改插件代码必须重启 Magpie；组合热保存不受此限制。
-- **长轮次首字节**：每轮返回的 SSE 先发 `event: ping`，避免模型长时间思考时
-  客户端一个字节都收不到。Fusion 单 Lead 路由会把上游 token 级 `text_delta`
-  实时写出；Swarm / Advisor 与 Fusion 的 Worker/verifier 路径先缓冲，再由
-  `writeAssistantStream` 合成标准 SSE 事件（ping 由引擎维持）。
+- **长轮次首字节**：HTTP 响应/SSE 提交推迟到首个真实输出或终态错误，首个输出前不返回 200（等待期间由 Magpie 的 held-stream 保活向客户端发注释）。提交后的 SSE 仍先发 `event: ping`，随后由引擎维持周期 ping。Fusion 单 Lead 路由会把上游 token 级 `text_delta` 实时写出；Swarm / Advisor 与 Fusion 的 Worker/verifier 路径先缓冲，再由 `writeAssistantStream` 合成标准 SSE 事件。
 - **会话键**：优先请求头 `x-magpie-session`，其次
   `metadata.session_id` / `metadata.user_id`，最后按「system + 首条 user 文本」
   做 digest。该请求头同时透传到内部 Lead/Worker/verifier 回连调用，供 Magpie
@@ -665,11 +670,11 @@ usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里
   转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
   把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
 
-## 测试（0.18.0）
+## 测试（0.19.0）
 
 ```bash
 # 仓库根：引擎/工作流层
-node --test test/*.test.mjs                        # 347/347 pass
+node --test test/*.test.mjs                        # 350/350 pass
 # 本目录：插件层
 node --test test/*.test.mjs                        # 269/269 pass
 ```
@@ -686,5 +691,6 @@ curl -N http://127.0.0.1:3425/v1/messages \
   -d '{"model":"fusion/auto","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"你好"}]}'
 ```
 
-首包应为 `event: ping`，随后是
+首个输出到达后响应提交，首包为 `event: ping`，随后是
 `message_start` → `content_block_*` → `message_delta` → `message_stop`。
+首个输出前若上游拒绝，得到的是带真实状态码与重试头的 JSON 错误响应。

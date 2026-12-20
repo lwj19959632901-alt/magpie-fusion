@@ -504,19 +504,19 @@ test("engine level: a client abort surfaces llm_aborted and never fails over", a
   const { engine, store } = failoverEngine(fetch, { log: (line) => lines.push(line) });
   const controller = new AbortController();
   try {
-    const response = await engine.respond({
+    const pending = engine.respond({
       body: { model: "auto", stream: true, messages: [{ role: "user", content: "hi" }] },
       sessionKey: "engine-abort-1",
       signal: controller.signal,
     });
-    const reader = response.body.getReader();
-    const first = await reader.read();
-    assert.match(new TextDecoder().decode(first.value), /event: ping/);
-
     await waitFor(() => fetch.attempts.length > 0, 1000);
     controller.abort();
-    while (!(await reader.read()).done) {
-      // Drain; the sink closes on abort.
+    const response = await pending;
+    if (response.body) {
+      const reader = response.body.getReader();
+      while (!(await reader.read()).done) {
+        // Drain; the sink closes on abort.
+      }
     }
     // The rejection reaches driveLead's catch asynchronously after the stream
     // has already closed, so wait for the log line instead of assuming it.
@@ -616,18 +616,20 @@ test("engine level: a degraded PRIMARY never swallows llm_aborted — the abort 
   const { engine, store } = failoverEngine(fetch, { log: (line) => lines.push(line) });
   const controller = new AbortController();
   try {
-    const response = await engine.respond({
+    const pending = engine.respond({
       body: { model: "auto", stream: true, messages: [{ role: "user", content: "hi" }] },
       sessionKey: "engine-degraded-abort-1",
       signal: controller.signal,
     });
-    const reader = response.body.getReader();
-    await reader.read(); // ping
     // Primary answered degraded -> the fallback (hang) is being dialed now.
     await waitFor(() => fetch.attempts.length >= 2, 1000);
     controller.abort();
-    while (!(await reader.read()).done) {
-      // Drain.
+    const response = await pending;
+    if (response.body) {
+      const reader = response.body.getReader();
+      while (!(await reader.read()).done) {
+        // Drain.
+      }
     }
     await waitFor(() => lines.some((line) => /lead LLM error: LLM call aborted/.test(line)), 2000);
     assert.deepEqual(fetch.attempts, ["x/primary", "x/fallback"], "the abort stops the in-flight fallback call");

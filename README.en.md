@@ -8,12 +8,20 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.18.0` (user-facing name **Weave**; repo/package name
+- Version: `0.19.0` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `fusion`, model prefix `fusion/*`, data dir
   `~/.magpie-fusion` and SQLite schema stay compatible — no migration for 0.13
   users.)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
+
+## Magpie gateway streaming-commit adaptation (0.19.0)
+
+Adapted to Magpie 0.1.6873 (#10269), which honors an upstream `X-Should-Retry: false` per candidate, and its remote-Magpie session cap (#10166):
+
+- **Deferred streaming commit**: `respond(stream: true)` no longer races 0 ms and commits an SSE 200 up front. It waits for the first real body byte (the first `text_delta` or error body) or for the turn to settle/abort. Any refusal that arrives before output — however long it takes — now returns its real HTTP status, `Retry-After` / `Retry-After-Ms` / `X-Should-Retry` headers and JSON error body to the outer Magpie gateway, so #10269's "don't retry this candidate in place, other candidates may still answer" works for streaming requests too.
+- **Post-commit stream boundary unchanged**: once any SSE output exists, a later failure can only end as an in-stream `event: error` (no status/header change); a normally committed stream still begins with `event: ping`, then `message_start` → content events → `message_stop`.
+- **Silence keepalive belongs to the outer gateway**: the plugin sends no early ping before its first output; Magpie's own held-stream keepalive (`keepHeldAfter`, default 3 s when unset) sends SSE comments while waiting for the upstream response. If the host sets `keepHeldAfter` negative (`heldNever`), the client waits for the first real output or terminal error before receiving bytes.
 
 ## Magpie gateway retry-contract adaptation (0.18.0)
 
@@ -24,7 +32,7 @@ Adapted to Magpie 0.1.6860–0.1.6870 gateway model-unserved refusal caching (#2
 - **Advisor / Swarm**: terminal Main and Coordinator call failures also write the real upstream status and retry headers to the response; Swarm multi-route failures propagate the last route's status and retry headers.
 - **Worker retry**: the bounded transport retry honors gateway hints — `X-Should-Retry: false` or a positive `Retry-After` suppresses the retry; unhinted 5xx/timeout/unreachable still retries once.
 - **OpenAI-compatible dialect**: `adaptResponse` preserves response headers (including `Retry-After` / `X-Should-Retry`) when rewriting a JSON error body, only updating `content-type` and dropping `content-length`.
-- **Boundary**: once an SSE stream has started, an error can only end as `event: error` — HTTP status and headers can no longer change. A fast failure before the first SSE byte still returns a JSON error with the real status and retry headers.
+- **Boundary**: once an SSE stream has started, an error can only end as `event: error` — HTTP status and headers can no longer change. Since 0.19.0, any failure before the first output returns a JSON error with the real status and retry headers.
 
 ## Magpie 0.1.6852–0.1.6855 compatibility (0.16.0)
 
@@ -147,5 +155,5 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
-Measured for 0.18.0 (2026-12-20): engine/workflow layer `347/347` pass, plugin
+Measured for 0.19.0 (2026-12-20): engine/workflow layer `350/350` pass, plugin
 layer `269/269` pass, `git diff --check` clean.
