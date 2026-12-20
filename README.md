@@ -6,11 +6,19 @@
 看板、独立验收、顾问审阅——借用客户端原生工具执行读写与 shell，最后自己产出
 Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `client-codec`）。
 
-- 版本：`0.15.0`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
+- 版本：`0.16.0`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
   `fusion`、模型前缀 `fusion/*`、数据目录 `~/.magpie-fusion` 与 SQLite 结构保持
   兼容，旧用户零迁移。）
 - 运行时：Node.js ≥ 22.5（使用内置 `node:sqlite`，零第三方依赖）
 - 许可证：Apache-2.0
+
+## Magpie 0.1.6852–0.1.6855 适配（0.16.0）
+
+- 本地化面板标题（`titles`）与登录方式标签（`labels`，zh / zh-TW / en）；清单新增内嵌 SVG `magpie.icon`，provider 配置带 `website` 官网链接（已有用户配置可覆盖）。
+- 模型条目透传 `maxContext`（仅当目录快照中主 Lead 的 `maxContext` 为正且大于该 pair 的 `limit.context` 时输出，按上下文范围钳制，否则省略）。
+- 懒加载面板尺寸监听：可选 `ResizeObserver` 观察 `documentElement`/`body` 并按帧合并回调；无 `ResizeObserver` 时不报错、保持原行为。
+- **路由与网关地址**：出站内部调用与模型目录刷新都按宿主注入的 `MAGPIE_ADDR` 定位网关（默认 `http://127.0.0.1:3425`；`0.0.0.0`/`[::]` 归一回环，非法值回落默认）。Magpie 路由组 id（`group/<id>`）可直接用作 lead/worker/verifier 模型。
+- **会话与负载**：请求头 `x-magpie-session` 透传到内部 Lead/Worker/verifier 调用，Magpie 的路由视图、会话亲和与 `stays=session` 路由组都能追踪实际执行模型；按 pair 模型 id 用 `input.magpie.load` 上报并发占用（`magpie.maxConcurrency = 2` 记 100%，空闲 0%），供「Busy models last」路由读取，宿主无该钩子或上报失败不影响请求。0.1.6854 / 0.1.6855 为宿主侧过时配置与路由视图修复，无新增插件契约字段。
 
 ## 三种工作流
 
@@ -178,7 +186,8 @@ Coordinator + 能独立执行切片的工人（验证者可指定更强模型）
 
 **自环拒绝**：`lead`/`worker`/`workflowOptions.verifierModel` 及按 worker 覆盖的
 `workerModel` 中 `fusion/...` 一律拒绝，构造时与每次出站 HTTP 前都会断言；出站调用
-固定走 `http://127.0.0.1:3425`（本机 Magpie 网关），用 `node:http` 直连。
+按宿主 `MAGPIE_ADDR` 走本机 Magpie 网关（默认 `http://127.0.0.1:3425`），用
+`node:http` 直连。
 
 ## 仓库布局
 
@@ -213,7 +222,7 @@ node --test test/*.test.mjs                         # 引擎/工作流层
 cd gateway/plugin && node --test test/*.test.mjs    # 插件层
 ```
 
-0.15.0 实测（2026-12-20）：引擎/工作流层 `333/333` 通过，插件层 `251/251` 通过，
+0.16.0 实测（2026-12-20）：引擎/工作流层 `336/336` 通过，插件层 `264/264` 通过，
 `git diff --check` 干净。
 
 ## 状态

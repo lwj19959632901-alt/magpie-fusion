@@ -873,6 +873,23 @@ export function resolveOutputLimit(pair, { catalog } = {}) {
   return DEFAULT_OUTPUT_LIMIT;
 }
 
+/**
+ * The advertised maxContext for a pair: the PRIMARY Lead's catalog maxContext
+ * only when it is a positive finite number GREATER than the pair's resolved
+ * context limit (pairs.mjs resolveContextLimit), clamped into the context
+ * range. 0 (omitted from the model entry) otherwise — including when clamping
+ * brings it back to or below the context limit.
+ */
+export function resolveMaxContext(pair, { catalog } = {}) {
+  const raw = Number(catalogEntryFor(catalog, pair?.lead)?.maxContext);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  const context = resolveContextLimit(pair, { catalog });
+  if (raw <= context) return 0;
+  const clamped = normalizeContextLimit(raw);
+  if (clamped === null || clamped <= context) return 0;
+  return clamped;
+}
+
 /** True when the catalog entry for `modelId` lists an input modality. */
 function catalogInputHas(catalog, modelId, modality) {
   const input = catalogEntryFor(catalog, modelId)?.input;

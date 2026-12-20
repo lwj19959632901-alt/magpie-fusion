@@ -10,6 +10,7 @@ import path from "node:path";
 import FusionPlugin from "../index.mjs";
 import { createFusionEngine } from "../engine.mjs";
 import { writePairsDocumentAtomic } from "../pairs.mjs";
+import { currentMagpieSession } from "../routes.mjs";
 
 const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
@@ -238,4 +239,165 @@ test("dispose: cancels the catalog refresher's pending timer", async (t) => {
   await plugin.dispose();
   await new Promise((resolve) => setTimeout(resolve, 40));
   assert.equal(fetched, 0, "dispose dropped the scheduled catalog refresh");
+});
+
+// ---- Magpie routing adaptation ---------------------------------------------
+
+test("routing load: reports per-model concurrency percentage while responses are open", async (t) => {
+  const reports = [];
+  const streams = [];
+  const { plugin } = await makePlugin(t, {
+    pairs: hotDoc(LEAD, WORKER, [{ id: "beta", lead: "p/b-lead", worker: "p/b-worker" }]),
+    input: {
+      magpie: {
+        log() {},
+        load(provider, loads) {
+          reports.push({ provider, loads });
+          return Object.keys(loads).length;
+        },
+      },
+    },
+    createEngine() {
+      return {
+        async respond() {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            start(controller) {
+              streams.push(() => {
+                controller.enqueue(encoder.encode("ok"));
+                controller.close();
+              });
+            },
+          });
+          return new Response(stream, { status: 200, headers: { "content-type": "text/plain" } });
+        },
+        close() {},
+      };
+    },
+  });
+  const fetchImpl = await installedFetch(plugin);
+  const first = await ask(fetchImpl, "auto");
+  const second = await ask(fetchImpl, "auto");
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.deepEqual(reports, [
+    { provider: "fusion", loads: { auto: 50 } },
+    { provider: "fusion", loads: { auto: 100 } },
+  ]);
+
+  streams[0]();
+  assert.equal(await first.text(), "ok");
+  assert.deepEqual(reports[2], { provider: "fusion", loads: { auto: 50 } });
+  streams[1]();
+  assert.equal(await second.text(), "ok");
+  assert.deepEqual(reports[3], { provider: "fusion", loads: { auto: 0 } });
+
+  // A non-auto pair reports under its own listed model id.
+  const beta = await ask(fetchImpl, "beta");
+  assert.equal(beta.status, 200);
+  assert.deepEqual(reports[4], { provider: "fusion", loads: { beta: 50 } });
+  streams[2]();
+  assert.equal(await beta.text(), "ok");
+  assert.deepEqual(reports[5], { provider: "fusion", loads: { beta: 0 } });
+});
+
+test("routing load: an engine failure releases the slot and reports idle", async (t) => {
+  const reports = [];
+  let fail = true;
+  const { plugin } = await makePlugin(t, {
+    input: {
+      magpie: {
+        log() {},
+        load(_provider, loads) {
+          reports.push(loads);
+          return Object.keys(loads).length;
+        },
+      },
+    },
+    createEngine() {
+      return {
+        async respond() {
+          if (fail) throw new Error("engine boom");
+          return new Response("ok", { status: 200 });
+        },
+        close() {},
+      };
+    },
+  });
+  const fetchImpl = await installedFetch(plugin);
+  const failed = await ask(fetchImpl, "auto");
+  assert.equal(failed.status, 500);
+  assert.deepEqual(reports, [{ auto: 50 }, { auto: 0 }]);
+
+  fail = false;
+  const served = await ask(fetchImpl, "auto");
+  assert.equal(served.status, 200);
+  assert.equal(await served.text(), "ok");
+  assert.deepEqual(reports.slice(2), [{ auto: 50 }, { auto: 0 }]);
+});
+
+test("routing load: a throwing magpie.load does not break requests and logs once", async (t) => {
+  const logs = [];
+  let calls = 0;
+  const { plugin } = await makePlugin(t, {
+    input: {
+      magpie: {
+        log(line) {
+          logs.push(line);
+        },
+        load() {
+          calls += 1;
+          throw new TypeError("bad load");
+        },
+      },
+    },
+    createEngine() {
+      return {
+        async respond() {
+          return new Response("ok", { status: 200 });
+        },
+        close() {},
+      };
+    },
+  });
+  const fetchImpl = await installedFetch(plugin);
+  const res = await ask(fetchImpl, "auto");
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), "ok");
+  assert.equal(calls, 2, "acquire and release both attempted the report");
+  assert.equal(logs.filter((line) => /magpie\.load failed/.test(line)).length, 1);
+  assert.equal(logs.filter((line) => /bad load/.test(line)).length, 1);
+});
+
+test("routing session: the incoming x-magpie-session reaches engine.respond async context", async (t) => {
+  const seen = [];
+  const { plugin } = await makePlugin(t, {
+    createEngine() {
+      return {
+        async respond() {
+          const before = currentMagpieSession();
+          await Promise.resolve();
+          seen.push([before, currentMagpieSession()]);
+          return new Response("ok", { status: 200 });
+        },
+        close() {},
+      };
+    },
+  });
+  const fetchImpl = await installedFetch(plugin);
+  const withSession = await fetchImpl("http://127.0.0.1:1/fusion/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-magpie-session": "sess-plugin-1" },
+    body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(withSession.status, 200);
+  await withSession.text();
+
+  const withoutSession = await ask(fetchImpl, "auto");
+  assert.equal(withoutSession.status, 200);
+  await withoutSession.text();
+  assert.deepEqual(seen, [
+    ["sess-plugin-1", "sess-plugin-1"],
+    ["", ""],
+  ]);
 });

@@ -6,8 +6,8 @@
 // routes from provider_config.json. Inside the Magpie plugin there is no
 // provider_config.json: a route is one fully-qualified Magpie model id such as
 // "dumate/kimi-k31", and every outbound call goes back into the local Magpie
-// gateway at 127.0.0.1:3425, which fans it out to the owning provider and
-// account.
+// gateway (MAGPIE_ADDR, default 127.0.0.1:3425), which fans it out to the
+// owning provider, account and routing group.
 //
 // Two hard rules live here:
 //   1. 🔴 self-loop sentinel — the provider segment of an outbound model id
@@ -18,17 +18,100 @@
 //      patches global fetch to strip x-magpie-* headers and to proxy per
 //      account, so the plugin's internal calls must bypass that layer.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import http from "node:http";
 
 import { fusionError } from "../../src/paths.mjs";
 import { callMessages } from "../llm.mjs";
 
-/** The local Magpie gateway. Model prefixes are Magpie's own provider ids. */
+/** The default local Magpie gateway; MAGPIE_ADDR overrides it at runtime. */
 export const MAGPIE_BASE_URL = "http://127.0.0.1:3425";
+/** Magpie's routing/session header, passed to plugin fetch and on to internal calls. */
+export const MAGPIE_SESSION_HEADER = "x-magpie-session";
 /** Loopback is keyless; Magpie accepts any value, this one is self-describing. */
 export const MAGPIE_API_KEY = "magpie";
 /** The provider segment that means "this plugin". */
 export const FUSION_PROVIDER_SEGMENT = "fusion";
+
+/**
+ * The local gateway base URL from MAGPIE_ADDR. The host sets it to the
+ * gateway's listener address ("host:port", loopback when the listener is on
+ * every interface; hostAddr in magpie's internal/plugin/host.go). Empty,
+ * unsupported (anything but http) or malformed values keep the default.
+ */
+export function resolveMagpieBaseUrl({ env = process.env } = {}) {
+  const fallback = MAGPIE_BASE_URL;
+  let raw = "";
+  try {
+    raw = typeof env?.MAGPIE_ADDR === "string" ? env.MAGPIE_ADDR.trim() : "";
+  } catch {
+    raw = "";
+  }
+  if (!raw) return fallback;
+  // "https://..." and other schemes are not served by httpJsonFetch (node:http).
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^http:\/\//i.test(raw)) return fallback;
+  // ":3499" is Go's all-interfaces short form; reach it on loopback.
+  const addr = /^:\d{1,5}$/.test(raw) ? `127.0.0.1${raw}` : raw;
+  const candidate = /^http:\/\//i.test(addr) ? addr : `http://${addr}`;
+  let url;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return fallback;
+  }
+  if (url.protocol !== "http:" || url.username || url.password || url.search || url.hash) return fallback;
+  if (url.pathname !== "/" && url.pathname !== "") return fallback;
+  let hostname = url.hostname;
+  if (!hostname || hostname === "0.0.0.0" || hostname === "[::]" || hostname === "::") hostname = "127.0.0.1";
+  const host = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+  return `http://${host}${url.port ? `:${url.port}` : ""}`;
+}
+
+const magpieSession = new AsyncLocalStorage();
+
+/** The x-magpie-session carried by the provider request in progress, or "". */
+export function currentMagpieSession() {
+  return magpieSession.getStore()?.session ?? "";
+}
+
+/**
+ * Run fn with the incoming x-magpie-session in async context. createMagpieCallLlm
+ * reads it and forwards the header on internal Lead/Worker calls, so Magpie's
+ * route trace, conversation affinity and session-based routing groups see them
+ * under the client's session. No session named -> fn runs untouched.
+ */
+export function runWithMagpieSession(session, fn) {
+  const value = typeof session === "string" ? session.trim() : "";
+  if (!value) return fn();
+  return magpieSession.run({ session: value }, fn);
+}
+
+function hasHeader(headers, wanted) {
+  if (!headers) return false;
+  const target = wanted.toLowerCase();
+  if (typeof headers.get === "function") return headers.get(wanted) != null;
+  if (Array.isArray(headers)) {
+    return headers.some((pair) => Array.isArray(pair) && String(pair[0] ?? "").toLowerCase() === target);
+  }
+  if (typeof headers === "object") return Object.keys(headers).some((key) => key.toLowerCase() === target);
+  return false;
+}
+
+function withMagpieSessionHeader(init, session) {
+  if (!session || hasHeader(init?.headers, MAGPIE_SESSION_HEADER)) return init;
+  if (typeof init?.headers?.set === "function") {
+    const headers = new Headers(init.headers);
+    headers.set(MAGPIE_SESSION_HEADER, session);
+    return { ...init, headers };
+  }
+  return {
+    ...init,
+    headers: {
+      ...(init?.headers && typeof init.headers === "object" ? init.headers : {}),
+      [MAGPIE_SESSION_HEADER]: session,
+    },
+  };
+}
 
 /** The exact wording the plan requires in both the Lead and Worker refusals. */
 export const SELF_ROUTE_MESSAGE = "lead/worker 不能指向 fusion 自身";
@@ -84,7 +167,7 @@ export function assertNotFusionRoute(modelId, { role = "lead" } = {}) {
  * `modelId` stays fully qualified because that is what Magpie's /v1/messages
  * expects on the wire; `providerId` is only the receipt label.
  */
-export function resolveMagpieRoute(modelId, { role = "lead" } = {}) {
+export function resolveMagpieRoute(modelId, { role = "lead", env = process.env } = {}) {
   assertNotFusionRoute(modelId, { role });
   const { provider, model, fullId } = splitMagpieModelId(modelId);
   return {
@@ -92,7 +175,7 @@ export function resolveMagpieRoute(modelId, { role = "lead" } = {}) {
     modelId: fullId,
     provider,
     model: model,
-    baseUrl: MAGPIE_BASE_URL,
+    baseUrl: resolveMagpieBaseUrl({ env }),
     apiKey: MAGPIE_API_KEY,
     role,
   };
@@ -227,7 +310,7 @@ export function createMagpieCallLlm(options = {}) {
     assertOutboundRoute(request.route, { role: request.route?.role });
     const fetchImpl = (url, init = {}) => {
       assertOutboundRoute(request.route, { role: request.route?.role });
-      return transport(url, init);
+      return transport(url, withMagpieSessionHeader(init, currentMagpieSession()));
     };
     return call({ ...request, fetchImpl });
   };

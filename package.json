@@ -1,6 +1,6 @@
 {
   "name": "magpie-fusion",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Weave (formerly magpie-fusion): Fusion, Swarm and Advisor workflows as a Magpie provider plugin — one model id per preset pair, all routed through the local Magpie gateway",
   "type": "module",
   "main": "gateway/plugin/index.mjs",
@@ -33,6 +33,7 @@
   ],
   "magpie": {
     "name": "Weave",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxMTE4MjciLz48ZyBmaWxsPSJub25lIiBzdHJva2U9IiNmOWZhZmIiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIj48cGF0aCBkPSJNMTYgMjJDMTYgMTIgMzIgMTIgMzIgMzJDMzIgNTIgNDggNTIgNDggNDIiLz48cGF0aCBkPSJNNDggMjJDNDggMTIgMzIgMTIgMzIgMzJDMzIgNTIgMTYgNTIgMTYgNDIiLz48L2c+PC9zdmc+",
     "summary": {
       "en": "Three workflows in one Magpie provider: Fusion (frontier Lead plans and reviews, cheaper Worker executes), Swarm (Coordinator splits work across named workers with a shared board and independent verification) and Advisor (Main model works while a tool-less advisor reviews on demand or proactively).",
       "zh": "一个 Magpie 供应商内置三种工作流：Fusion（强 Lead 规划验收、便宜 Worker 执行）、Swarm（协调者拆片给命名工人并通过共享看板与独立验收协作）、Advisor（主模型干活，无工具顾问按需或定期审阅）。"
@@ -42,7 +43,12 @@
       {
         "slot": "provider",
         "file": "gateway/plugin/panel.html",
-        "title": "Weave"
+        "title": "Weave",
+        "titles": {
+          "zh": "Weave（织流）",
+          "zh-TW": "Weave（織流）",
+          "en": "Weave"
+        }
       }
     ],
     "options": {

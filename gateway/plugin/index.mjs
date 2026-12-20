@@ -76,6 +76,8 @@
 // carries them). The flag comes from the catalog snapshot's modality fields
 // (models.mjs) and is OFF without one. See pairs.mjs resolveImageForward.
 
+import fs from "node:fs";
+
 import { adaptResponse, detectDialect, normalizeRequest, openAiErrorBody } from "../client-codec.mjs";
 import { createControlService, defaultControlFile, probeFusionService, readControlMetadata, writeControlMetadata } from "./control-service.mjs";
 import { createFusionEngine, resolveClientLabel } from "./engine.mjs";
@@ -96,6 +98,7 @@ import {
   resolveLeadRoutes,
   resolveLeadTimeoutMs,
   resolveLeadTools,
+  resolveMaxContext,
   resolveMaxLeadSteps,
   resolveOutputLimit,
   resolvePair,
@@ -106,9 +109,33 @@ import {
   resolveWorkflowOptions,
   writePairsJs,
 } from "./pairs.mjs";
+import { runWithMagpieSession } from "./routes.mjs";
+
+function readRootManifest() {
+  try {
+    return JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+const ROOT_MANIFEST = readRootManifest();
+
+/** Public repository URL derived from root package.json repository.url. */
+function providerWebsite() {
+  const url = String(ROOT_MANIFEST?.repository?.url ?? "").trim().replace(/^git\+/, "").replace(/\.git$/, "");
+  if (/^https:\/\//.test(url)) return url;
+  return "https://github.com/lwj19959632901-alt/magpie-fusion";
+}
 
 export const PROVIDER_ID = "fusion";
 export const PROVIDER_NAME = "Weave";
+export const PROVIDER_WEBSITE = providerWebsite();
+/** Mirrors root package.json magpie.maxConcurrency; the load percentage is relative to it. */
+export const PROVIDER_MAX_CONCURRENCY = (() => {
+  const value = Number(ROOT_MANIFEST?.magpie?.maxConcurrency);
+  return Number.isInteger(value) && value > 0 ? value : 2;
+})();
 /** Never connected to: loader.fetch produces every response in-process. */
 export const SENTINEL_BASE_URL = "http://127.0.0.1:1/fusion";
 /**
@@ -151,6 +178,28 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   const magpie = input?.magpie ?? input ?? {};
   const log = typeof magpie?.log === "function" ? (message) => magpie.log(`[fusion] ${message}`) : (message) => console.log(`[fusion-plugin] ${message}`);
   const now = typeof input?.now === "function" ? input.now : () => Date.now();
+
+  // Per-model concurrency reported to Magpie's magpie.load: 100% means
+  // PROVIDER_MAX_CONCURRENCY requests are in flight at once. Magpie's "Busy
+  // models last" routing reads it; a host without the hook is simply not told.
+  const reportLoad = typeof magpie?.load === "function" ? (loads) => magpie.load(PROVIDER_ID, loads) : null;
+  const activeByModel = new Map();
+  let loadReportFailed = false;
+  const bumpModelLoad = (modelId, delta) => {
+    if (!reportLoad) return;
+    const active = Math.max(0, (activeByModel.get(modelId) ?? 0) + delta);
+    if (active === 0) activeByModel.delete(modelId);
+    else activeByModel.set(modelId, active);
+    const percent = Math.min(10000, Math.round((active / PROVIDER_MAX_CONCURRENCY) * 100));
+    try {
+      reportLoad({ [modelId]: percent });
+    } catch (err) {
+      if (!loadReportFailed) {
+        loadReportFailed = true;
+        log(`magpie.load failed: ${err?.message ?? err}`);
+      }
+    }
+  };
 
   // One-time migration: the runtime artifacts moved into .generated/ — delete
   // the legacy models.js/pairs.js at the plugin root. Only when NEITHER file
@@ -460,7 +509,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         ...(input?.engineOptions ?? {}),
         log,
       });
-      record = { engine, key, activeRequests: 0, retired: false, closed: false };
+      record = { engine, key, modelId: id, activeRequests: 0, retired: false, closed: false };
       engines.set(id, record);
       liveRecords.add(record);
     }
@@ -469,11 +518,13 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   const acquireEngine = (pair) => {
     const record = ensureEngine(pair);
     record.activeRequests += 1;
+    bumpModelLoad(record.modelId, 1);
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
       record.activeRequests = Math.max(0, record.activeRequests - 1);
+      bumpModelLoad(record.modelId, -1);
       if (record.retired && record.activeRequests === 0) {
         closeRecord(record);
         if (engines.get(pair.id) === record) engines.delete(pair.id);
@@ -580,13 +631,16 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     }
     try {
       const clientLabel = resolveClientLabel({ headers, pair, dialect });
-      const response = await lease.record.engine.respond({
-        body,
-        headers,
-        signal,
-        dialect,
-        clientLabel,
-      });
+      const session = String(headers.get("x-magpie-session") ?? "").trim();
+      const response = await runWithMagpieSession(session, () =>
+        lease.record.engine.respond({
+          body,
+          headers,
+          signal,
+          dialect,
+          clientLabel,
+        }),
+      );
       return trackResponse(lease, await adaptResponse({ response, dialect }));
     } catch (err) {
       lease.release();
@@ -616,11 +670,14 @@ export const FusionPlugin = async (input = {}, options = {}) => {
    */
   const modelsFromPairs = (pairs, catalog) => {
     const modelFor = (pair) => {
+      const context = resolveContextLimit(pair, { catalog });
+      const maxContext = resolveMaxContext(pair, { catalog });
       const model = {
         ...AUTO_MODEL,
-        limit: { context: resolveContextLimit(pair, { catalog }), output: resolveOutputLimit(pair, { catalog }) },
+        limit: { context, output: resolveOutputLimit(pair, { catalog }) },
         modalities: { ...AUTO_MODEL.modalities, input: resolveInputModalities(pair, { catalog }) },
       };
+      if (maxContext > 0) model.maxContext = maxContext;
       if (pair?.name) model.name = pair.name;
       return model;
     };
@@ -741,6 +798,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         name: PROVIDER_NAME,
         npm: "@ai-sdk/anthropic",
         api: SENTINEL_BASE_URL,
+        website: PROVIDER_WEBSITE,
         ...was,
         models: {
           // P1-1: was.models first, the freshly computed entries last — a stale
@@ -766,6 +824,11 @@ export const FusionPlugin = async (input = {}, options = {}) => {
           type: "api",
           keyless: true,
           label: "本机 Fusion（无需密钥）",
+          labels: {
+            zh: "本机 Fusion（无需密钥）",
+            "zh-TW": "本機 Fusion（無需金鑰）",
+            en: "Local Fusion (no API key)",
+          },
           authorize() {
             return { type: "success", key: "local" };
           },

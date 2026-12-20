@@ -20,6 +20,7 @@ import {
   createModelsCatalogRefresher,
   defaultModelsFile,
   deleteLegacyGeneratedFiles,
+  maxContextOf,
   outputOf,
   readModelsSnapshotFile,
   renderModelsJs,
@@ -96,6 +97,39 @@ test("outputOf: max_output_tokens wins, max_completion_tokens fallback, absent -
   assert.equal(outputOf({ max_output_tokens: -5 }), 0);
   assert.equal(outputOf({}), 0);
   assert.equal(outputOf(null), 0);
+});
+
+test("maxContextOf: maxContext wins, max_context fallback, positive finite only, rounded", () => {
+  assert.equal(maxContextOf({ maxContext: 2_000_000, max_context: 1_000_000 }), 2_000_000);
+  assert.equal(maxContextOf({ max_context: 1_500_000 }), 1_500_000);
+  assert.equal(maxContextOf({ maxContext: "16000" }), 16_000);
+  assert.equal(maxContextOf({ maxContext: 1234.6 }), 1235);
+  // A non-positive/invalid maxContext falls through to max_context, like outputOf.
+  assert.equal(maxContextOf({ maxContext: 0, max_context: 1_000_000 }), 1_000_000);
+  assert.equal(maxContextOf({ maxContext: -5 }), 0);
+  assert.equal(maxContextOf({ maxContext: "abc" }), 0);
+  assert.equal(maxContextOf({ max_context: -1 }), 0);
+  assert.equal(maxContextOf({}), 0);
+  assert.equal(maxContextOf(null), 0);
+});
+
+test("catalogFromModelsPayload carries maxContext only when positive; absent/<=0 stays omitted", () => {
+  const catalog = catalogFromModelsPayload(
+    payload([
+      { id: "p/with", context_length: 1_000_000, maxContext: 2_000_000 },
+      { id: "p/fallback", context_length: 1_000_000, max_context: 1_500_000 },
+      { id: "p/zero", context_length: 200_000, maxContext: 0 },
+      { id: "p/negative", context_length: 200_000, maxContext: -5 },
+      { id: "p/garbage", context_length: 200_000, maxContext: "nope" },
+      { id: "p/none", context_length: 200_000 },
+    ]),
+  );
+  const byId = Object.fromEntries(catalog.map((entry) => [entry.id, entry]));
+  assert.equal(byId["p/with"].maxContext, 2_000_000);
+  assert.equal(byId["p/fallback"].maxContext, 1_500_000);
+  for (const id of ["p/zero", "p/negative", "p/garbage", "p/none"]) {
+    assert.equal("maxContext" in byId[id], false, `${id} must omit maxContext`);
+  }
 });
 
 test("catalogFromModelsPayload carries the output window", () => {

@@ -67,6 +67,7 @@ import {
   resolveLeadRoutes,
   resolveLeadTimeoutMs,
   resolveLeadTools,
+  resolveMaxContext,
   resolveMaxLeadSteps,
   resolveOutputLimit,
   resolvePair,
@@ -1237,6 +1238,95 @@ test("resolveContextLimit/resolveOutputLimit: explicit -> Lead's catalog window 
   assert.equal(catalogEntryFor(catalog, "p/lead"), undefined);
   assert.equal(catalogEntryFor(catalog, undefined), undefined);
   assert.equal(catalogEntryFor(null, "p/lead-1m"), undefined);
+});
+
+test("resolveMaxContext: primary Lead catalog maxContext must exceed the context limit and is clamped", () => {
+  const catalog = [
+    { id: "p/lead", context: 1_000_000, maxContext: 2_000_000 },
+    { id: "p/equal", context: 1_000_000, maxContext: 1_000_000 },
+    { id: "p/low", context: 1_000_000, maxContext: 500_000 },
+    { id: "p/missing", context: 1_000_000 },
+    { id: "p/bad", context: 1_000_000, maxContext: "nope" },
+    { id: "p/negative", context: 1_000_000, maxContext: -1 },
+    { id: "p/zero", context: 1_000_000, maxContext: 0 },
+    { id: "p/string", context: 1_000_000, maxContext: "1500000" },
+  ];
+  assert.equal(resolveMaxContext({ lead: "p/lead" }, { catalog }), 2_000_000);
+  assert.equal(resolveMaxContext({ lead: "p/string" }, { catalog }), 1_500_000);
+  for (const lead of ["p/equal", "p/low", "p/missing", "p/bad", "p/negative", "p/zero"]) {
+    assert.equal(resolveMaxContext({ lead }, { catalog }), 0, `${lead} -> 0`);
+  }
+  // Only the PRIMARY Lead counts: a fallback's maxContext is not reflected.
+  assert.equal(resolveMaxContext({ lead: "p/missing", leadFallbacks: ["p/lead"] }, { catalog }), 0);
+  // No/ill-shaped catalog -> 0, never a throw.
+  assert.equal(resolveMaxContext({ lead: "p/lead" }), 0);
+  assert.equal(resolveMaxContext({ lead: "p/lead" }, { catalog: null }), 0);
+  assert.equal(resolveMaxContext({ lead: "p/lead" }, { catalog: "nope" }), 0);
+  // Clamp: 9M -> MAX_CONTEXT_LIMIT (4M), still above the 1M context.
+  assert.equal(
+    resolveMaxContext({ lead: "p/huge" }, { catalog: [{ id: "p/huge", context: 1_000_000, maxContext: 9_000_000 }] }),
+    MAX_CONTEXT_LIMIT,
+  );
+});
+
+test("resolveMaxContext interacts with explicit contextLimit (and returns 0 when clamping no longer beats context)", () => {
+  const catalog = [{ id: "p/lead", context: 1_000_000, maxContext: 1_500_000 }];
+  // Explicit context below maxContext -> maxContext is advertised.
+  assert.equal(resolveMaxContext({ lead: "p/lead", contextLimit: 1_200_000 }, { catalog }), 1_500_000);
+  // Explicit context at/above maxContext -> 0.
+  assert.equal(resolveMaxContext({ lead: "p/lead", contextLimit: 1_500_000 }, { catalog }), 0);
+  assert.equal(resolveMaxContext({ lead: "p/lead", contextLimit: 2_000_000 }, { catalog }), 0);
+  // An explicit contextLimit clamps like the resolver: 5M -> 4M > 1.5M -> 0.
+  assert.equal(resolveMaxContext({ lead: "p/lead", contextLimit: 5_000_000 }, { catalog }), 0);
+  // Raw 9M > context 1M but clamped to MAX_CONTEXT_LIMIT; at context=MAX_CLAMP
+  // the clamped maxContext is no longer greater -> 0.
+  const huge = [{ id: "p/lead", context: 1_000_000, maxContext: 9_000_000 }];
+  assert.equal(resolveMaxContext({ lead: "p/lead", contextLimit: MAX_CONTEXT_LIMIT }, { catalog: huge }), 0);
+  // A huge catalog context (3M) keeps the clamped 4M maxContext.
+  assert.equal(
+    resolveMaxContext({ lead: "p/lead" }, { catalog: [{ id: "p/lead", context: 3_000_000, maxContext: 9_000_000 }] }),
+    MAX_CONTEXT_LIMIT,
+  );
+});
+
+test("config()/provider.models(): Lead catalog maxContext is advertised only when present", async (t) => {
+  const dir = tempDir(t);
+  const file = writePairsFile(dir, {
+    pairs: [
+      { id: "auto", lead: "p/lead", worker: "p/w" },
+      { id: "plain", lead: "p/plain", worker: "p/w" },
+    ],
+  });
+  usePairsFile(t, file);
+  const catalogFile = path.join(dir, "models.js");
+  fs.writeFileSync(
+    catalogFile,
+    `window.MAGPIE_FUSION_MODELS = ${JSON.stringify([
+      { id: "p/lead", provider: "p", model: "lead", name: "lead", context: 1_000_000, output: 8_192, maxContext: 2_000_000, input: ["text"] },
+      { id: "p/plain", provider: "p", model: "plain", name: "plain", context: 1_000_000, output: 8_192, input: ["text"] },
+    ])};\n`,
+    "utf8",
+  );
+  const plugin = await FusionPlugin({ magpie: {}, pairsFeed: false, modelsCatalogFile: catalogFile }, {});
+  const config = {};
+  await plugin.config(config);
+  const models = config.provider[PROVIDER_ID].models;
+  assert.equal(models.auto.maxContext, 2_000_000);
+  assert.deepEqual(models.auto.limit, { context: 1_000_000, output: 8_192 });
+  assert.equal("maxContext" in models.plain, false);
+
+  // provider.models() refresh outputs maxContext through the same path.
+  const refreshed = await plugin.provider.models({ models: {} });
+  assert.equal(refreshed.auto.maxContext, 2_000_000);
+  assert.equal("maxContext" in refreshed.plain, false);
+
+  // Without a catalog snapshot neither path emits maxContext.
+  fs.rmSync(catalogFile);
+  const noCatalog = {};
+  await plugin.config(noCatalog);
+  assert.equal("maxContext" in noCatalog.provider[PROVIDER_ID].models.auto, false);
+  const refreshedNoCatalog = await plugin.provider.models({ models: {} });
+  assert.equal("maxContext" in refreshedNoCatalog.auto, false);
 });
 
 // ---- modality derivation + image forwarding ("retina") ------------------------

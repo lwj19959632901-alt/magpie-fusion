@@ -26,9 +26,34 @@ const PANEL_IDS = ["pairs-list", "add-pair", "save", "reset-pairs", "reopen", "s
 
 test("package.json declares the Fusion panel in the provider slot", () => {
   assert.equal(Array.isArray(pkg.magpie.panels), true);
-  assert.deepEqual(pkg.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Weave" }]);
+  assert.deepEqual(pkg.magpie.panels, [
+    {
+      slot: "provider",
+      file: "panel.html",
+      title: "Weave",
+      titles: { zh: "Weave（织流）", "zh-TW": "Weave（織流）", en: "Weave" },
+    },
+  ]);
   // magpie's limit is 8 panels per plugin; this one is not near it.
   assert.ok(pkg.magpie.panels.length <= 8);
+});
+
+test("package.json exposes the Magpie icon and localized panel titles", () => {
+  const icon = pkg.magpie.icon;
+  assert.equal(typeof icon, "string");
+  assert.ok(icon.length > 0 && icon.length <= 4096, "the inline SVG icon stays compact (<=4KB)");
+  assert.match(icon, /^data:image\/svg\+xml(;base64)?,/);
+  const payload = icon.slice(icon.indexOf(",") + 1);
+  const svg = icon.includes(";base64") ? Buffer.from(payload, "base64").toString("utf8") : decodeURIComponent(payload);
+  assert.match(svg, /^<svg[\s>]/, "the data URI decodes to an SVG element");
+  assert.match(svg, /<\/svg>\s*$/);
+  assert.match(svg, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+  const titles = pkg.magpie.panels[0].titles;
+  assert.deepEqual(titles, { zh: "Weave（织流）", "zh-TW": "Weave（織流）", en: "Weave" });
+  for (const locale of ["zh", "zh-TW", "en"]) {
+    assert.equal(typeof titles[locale], "string");
+    assert.ok(titles[locale].trim().length > 0, `titles.${locale} is non-empty`);
+  }
 });
 
 test("package.json has no separate sidebar page; only the provider panel", () => {
@@ -36,7 +61,14 @@ test("package.json has no separate sidebar page; only the provider panel", () =>
   // Plugins list already owns install/update, and the provider panel is the
   // model picker. No magpie.page, and the retired page shell is gone.
   assert.equal("page" in pkg.magpie, false, "no standalone magpie.page");
-  assert.deepEqual(pkg.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Weave" }]);
+  assert.deepEqual(pkg.magpie.panels, [
+    {
+      slot: "provider",
+      file: "panel.html",
+      title: "Weave",
+      titles: { zh: "Weave（织流）", "zh-TW": "Weave（織流）", en: "Weave" },
+    },
+  ]);
   for (const file of ["panel.html", "panel.js", "control-service.mjs", "pairs-cli.mjs"]) {
     assert.ok(pkg.files.includes(file), `files must list ${file}`);
   }
@@ -268,6 +300,10 @@ function runPanel({
   ready = Promise.resolve(),
   optionsGet,
   bridge = true,
+  height = 0,
+  body,
+  resizeObserver,
+  requestAnimationFrame,
 } = {}) {
   const nodes = new Map(PANEL_IDS.map((id) => [id, fakeNode(id)]));
   // The markup's `hidden` attributes: the foreign note, reset/reopen links,
@@ -276,12 +312,17 @@ function runPanel({
   for (const id of ["foreign", "where", "reset-pairs", "reopen", "feed-note"]) nodes.get(id).hidden = true;
   for (const id of ["add-pair", "save", "reset-pairs"]) nodes.get(id).disabled = true;
   const calls = { get: 0, set: [], fetch: [] };
+  const messages = [];
+  const windowHandlers = {};
+  const heightNow = typeof height === "function" ? height : () => height;
+  const documentElement = { getBoundingClientRect: () => ({ height: heightNow() }) };
   const sandbox = {
     document: {
       readyState: "complete",
       getElementById: (id) => nodes.get(id) ?? null,
       querySelector: () => null,
-      documentElement: { getBoundingClientRect: () => ({ height: 0 }) },
+      documentElement,
+      ...(body ? { body } : {}),
       createElement: (tag) => fakeNode(tag),
       head: {
         appendChild(child) {
@@ -289,8 +330,14 @@ function runPanel({
         },
       },
     },
-    parent: { postMessage() {} },
-    addEventListener() {},
+    parent: {
+      postMessage(message, target) {
+        messages.push({ message, target });
+      },
+    },
+    addEventListener(type, fn) {
+      (windowHandlers[type] ??= []).push(fn);
+    },
     setTimeout: (fn) => {
       Promise.resolve().then(fn);
       return 0;
@@ -304,6 +351,8 @@ function runPanel({
       throw new Error("unexpected fetch");
     },
   };
+  if (resizeObserver) sandbox.ResizeObserver = resizeObserver;
+  if (typeof requestAnimationFrame === "function") sandbox.requestAnimationFrame = requestAnimationFrame;
   if (bridge) {
     sandbox.magpie = {
       ready,
@@ -332,7 +381,7 @@ function runPanel({
   sandbox.window = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(js, sandbox, { filename: "panel.js" });
-  return { nodes, calls, sandbox };
+  return { nodes, calls, sandbox, messages, windowHandlers, documentElement };
 }
 
 async function settle() {
@@ -2415,4 +2464,111 @@ test("workflow edit preserves pair-level leadTools, workerTools and clientLabel"
   assert.deepEqual(saved.workerTools, ["Read", "Edit"]);
   assert.equal(saved.clientLabel, "Codex");
   assert.equal(saved.name, "Advisor · kimi-k31+hy4flash");
+});
+
+// ---- lazy-panel sizing: optional ResizeObserver ------------------------------
+
+test("panel size: ResizeObserver observes documentElement/body and coalesces callbacks", async () => {
+  let observer;
+  class FakeResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.observed = [];
+      observer = this;
+    }
+    observe(target) {
+      this.observed.push(target);
+    }
+    disconnect() {}
+  }
+  let height = 120;
+  const body = fakeNode("body");
+  const { messages, documentElement } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    models: CATALOG,
+    resizeObserver: FakeResizeObserver,
+    height: () => height,
+    body,
+  });
+  await settle();
+  assert.ok(observer, "ResizeObserver was constructed when available");
+  assert.ok(observer.observed.includes(documentElement), "documentElement is observed");
+  assert.ok(observer.observed.includes(body), "body is observed when present");
+
+  const before = messages.length;
+  height = 480;
+  observer.callback([{ target: documentElement }], observer);
+  await settle();
+  const sizes = messages.slice(before).filter((entry) => entry.message?.method === "size");
+  assert.equal(sizes.length, 1);
+  assert.deepEqual(plainClone(sizes[0].message), { magpie: 1, method: "size", params: { height: 480 } });
+  assert.equal(sizes[0].target, "*");
+
+  // A burst of resize callbacks in one tick posts once.
+  const beforeBurst = messages.length;
+  height = 500;
+  observer.callback([], observer);
+  observer.callback([], observer);
+  await settle();
+  const burst = messages.slice(beforeBurst).filter((entry) => entry.message?.method === "size");
+  assert.equal(burst.length, 1, "high-frequency ResizeObserver callbacks are coalesced per frame");
+  assert.deepEqual(plainClone(burst[0].message.params), { height: 500 });
+});
+
+test("panel size: ResizeObserver callbacks schedule one requestAnimationFrame when available", async () => {
+  let observer;
+  class FakeResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.observed = [];
+      observer = this;
+    }
+    observe(target) {
+      this.observed.push(target);
+    }
+  }
+  const frames = [];
+  const { messages } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    models: CATALOG,
+    resizeObserver: FakeResizeObserver,
+    requestAnimationFrame: (fn) => {
+      frames.push(fn);
+      return frames.length;
+    },
+    height: 100,
+  });
+  await settle();
+  assert.equal(frames.length, 0, "observer setup itself schedules nothing");
+  observer.callback([], observer);
+  observer.callback([], observer);
+  assert.equal(frames.length, 1, "two callbacks share one animation frame");
+  const before = messages.length;
+  frames.shift()();
+  const posted = messages.slice(before).filter((entry) => entry.message?.method === "size");
+  assert.equal(posted.length, 1);
+  assert.deepEqual(plainClone(posted[0].message.params), { height: 100 });
+});
+
+test("panel size: a missing ResizeObserver is harmless; window resize still posts directly", async () => {
+  let height = 180;
+  const { messages, windowHandlers } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
+    models: CATALOG,
+    height: () => height,
+  });
+  await settle();
+  assert.ok(
+    messages.some((entry) => entry.message?.method === "size" && entry.message.params.height === 180),
+    "direct postSize works without ResizeObserver",
+  );
+  assert.equal(windowHandlers.resize?.length, 1, "the window resize listener is still registered");
+  height = 260;
+  for (const handler of windowHandlers.resize) handler();
+  const last = messages[messages.length - 1];
+  assert.deepEqual(plainClone(last.message), { magpie: 1, method: "size", params: { height: 260 } });
+  assert.equal(last.target, "*");
 });

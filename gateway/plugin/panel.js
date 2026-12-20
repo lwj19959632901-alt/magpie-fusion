@@ -215,6 +215,31 @@
     if (Number.isFinite(height)) parent.postMessage({ magpie: 1, method: "size", params: { height } }, "*");
   }
 
+  /**
+   * Optional layout-driven sizing for lazy panels: when ResizeObserver exists,
+   * observe the document root (and body when present) and coalesce bursts into
+   * one postSize per frame. Environments without ResizeObserver keep the
+   * direct-call and window resize behavior above unchanged.
+   */
+  function observeSize() {
+    const ResizeObserverCtor = globalThis.ResizeObserver;
+    if (typeof ResizeObserverCtor !== "function") return;
+    let scheduled = false;
+    const schedule = () => {
+      if (scheduled) return;
+      scheduled = true;
+      const run = () => {
+        scheduled = false;
+        postSize();
+      };
+      if (typeof globalThis.requestAnimationFrame === "function") globalThis.requestAnimationFrame(run);
+      else setTimeout(run, 0);
+    };
+    const observer = new ResizeObserverCtor(schedule);
+    observer.observe(document.documentElement);
+    if (document.body) observer.observe(document.body);
+  }
+
   function setStatus(text, kind) {
     els.status.textContent = text || "";
     els.status.className = "status" + (kind ? ` ${kind}` : "");
@@ -1813,6 +1838,7 @@
     els.pairsList.addEventListener("change", onRowInput);
     els.pairsList.addEventListener("input", onRowInput);
     window.addEventListener("resize", postSize);
+    observeSize();
   }
 
   async function init() {

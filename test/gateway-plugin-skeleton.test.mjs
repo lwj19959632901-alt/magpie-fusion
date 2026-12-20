@@ -8,17 +8,39 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import FusionPlugin, { AUTO_MODEL, PROVIDER_ID, SENTINEL_BASE_URL } from "../gateway/plugin/index.mjs";
+import FusionPlugin, {
+  AUTO_MODEL,
+  PROVIDER_ID,
+  PROVIDER_MAX_CONCURRENCY,
+  PROVIDER_WEBSITE,
+  SENTINEL_BASE_URL,
+} from "../gateway/plugin/index.mjs";
+import { resolveModelsUrl } from "../gateway/plugin/models.mjs";
 import {
   MAGPIE_API_KEY,
   MAGPIE_BASE_URL,
+  currentMagpieSession,
   createMagpieCallLlm,
+  resolveMagpieBaseUrl,
   resolveMagpieRoute,
+  runWithMagpieSession,
   splitMagpieModelId,
 } from "../gateway/plugin/routes.mjs";
 import { pluginDataDir, pluginDbFile, pluginSamplesDir, resolveSessionKey } from "../gateway/plugin/engine.mjs";
 
 const PLUGIN_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "gateway", "plugin");
+const ROOT_DIR = path.resolve(PLUGIN_DIR, "..", "..");
+
+function assertValidIcon(icon) {
+  assert.equal(typeof icon, "string");
+  assert.ok(icon.length > 0 && icon.length <= 4096, "icon data URI is compact (<=4KB)");
+  assert.match(icon, /^data:image\/svg\+xml(;base64)?,/);
+  const payload = icon.slice(icon.indexOf(",") + 1);
+  const svg = icon.includes(";base64") ? Buffer.from(payload, "base64").toString("utf8") : decodeURIComponent(payload);
+  assert.match(svg, /^<svg[\s>]/);
+  assert.match(svg, /<\/svg>\s*$/);
+  assert.match(svg, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+}
 
 // The plugin's preset pairs default to ~/.magpie-fusion/pairs.json. These
 // tests describe the *unconfigured* plugin, so point FUSION_PAIRS_FILE at an
@@ -42,6 +64,9 @@ after(() => {
 
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
+  const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
+  assert.equal(manifest.version, "0.16.0");
+  assert.equal(rootManifest.version, "0.16.0");
   assert.equal(manifest.name, "magpie-fusion");
   assert.equal(manifest.type, "module");
   assert.equal(manifest.main, "./index.mjs");
@@ -54,7 +79,23 @@ test("plugin package.json: magpie manifest, module entry and options", () => {
   // the hot-save control service (introduced 2026-11-25).
   assert.deepEqual(manifest.magpie.options, { leadModel: "", workerModel: "", pairs: [], servicePort: 39427 });
   assert.equal(manifest.magpie.maxConcurrency, 2);
+  assert.equal(PROVIDER_MAX_CONCURRENCY, manifest.magpie.maxConcurrency);
   assert.equal(manifest.magpie.name, "Weave");
+  // New Magpie manifest metadata: inline SVG icon and localized panel titles.
+  assert.equal(manifest.magpie.icon, rootManifest.magpie.icon, "both manifests carry the same icon");
+  assertValidIcon(manifest.magpie.icon);
+  const titles = { zh: "Weave（织流）", "zh-TW": "Weave（織流）", en: "Weave" };
+  assert.deepEqual(manifest.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Weave", titles }]);
+  assert.deepEqual(rootManifest.magpie.panels, [
+    { slot: "provider", file: "gateway/plugin/panel.html", title: "Weave", titles },
+  ]);
+});
+
+test("PROVIDER_WEBSITE matches the root package.json repository URL", () => {
+  const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
+  const expected = rootManifest.repository.url.replace(/^git\+/, "").replace(/\.git$/, "");
+  assert.match(expected, /^https:\/\//);
+  assert.equal(PROVIDER_WEBSITE, expected);
 });
 
 // ---- config / auth / provider hooks ---------------------------------------
@@ -69,6 +110,7 @@ test("plugin config registers fusion with an unreachable anthropic sentinel", as
   assert.equal(provider.name, "Weave");
   assert.equal(provider.npm, "@ai-sdk/anthropic");
   assert.equal(provider.api, SENTINEL_BASE_URL);
+  assert.equal(provider.website, PROVIDER_WEBSITE);
   assert.match(provider.api, /^http:\/\/127\.0\.0\.1:1\//);
   assert.deepEqual(provider.models.auto, AUTO_MODEL);
   assert.equal(provider.models.auto.name, "Fusion (Lead+Worker)");
@@ -78,6 +120,15 @@ test("plugin config registers fusion with an unreachable anthropic sentinel", as
   assert.deepEqual(provider.models.auto.variants, { max: {} });
   assert.equal(provider.models.auto.attachment, false);
   assert.deepEqual(provider.models.auto.modalities, { input: ["text"], output: ["text"] });
+  // AUTO_MODEL's shape is frozen: no catalog-only maxContext leaks into it.
+  assert.deepEqual(Object.keys(AUTO_MODEL), ["name", "limit", "tool_call", "reasoning", "attachment", "modalities", "variants"]);
+  assert.equal("maxContext" in AUTO_MODEL, false);
+
+  // An existing provider config may override the website (spread ...was wins).
+  const overridden = { provider: { [PROVIDER_ID]: { website: "https://example.test/custom" } } };
+  await plugin.config(overridden);
+  assert.equal(overridden.provider[PROVIDER_ID].website, "https://example.test/custom");
+  assert.equal(overridden.provider[PROVIDER_ID].name, "Weave");
 
   assert.equal(plugin.auth.provider, PROVIDER_ID);
   assert.equal(plugin.auth.single, true);
@@ -85,7 +136,17 @@ test("plugin config registers fusion with an unreachable anthropic sentinel", as
   const method = plugin.auth.methods[0];
   assert.equal(method.type, "api");
   assert.equal(method.keyless, true);
+  assert.equal(method.label, "本机 Fusion（无需密钥）");
   assert.match(method.label, /无需密钥/);
+  assert.deepEqual(method.labels, {
+    zh: "本机 Fusion（无需密钥）",
+    "zh-TW": "本機 Fusion（無需金鑰）",
+    en: "Local Fusion (no API key)",
+  });
+  for (const [locale, text] of Object.entries(method.labels)) {
+    assert.equal(typeof text, "string", `labels.${locale} must be a string`);
+    assert.ok(text.trim().length > 0, `labels.${locale} must be non-empty`);
+  }
   assert.deepEqual(method.authorize(), { type: "success", key: "local" });
 
   assert.equal(plugin.provider.id, PROVIDER_ID);
@@ -162,7 +223,7 @@ test("routes: fully-qualified magpie ids split at the first slash and target 342
   assert.throws(() => splitMagpieModelId("no-slash"), /provider\/model/);
   assert.throws(() => splitMagpieModelId(""), /全限定 magpie 模型 id/);
 
-  const route = resolveMagpieRoute("dumate/kimi-k31");
+  const route = resolveMagpieRoute("dumate/kimi-k31", { env: {} });
   assert.equal(route.providerId, "magpie");
   assert.equal(route.modelId, "dumate/kimi-k31");
   assert.equal(route.provider, "dumate");
@@ -171,6 +232,92 @@ test("routes: fully-qualified magpie ids split at the first slash and target 342
   assert.equal(route.baseUrl, "http://127.0.0.1:3425");
   assert.equal(route.apiKey, MAGPIE_API_KEY);
   assert.equal(route.role, "lead");
+});
+
+test("routes: MAGPIE_ADDR selects the gateway base URL with loopback normalization", () => {
+  const base = (addr) => resolveMagpieBaseUrl({ env: addr === undefined ? {} : { MAGPIE_ADDR: addr } });
+  assert.equal(base(undefined), MAGPIE_BASE_URL);
+  assert.equal(base(""), MAGPIE_BASE_URL);
+  assert.equal(base("   "), MAGPIE_BASE_URL);
+  assert.equal(base("127.0.0.1:3499"), "http://127.0.0.1:3499");
+  assert.equal(base("localhost:3500"), "http://localhost:3500");
+  assert.equal(base("http://127.0.0.1:3499/"), "http://127.0.0.1:3499");
+  assert.equal(base("0.0.0.0:3425"), "http://127.0.0.1:3425");
+  assert.equal(base("[::]:3499"), "http://127.0.0.1:3499");
+  assert.equal(base(":3499"), "http://127.0.0.1:3499");
+  assert.equal(base("[::1]:3499"), "http://[::1]:3499");
+  // Unsupported schemes, credentials, paths and malformed values keep the default.
+  for (const bad of [
+    "https://gateway.example",
+    "user@127.0.0.1:3499",
+    "127.0.0.1:3499/path",
+    "127.0.0.1:3499?x=1",
+    "not a host",
+  ]) {
+    assert.equal(base(bad), MAGPIE_BASE_URL, `MAGPIE_ADDR=${bad}`);
+  }
+
+  assert.equal(resolveMagpieRoute("dumate/kimi-k31", { env: { MAGPIE_ADDR: "127.0.0.1:3499" } }).baseUrl, "http://127.0.0.1:3499");
+  assert.equal(resolveModelsUrl({ env: {} }), `${MAGPIE_BASE_URL}/v1/models`);
+  assert.equal(resolveModelsUrl({ env: { MAGPIE_ADDR: "127.0.0.1:3499" } }), "http://127.0.0.1:3499/v1/models");
+
+  // A Magpie routing group is a valid fully-qualified outbound model id.
+  const group = resolveMagpieRoute("group/opus-anywhere", { env: {} });
+  assert.equal(group.provider, "group");
+  assert.equal(group.model, "opus-anywhere");
+  assert.equal(group.modelId, "group/opus-anywhere");
+  assert.equal(group.baseUrl, MAGPIE_BASE_URL);
+});
+
+test("routes: internal calls forward the incoming x-magpie-session when one is set", async () => {
+  const seen = [];
+  const callLlm = createMagpieCallLlm({
+    callMessages: async ({ fetchImpl, route }) => {
+      await fetchImpl("http://127.0.0.1:1/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: route.modelId }),
+      });
+      return { content: [] };
+    },
+    fetchImpl: async (_url, init) => {
+      seen.push(init.headers);
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+  const route = resolveMagpieRoute("dumate/kimi-k31", { env: {} });
+  await callLlm({ route });
+  assert.equal(Object.keys(seen[0]).some((key) => key.toLowerCase() === "x-magpie-session"), false);
+  await runWithMagpieSession("  sess-42  ", () => callLlm({ route }));
+  assert.equal(seen[1]["x-magpie-session"], "sess-42");
+
+  // An explicit transport header wins over the request context.
+  const explicit = createMagpieCallLlm({
+    callMessages: async ({ fetchImpl }) => {
+      await fetchImpl("http://127.0.0.1:1/v1/messages", { headers: { "X-Magpie-Session": "own" } });
+      return {};
+    },
+    fetchImpl: async (_url, init) => {
+      seen.push(init.headers);
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+  await runWithMagpieSession("outer", () => explicit({ route }));
+  assert.equal(seen[2]["X-Magpie-Session"], "own");
+
+  // Contexts stay isolated across await and concurrent runs.
+  const values = await Promise.all([
+    runWithMagpieSession("a", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return currentMagpieSession();
+    }),
+    runWithMagpieSession("b", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      return currentMagpieSession();
+    }),
+    (async () => currentMagpieSession())(),
+  ]);
+  assert.deepEqual(values, ["a", "b", ""]);
 });
 
 test("routes: createMagpieCallLlm asserts the sentinel before any HTTP write", async () => {
@@ -193,7 +340,7 @@ test("routes: createMagpieCallLlm asserts the sentinel before any HTTP write", a
   assert.equal(calls, 0);
   assert.equal(fetches, 0);
 
-  const result = await callLlm({ route: resolveMagpieRoute("dumate/kimi-k31") });
+  const result = await callLlm({ route: resolveMagpieRoute("dumate/kimi-k31", { env: {} }) });
   assert.deepEqual(result, { content: [] });
   assert.equal(calls, 1);
 });

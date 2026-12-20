@@ -34,10 +34,11 @@
 // awaited. Each fetch carries an abort timeout, so a hung loopback socket
 // cannot keep the refresher "running" forever.
 //
-// The catalog source is GET http://127.0.0.1:3425/v1/models (the same gateway
-// the plugin already calls for every outbound request) through routes.mjs's
-// httpJsonFetch — node:http, NOT globalThis.fetch, which magpie patches to
-// strip x-magpie-* headers and proxy per account.
+// The catalog source is GET <gateway>/v1/models (MAGPIE_ADDR, default
+// http://127.0.0.1:3425 — the same gateway the plugin already calls for every
+// outbound request) through routes.mjs's httpJsonFetch — node:http, NOT
+// globalThis.fetch, which magpie patches to strip x-magpie-* headers and proxy
+// per account.
 //
 // Rules for the catalog itself:
 //   - keep only ids shaped `provider/model` (first "/" splits; model may
@@ -54,10 +55,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { MAGPIE_BASE_URL, httpJsonFetch } from "./routes.mjs";
+import { MAGPIE_BASE_URL, httpJsonFetch, resolveMagpieBaseUrl } from "./routes.mjs";
 
-/** The gateway's OpenAI-style model list. */
+/** The gateway's OpenAI-style model list at the default gateway address. */
 export const MODELS_URL = `${MAGPIE_BASE_URL}/v1/models`;
+/** The gateway's OpenAI-style model list at MAGPIE_ADDR (default 127.0.0.1:3425). */
+export function resolveModelsUrl({ env = process.env } = {}) {
+  return `${resolveMagpieBaseUrl({ env })}/v1/models`;
+}
 /** The file the panel loads; its content is window.MAGPIE_FUSION_MODELS. */
 export const MODELS_FILENAME = "models.js";
 /**
@@ -143,6 +148,18 @@ export function outputOf(entry) {
   return 0;
 }
 
+/**
+ * A positive finite max context length from the entry (maxContext, then the
+ * max_context payload spelling), else 0 (unknown). Rounded like outputOf.
+ */
+export function maxContextOf(entry) {
+  for (const key of ["maxContext", "max_context"]) {
+    const value = Number(entry?.[key]);
+    if (Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return 0;
+}
+
 /** The member's INPUT modalities as a string array; [] when the payload has none. */
 function inputOf(entry) {
   const input = entry?.modalities?.input;
@@ -177,6 +194,7 @@ export function catalogFromModelsPayload(payload, { fusionProvider = FUSION_PROV
     if (!split) continue;
     if (split.provider === fusionProvider) continue;
     if (byId.has(split.id)) continue;
+    const maxContext = maxContextOf(entry);
     byId.set(split.id, {
       id: split.id,
       provider: split.provider,
@@ -184,6 +202,9 @@ export function catalogFromModelsPayload(payload, { fusionProvider = FUSION_PROV
       name: nameOf(entry, split.model),
       context: contextOf(entry),
       output: outputOf(entry),
+      // Only positive values are carried, keeping snapshots without one
+      // byte-identical to the pre-maxContext shape.
+      ...(maxContext > 0 ? { maxContext } : {}),
       // Input modalities (e.g. ["text"] or ["text","image"]): the pair resolver
       // derives a fusion model's declared input from the Lead's and the
       // Worker's (pairs.mjs resolveInputModalities).
@@ -338,7 +359,7 @@ export function createModelsCatalogRefresher({
   log,
   fetchImpl = httpJsonFetch,
   file = defaultModelsFile(),
-  url = MODELS_URL,
+  url = resolveModelsUrl(),
   ttlMs = MODELS_TTL_MS,
   failureTtlMs = MODELS_FAILURE_TTL_MS,
   timeoutMs = MODELS_REQUEST_TIMEOUT_MS,

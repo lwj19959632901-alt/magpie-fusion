@@ -12,6 +12,14 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 `fusion/*`，所以已有 Magpie 配置、模型选择器里的 `fusion/...` 与数据目录
 `~/.magpie-fusion/` 无需迁移。
 
+## Magpie 0.1.6852–0.1.6855 适配（0.16.0）
+
+- 面板 `titles` 与登录方式 `labels` 本地化（zh / zh-TW / en）；清单新增内嵌 SVG `magpie.icon`，provider 配置带 `website` 链接（`...was` 允许已有配置覆盖）。
+- 模型条目透传 `maxContext`：仅当目录快照中主 Lead 的 `maxContext` 为正且大于该 pair 的 `limit.context` 时输出（经 `normalizeContextLimit` 钳制），否则省略。
+- 懒加载面板尺寸监听：可选 `ResizeObserver` 观察 `documentElement`/`body` 并按帧合并回调；无 `ResizeObserver` 时不报错、保持原有 `postSize` / window resize 行为。
+- **路由与网关地址**：内部出站调用与模型目录刷新都按 `input`/宿主注入的 `MAGPIE_ADDR` 解析网关（默认 `http://127.0.0.1:3425`；`0.0.0.0`/`[::]`/`:port` 归一回环，非 http 或畸形值回落默认）。`group/<id>` 路由组 id 可直接用作 lead/worker/verifier 模型。
+- **会话与负载**：客户端 `x-magpie-session` 透传到内部 Lead/Worker/verifier 回连调用，Magpie 路由追踪、会话亲和与 `stays=session` 路由组能看到真实执行模型；每个 pair 模型请求进入/释放时用 `input.magpie.load("fusion", {<pair id>: 0–100+})` 上报并发占用（`magpie.maxConcurrency = 2` 在途 2 个记 100%，空闲 0%），供「Busy models last」路由读取；宿主没有 `magpie.load` 时静默跳过，上报抛错不影响请求。0.1.6854 / 0.1.6855 是宿主侧过时配置与路由视图修复，无新增插件契约字段。
+
 ## 安装
 
 仓库根目录的 `package.json` 就是 Magpie 插件包（`main` 指向
@@ -91,9 +99,13 @@ Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切
 `provider/model` 形式（例如手改 `plugins.json` 写成 `kimi-k31`），加载时会
 **忽略该值并打一行 log**，不会让每个请求都 400。
 
-出站调用固定走 `http://127.0.0.1:3425`（本机 Magpie 网关），用 `node:http`
+出站调用按宿主注入的 `MAGPIE_ADDR` 定位本机 Magpie 网关（默认
+`http://127.0.0.1:3425`；通配地址归一回环，非法值回落默认），用 `node:http`
 直连，不复用被 Magpie 打补丁的全局 `fetch`（那会剥掉 `x-magpie-*` 头并按
-账号代理由宿主处理）。loopback 免密钥，`x-api-key` 固定为 `magpie`。
+账号代理由宿主处理）。loopback 免密钥，`x-api-key` 固定为 `magpie`；若宿主开启
+「本机也要求密钥」，宿主 preload 会替换成本机密钥。模型槽位支持 Magpie 路由组
+`group/<id>`；内部调用透传 `x-magpie-session`，并按 pair 模型 id 用
+`input.magpie.load` 上报并发占用（`maxConcurrency = 2` 为 100%）。
 
 ## 热保存（无需重启 Magpie）
 
@@ -531,7 +543,7 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
   不许在看不见文件的情况下盲写。
 - **模型清单从哪来**：面板沙箱 `connect-src 'none'`，读不到网关；宿主侧
   `models.mjs` 定时（TTL ~10 分钟、单飞、fire-and-forget）从
-  `http://127.0.0.1:3425/v1/models` 取目录，过滤 `fusion/*`（自环），按
+  `<MAGPIE_ADDR>/v1/models`（默认 `http://127.0.0.1:3425`）取目录，过滤 `fusion/*`（自环），按
   provider 分组排序后原子写入插件目录 `.generated/` 下的 `models.js`
   （`window.MAGPIE_FUSION_MODELS`）。刷新**不经过** `provider.models()`
   那条供应商列表路径，避免和网关互等。`models.js` 是运行时产物：落在
@@ -596,9 +608,13 @@ usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里
   `writeAssistantStream` 合成标准 SSE 事件（ping 由引擎维持）。
 - **会话键**：优先请求头 `x-magpie-session`，其次
   `metadata.session_id` / `metadata.user_id`，最后按「system + 首条 user 文本」
-  做 digest。宿主不保留 metadata 时，两个 system 与首条 user 文本都相同的
+  做 digest。该请求头同时透传到内部 Lead/Worker/verifier 回连调用，供 Magpie
+  路由追踪与会话亲和使用。宿主不保留 metadata 时，两个 system 与首条 user 文本都相同的
   并发会话会撞同一个键——这是文档化的降级条件。
-- **并发**：`magpie.maxConcurrency = 2`，按 2 个并发会话保守设置。
+- **并发与负载**：`magpie.maxConcurrency = 2`，按 2 个并发会话保守设置。每个
+  pair 模型请求进入/释放时以 `input.magpie.load("fusion", {<pair id>: 百分比})`
+  上报并发占用（2 个在途为 100%，空闲 0%），供 Magpie「Busy models last」路由
+  读取；无该钩子或上报异常时静默降级，不影响响应。
 - **客户端方言**：Anthropic 是默认且恒等方言（字节不变）。Magpie 生产
   路径上方言翻译由网关承担（`/v1/chat/completions` 双向、全回路实测通畅），
   插件内 `gateway/client-codec.mjs` 是直插/前向代理宿主的防御层；两类部署的
@@ -628,13 +644,13 @@ usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里
   转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
   把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
 
-## 测试（0.15.0）
+## 测试（0.16.0）
 
 ```bash
 # 仓库根：引擎/工作流层
-node --test test/*.test.mjs                        # 333/333 pass
+node --test test/*.test.mjs                        # 336/336 pass
 # 本目录：插件层
-node --test test/*.test.mjs                        # 251/251 pass
+node --test test/*.test.mjs                        # 264/264 pass
 ```
 
 2026-12-20 实测，两项全绿，`git diff --check` 干净。

@@ -8,12 +8,20 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.15.0` (user-facing name **Weave**; repo/package name
+- Version: `0.16.0` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `fusion`, model prefix `fusion/*`, data dir
   `~/.magpie-fusion` and SQLite schema stay compatible — no migration for 0.13
   users.)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
+
+## Magpie 0.1.6852–0.1.6855 compatibility (0.16.0)
+
+- Localized panel `titles` and auth-method `labels` (zh / zh-TW / en); the manifest adds an inline SVG `magpie.icon`, and the provider config carries a `website` link (existing user config can override it).
+- Models pass through `maxContext` only when the catalog's primary Lead entry provides a positive value greater than the pair's `limit.context` (clamped to the context range, otherwise omitted).
+- Lazy-loaded panel sizing adds an optional `ResizeObserver` observing `documentElement`/`body` with per-frame coalescing; environments without it keep the previous behavior and do not throw.
+- **Routing and gateway address**: internal outbound calls and the catalog refresh locate the gateway through the host-injected `MAGPIE_ADDR` (default `http://127.0.0.1:3425`; `0.0.0.0`/`[::]` normalize to loopback, unusable values keep the default). A Magpie routing-group id (`group/<id>`) works directly as a lead/worker/verifier model.
+- **Session and load**: the request's `x-magpie-session` is forwarded to internal Lead/Worker/verifier calls so Magpie's route view, conversation affinity and `stays=session` routing groups follow the actual execution model; concurrency is reported per pair model id via `input.magpie.load` (`magpie.maxConcurrency = 2` is 100%, idle 0%) for "Busy models last" routing, and a host without the hook or a failing report never breaks requests. 0.1.6854 / 0.1.6855 are host-side stale-config and routing-view fixes with no new plugin contract fields.
 
 ## Workflows
 
@@ -105,8 +113,8 @@ node gateway/plugin/pairs-cli.mjs set advisor --lead workbuddy/hy4flash --worker
 
 The self-loop sentinel refuses `fusion/...` for `leadModel`, `workerModel`, a
 Swarm `verifierModel` and per-worker model overrides, both at construction and
-before every outbound HTTP write. Outbound calls go to `http://127.0.0.1:3425`
-(the local Magpie gateway) over `node:http`.
+before every outbound HTTP write. Outbound calls follow the host's
+`MAGPIE_ADDR` (default `http://127.0.0.1:3425`) over `node:http`.
 
 ## Tests
 
@@ -115,5 +123,5 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
-Measured for 0.15.0 (2026-12-20): engine/workflow layer `333/333` pass, plugin
-layer `251/251` pass, `git diff --check` clean.
+Measured for 0.16.0 (2026-12-20): engine/workflow layer `336/336` pass, plugin
+layer `264/264` pass, `git diff --check` clean.
