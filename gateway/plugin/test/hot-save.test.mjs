@@ -47,7 +47,7 @@ function hotDoc(lead = LEAD, worker = WORKER, extra = []) {
   return {
     schemaVersion: 2,
     hot: true,
-    pairs: [{ id: "auto", lead, worker }, ...extra],
+    pairs: [{ id: "fusion", lead, worker }, ...extra],
   };
 }
 
@@ -76,7 +76,7 @@ async function installedFetch(plugin) {
   return installed.fetch;
 }
 
-const ask = (fetchImpl, model = "auto") => fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
+const ask = (fetchImpl, model = "fusion") => fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
   method: "POST",
   body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
 });
@@ -208,10 +208,10 @@ test("index: external hot-file edit appears in provider.models without plugin re
   const { plugin, pairsFile, pairsFeedFile } = await makePlugin(t);
   const config = {};
   await plugin.config(config);
-  writePairsDocumentAtomic(pairsFile, hotDoc(LEAD, WORKER, [{ id: "late", lead: "p/late", worker: "p/worker" }]));
+  writePairsDocumentAtomic(pairsFile, hotDoc(LEAD, WORKER, [{ id: "swarm", lead: "p/late", worker: "p/worker", workflow: "swarm" }]));
   const models = await plugin.provider.models(config.provider[PROVIDER_ID]);
-  assert.equal(models.late.name, "Fusion · late");
-  assert.match(fs.readFileSync(pairsFeedFile, "utf8"), /"id":"late"/);
+  assert.equal(models.swarm.name, "Swarm · late+worker");
+  assert.match(fs.readFileSync(pairsFeedFile, "utf8"), /"id":"swarm"/);
 });
 
 test("index: external hot-file edit is picked up before the next request", async (t) => {
@@ -291,7 +291,7 @@ test("index: save during an active stream retires but does not close the old eng
   const saved = await fetch(`http://127.0.0.1:${service.port}/pairs`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-fusion-token": service.token },
-    body: JSON.stringify({ pairs: [{ id: "auto", lead: "p/new-lead", worker: "p/new-worker" }], expectedRevision: readPairsRevision(pairsFile) }),
+    body: JSON.stringify({ pairs: [{ id: "fusion", lead: "p/new-lead", worker: "p/new-worker" }], expectedRevision: readPairsRevision(pairsFile) }),
   });
   assert.equal(saved.status, 200);
   assert.equal(closed, 0, "the old engine still owns an in-flight response body");
@@ -313,12 +313,16 @@ test("index: malformed hot file fails closed instead of reviving stale options",
   });
   const config = {};
   await plugin.config(config);
+  assert.equal(config.provider[PROVIDER_ID].models.fusion.name, "Fusion · kimi-k31+hy4flash");
   fs.writeFileSync(pairsFile, "{ broken", "utf8");
   const models = await plugin.provider.models(config.provider[PROVIDER_ID]);
-  assert.equal(models.stale, undefined);
+  assert.equal(models.stale, undefined, "a broken hot file never revives the options table");
+  assert.equal(models.fusion.name, "Fusion · kimi-k31+hy4flash", "hot error leaves the registered list untouched");
   const fetchImpl = await installedFetch(plugin);
   const response = await ask(fetchImpl);
   assert.equal(response.status, 400);
+  const body = await response.json();
+  assert.match(body.error.message, /pairs 配置当前不可用/);
 });
 
 test("index: first hot save migrates legacy options without rewriting them", async (t) => {
@@ -339,19 +343,20 @@ test("index: first hot save migrates legacy options without rewriting them", asy
   cleanupPlugin(t, dir, plugin);
   const config = {};
   await plugin.config(config);
-  assert.equal(config.provider[PROVIDER_ID].models.auto.name, "Fusion · old-lead");
+  assert.equal(config.provider[PROVIDER_ID].models.fusion.name, "Fusion · old-lead+old-worker");
+  assert.equal(config.provider[PROVIDER_ID].models.auto, undefined, "the legacy auto id is migration material, never a served id");
 
   const service = plugin.controlService;
   const saved = await fetch(`http://127.0.0.1:${service.port}/pairs`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-fusion-token": service.token },
-    body: JSON.stringify({ pairs: [{ id: "auto", lead: "file/new-lead", worker: "file/new-worker" }], expectedRevision: EMPTY_PAIRS_REVISION }),
+    body: JSON.stringify({ pairs: [{ id: "fusion", lead: "file/new-lead", worker: "file/new-worker" }], expectedRevision: EMPTY_PAIRS_REVISION }),
   });
   assert.equal(saved.status, 200);
   assert.deepEqual(options.pairs, legacyPairs, "hot migration never rewrites Magpie options");
   assert.equal(readControlMetadata(controlFile).hot, true);
   const models = await plugin.provider.models(config.provider[PROVIDER_ID]);
-  assert.equal(models.auto.name, "Fusion · new-lead");
+  assert.equal(models.fusion.name, "Fusion · new-lead+new-worker");
 });
 
 test("index: dispose always closes the locally bound listener and disables metadata", async (t) => {
@@ -394,7 +399,7 @@ test("socket owner: standby leaves owner metadata and cleanup untouched", async 
 });
 
 
-test("temporary host: healthy Fusion on another port pauses service without side effects", async (t) => {
+test("temporary host: healthy Weave on another port pauses service without side effects", async (t) => {
   const dir = tempDir();
   const pairsFile = path.join(dir, "pairs.json");
   const controlFile = path.join(dir, "control.js");

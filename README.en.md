@@ -1,20 +1,113 @@
 # Weave (magpie-fusion)
 
 **Weave** publishes **three multi-model workflows — Fusion, Swarm and Advisor** —
-as a **Magpie provider plugin**: every preset pair is exposed as one model id
-(`weave/<pair id>`; no built-in default pair) and selects its workflow with `workflow`. A request
+as a **Magpie provider plugin**: it serves exactly three fixed call ids,
+`weave/fusion`, `weave/swarm` and `weave/advisor`, one Lead+Worker combo per
+mode — the mode is the identity. A request
 enters Magpie, the plugin orchestrates in-process (planning, delegation, shared
 board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.21.1` (user-facing name **Weave**; repo/package name
+- Version: `0.22.0` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `weave`, model prefix `weave/*`; data dir
   `~/.magpie-fusion` and SQLite schema stay compatible. Existing `fusion/...`
   model selections must be re-selected as `weave/...`, and the plugin needs a
   fresh login via "Local Weave (no key needed)".)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
+
+## 0.22.0 Three fixed modes and the new panel (2026-12-21)
+
+- **Three fixed call ids**: Weave now serves exactly `weave/fusion`,
+  `weave/swarm` and `weave/advisor` — one Lead+Worker combo per mode, and the
+  mode is the identity. Gone: up to 12 user-created pairs, editable pair ids,
+  the `-2`/`-3` auto suffix, add/duplicate/delete rows, ghost ids, and the
+  silent fallback that ran the first pair for an unknown id.
+- **Explicit 400, never a silent redirect**: legacy call ids (`weave/auto`,
+  `weave/demo`, any custom id) now get an explicit error — HTTP 400 with code
+  `weave_mode_not_configured` in the OpenAI/Responses bodies and
+  `x-should-retry: false` from the plugin (Magpie consumes that header while
+  re-serializing, so clients see a plain 400), with no failover and no model
+  bench. The message names the configured call ids and never echoes the
+  requested one: an unknown id gets "Weave only has the three call ids
+  weave/fusion, weave/swarm, weave/advisor, and the requested id is not one of
+  them. Configured call ids: <list>."; a disabled mode gets "...mode is
+  disabled... enable it in the Weave panel"; an unconfigured mode gets
+  "...mode is not configured yet... configure it in the Weave panel". Only
+  modes that are configured AND enabled register with Magpie (healthy state:
+  the registered map is exactly the enabled modes; degraded hot-file states
+  keep the old additive behavior).
+- **pairs.json and lazy migration**: the file keeps
+  `{schemaVersion: 2, hot, pairs: [...]}` — no schema bump. Writes are strict:
+  at most 3 entries, `id === workflow`, fixed fusion/swarm/advisor order, and an
+  optional boolean `enabled` (only `false` is ever written). Legacy files (an
+  `auto` row, more than 3 rows, duplicate workflows, arbitrary ids) are
+  normalized IN MEMORY on read — reads never write: for each mode the row whose
+  id equals the mode name wins, else the first row of that workflow is renamed;
+  the other rows of that workflow are dropped (each drop/rename is logged). A
+  legacy non-hot file's `leadModel`/`workerModel` plugin options still override
+  an explicit `auto` row before it folds into the fusion slot. The FIRST strict
+  write (panel save or CLI) of a non-empty, non-canonical file backs the
+  original bytes up to `pairs.json.legacy-<first 12 hex of the bytes'
+  SHA-256>.bak` (created with wx + fsync, never overwritten; an identical
+  existing backup is fine, different bytes abort the write with
+  `pairs_backup_conflict`). **Old call ids stop working only after users re-pick
+  a mode** — after upgrading, re-select legacy `weave/auto`, `weave/demo` etc.
+  in clients as one of the three mode ids.
+- **No more derived lead fallbacks; no custom names**: `leadFallbacks` is now
+  explicit-only — a pair without an explicit list has exactly one lead route
+  (its own lead); the old "stuck? switch to another pair's lead" derivation
+  across pairs is deleted. The per-pair custom `name` field is deleted: the
+  Magpie model list shows the computed display name (e.g. "Fusion ·
+  lead+worker"), and stored names are always that computed value, never
+  user-set.
+- **Async save lock**: the control service's save/reset now waits on timers
+  instead of a busy-wait. Measured on 2026-12-21: a contended save froze the
+  whole plugin-host event loop for the full wait (~1.9 s when another process
+  held the lock for 2 s, Node 22 and Bun 1.4.5 alike), and Magpie runs all
+  plugins in one Bun process, so every plugin's streams froze too. The CLI
+  keeps the sync lock. Same protocol, same `PAIRS_LOCK_BUSY` on timeout.
+- **Catalog freshness**: the member-model catalog snapshot
+  (`gateway/plugin/.generated/models.js`) now refreshes itself: after a failed
+  fetch it retries with backoff 1s/2s/4s/8s/16s then every 30s; after a success
+  it re-fetches at the TTL, which is down from 10 min to 60 s. Measured reason:
+  at host start the first fetch raced the gateway (ECONNREFUSED), and with no
+  retry a modality fix stayed invisible for 209+ s; Magpie re-reads
+  `provider.models()` only at start, hourly, or on a manual refresh, so Weave's
+  declared capabilities lagged behind member changes.
+- **The new panel**: the provider panel is now three fixed mode cards (Fusion /
+  Swarm / Advisor), each card being the editor for that mode: Lead/Worker
+  pickers, that mode's workflow options, an enable switch, a "clear this mode"
+  button, and the card's call id `weave/<mode>` with a copy button. Card states:
+  loading / unconfigured / draft / saved / disabled / error / unavailable. The
+  panel follows Magpie's theme tokens (`--magpie-*`) in light, dark and
+  wallpaper modes (fields on the see-through pane over a wallpaper, quiet text
+  re-inked to fg-2 there) — including after the navigation to the control page,
+  which previously received no theme at all: the launcher hands the theme to the
+  control page through a URL fragment and a live theme listener re-applies
+  changes. Copy uses `magpie.copy` in the launcher and a text.copy relay on the
+  control page, with a select-the-id fallback. The id input, add/delete row
+  buttons, the 12-pair cap and the `-2` suffix are gone. Serif type only on the
+  three mode names; accent only in small places (rail, switch, focus ring,
+  primary button); all motion <= 400 ms with prefers-reduced-motion fallbacks;
+  no inner scrolling.
+- **CLI**:
+
+  ```bash
+  node gateway/plugin/pairs-cli.mjs list
+  node gateway/plugin/pairs-cli.mjs set <fusion|swarm|advisor> --lead <provider/model> --worker <provider/model> \
+    [--workflow-options <json>] [--verifier-model <m>] [--fallback <m>]... [--timeout <ms>] \
+    [--lead-steps <n>] [--context <n>] [--output <n>]
+  node gateway/plugin/pairs-cli.mjs remove <fusion|swarm|advisor>
+  node gateway/plugin/pairs-cli.mjs enable <fusion|swarm|advisor>
+  node gateway/plugin/pairs-cli.mjs disable <fusion|swarm|advisor>
+  ```
+
+  Any id other than the three modes is a usage error; `--workflow` is refused.
+  The CLI keeps the sync lock, applies the same migration backup, and warns when
+  normalizing a file with an `auto` row (it cannot apply plugin-option overrides
+  it cannot see).
 
 ## 0.21.1 Image URL forwarding (2026-12-21)
 
@@ -147,48 +240,78 @@ magpie plugin add github:lwj19959632901-alt/magpie-fusion
 magpie plugin login weave
 # or in the Magpie UI: Weave -> "Local Weave (no key needed)"
 
-# 3. Restart Magpie once; pair edits after that need no restart
+# 3. Restart Magpie once; mode edits after that need no restart
 ```
 
-After installing, `curl http://127.0.0.1:3425/v1/models | grep weave` should
-list the corresponding `"id":"weave/<pair id>"` once at least one pair is configured (there is no built-in `weave/auto` as of 0.21.0; legacy `fusion/auto` is no longer registered). Full documentation (Chinese) lives in
+After installing, once at least one mode is configured and enabled in the Weave
+panel, `curl http://127.0.0.1:3425/v1/models | grep weave` should
+list the corresponding fixed call ids such as `"id":"weave/fusion"` (only the
+three mode ids exist; only configured and enabled modes register). Full documentation (Chinese) lives in
 [README.md](README.md) and [gateway/plugin/README.md](gateway/plugin/README.md).
 
 ## Configuration (options)
 
-All model references accept qualified `provider/model` ids, routing-group refs
+The source of truth is the three fixed mode slots in
+`~/.magpie-fusion/pairs.json` (migration and invariants in the 0.22.0 section
+above; the full rules live in
+[gateway/plugin/README.md](gateway/plugin/README.md)). The plugin options below
+remain for compatibility only. All model references accept qualified
+`provider/model` ids, routing-group refs
 (`group/<id>` / `auto/<model>`, optional `:<effort>` / `[1m]`), or bare group
 names/ids accepted by Magpie's `GroupFor` (e.g. `opus-anywhere`).
 
 | option | meaning | default |
 | --- | --- | --- |
-| `leadModel` | Lead / Coordinator / Main model, e.g. `dumate/kimi-k31` | empty (required; requests 400 until set) |
-| `workerModel` | Worker / default named worker / Advisor model, e.g. `workbuddy/hy4flash` | empty (falls back to `leadModel`) |
+| `leadModel` | legacy Lead / Coordinator / Main model; only overrides a legacy non-hot file's explicit `auto` row before it folds into the fusion slot | empty |
+| `workerModel` | legacy Worker / default named worker / Advisor model; same rule | empty |
 | `pairs` | legacy panel-saved pair table; a non-empty array is the legacy runtime source of truth, overridden by a `hot:true` file | `[]` (file side active) |
 | `servicePort` | loopback control-service port; binds `127.0.0.1` only | `39427` |
 
-Each pair may also carry `workflow` (`fusion`/`swarm`/`advisor`, default
-`fusion`) and `workflowOptions`. Unknown option keys are dropped and logged;
-numbers are clamped; a non-empty Swarm `verifierModel` must be a routable model
-ref (qualified, routing-group, or bare group name) and must not point at
-`weave` itself (legacy `fusion` is also refused). The
+The canonical three-mode file shape (what the panel/CLI writes; `id` always
+equals `workflow`, fixed order):
+
+```json
+{
+  "schemaVersion": 2,
+  "hot": true,
+  "pairs": [
+    { "id": "fusion", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" },
+    { "id": "swarm", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash",
+      "workflow": "swarm",
+      "workflowOptions": { "maxWorkers": 3, "verifierMode": "auto", "verifierModel": "dumate/kimi-k31" } },
+    { "id": "advisor", "lead": "workbuddy/hy4flash", "worker": "dumate/kimi-k31",
+      "workflow": "advisor",
+      "workflowOptions": { "mode": "proactive", "reviewEverySteps": 10 },
+      "enabled": false }
+  ]
+}
+```
+
+Each mode may carry `workflowOptions`; unknown option keys are dropped and
+logged, numbers are clamped, and a non-empty Swarm `verifierModel` must be a
+routable model ref (qualified, routing-group, or bare group name) that does not
+point at `weave` itself (legacy `fusion` is also refused). The
 workflow, normalized options and resolved verifier route are part of the engine
 cache key, so a change takes effect on the next request while in-flight requests
 drain on the old engine. Model display names use the workflow prefix
-(`Fusion · ...`, `Swarm · ...`, `Advisor · ...`); non-fusion rows are the only
-ones that write a `workflow` field, keeping legacy pairs byte-compatible.
+(`Fusion · ...`, `Swarm · ...`, `Advisor · ...`) and are always computed (0.22.0
+deleted the custom `name` field); only non-fusion rows write a `workflow` field,
+and `enabled` is written only as `false`. Only configured and enabled modes
+register models.
 
-Switch workflows from the Weave provider panel (mode cards at the top locate or
-one-click create a Fusion / Swarm / Advisor draft; each row has a segmented
-workflow control with role labels and conditional fields), by editing
-`~/.magpie-fusion/pairs.json`, or with the CLI:
+Switch or edit modes from the Weave provider panel (the three fixed mode cards
+are the per-mode editors: Lead/Worker pickers, that mode's workflow options, an
+enable switch and a "clear this mode" button), by editing
+`~/.magpie-fusion/pairs.json`, or with the CLI (the target IS the mode name; any
+other id is a usage error and `--workflow` is refused):
 
 ```bash
 node gateway/plugin/pairs-cli.mjs list
 node gateway/plugin/pairs-cli.mjs set swarm --lead dumate/kimi-k31 --worker workbuddy/hy4flash \
-  --workflow swarm --workflow-options '{"maxWorkers":2}' --verifier-model dumate/kimi-k31
+  --workflow-options '{"maxWorkers":2}' --verifier-model dumate/kimi-k31
 node gateway/plugin/pairs-cli.mjs set advisor --lead workbuddy/hy4flash --worker dumate/kimi-k31 \
-  --workflow advisor --workflow-options '{"mode":"proactive","reviewEverySteps":8}'
+  --workflow-options '{"mode":"proactive","reviewEverySteps":8}'
+node gateway/plugin/pairs-cli.mjs disable swarm
 ```
 
 The self-loop sentinel refuses `weave/...`, bare `weave`, legacy `fusion/...` and
@@ -203,6 +326,31 @@ before every outbound HTTP write. Outbound calls follow the host's
 node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
+
+Measured for 0.22.0 (2026-12-21): engine/workflow layer `421/421` pass, plugin
+layer `327/327` pass, `git diff --check` clean; the zero-dependency visual
+harness (`node gateway/plugin/test/visual/run.mjs`, headless Edge over CDP
+against a stub Magpie window) passes `41/41` screenshots across
+light/dark/wall-light/wall-dark at 720/480/300 px plus
+loading/foreign/dead-token/hot-file/no-catalog/opening states, with machine
+checks for no horizontal scroll, no clipped text, the call id visible on every
+card, states distinguishable without color, contrast, no layout shift, theme
+applied on the control page, serif only on mode names, reduced motion, focus
+order and target sizes. Real-host check (Magpie 0.1.6944 web UI in headless
+Edge): the provider editor shows exactly three model chips and the themed panel;
+the copy button falls back gracefully ("could not write the clipboard —
+weave/fusion is selected, copy it manually") where the OS clipboard is
+unavailable. Isolated Magpie 0.1.6944 smoke `19/19`: the registry is exactly
+the three modes with no legacy ids; lazy migration (file untouched, no backup)
+until the first CLI save, which then writes the canonical doc and a
+content-hashed backup with the original bytes; hot reload after save; each mode
+chats through its own migrated lead; unknown ids and the retired `weave/demo`
+get the 400 contract with no bench (the next valid request is 200); a full
+delegate chain (lead `fusion_delegate` → worker `fusion_submit_result` → lead
+review) answers 200; weave hop overhead p50 ≈ 8–10 ms vs direct; a mid-turn CLI
+save leaves the in-flight turn on the old lead and the next request uses the new
+one; an identical pre/post-migration turn executes twice (session continuity);
+the five 0.21.1 image checks still pass.
 
 Measured for 0.21.1 (2026-12-21): engine/workflow layer `421/421` pass, plugin
 layer `336/336` pass, `git diff --check` clean; isolated Magpie 0.1.6944 smoke

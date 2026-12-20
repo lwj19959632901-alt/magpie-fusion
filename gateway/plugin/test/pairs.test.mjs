@@ -35,19 +35,20 @@ import {
   MAX_LEAD_TIMEOUT_MS,
   MAX_MAX_LEAD_STEPS,
   MAX_OUTPUT_LIMIT,
-  MAX_PAIRS,
   MIN_CONTEXT_LIMIT,
   MIN_LEAD_COOLDOWN_MS,
   MIN_LEAD_CONTEXT_BUDGET_BYTES,
   MIN_LEAD_TIMEOUT_MS,
   MIN_MAX_LEAD_STEPS,
   MIN_OUTPUT_LIMIT,
+  MODE_ERROR_CODE,
   PAIR_ID_PATTERN,
   applyOptionOverrides,
   catalogEntryFor,
   defaultPairsFile,
   defaultPairsFeedFile,
   engineCacheKey,
+  isPairEnabled,
   isWeaveSelfRef,
   isQualifiedModelId,
   isRoutableModelId,
@@ -55,6 +56,7 @@ import {
   stripRoutingGroupRefSuffix,
   loadPairs,
   normalizeContextLimit,
+  normalizePairsList,
   pairsLockFile,
   normalizeLeadCooldownMs,
   normalizeLeadContextBudgetBytes,
@@ -73,14 +75,16 @@ import {
   resolveLeadTools,
   resolveMaxContext,
   resolveMaxLeadSteps,
+  resolveModePair,
   resolveOutputLimit,
-  resolvePair,
   resolvePairWorkerTools,
   resolvePairsFile,
   readPairsRevision,
   sanitizeLeadFallbacks,
   sanitizePairs,
+  servedPairs,
   validatePair,
+  validatePairEntries,
   validatePairsStrict,
   withPairsLock,
   writePairsDocumentAtomic,
@@ -163,59 +167,75 @@ test("pairs file: env override wins, otherwise USERPROFILE/.magpie-fusion", () =
 
 // ---- fallbacks ------------------------------------------------------------
 
-test("missing pairs file falls back to one auto pair built from the plugin options", (t) => {
+test("missing pairs file falls back to the fusion pair built from the plugin options", (t) => {
   const file = path.join(tempDir(t), "missing", "pairs.json");
   const lines = [];
   const loaded = loadPairs({ file, leadModel: LEAD, workerModel: WORKER, log: (line) => lines.push(line) });
   assert.equal(loaded.source, "default");
   assert.equal(loaded.file, path.resolve(file));
-  assert.deepEqual(loaded.pairs, [{ id: "auto", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER }]);
+  // 0.22.0: the options-only lane IS the fusion mode — no more "auto" id, and
+  // the display name is computed from the mode and both models.
+  assert.deepEqual(loaded.pairs, [{ id: "fusion", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER }]);
   assert.equal(lines.length, 1);
   assert.match(lines[0], /文件不存在/);
 });
 
-test("missing pairs file: worker defaults to lead, and an unset lead keeps an empty name", (t) => {
+test("missing pairs file: worker defaults to lead", (t) => {
   const file = path.join(tempDir(t), "missing.json");
   const withLead = loadPairs({ file, leadModel: LEAD });
-  assert.deepEqual(withLead.pairs, [{ id: "auto", name: "Fusion · kimi-k31", lead: LEAD, worker: LEAD }]);
+  assert.deepEqual(withLead.pairs, [{ id: "fusion", name: "Fusion · kimi-k31", lead: LEAD, worker: LEAD }]);
 
   const empty = loadPairs({ file });
   assert.equal(empty.source, "empty");
   assert.deepEqual(empty.pairs, []);
 });
 
-test("malformed JSON falls back once instead of throwing", (t) => {
+test("malformed JSON falls back once instead of throwing, and reports readError", (t) => {
   const file = writePairsFile(tempDir(t), "{ this is not json");
   const lines = [];
   const loaded = loadPairs({ file, leadModel: LEAD, workerModel: WORKER, log: (line) => lines.push(line) });
   assert.equal(loaded.source, "default");
-  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["auto"]);
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fusion"]);
   assert.equal(lines.length, 1);
   assert.match(lines[0], /读取失败/);
+  // 0.22.0: an EXISTING but unreadable file is degraded state — every mode
+  // refuses with the unavailable wording instead of serving stale options.
+  assert.match(loaded.readError, /读取失败/);
+  const empty = loadPairs({ file, log: () => {} });
+  assert.equal(empty.source, "empty");
+  assert.match(empty.readError, /读取失败/);
 });
 
-test("a file without a pairs array falls back once instead of throwing", (t) => {
+test("a file without a pairs array falls back once instead of throwing, with readError", (t) => {
   const file = writePairsFile(tempDir(t), { pairs: "nope" });
   const lines = [];
   const loaded = loadPairs({ file, leadModel: LEAD, log: (line) => lines.push(line) });
   assert.equal(loaded.source, "default");
   assert.equal(lines.length, 1);
   assert.match(lines[0], /格式不正确/);
+  assert.match(loaded.readError, /格式不正确/);
+  const missing = loadPairs({ file: path.join(tempDir(t), "missing.json"), leadModel: LEAD });
+  assert.equal(missing.readError, "", "a missing file is not degraded state");
 });
 
-// ---- the file wins, auto is injected --------------------------------------
+// ---- lazy migration (0.22.0): legacy ids fold into the three modes ---------
 
-test("the file wins when present; legacy options do not inject auto", (t) => {
+test("migration: a legacy id is renamed to its mode and the rename is logged; a custom name is dropped", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [{ id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER }],
   });
-  const loaded = loadPairs({ file, leadModel: "other/pilot", workerModel: "other/crew" });
+  const lines = [];
+  const loaded = loadPairs({ file, log: (line) => lines.push(line) });
   assert.equal(loaded.source, "file");
-  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["voyager"]);
-  assert.deepEqual(loaded.pairs[0], { id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER });
+  // 0.22.0: the per-pair custom `name` field is gone — a file's custom name
+  // never crosses migration; the display name is computed from mode + models.
+  assert.deepEqual(loaded.pairs, [{ id: "fusion", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER }]);
+  assert.deepEqual(loaded.normalization.renamed, [{ from: "voyager", to: "fusion" }]);
+  assert.deepEqual(loaded.normalization.dropped, []);
+  assert.ok(lines.some((line) => /组合 voyager 迁移为 fusion 模式（调用 id weave\/fusion）/.test(line)));
 });
 
-test("a file-defined auto is overridden by non-empty plugin options (P1-2)", (t) => {
+test("migration: a file-defined auto is still overridden by the legacy options, then renamed to fusion (P1-2)", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [{ id: "auto", name: "文件里的 auto", lead: "file/lead", worker: "file/worker" }],
   });
@@ -225,36 +245,13 @@ test("a file-defined auto is overridden by non-empty plugin options (P1-2)", (t)
   assert.equal(loaded.pairs.length, 1);
   // The panel writes exactly these two options: they win over the file entry,
   // and the stale file name is recomputed from both effective roles.
-  assert.deepEqual(loaded.pairs[0], { id: "auto", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER });
+  assert.deepEqual(loaded.pairs[0], { id: "fusion", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER });
+  assert.deepEqual(loaded.normalization.renamed, [{ from: "auto", to: "fusion" }]);
   assert.ok(lines.some((line) => /插件选项覆盖 pairs\.json 的 auto/.test(line)), "the shadowing is logged");
   assert.ok(lines.some((line) => /file\/lead → dumate\/kimi-k31/.test(line)), "the log names both values");
 });
 
-test("options empty leaves a file-defined auto exactly as written", (t) => {
-  const file = writePairsFile(tempDir(t), {
-    pairs: [
-      {
-        id: "auto",
-        name: "文件里的 auto",
-        lead: "file/lead",
-        worker: "file/worker",
-        contextLimit: 960_000,
-        outputLimit: 32_000,
-      },
-    ],
-  });
-  const loaded = loadPairs({ file });
-  assert.deepEqual(loaded.pairs[0], {
-    id: "auto",
-    name: "文件里的 auto",
-    lead: "file/lead",
-    worker: "file/worker",
-    contextLimit: 960_000,
-    outputLimit: 32_000,
-  });
-});
-
-test("an option-overridden auto recomputes the name and does NOT inherit context/output limits", (t) => {
+test("migration: an overridden auto does NOT inherit the file's context/output limits", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [
       {
@@ -270,19 +267,20 @@ test("an option-overridden auto recomputes the name and does NOT inherit context
     ],
   });
   const loaded = loadPairs({ file, leadModel: "dumate/kimi-k32", workerModel: WORKER });
-  const auto = loaded.pairs[0];
-  assert.equal(auto.name, "Fusion · kimi-k32+hy4flash");
-  assert.equal(auto.lead, "dumate/kimi-k32");
-  assert.equal(auto.worker, WORKER);
+  const fusion = loaded.pairs[0];
+  assert.equal(fusion.id, "fusion");
+  assert.equal(fusion.name, "Fusion · kimi-k32+hy4flash");
+  assert.equal(fusion.lead, "dumate/kimi-k32");
+  assert.equal(fusion.worker, WORKER);
   // A limit derived from the OLD models must not be claimed by the new ones.
-  assert.equal("contextLimit" in auto, false);
-  assert.equal("outputLimit" in auto, false);
+  assert.equal("contextLimit" in fusion, false);
+  assert.equal("outputLimit" in fusion, false);
   // Failover policy is not model identity: it stays as the file wrote it.
-  assert.equal(auto.leadTimeoutMs, 240_000);
-  assert.deepEqual(auto.leadFallbacks, ["fallback/one"]);
+  assert.equal(fusion.leadTimeoutMs, 240_000);
+  assert.deepEqual(fusion.leadFallbacks, ["fallback/one"]);
 });
 
-test("option override is per key; a worker-only change keeps the lead's limits", (t) => {
+test("migration: option override is per key; a worker-only change keeps the lead's limits", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [{ id: "auto", name: "文件里的 auto", lead: "file/lead", worker: "file/worker", contextLimit: 960_000, outputLimit: 32_000 }],
   });
@@ -290,7 +288,7 @@ test("option override is per key; a worker-only change keeps the lead's limits",
   // named roles all follow the effective values.
   const workerOnly = loadPairs({ file, workerModel: WORKER });
   assert.deepEqual(workerOnly.pairs[0], {
-    id: "auto",
+    id: "fusion",
     name: "Fusion · lead+hy4flash",
     lead: "file/lead",
     worker: WORKER,
@@ -298,12 +296,13 @@ test("option override is per key; a worker-only change keeps the lead's limits",
     outputLimit: 32_000,
   });
 
-  // Both options equal the file values: no override, no log, limits kept.
+  // Both options equal the file values: no override, no log, limits kept. The
+  // file's custom name is dropped for the computed display name either way.
   const lines = [];
   const same = loadPairs({ file, leadModel: "file/lead", workerModel: "file/worker", log: (line) => lines.push(line) });
   assert.deepEqual(same.pairs[0], {
-    id: "auto",
-    name: "文件里的 auto",
+    id: "fusion",
+    name: "Fusion · lead+worker",
     lead: "file/lead",
     worker: "file/worker",
     contextLimit: 960_000,
@@ -312,7 +311,7 @@ test("option override is per key; a worker-only change keeps the lead's limits",
   assert.equal(lines.some((line) => /插件选项覆盖/.test(line)), false);
 });
 
-test("a lead-only change drops the file limits; the same-model name stays short", (t) => {
+test("migration: a lead-only change drops the file limits; the same-model name stays short", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [{ id: "auto", lead: "file/lead", worker: "file/worker", contextLimit: 960_000 }],
   });
@@ -334,7 +333,7 @@ test("option values that are not routable model refs are ignored with a notice (
   const lines = [];
   const loaded = loadPairs({ file, leadModel: "kimi-k31/", workerModel: "/hy4flash", log: (line) => lines.push(line) });
   // Both options are unusable: the file entry is used as written.
-  assert.deepEqual(loaded.pairs[0], { id: "auto", name: "Fusion · lead", lead: "file/lead", worker: "file/worker" });
+  assert.deepEqual(loaded.pairs[0], { id: "fusion", name: "Fusion · lead+worker", lead: "file/lead", worker: "file/worker" });
   assert.ok(lines.some((line) => /leadModel kimi-k31\/ 不是 provider\/model 或路由组名形式，已忽略/.test(line)));
   assert.ok(lines.some((line) => /workerModel \/hy4flash 不是 provider\/model 或路由组名形式，已忽略/.test(line)));
 
@@ -363,24 +362,88 @@ test("option values that are not routable model refs are ignored with a notice (
   assert.equal(legacyBare.pairs[0].lead, "fusion");
 });
 
+test("migration: more than three legacy rows keep one combo per mode, drops logged", (t) => {
+  const file = writePairsFile(tempDir(t), {
+    pairs: [
+      { id: "one", lead: "p/one", worker: "p/w1" },
+      { id: "two", lead: "p/two", worker: "p/w2", workflow: "swarm" },
+      { id: "three", lead: "p/three", worker: "p/w3" },
+      { id: "four", lead: "p/four", worker: "p/w4" },
+      { id: "five", lead: "p/five", worker: "p/w5", workflow: "advisor" },
+    ],
+  });
+  const lines = [];
+  const loaded = loadPairs({ file, log: (line) => lines.push(line) });
+  // Fixed mode order, one combo per mode, the first row of each mode kept.
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fusion", "swarm", "advisor"]);
+  assert.equal(loaded.pairs[0].lead, "p/one");
+  assert.equal(loaded.pairs[1].lead, "p/two");
+  assert.equal(loaded.pairs[2].lead, "p/five");
+  assert.deepEqual(loaded.normalization.dropped, [
+    { id: "three", workflow: "fusion", lead: "p/three" },
+    { id: "four", workflow: "fusion", lead: "p/four" },
+  ]);
+  assert.ok(lines.some((line) => /迁移丢弃组合 three（fusion，lead p\/three）：fusion 模式保留 one/.test(line)));
+  assert.ok(lines.some((line) => /迁移丢弃组合 four（fusion，lead p\/four）：fusion 模式保留 one/.test(line)));
+  // A legacy doc folds losslessly for reads: the file itself is untouched.
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).pairs.length, 5, "reads NEVER write");
+});
+
+test("migration: the same workflow twice keeps the exact-mode id, an id naming another mode never claims its slot", () => {
+  const normalized = normalizePairsList(
+    [
+      { id: "x", lead: "p/x", worker: "p/w" },
+      { id: "fusion", lead: "p/exact", worker: "p/w" },
+      { id: "swarm", lead: "p/not-swarm", worker: "p/w" },
+    ],
+    { log: () => {} },
+  );
+  assert.deepEqual(normalized.pairs.map((pair) => pair.id), ["fusion"]);
+  assert.equal(normalized.pairs[0].lead, "p/exact", "the exact-mode id wins its own slot");
+  assert.deepEqual(normalized.dropped, [
+    { id: "x", workflow: "fusion", lead: "p/x" },
+    { id: "swarm", workflow: "fusion", lead: "p/not-swarm" },
+  ]);
+});
+
+test("migration: an id naming another mode claims its own workflow's slot", () => {
+  const normalized = normalizePairsList(
+    [
+      { id: "swarm", lead: "p/fusionish", worker: "p/w" },
+      { id: "s1", lead: "p/swarm", worker: "p/w", workflow: "swarm" },
+    ],
+    { log: () => {} },
+  );
+  // The `swarm` id without a workflow is legacy FUSION material: it becomes
+  // the fusion mode and never evicts the real swarm row.
+  assert.deepEqual(normalized.pairs.map((pair) => pair.id), ["fusion", "swarm"]);
+  assert.equal(normalized.pairs[0].lead, "p/fusionish");
+  assert.equal(normalized.pairs[1].lead, "p/swarm");
+  assert.deepEqual(normalized.renamed, [
+    { from: "swarm", to: "fusion" },
+    { from: "s1", to: "swarm" },
+  ]);
+});
+
 // ---- validation -----------------------------------------------------------
 
 test("self-loop pairs (weave or legacy fusion provider segment) are skipped and logged", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [
-      { id: "loop-lead", lead: "weave/auto", worker: WORKER },
-      { id: "loop-worker", lead: LEAD, worker: "weave/other" },
-      { id: "legacy-loop", lead: "fusion/auto", worker: WORKER },
+      { id: "fusion", lead: "weave/auto", worker: WORKER },
+      { id: "swarm", lead: LEAD, worker: "weave/other", workflow: "swarm" },
+      { id: "advisor", lead: "fusion/auto", worker: WORKER, workflow: "advisor" },
       { id: "fine", lead: LEAD, worker: WORKER },
     ],
   });
   const lines = [];
   const loaded = loadPairs({ file, leadModel: LEAD, workerModel: WORKER, log: (line) => lines.push(line) });
-  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fine"]);
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fusion"]);
+  assert.equal(loaded.pairs[0].lead, LEAD, "the `fine` row migrated to fusion; the self-loops were skipped");
   assert.equal(lines.filter((line) => /不能指向 weave 自身/.test(line)).length, 3);
 });
 
-test("duplicate ids are deduplicated (first wins)", (t) => {
+test("duplicate ids are deduplicated (first wins), then folded into the mode", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [
       { id: "dup", lead: "first/lead", worker: "first/worker" },
@@ -389,9 +452,8 @@ test("duplicate ids are deduplicated (first wins)", (t) => {
   });
   const lines = [];
   const loaded = loadPairs({ file, leadModel: LEAD, workerModel: WORKER, log: (line) => lines.push(line) });
-  const dup = loaded.pairs.filter((pair) => pair.id === "dup");
-  assert.equal(dup.length, 1);
-  assert.equal(dup[0].lead, "first/lead");
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fusion"]);
+  assert.equal(loaded.pairs[0].lead, "first/lead");
   assert.ok(lines.some((line) => /重复 id dup/.test(line)));
 });
 
@@ -406,7 +468,9 @@ test("invalid entries are skipped: bad id, empty lead/worker, non-object", () =>
   assert.ok(validatePair([1]).error);
 
   const valid = validatePair({ id: "ok", lead: LEAD, worker: WORKER });
-  assert.deepEqual(valid, { pair: { id: "ok", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER } });
+  assert.deepEqual(valid, { pair: { id: "ok", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER } });
+  // 0.22.0: a custom `name` is ignored and dropped, never carried through.
+  assert.deepEqual(validatePair({ id: "ok", name: "自定义", lead: LEAD, worker: WORKER }), valid);
 });
 
 test("bare routing-group refs are accepted; malformed slash forms and fusion self-loops are refused", () => {
@@ -461,83 +525,111 @@ test("bare routing-group refs are accepted; malformed slash forms and fusion sel
   assert.match(validatePair({ id: "x", lead: "Fusion/auto", worker: WORKER }).error, /不能指向 weave 自身/);
 });
 
-test("the list is capped at MAX_PAIRS", (t) => {
-  const many = Array.from({ length: MAX_PAIRS + 3 }, (_, index) => ({
+test("sanitizePairs has no count cap: a long legacy file folds into the three modes", (t) => {
+  const many = Array.from({ length: 15 }, (_, index) => ({
     id: `pair${index}`,
     lead: `p/lead${index}`,
     worker: `p/worker${index}`,
   }));
-  const capped = sanitizePairs(many);
-  assert.equal(capped.length, MAX_PAIRS);
+  const sanitized = sanitizePairs(many);
+  assert.equal(sanitized.length, 15, "the cap moved into normalizePairsList: all rows survive sanitize");
 
   const file = writePairsFile(tempDir(t), { pairs: many });
   const lines = [];
   const loaded = loadPairs({ file, leadModel: LEAD, workerModel: WORKER, log: (line) => lines.push(line) });
-  assert.equal(loaded.pairs.length, MAX_PAIRS);
-  assert.equal(loaded.pairs[0].id, "pair0");
-  assert.ok(lines.some((line) => /已截断|已忽略/.test(line)));
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fusion"]);
+  assert.equal(loaded.pairs[0].lead, "p/lead0");
+  assert.equal(loaded.normalization.dropped.length, 14);
+  assert.ok(lines.some((line) => /迁移丢弃组合 pair14/.test(line)));
 });
 
-// ---- pure resolver --------------------------------------------------------
+// ---- the mode resolver (0.22.0) --------------------------------------------
 
-test("resolvePair: exact ids, weave/ prefix stripping, unknown -> first pair", () => {
+test("resolveModePair: enabled hit, prefixes, the retired auto id, and every refusal kind", () => {
   const pairs = [
-    { id: "alt", name: "A", lead: "p/alt", worker: "p/alt2" },
-    { id: "auto", name: "B", lead: LEAD, worker: WORKER },
+    { id: "fusion", name: "A", lead: "p/l", worker: "p/w" },
+    { id: "swarm", name: "B", lead: LEAD, worker: WORKER, workflow: "swarm", enabled: false },
   ];
-  assert.equal(resolvePair(pairs, "alt").id, "alt");
-  assert.equal(resolvePair(pairs, "weave/alt").id, "alt");
-  assert.equal(resolvePair(pairs, "fusion/alt").id, "alt", "legacy prefix still normalizes");
-  assert.equal(resolvePair(pairs, "auto").id, "auto", "an explicit auto row is still reachable by id");
-  assert.equal(resolvePair(pairs, "nope").id, "alt", "unknown ids pick the first row, not auto");
-  assert.equal(resolvePair(pairs, "").id, "alt");
-  assert.equal(resolvePair(pairs, undefined).id, "alt");
-  assert.equal(resolvePair(null, "alt"), null);
-  assert.equal(normalizePairId("weave/alt"), "alt");
-  assert.equal(normalizePairId("fusion/alt"), "alt");
+  assert.equal(resolveModePair(pairs, "fusion").pair.id, "fusion");
+  assert.equal(resolveModePair(pairs, "weave/fusion").pair.id, "fusion");
+  assert.equal(resolveModePair(pairs, "fusion/fusion").pair.id, "fusion", "legacy provider prefix still normalizes");
+  assert.equal(resolveModePair(pairs, "auto").error.modeErrorKind, "unknown", "the retired auto call id refuses explicitly, no silent alias");
+  assert.equal(resolveModePair(pairs, "weave/auto").error.modeErrorKind, "unknown");
+
+  const disabled = resolveModePair(pairs, "swarm");
+  assert.equal(disabled.pair, null);
+  assert.equal(disabled.error.code, MODE_ERROR_CODE);
+  assert.equal(disabled.error.modeErrorKind, "disabled");
+  assert.match(disabled.error.message, /swarm 模式已停用（调用 id weave\/swarm）。已配置的调用 id：fusion。请在 Weave 面板启用后再试。/);
+
+  const unconfigured = resolveModePair(pairs, "advisor");
+  assert.equal(unconfigured.error.modeErrorKind, "unconfigured");
+  assert.match(unconfigured.error.message, /advisor 模式还没有配置（调用 id weave\/advisor）。已配置的调用 id：fusion。请在 Weave 面板配置后再试。/);
+
+  const unknown = resolveModePair(pairs, "nope");
+  assert.equal(unknown.error.modeErrorKind, "unknown");
+  assert.match(unknown.error.message, /只有 weave\/fusion、weave\/swarm、weave\/advisor 三个调用 id/);
+  assert.doesNotMatch(unknown.error.message, /"nope"|nope。/, "the raw requested id is never echoed");
+
+  const none = resolveModePair([], "swarm");
+  assert.match(none.error.message, /已配置的调用 id：无。/);
+
+  const unavailable = resolveModePair(pairs, "fusion", { unavailable: "hot pairs 读取失败" });
+  assert.equal(unavailable.pair, null);
+  assert.equal(unavailable.error.modeErrorKind, "unavailable");
+  assert.match(unavailable.error.message, /pairs 配置当前不可用（hot pairs 读取失败），所有调用 id 暂停服务/);
+
+  assert.equal(normalizePairId("weave/swarm"), "swarm");
+  assert.equal(normalizePairId("fusion/swarm"), "swarm");
+  assert.equal(normalizePairId("auto"), "auto", "auto is not aliased; resolveModePair refuses it as unknown");
   assert.equal(normalizePairId("  "), "");
 });
 
 // ---- CLI ------------------------------------------------------------------
 
-test("pairs-cli set/list/remove round-trip against FUSION_PAIRS_FILE", (t) => {
+test("pairs-cli set/list/enable/disable/remove round-trip against FUSION_PAIRS_FILE", (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "nested", "pairs.json");
   const env = { ...process.env, FUSION_PAIRS_FILE: file };
   const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { env, encoding: "utf8" });
 
-  let result = run("set", "voyager", "--lead", LEAD, "--worker", WORKER, "--name", "Fusion · 远航");
+  let result = run("set", "swarm", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /added voyager/);
+  assert.match(result.stdout, /added swarm/);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
-    pairs: [{ id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER }],
+    pairs: [{ id: "swarm", name: "Swarm · kimi-k31+hy4flash", lead: LEAD, worker: WORKER, workflow: "swarm" }],
   });
 
-  // Updating an existing id keeps its position and re-derives the name.
-  result = run("set", "voyager", "--lead", "dumate/kimi-k32", "--worker", WORKER);
+  // Updating an existing mode keeps its slot and re-derives the name.
+  result = run("set", "swarm", "--lead", "dumate/kimi-k32", "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /updated voyager/);
+  assert.match(result.stdout, /updated swarm/);
   const updated = JSON.parse(fs.readFileSync(file, "utf8")).pairs;
   assert.equal(updated.length, 1);
   assert.equal(updated[0].lead, "dumate/kimi-k32");
-  assert.equal(updated[0].name, "Fusion · kimi-k32");
+  assert.equal(updated[0].name, "Swarm · kimi-k32+hy4flash");
+
+  // disable/enable flip the enabled key only; a set keeps the parked state.
+  result = run("disable", "swarm");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /disabled swarm/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pairs[0].enabled, false);
+  result = run("set", "swarm", "--lead", LEAD, "--worker", WORKER);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pairs[0].enabled, false, "set keeps the slot's enabled state");
+  result = run("enable", "swarm");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal("enabled" in JSON.parse(fs.readFileSync(file, "utf8")).pairs[0], false, "enable drops the key again");
 
   result = run("list");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^id\s+name\s+workflow\s+lead\s+worker\s+fallbacks\s+timeout\s+steps\s+context\s+output$/m);
-  assert.match(result.stdout, /^voyager\s/m);
-  assert.match(result.stdout, /dumate\/kimi-k32/);
+  assert.match(result.stdout, /^id\s+call-id\s+workflow\s+enabled\s+lead\s+worker\s+fallbacks\s+timeout\s+steps\s+context\s+output$/m);
+  assert.match(result.stdout, /^swarm\s+weave\/swarm\s/m);
+  assert.match(result.stdout, /dumate\/kimi-k31/);
   assert.ok(result.stdout.includes(file), "list must print the resolved file path");
   assert.match(result.stdout, /source: file/);
 
-  result = run("remove", "voyager");
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { pairs: [] });
-
-  // "auto" is an ordinary id now: it can be created and deleted like any row.
-  result = run("set", "auto", "--lead", LEAD, "--worker", WORKER);
-  assert.equal(result.status, 0, result.stderr);
-  result = run("remove", "auto");
+  result = run("remove", "swarm");
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { pairs: [] });
 
@@ -547,18 +639,37 @@ test("pairs-cli set/list/remove round-trip against FUSION_PAIRS_FILE", (t) => {
 
   result = run("bogus");
   assert.equal(result.status, 1);
-  result = run("set", "x", "--lead", LEAD);
+  result = run("set", "fusion", "--lead", LEAD);
   assert.equal(result.status, 1);
-  result = run("set", "x", "--lead", "weave/auto", "--worker", WORKER);
+  result = run("set", "nosuch", "--lead", LEAD, "--worker", WORKER);
+  assert.equal(result.status, 1, "a non-mode target is a usage error");
+  assert.match(result.stderr, /目标是模式名/);
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--workflow", "swarm");
+  assert.equal(result.status, 1, "--workflow is refused with a hint");
+  assert.match(result.stderr, /--workflow 已移除/);
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--name", "自定义");
+  assert.equal(result.status, 1, "0.22.0: the custom name field (and --name) is gone");
+  assert.match(result.stderr, /未知参数 --name/);
+  result = run("set", "fusion", "--lead", "weave/auto", "--worker", WORKER);
   assert.equal(result.status, 2);
+  result = run("remove", "nosuch");
+  assert.equal(result.status, 1);
+  result = run("enable", "nosuch");
+  assert.equal(result.status, 1);
+  result = run("disable", "advisor");
+  assert.equal(result.status, 2, "disabling an unconfigured mode is an IO error");
+  assert.match(result.stderr, /pairs 里没有 advisor 模式/);
 });
 
 // ---- plugin surface -------------------------------------------------------
 
-test("config() exposes one model per pair and keeps its declared name", async (t) => {
+test("config() exposes one model per ENABLED mode and keeps its declared name", async (t) => {
   const dir = tempDir(t);
   const file = writePairsFile(dir, {
-    pairs: [{ id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER }],
+    pairs: [
+      { id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER },
+      { id: "s1", name: "Swarm · 远航", lead: LEAD, worker: WORKER, workflow: "swarm", enabled: false },
+    ],
   });
   usePairsFile(t, file);
   const plugin = await FusionPlugin(
@@ -569,29 +680,48 @@ test("config() exposes one model per pair and keeps its declared name", async (t
   const config = {};
   await plugin.config(config);
   const provider = config.provider[PROVIDER_ID];
-  assert.deepEqual(Object.keys(provider.models).sort(), ["voyager"]);
-  assert.equal(provider.models.voyager.name, "Fusion · 远航");
-  assert.deepEqual(provider.models.voyager.limit, AUTO_MODEL.limit);
-  assert.equal(provider.models.voyager.tool_call, true);
+  assert.deepEqual(Object.keys(provider.models), ["fusion"], "only the configured AND enabled mode registers");
+  assert.equal(provider.models.fusion.name, "Fusion · kimi-k31+hy4flash", "the file's custom name is dropped for the computed one");
+  assert.deepEqual(provider.models.fusion.limit, AUTO_MODEL.limit);
+  assert.equal(provider.models.fusion.tool_call, true);
 
-  // P1-1: a stale registered model under a LIVE id is recomputed (the fresh
-  // computed value wins), while ids no pair produces any more linger as ghosts.
+  // 0.22.0 registry rule: while the pairs state is healthy, ghost/legacy ids
+  // from the carried-over was.models are DROPPED — the registered map is
+  // exactly the enabled modes. A stale entry under a live id is recomputed.
   const config2 = {
     provider: {
       [PROVIDER_ID]: {
         models: {
-          voyager: { name: "stale-voyager" },
+          fusion: { name: "stale-fusion" },
           ghost: { name: "ghost" },
+          auto: { name: "legacy-auto" },
         },
       },
     },
   };
   await plugin.config(config2);
-  assert.equal(config2.provider[PROVIDER_ID].models.voyager.name, "Fusion · 远航");
-  assert.deepEqual(config2.provider[PROVIDER_ID].models.ghost, { name: "ghost" }, "a deleted pair id still lingers");
+  assert.deepEqual(Object.keys(config2.provider[PROVIDER_ID].models), ["fusion"]);
+  assert.equal(config2.provider[PROVIDER_ID].models.fusion.name, "Fusion · kimi-k31+hy4flash");
+
+  // Degraded state (an existing but unreadable file) keeps the historical
+  // additive merge: ghosts linger, fresh entries win.
+  fs.writeFileSync(file, "{ definitely not json", "utf8");
+  const config3 = {
+    provider: {
+      [PROVIDER_ID]: {
+        models: {
+          fusion: { name: "stale-fusion" },
+          ghost: { name: "ghost" },
+        },
+      },
+    },
+  };
+  await plugin.config(config3);
+  assert.equal(config3.provider[PROVIDER_ID].models.ghost.name, "ghost", "degraded: nothing is dropped");
+  await plugin.dispose();
 });
 
-test("config() registers no auto model when nothing is configured", async (t) => {
+test("config() registers no model when nothing is configured", async (t) => {
   const dir = tempDir(t);
   usePairsFile(t, path.join(dir, "missing.json"));
   const plugin = await FusionPlugin({ magpie: {}, pairsFeed: false, modelsCatalogFile: absentCatalog(dir) }, {});
@@ -601,7 +731,7 @@ test("config() registers no auto model when nothing is configured", async (t) =>
   assert.deepEqual(provider.models, {});
 });
 
-test("provider.models() returns the file pairs after config()", async (t) => {
+test("provider.models() returns the enabled modes after config(), ghosts deleted", async (t) => {
   const dir = tempDir(t);
   const file = writePairsFile(dir, {
     pairs: [{ id: "voyager", name: "Fusion · 远航", lead: LEAD, worker: WORKER }],
@@ -615,14 +745,15 @@ test("provider.models() returns the file pairs after config()", async (t) => {
   await plugin.config(config);
 
   const provider = config.provider[PROVIDER_ID];
+  provider.models.ghost = { name: "registered-elsewhere" };
   const models = await plugin.provider.models(provider);
   assert.equal(models, provider.models, "models() mutates and returns the same map");
-  assert.deepEqual(Object.keys(models).sort(), ["voyager"]);
-  assert.equal(models.voyager.name, "Fusion · 远航");
-  assert.deepEqual(models.voyager.limit, AUTO_MODEL.limit);
+  assert.deepEqual(Object.keys(models), ["fusion"], "healthy: ids outside the enabled set are deleted in place");
+  assert.equal(models.fusion.name, "Fusion · kimi-k31+hy4flash");
+  assert.deepEqual(models.fusion.limit, AUTO_MODEL.limit);
 });
 
-test("provider.models() re-reads the file: a pair added later appears without config()", async (t) => {
+test("provider.models() re-reads the file: a mode configured later appears without config()", async (t) => {
   const dir = tempDir(t);
   const file = writePairsFile(dir, { pairs: [{ id: "voyager", lead: LEAD, worker: WORKER }] });
   usePairsFile(t, file);
@@ -633,14 +764,14 @@ test("provider.models() re-reads the file: a pair added later appears without co
   const config = {};
   await plugin.config(config);
   const provider = config.provider[PROVIDER_ID];
-  assert.equal(provider.models.late, undefined);
+  assert.equal(provider.models.swarm, undefined);
 
   fs.writeFileSync(
     file,
     JSON.stringify({
       pairs: [
         { id: "voyager", lead: LEAD, worker: WORKER },
-        { id: "late", name: "Fusion · 迟到", lead: LEAD, worker: WORKER },
+        { id: "late", name: "Swarm · 迟到", lead: LEAD, worker: WORKER, workflow: "swarm" },
       ],
     }),
     "utf8",
@@ -648,10 +779,10 @@ test("provider.models() re-reads the file: a pair added later appears without co
 
   const models = await plugin.provider.models(provider);
   assert.equal(models, provider.models);
-  assert.ok(models.late, "the new id must appear without another config() call");
-  assert.equal(models.late.name, "Fusion · 迟到");
-  assert.equal(models.voyager.name, "Fusion · kimi-k31");
-  assert.equal(models.auto, undefined);
+  assert.ok(models.swarm, "the new mode must appear without another config() call");
+  assert.equal(models.swarm.name, "Swarm · kimi-k31+hy4flash");
+  assert.equal(models.fusion.name, "Fusion · kimi-k31+hy4flash");
+  assert.equal(models.voyager, undefined, "legacy ids are renamed away, never served");
 });
 
 test("a malformed pairs file at models() time keeps registered models (no throw)", async (t) => {
@@ -672,12 +803,15 @@ test("a malformed pairs file at models() time keeps registered models (no throw)
   fs.writeFileSync(file, "{ definitely not json", "utf8");
   const models = await plugin.provider.models(provider);
   assert.equal(models, provider.models);
-  assert.equal(models.voyager.name, "Fusion · 远航", "previously registered pairs survive");
-  assert.deepEqual(models.manual, { name: "registered elsewhere" }, "unrelated models are never dropped");
-  assert.ok(models.auto);
+  // Degraded readError: the merge is additive with fresh entries winning —
+  // the options-derived fusion pair recomputes its entry, and nothing is
+  // deleted (the ghost survives, unlike the healthy registry rule).
+  assert.equal(models.fusion.name, "Fusion · kimi-k31+hy4flash", "readError additive: the options pair recomputes its entry");
+  assert.deepEqual(models.manual, { name: "registered elsewhere" }, "degraded readError: unrelated models are never dropped");
+  await plugin.dispose();
 });
 
-test("contract: a pairs file alone can serve (no leadModel option); 400 needs nothing usable", async (t) => {
+test("contract: a pairs file alone can serve (no leadModel option); an unconfigured mode gets the 400 refusal", async (t) => {
   const dir = tempDir(t);
   const file = writePairsFile(dir, {
     pairs: [{ id: "voyager", lead: "file/lead", worker: "file/worker" }],
@@ -705,18 +839,30 @@ test("contract: a pairs file alone can serve (no leadModel option); 400 needs no
     return { status: res.status, body: await res.json() };
   };
 
-  const served = await ask("voyager");
+  // The legacy id voyager migrated to the fusion mode: weave/fusion serves.
+  const served = await ask("fusion");
   assert.equal(served.status, 200);
   assert.deepEqual(served.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
   assert.doesNotMatch(JSON.stringify(served.body), /未配置 leadModel/);
+  // The retired pre-0.22.0 "auto" call id is an explicit 400, not a silent alias.
+  const legacyAuto = await ask("auto");
+  assert.equal(legacyAuto.status, 400, "the retired auto id refuses explicitly");
+  assert.equal(legacyAuto.body.error.code, MODE_ERROR_CODE);
 
-  // No options and the file defines no auto: the legacy id stays unconfigured.
-  const unknown = await ask("nope");
-  assert.equal(unknown.status, 200, "unknown ids fall back to the first available pair");
-  assert.deepEqual(unknown.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
+  // 0.22.0: an unknown id is the explicit 400 refusal, never a fallback.
+  const unknown = await ask("voyager");
+  assert.equal(unknown.status, 400);
+  assert.equal(unknown.body.error.code, MODE_ERROR_CODE);
+  assert.match(unknown.body.error.message, /只有 weave\/fusion、weave\/swarm、weave\/advisor 三个调用 id/);
+
+  const unconfigured = await ask("swarm");
+  assert.equal(unconfigured.status, 400);
+  assert.equal(unconfigured.body.error.code, MODE_ERROR_CODE);
+  assert.match(unconfigured.body.error.message, /swarm 模式还没有配置（调用 id weave\/swarm）。已配置的调用 id：fusion/);
+  await plugin.dispose();
 });
 
-test("no leadModel and no usable pairs file keeps the historical 400", async (t) => {
+test("no leadModel and no usable pairs file: every mode gets the mode refusal 400", async (t) => {
   const dir = tempDir(t);
   usePairsFile(t, path.join(dir, "missing.json"));
   const plugin = await FusionPlugin({ magpie: {}, modelsCatalogFile: absentCatalog(dir) }, {});
@@ -724,14 +870,17 @@ test("no leadModel and no usable pairs file keeps the historical 400", async (t)
   const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "contract-empty" },
-    body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "fusion", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(res.status, 400);
+  assert.equal(res.headers.get("x-should-retry"), "false");
   const body = await res.json();
-  assert.match(body.error.message, /未配置 leadModel/);
+  assert.equal(body.error.code, MODE_ERROR_CODE);
+  assert.match(body.error.message, /fusion 模式还没有配置/);
+  await plugin.dispose();
 });
 
-test("provider fetch routes a model id to its pair; unknown ids fall back to the first pair", async (t) => {
+test("provider fetch routes a mode id to its pair; a dropped row's old id refuses instead of falling back", async (t) => {
   const dir = tempDir(t);
   const file = writePairsFile(dir, {
     pairs: [
@@ -754,29 +903,33 @@ test("provider fetch routes a model id to its pair; unknown ids fall back to the
       headers: { "content-type": "application/json", "x-magpie-session": `pairs-${String(model)}` },
       body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content }] }),
     });
-    return { status: res.status, body: await res.json() };
+    return { status: res.status, retry: res.headers.get("x-should-retry"), body: await res.json() };
   };
   const bogusToolResult = [{ type: "tool_result", tool_use_id: "toolu_never_issued", content: "x" }];
 
-  const other = await ask("other", bogusToolResult);
+  // `other` migrated to the fusion mode: it serves by its mode id.
+  const other = await ask("fusion", bogusToolResult);
   assert.equal(other.status, 200);
   assert.deepEqual(other.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
   assert.ok(lines.some((line) => /leadModel auto-lead\/ 不是 provider\/model 或路由组名形式，已忽略/.test(line)));
 
-  const prefixed = await ask("weave/other", bogusToolResult);
+  const prefixed = await ask("weave/fusion", bogusToolResult);
   assert.equal(prefixed.status, 200);
   assert.deepEqual(prefixed.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
 
-  // "broken" is skipped at load; unknown ids fall back to the first pair.
-  for (const model of ["broken", "does-not-exist", undefined]) {
-    const fallback = await ask(model);
-    assert.equal(fallback.status, 200, `fallback for ${String(model)}`);
-    assert.deepEqual(fallback.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
+  // "broken" is skipped at load; every unknown/unconfigured id is the 400
+  // refusal now (0.22.0), never a silent fallback to the first pair.
+  for (const model of ["broken", "does-not-exist", undefined, "swarm"]) {
+    const refused = await ask(model);
+    assert.equal(refused.status, 400, `refusal for ${String(model)}`);
+    assert.equal(refused.retry, "false");
+    assert.equal(refused.body.error.code, MODE_ERROR_CODE);
   }
 
   const loaded = loadPairs({ file, leadModel: "auto-lead/", workerModel: "auto-worker/" });
-  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["other"]);
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fusion"]);
   assert.equal(loaded.pairs[0].lead, "p/other-lead");
+  await plugin.dispose();
 });
 
 // ---- lead failover: leadFallbacks validation ---------------------------------
@@ -803,55 +956,56 @@ test("leadFallbacks: dedupe, self-exclusion, weave/legacy fusion rejection and t
   assert.deepEqual(sanitizeLeadFallbacks(["a/b", "a/b", "a/b"], "p/other"), ["a/b"]);
 });
 
-test("leadFallbacks: non-arrays are ignored; an all-invalid explicit list falls back to derivation", () => {
+test("leadFallbacks: non-arrays are ignored; an all-invalid explicit list leaves the single own-lead route", () => {
   const lines = [];
   const kept = validatePair({ id: "x", lead: "p/l", worker: "p/w", leadFallbacks: "not-an-array" }, { log: (line) => lines.push(line) });
   assert.equal("leadFallbacks" in kept.pair, false);
   const emptied = validatePair({ id: "x", lead: "p/l", worker: "p/w", leadFallbacks: ["weave/loop", "p/l"] }, { log: () => {} });
-  assert.equal("leadFallbacks" in emptied.pair, false, "all-invalid explicit fallbacks must not disable failover silently");
+  assert.equal("leadFallbacks" in emptied.pair, false, "all-invalid explicit fallbacks are dropped, not kept");
+  assert.deepEqual(resolveLeadRoutes(emptied.pair), ["p/l"], "and the routes are exactly the pair's own lead");
 });
 
 test("pairs without leadFallbacks keep their historical shape (no extra keys)", () => {
   const { pair } = validatePair({ id: "ok", lead: LEAD, worker: WORKER });
-  assert.deepEqual(pair, { id: "ok", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER });
+  assert.deepEqual(pair, { id: "ok", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER });
 });
 
-// ---- lead failover: default derivation ---------------------------------------
+// ---- lead failover: explicit-only routes (0.22.0) ----------------------------
 
-test("resolveLeadRoutes: absent leadFallbacks derive from the other pairs' leads in file order", (t) => {
+test("resolveLeadRoutes: explicit fallbacks only — a pair without them has exactly one route", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [
       { id: "auto", lead: "p/auto-lead", worker: "p/auto-worker" },
-      { id: "alpha", lead: "p/a", worker: "p/w1" },
-      { id: "beta", lead: "p/b", worker: "p/w2" },
-      { id: "gamma", lead: "p/a", worker: "p/w3" },
+      { id: "alpha", lead: "p/a", worker: "p/w1", workflow: "swarm", leadFallbacks: ["p/b", "p/auto-lead"] },
+      { id: "beta", lead: "p/b", worker: "p/w2", workflow: "advisor" },
     ],
   });
   const loaded = loadPairs({ file });
-  const [auto, alpha, beta, gamma] = loaded.pairs;
+  const [fusion, swarm, advisor] = loaded.pairs;
+  assert.deepEqual([fusion.id, swarm.id, advisor.id], ["fusion", "swarm", "advisor"], "fixed mode order");
 
-  // The pair's own lead first, then the other pairs' leads in file order.
-  // The derived list goes through the same rules: gamma's duplicate "p/a" is
-  // deduped and alpha's own lead is dropped from alpha's fallbacks.
-  assert.deepEqual(resolveLeadRoutes(alpha, loaded.pairs), ["p/a", "p/auto-lead", "p/b"]);
-  assert.deepEqual(resolveLeadRoutes(beta, loaded.pairs), ["p/b", "p/auto-lead", "p/a"]);
-  assert.deepEqual(resolveLeadRoutes(auto, loaded.pairs), ["p/auto-lead", "p/a", "p/b"]);
-  assert.deepEqual(resolveLeadRoutes(gamma, loaded.pairs), ["p/a", "p/auto-lead", "p/b"]);
-  // Explicit fallbacks win over derivation and cap at 4 entries.
-  const withExplicit = loaded.pairs.map((pair) =>
-    pair.id === "beta" ? { ...pair, leadFallbacks: ["p/x", "p/y", "p/auto-lead", "p/a", "p/z"] } : pair,
-  );
-  assert.deepEqual(
-    resolveLeadRoutes(withExplicit.find((pair) => pair.id === "beta"), withExplicit),
-    ["p/b", "p/x", "p/y", "p/auto-lead", "p/a"],
-  );
+  // 0.22.0: the cross-mode derivation is gone. Sibling modes exist, yet a
+  // pair without explicit leadFallbacks routes ONLY to its own lead — a
+  // stuck mode must be configured out of its hole explicitly.
+  assert.deepEqual(resolveLeadRoutes(fusion), ["p/auto-lead"]);
+  assert.deepEqual(resolveLeadRoutes(advisor), ["p/b"]);
+  // Explicit fallbacks follow their file order and still cap at 4 entries.
+  assert.deepEqual(resolveLeadRoutes(swarm), ["p/a", "p/b", "p/auto-lead"]);
+  const capped = { ...swarm, leadFallbacks: ["p/x", "p/y", "p/auto-lead", "p/b", "p/z"] };
+  assert.deepEqual(resolveLeadRoutes(capped), ["p/a", "p/x", "p/y", "p/auto-lead", "p/b"]);
+  // servedPairs still gates serving/registration (a disabled mode never
+  // serves); it just never donated routes even before this change.
+  const disabled = [{ ...fusion, enabled: false }, swarm, advisor];
+  assert.deepEqual(servedPairs(disabled).map((pair) => pair.id), ["swarm", "advisor"]);
+  assert.equal(isPairEnabled(disabled[0]), false);
+  assert.equal(isPairEnabled(disabled[1]), true);
 });
 
-test("resolveLeadRoutes: the options-derived pair of a missing file has no fallbacks", (t) => {
+test("resolveLeadRoutes: the options-only pair of a missing file has exactly one route", (t) => {
   const file = path.join(tempDir(t), "missing", "pairs.json");
   const loaded = loadPairs({ file, leadModel: "p/only-lead", workerModel: "p/only-worker" });
   assert.equal(loaded.source, "default");
-  assert.deepEqual(resolveLeadRoutes(loaded.pairs[0], loaded.pairs), ["p/only-lead"]);
+  assert.deepEqual(resolveLeadRoutes(loaded.pairs[0]), ["p/only-lead"]);
 });
 
 // ---- lead failover: leadTimeoutMs --------------------------------------------
@@ -917,10 +1071,10 @@ test("leadCooldownMs: clamped into [0, 600000], 0 is legal (off); the engine cac
   // coordinator reads it at construction), and an explicit 60000 equals the
   // implicit default.
   const pair = { id: "alpha", lead: "p/a", worker: "p/w" };
-  const key = engineCacheKey(pair, [pair]);
-  assert.notEqual(engineCacheKey({ ...pair, leadCooldownMs: 0 }, [pair]), key, "0 (off) is a distinct engine config");
-  assert.notEqual(engineCacheKey({ ...pair, leadCooldownMs: 5_000 }, [pair]), key);
-  assert.equal(engineCacheKey({ ...pair, leadCooldownMs: 60_000 }, [pair]), key, "explicit 60000 == the default");
+  const key = engineCacheKey(pair);
+  assert.notEqual(engineCacheKey({ ...pair, leadCooldownMs: 0 }), key, "0 (off) is a distinct engine config");
+  assert.notEqual(engineCacheKey({ ...pair, leadCooldownMs: 5_000 }), key);
+  assert.equal(engineCacheKey({ ...pair, leadCooldownMs: 60_000 }), key, "explicit 60000 == the default");
 
   // Option overrides keep the cooldown when the options shadow a file auto's
   // lead/worker (loop policy, not model identity — mirrors leadTimeoutMs).
@@ -977,10 +1131,10 @@ test("leadContextBudgetBytes: clamped into [0, 20000000], 0 is legal (off); the 
   // The engine cache key: a budget change must rebuild the engine (the
   // coordinator reads it at construction), an explicit 1 MB equals the default.
   const pair = { id: "alpha", lead: "p/a", worker: "p/w" };
-  const key = engineCacheKey(pair, [pair]);
-  assert.notEqual(engineCacheKey({ ...pair, leadContextBudgetBytes: 0 }, [pair]), key, "0 (off) is a distinct engine config");
-  assert.notEqual(engineCacheKey({ ...pair, leadContextBudgetBytes: 8_192 }, [pair]), key);
-  assert.equal(engineCacheKey({ ...pair, leadContextBudgetBytes: 1_000_000 }, [pair]), key, "explicit 1 MB == the default");
+  const key = engineCacheKey(pair);
+  assert.notEqual(engineCacheKey({ ...pair, leadContextBudgetBytes: 0 }), key, "0 (off) is a distinct engine config");
+  assert.notEqual(engineCacheKey({ ...pair, leadContextBudgetBytes: 8_192 }), key);
+  assert.equal(engineCacheKey({ ...pair, leadContextBudgetBytes: 1_000_000 }), key, "explicit 1 MB == the default");
 
   // Option overrides keep the budget when the options shadow a file auto's
   // lead/worker (cost policy, not model identity — mirrors leadCooldownMs).
@@ -1040,9 +1194,9 @@ test("maxLeadSteps: clamped into [1, 64]; garbage is ignored; the engine cache k
   // The engine cache key: a step-budget change must rebuild the engine, and an
   // explicit 8 equals the implicit default.
   const pair = { id: "alpha", lead: "p/a", worker: "p/w" };
-  const key = engineCacheKey(pair, [pair]);
-  assert.notEqual(engineCacheKey({ ...pair, maxLeadSteps: 16 }, [pair]), key);
-  assert.equal(engineCacheKey({ ...pair, maxLeadSteps: 8 }, [pair]), key, "explicit 8 == the default 8");
+  const key = engineCacheKey(pair);
+  assert.notEqual(engineCacheKey({ ...pair, maxLeadSteps: 16 }), key);
+  assert.equal(engineCacheKey({ ...pair, maxLeadSteps: 8 }), key, "explicit 8 == the default 8");
 
   // Option overrides keep the loop policy when the options shadow a file auto's
   // lead/worker (mirrors leadFallbacks/leadTimeoutMs).
@@ -1073,13 +1227,13 @@ test("leadTools: absent is null, entries are trimmed/de-duped, garbage throws; t
   // The engine cache key: a ceiling change must rebuild the engine (the
   // coordinator reads it at construction), and explicit null equals absent.
   const pair = { id: "alpha", lead: "p/a", worker: "p/w" };
-  const key = engineCacheKey(pair, [pair]);
-  assert.notEqual(engineCacheKey({ ...pair, leadTools: ["Read"] }, [pair]), key);
+  const key = engineCacheKey(pair);
+  assert.notEqual(engineCacheKey({ ...pair, leadTools: ["Read"] }), key);
   assert.notEqual(
-    engineCacheKey({ ...pair, leadTools: ["Read"] }, [pair]),
-    engineCacheKey({ ...pair, leadTools: ["Read", "Glob"] }, [pair]),
+    engineCacheKey({ ...pair, leadTools: ["Read"] }),
+    engineCacheKey({ ...pair, leadTools: ["Read", "Glob"] }),
   );
-  assert.equal(engineCacheKey({ ...pair, leadTools: null }, [pair]), key, "explicit null == absent");
+  assert.equal(engineCacheKey({ ...pair, leadTools: null }), key, "explicit null == absent");
 
   // Option overrides keep the ceiling (tool-face policy, not model identity).
   const shadowed = applyOptionOverrides(
@@ -1123,16 +1277,16 @@ test("workerTools: absent is null, entries are trimmed/de-duped, garbage throws;
   // The engine cache key: a ceiling change must rebuild the engine, explicit
   // null equals absent, and the two ceilings are independent lines.
   const pair = { id: "alpha", lead: "p/a", worker: "p/w" };
-  const key = engineCacheKey(pair, [pair]);
-  assert.notEqual(engineCacheKey({ ...pair, workerTools: ["Read"] }, [pair]), key);
+  const key = engineCacheKey(pair);
+  assert.notEqual(engineCacheKey({ ...pair, workerTools: ["Read"] }), key);
   assert.notEqual(
-    engineCacheKey({ ...pair, workerTools: ["Read"] }, [pair]),
-    engineCacheKey({ ...pair, workerTools: ["Read", "Edit"] }, [pair]),
+    engineCacheKey({ ...pair, workerTools: ["Read"] }),
+    engineCacheKey({ ...pair, workerTools: ["Read", "Edit"] }),
   );
-  assert.equal(engineCacheKey({ ...pair, workerTools: null }, [pair]), key, "explicit null == absent");
+  assert.equal(engineCacheKey({ ...pair, workerTools: null }), key, "explicit null == absent");
   assert.notEqual(
-    engineCacheKey({ ...pair, leadTools: ["Read"] }, [pair]),
-    engineCacheKey({ ...pair, workerTools: ["Read"] }, [pair]),
+    engineCacheKey({ ...pair, leadTools: ["Read"] }),
+    engineCacheKey({ ...pair, workerTools: ["Read"] }),
   );
 
   // Option overrides keep the ceiling (tool-face policy, not model identity).
@@ -1194,13 +1348,13 @@ test("contextLimit/outputLimit: clamped, defaults preserved", () => {
   assert.equal(resolveOutputLimit({ outputLimit: 32_000 }), 32_000);
 });
 
-test("config(): each pair model carries its own context/output limits", async (t) => {
+test("config(): each mode model carries its own context/output limits", async (t) => {
   const dir = tempDir(t);
   const file = writePairsFile(dir, {
     pairs: [
       { id: "auto", lead: "p/a", worker: "p/w", contextLimit: 960_000 },
-      { id: "big", lead: "p/b", worker: "p/w", contextLimit: 1_048_576, outputLimit: 32_000 },
-      { id: "plain", lead: "p/c", worker: "p/w" },
+      { id: "big", lead: "p/b", worker: "p/w", workflow: "swarm", contextLimit: 1_048_576, outputLimit: 32_000 },
+      { id: "plain", lead: "p/c", worker: "p/w", workflow: "advisor" },
     ],
   });
   usePairsFile(t, file);
@@ -1208,14 +1362,14 @@ test("config(): each pair model carries its own context/output limits", async (t
   const config = {};
   await plugin.config(config);
   const models = config.provider[PROVIDER_ID].models;
-  assert.deepEqual(models.auto.limit, { context: 960_000, output: 8_192 });
-  assert.deepEqual(models.big.limit, { context: 1_048_576, output: 32_000 });
-  assert.deepEqual(models.plain.limit, { context: 200_000, output: 8_192 });
+  assert.deepEqual(models.fusion.limit, { context: 960_000, output: 8_192 });
+  assert.deepEqual(models.swarm.limit, { context: 1_048_576, output: 32_000 });
+  assert.deepEqual(models.advisor.limit, { context: 200_000, output: 8_192 });
   // The shared default must never be mutated by a pair override.
   assert.deepEqual(AUTO_MODEL.limit, { context: 200_000, output: 8_192 });
 });
 
-test("config(): an option-overridden auto registers the recomputed name and the default limits", async (t) => {
+test("config(): an option-overridden auto registers under fusion with the recomputed name and the default limits", async (t) => {
   const dir = tempDir(t);
   const file = writePairsFile(dir, {
     pairs: [
@@ -1229,10 +1383,10 @@ test("config(): an option-overridden auto registers the recomputed name and the 
   );
   const config = {};
   await plugin.config(config);
-  const auto = config.provider[PROVIDER_ID].models.auto;
-  assert.equal(auto.name, "Fusion · kimi-k31+hy4flash");
+  const fusion = config.provider[PROVIDER_ID].models.fusion;
+  assert.equal(fusion.name, "Fusion · kimi-k31+hy4flash");
   // The file's 960000 belonged to p/old-lead; the new pair must not claim it.
-  assert.deepEqual(auto.limit, { context: 200_000, output: 8_192 });
+  assert.deepEqual(fusion.limit, { context: 200_000, output: 8_192 });
 });
 
 test("resolveContextLimit/resolveOutputLimit: explicit -> Lead's catalog window -> defaults", () => {
@@ -1358,7 +1512,7 @@ test("config()/provider.models(): Lead catalog maxContext is advertised only whe
   const file = writePairsFile(dir, {
     pairs: [
       { id: "auto", lead: "p/lead", worker: "p/w" },
-      { id: "plain", lead: "p/plain", worker: "p/w" },
+      { id: "plain", lead: "p/plain", worker: "p/w", workflow: "swarm" },
     ],
   });
   usePairsFile(t, file);
@@ -1375,22 +1529,22 @@ test("config()/provider.models(): Lead catalog maxContext is advertised only whe
   const config = {};
   await plugin.config(config);
   const models = config.provider[PROVIDER_ID].models;
-  assert.equal(models.auto.maxContext, 2_000_000);
-  assert.deepEqual(models.auto.limit, { context: 1_000_000, output: 8_192 });
-  assert.equal("maxContext" in models.plain, false);
+  assert.equal(models.fusion.maxContext, 2_000_000);
+  assert.deepEqual(models.fusion.limit, { context: 1_000_000, output: 8_192 });
+  assert.equal("maxContext" in models.swarm, false);
 
   // provider.models() refresh outputs maxContext through the same path.
   const refreshed = await plugin.provider.models({ models: {} });
-  assert.equal(refreshed.auto.maxContext, 2_000_000);
-  assert.equal("maxContext" in refreshed.plain, false);
+  assert.equal(refreshed.fusion.maxContext, 2_000_000);
+  assert.equal("maxContext" in refreshed.swarm, false);
 
   // Without a catalog snapshot neither path emits maxContext.
   fs.rmSync(catalogFile);
   const noCatalog = {};
   await plugin.config(noCatalog);
-  assert.equal("maxContext" in noCatalog.provider[PROVIDER_ID].models.auto, false);
+  assert.equal("maxContext" in noCatalog.provider[PROVIDER_ID].models.fusion, false);
   const refreshedNoCatalog = await plugin.provider.models({ models: {} });
-  assert.equal("maxContext" in refreshedNoCatalog.auto, false);
+  assert.equal("maxContext" in refreshedNoCatalog.fusion, false);
 });
 
 // ---- modality derivation + image forwarding ("retina") ------------------------
@@ -1453,10 +1607,10 @@ test("resolveInputModalities/resolveImageForward: derived from the data path (Le
   assert.deepEqual(mod({ lead: "p/vision", worker: "p/vision" }, [entry("p/vision", ["image", "text", "image"])]), ["image", "text"]);
 });
 
-test("(e) old-format / absent catalog snapshot => forwarding OFF and every pair declares [\"text\"]", async (t) => {
+test("(e) old-format / absent catalog snapshot => forwarding OFF and every mode declares [\"text\"]", async (t) => {
   const dir = tempDir(t);
   // Lead is text-only, Worker takes images: WITHOUT modality data this must stay text-only.
-  const file = writePairsFile(dir, { pairs: [{ id: "auto", lead: "p/text", worker: "p/vision" }, { id: "vl", lead: "p/vision", worker: "p/vision" }] });
+  const file = writePairsFile(dir, { pairs: [{ id: "auto", lead: "p/text", worker: "p/vision" }, { id: "vl", lead: "p/vision", worker: "p/vision", workflow: "swarm" }] });
   usePairsFile(t, file);
   const catalogFile = absentCatalog(dir);
   const plugin = await FusionPlugin({ magpie: {}, pairsFeed: false, modelsCatalogFile: catalogFile }, {});
@@ -1465,7 +1619,7 @@ test("(e) old-format / absent catalog snapshot => forwarding OFF and every pair 
   let config = {};
   await plugin.config(config);
   const declared = (cfg) => Object.fromEntries(Object.entries(cfg.provider[PROVIDER_ID].models).map(([id, model]) => [id, model.modalities.input]));
-  assert.deepEqual(declared(config), { auto: ["text"], vl: ["text"] }, "no snapshot: text-only, as before");
+  assert.deepEqual(declared(config), { fusion: ["text"], swarm: ["text"] }, "no snapshot: text-only, as before");
 
   // Old-format snapshot: real entries, but no `input` field (written by a previous plugin version).
   fs.writeFileSync(catalogFile, `window.MAGPIE_FUSION_MODELS = ${JSON.stringify([
@@ -1474,7 +1628,7 @@ test("(e) old-format / absent catalog snapshot => forwarding OFF and every pair 
   ])};\n`, "utf8");
   config = {};
   await plugin.config(config);
-  assert.deepEqual(declared(config), { auto: ["text"], vl: ["text"] }, "old-format snapshot degrades conservatively");
+  assert.deepEqual(declared(config), { fusion: ["text"], swarm: ["text"] }, "old-format snapshot degrades conservatively");
 
   // A fresh snapshot with modalities flips both pairs to the data-path truth.
   fs.writeFileSync(
@@ -1487,14 +1641,14 @@ test("(e) old-format / absent catalog snapshot => forwarding OFF and every pair 
   );
   config = {};
   await plugin.config(config);
-  assert.deepEqual(declared(config), { auto: ["text", "image"], vl: ["text", "image"] });
+  assert.deepEqual(declared(config), { fusion: ["text", "image"], swarm: ["text", "image"] });
 
   // provider.models() (the 「重新获取模型」 refresh) derives the same values.
   const provider = { models: {} };
   await plugin.provider.models(provider);
   assert.deepEqual(Object.fromEntries(Object.entries(provider.models).map(([id, model]) => [id, model.modalities.input])), {
-    auto: ["text", "image"],
-    vl: ["text", "image"],
+    fusion: ["text", "image"],
+    swarm: ["text", "image"],
   });
   await plugin.dispose();
 });
@@ -1514,10 +1668,10 @@ test("modality declaration: output stays [\"text\"], variants/reasoning untouche
   const plugin = await FusionPlugin({ magpie: {}, pairsFeed: false, modelsCatalogFile: catalogFile }, {});
   const config = {};
   await plugin.config(config);
-  const auto = config.provider[PROVIDER_ID].models.auto;
-  assert.deepEqual(auto.modalities, { input: ["text", "image"], output: ["text"] });
-  assert.equal(auto.reasoning, true);
-  assert.deepEqual(auto.variants, { max: {} });
+  const fusion = config.provider[PROVIDER_ID].models.fusion;
+  assert.deepEqual(fusion.modalities, { input: ["text", "image"], output: ["text"] });
+  assert.equal(fusion.reasoning, true);
+  assert.deepEqual(fusion.variants, { max: {} });
   // The shared fallback object is never mutated: AUTO_MODEL still says text-only.
   assert.deepEqual(AUTO_MODEL.modalities, { input: ["text"], output: ["text"] });
   await plugin.dispose();
@@ -1525,14 +1679,14 @@ test("modality declaration: output stays [\"text\"], variants/reasoning untouche
 
 test("engineCacheKey: the image-forwarding flag is part of the key, and the default (absent) is OFF", () => {
   const pair = { id: "auto", lead: "p/text", worker: "p/vision" };
-  const off = engineCacheKey(pair, [pair]);
-  assert.equal(engineCacheKey(pair, [pair], { imageForward: false }), off, "explicit false == absent");
-  assert.equal(engineCacheKey(pair, [pair], { imageForward: undefined }), off);
-  assert.notEqual(engineCacheKey(pair, [pair], { imageForward: true }), off, "a catalog flip that turns forwarding on must rebuild the engine");
+  const off = engineCacheKey(pair);
+  assert.equal(engineCacheKey(pair, { imageForward: false }), off, "explicit false == absent");
+  assert.equal(engineCacheKey(pair, { imageForward: undefined }), off);
+  assert.notEqual(engineCacheKey(pair, { imageForward: true }), off, "a catalog flip that turns forwarding on must rebuild the engine");
   // A vision-Lead pair's key is the OFF key whatever the catalog says about the Worker.
   const visionLead = { id: "vl", lead: "p/vision", worker: "p/vision" };
-  assert.equal(engineCacheKey(visionLead, [visionLead], { imageForward: resolveImageForward(visionLead, { catalog: CATALOG }) }), engineCacheKey(visionLead, [visionLead]));
-  assert.equal(engineCacheKey(pair, [pair], { imageForward: resolveImageForward(pair, { catalog: CATALOG }) }), engineCacheKey(pair, [pair], { imageForward: true }));
+  assert.equal(engineCacheKey(visionLead, { imageForward: resolveImageForward(visionLead, { catalog: CATALOG }) }), engineCacheKey(visionLead));
+  assert.equal(engineCacheKey(pair, { imageForward: resolveImageForward(pair, { catalog: CATALOG }) }), engineCacheKey(pair, { imageForward: true }));
 });
 
 test("config(): a fresh catalog-derived limit beats the stale registered one (P1-1)", async (t) => {
@@ -1544,7 +1698,7 @@ test("config(): a fresh catalog-derived limit beats the stale registered one (P1
 
   const config = {};
   await plugin.config(config);
-  assert.deepEqual(config.provider[PROVIDER_ID].models.auto.limit, { context: 200_000, output: 8_192 });
+  assert.deepEqual(config.provider[PROVIDER_ID].models.fusion.limit, { context: 200_000, output: 8_192 });
 
   // The catalog TTL refresh lands between the two config() calls (the same
   // file shape the host writes).
@@ -1557,7 +1711,7 @@ test("config(): a fresh catalog-derived limit beats the stale registered one (P1
   // Same carried-over config (the host's start state): the fresh window must
   // win, never the 200000 registered by the first call.
   await plugin.config(config);
-  assert.deepEqual(config.provider[PROVIDER_ID].models.auto.limit, { context: 1_000_000, output: 64_000 });
+  assert.deepEqual(config.provider[PROVIDER_ID].models.fusion.limit, { context: 1_000_000, output: 64_000 });
 });
 
 // ---- load-time notices and contagion -----------------------------------------
@@ -1593,34 +1747,35 @@ test("contagion: a malformed sibling lead is skipped and other pairs stay clean"
   const file = writePairsFile(tempDir(t), {
     pairs: [
       { id: "alpha", lead: "p/a", worker: "p/w" },
-      { id: "bad", lead: "kimi-k31/", worker: "p/w" },
-      { id: "gamma", lead: "p/g", worker: "p/w" },
+      { id: "bad", lead: "kimi-k31/", worker: "p/w", workflow: "swarm" },
+      { id: "gamma", lead: "p/g", worker: "p/w", workflow: "advisor" },
     ],
   });
   const lines = [];
   const loaded = loadPairs({ file, log: (line) => lines.push(line) });
-  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["alpha", "gamma"]);
+  assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fusion", "advisor"]);
   assert.ok(lines.some((line) => /lead kimi-k31\/ 不是 provider\/model 或路由组名形式/.test(line)));
-  // The skipped sibling's raw lead never enters anyone's derived fallbacks.
-  assert.deepEqual(resolveLeadRoutes(loaded.pairs.find((pair) => pair.id === "alpha"), loaded.pairs), ["p/a", "p/g"]);
-  assert.deepEqual(resolveLeadRoutes(loaded.pairs.find((pair) => pair.id === "gamma"), loaded.pairs), ["p/g", "p/a"]);
+  // The skipped sibling's raw lead never enters anyone's explicit fallbacks
+  // (0.22.0: there is no cross-mode derivation left to poison).
+  assert.deepEqual(resolveLeadRoutes(loaded.pairs.find((pair) => pair.id === "fusion")), ["p/a"]);
+  assert.deepEqual(resolveLeadRoutes(loaded.pairs.find((pair) => pair.id === "advisor")), ["p/g"]);
 });
 
-test("bare routing-group leads survive file load and derive fallbacks", (t) => {
+test("bare routing-group leads survive file load and route as themselves", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [
       { id: "alpha", lead: "Opus anywhere", worker: "p/w" },
-      { id: "beta", lead: "group/team-pool:high[1m]", worker: "p/w" },
+      { id: "beta", lead: "group/team-pool:high[1m]", worker: "p/w", workflow: "swarm" },
     ],
   });
   const lines = [];
   const loaded = loadPairs({ file, log: (line) => lines.push(line) });
-  const alpha = loaded.pairs.find((pair) => pair.id === "alpha");
-  const beta = loaded.pairs.find((pair) => pair.id === "beta");
+  const alpha = loaded.pairs.find((pair) => pair.id === "fusion");
+  const beta = loaded.pairs.find((pair) => pair.id === "swarm");
   assert.equal(alpha.lead, "Opus anywhere");
   assert.equal(beta.lead, "group/team-pool:high[1m]");
-  assert.deepEqual(resolveLeadRoutes(alpha, loaded.pairs), ["Opus anywhere", "group/team-pool:high[1m]"]);
-  assert.deepEqual(resolveLeadRoutes(beta, loaded.pairs), ["group/team-pool:high[1m]", "Opus anywhere"]);
+  assert.deepEqual(resolveLeadRoutes(alpha), ["Opus anywhere"]);
+  assert.deepEqual(resolveLeadRoutes(beta), ["group/team-pool:high[1m]"]);
 });
 
 // ---- lead failover: the engine cache signature ---------------------------------
@@ -1629,66 +1784,56 @@ test("engineCacheKey: the RESOLVED route list + timeout, not the explicit config
   const file = writePairsFile(tempDir(t), {
     pairs: [
       { id: "alpha", lead: "p/a", worker: "p/w1", leadTimeoutMs: 240_000 },
-      { id: "beta", lead: "p/b", worker: "p/w2" },
+      { id: "beta", lead: "p/b", worker: "p/w2", workflow: "swarm" },
     ],
   });
-  // loadPairs injects the (option-less, empty-lead) auto pair first.
   const loaded = loadPairs({ file });
-  const alpha = loaded.pairs.find((pair) => pair.id === "alpha");
-  const beta = loaded.pairs.find((pair) => pair.id === "beta");
-  const key = engineCacheKey(alpha, loaded.pairs);
+  const alpha = loaded.pairs.find((pair) => pair.id === "fusion");
+  const beta = loaded.pairs.find((pair) => pair.id === "swarm");
+  const key = engineCacheKey(alpha);
 
-  // Another pair's lead changes THIS pair's derived fallbacks -> new key.
+  // 0.22.0: another mode's lead no longer changes THIS mode's key — the
+  // cross-mode fallback derivation it used to feed is deleted.
   const changedBeta = writePairsFile(tempDir(t), {
     pairs: [
       { id: "alpha", lead: "p/a", worker: "p/w1", leadTimeoutMs: 240_000 },
-      { id: "beta", lead: "p/b2", worker: "p/w2" },
+      { id: "beta", lead: "p/b2", worker: "p/w2", workflow: "swarm" },
     ],
   });
   const reloaded = loadPairs({ file: changedBeta });
-  const alpha2 = reloaded.pairs.find((pair) => pair.id === "alpha");
+  const alpha2 = reloaded.pairs.find((pair) => pair.id === "fusion");
   assert.equal(alpha2.lead, "p/a");
-  assert.notEqual(engineCacheKey(alpha2, reloaded.pairs), key, "another pair's lead change must invalidate the key");
+  assert.equal(engineCacheKey(alpha2), key, "another mode's lead change must NOT invalidate the key");
 
-  // Another pair's WORKER does not change this pair's key.
-  const changedWorker = writePairsFile(tempDir(t), {
-    pairs: [
-      { id: "alpha", lead: "p/a", worker: "p/w1", leadTimeoutMs: 240_000 },
-      { id: "beta", lead: "p/b", worker: "p/other-worker" },
-    ],
-  });
-  const reloaded2 = loadPairs({ file: changedWorker });
-  assert.equal(engineCacheKey(reloaded2.pairs.find((pair) => pair.id === "alpha"), reloaded2.pairs), key);
-
-  // This pair's own timeout / worker / explicit fallbacks do change it.
-  assert.notEqual(engineCacheKey({ ...alpha, leadTimeoutMs: 200_000 }, loaded.pairs), key);
-  assert.notEqual(engineCacheKey({ ...alpha, worker: "p/w9" }, loaded.pairs), key);
-  assert.notEqual(engineCacheKey({ ...alpha, leadFallbacks: ["p/z"] }, loaded.pairs), key);
-  // Explicit fallbacks equal to the derived list keep the key stable.
-  assert.equal(engineCacheKey(beta, loaded.pairs), engineCacheKey({ ...beta, leadFallbacks: ["p/a"] }, loaded.pairs));
+  // This pair's own lead / timeout / worker / explicit fallbacks do change it.
+  assert.notEqual(engineCacheKey({ ...alpha, lead: "p/a2" }), key);
+  assert.notEqual(engineCacheKey({ ...alpha, leadTimeoutMs: 200_000 }), key);
+  assert.notEqual(engineCacheKey({ ...alpha, worker: "p/w9" }), key);
+  assert.notEqual(engineCacheKey({ ...alpha, leadFallbacks: ["p/z"] }), key);
+  assert.notEqual(engineCacheKey(beta), key, "a different mode routes differently and keys differently");
 });
 
 test("engineCacheKey: route list encoding cannot collide across '|' boundaries", () => {
   const pair = { id: "alpha", lead: "p/a", worker: "p/w" };
-  const oneRouteWithBar = engineCacheKey(pair, [pair], { routes: ["x|y"] });
-  const twoRoutes = engineCacheKey(pair, [pair], { routes: ["x", "y"] });
+  const oneRouteWithBar = engineCacheKey(pair, { routes: ["x|y"] });
+  const twoRoutes = engineCacheKey(pair, { routes: ["x", "y"] });
   assert.notEqual(oneRouteWithBar, twoRoutes, "['x|y'] and ['x','y'] are different route lists");
 
   // A pair whose resolved routes contain "|" still changes key when a route changes.
   const barPair = { ...pair, lead: "x|y", leadFallbacks: ["p/c"] };
   const barKey = engineCacheKey(barPair, [barPair]);
-  assert.notEqual(engineCacheKey({ ...barPair, leadFallbacks: ["p/d"] }, [barPair]), barKey);
-  assert.notEqual(engineCacheKey({ ...barPair, leadFallbacks: [] }, [barPair]), barKey);
+  assert.notEqual(engineCacheKey({ ...barPair, leadFallbacks: ["p/d"] }), barKey);
+  assert.notEqual(engineCacheKey({ ...barPair, leadFallbacks: [] }), barKey);
 
   // Normal route lists stay stable and match the resolved form.
-  assert.equal(engineCacheKey(pair, [pair], { routes: ["p/a"] }), engineCacheKey(pair, [pair]));
+  assert.equal(engineCacheKey(pair, { routes: ["p/a"] }), engineCacheKey(pair));
   assert.equal(
-    engineCacheKey(pair, [pair], { routes: ["p/a", "p/b"] }),
-    engineCacheKey(pair, [pair], { routes: ["p/a", "p/b"] }),
+    engineCacheKey(pair, { routes: ["p/a", "p/b"] }),
+    engineCacheKey(pair, { routes: ["p/a", "p/b"] }),
   );
   assert.notEqual(
-    engineCacheKey(pair, [pair], { routes: ["p/a", "p/b"] }),
-    engineCacheKey(pair, [pair], { routes: ["p/a"] }),
+    engineCacheKey(pair, { routes: ["p/a", "p/b"] }),
+    engineCacheKey(pair, { routes: ["p/a"] }),
   );
 });
 
@@ -1702,7 +1847,7 @@ test("pairs-cli set --fallback/--timeout round-trip; list shows the chain and ti
 
   let result = run(
     "set",
-    "kimi31",
+    "fusion",
     "--lead",
     LEAD,
     "--worker",
@@ -1715,69 +1860,69 @@ test("pairs-cli set --fallback/--timeout round-trip; list shows the chain and ti
     "240000",
   );
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /added kimi31/);
+  assert.match(result.stdout, /added fusion/);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).pairs, [
-    { id: "kimi31", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER, leadFallbacks: ["dumate/kimi-k3", "glm/glm-5.3"], leadTimeoutMs: 240_000 },
+    { id: "fusion", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER, leadFallbacks: ["dumate/kimi-k3", "glm/glm-5.3"], leadTimeoutMs: 240_000 },
   ]);
 
   result = run("list");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /kimi31/);
+  assert.match(result.stdout, /^fusion\s+weave\/fusion\s/m);
   assert.match(result.stdout, /dumate\/kimi-k3 → glm\/glm-5.3/);
   assert.match(result.stdout, /240000/);
 
   // A repeated set without the flags drops the explicit fallbacks and timeout.
-  result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER);
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /updated kimi31/);
+  assert.match(result.stdout, /updated fusion/);
   const after = JSON.parse(fs.readFileSync(file, "utf8")).pairs[0];
   assert.equal("leadFallbacks" in after, false);
   assert.equal("leadTimeoutMs" in after, false);
 
   // Repeated --fallback replaces the whole list, order preserved.
-  result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER, "--fallback", "one/1", "--fallback", "two/2", "--fallback", "one/1");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--fallback", "one/1", "--fallback", "two/2", "--fallback", "one/1");
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).pairs[0].leadFallbacks, ["one/1", "two/2"]);
 
   // A non-numeric --timeout is a hard validation error.
-  result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER, "--timeout", "soon");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--timeout", "soon");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /--timeout 必须是毫秒数/);
 
   // A fusion-segment fallback is dropped with a log line, not a hard error.
-  result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER, "--fallback", "weave/auto");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--fallback", "weave/auto");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /weave 自身/);
   const dropped = JSON.parse(fs.readFileSync(file, "utf8")).pairs[0];
   assert.equal("leadFallbacks" in dropped, false, "an all-invalid fallback list falls back to derivation");
 
   // --lead-steps round-trips; the list marks the default with *.
-  result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER, "--lead-steps", "16");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--lead-steps", "16");
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).pairs[0].maxLeadSteps, 16);
-  result = run("set", "other", "--lead", LEAD, "--worker", WORKER);
+  result = run("set", "swarm", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
   result = run("list");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^kimi31\s+.*180000\s+16\s/m, "the explicit budget shows without a star");
-  assert.match(result.stdout, /^other\s+.*180000\s+8\*\s/m, "a row without an explicit budget shows the default with a star");
+  assert.match(result.stdout, /^fusion\s+.*180000\s+16\s/m, "the explicit budget shows without a star");
+  assert.match(result.stdout, /^swarm\s+.*180000\s+8\*\s/m, "a row without an explicit budget shows the default with a star");
 
   // A repeated set without the flag drops the explicit budget.
-  result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER);
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
   const afterSteps = JSON.parse(fs.readFileSync(file, "utf8")).pairs[0];
   assert.equal("maxLeadSteps" in afterSteps, false);
 
   // A non-numeric --lead-steps is a hard validation error.
-  result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER, "--lead-steps", "soon");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--lead-steps", "soon");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /--lead-steps 必须是整数/);
 
   // Usage errors for the new flags.
-  result = run("set", "x", "--lead", LEAD, "--worker", WORKER, "--fallback");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--fallback");
   assert.equal(result.status, 1);
   assert.match(result.stderr, /--fallback 缺少取值/);
-  result = run("set", "x", "--lead", LEAD, "--worker", WORKER, "--lead-steps");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--lead-steps");
   assert.equal(result.status, 1);
   assert.match(result.stderr, /--lead-steps 缺少取值/);
 });
@@ -1788,38 +1933,38 @@ test("pairs-cli set --context/--output round-trip; list marks defaults with *", 
   const env = { ...process.env, FUSION_PAIRS_FILE: file };
   const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { env, encoding: "utf8" });
 
-  let result = run("set", "wide", "--lead", LEAD, "--worker", WORKER, "--context", "960000", "--output", "32000");
+  let result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--context", "960000", "--output", "32000");
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).pairs, [
-    { id: "wide", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER, contextLimit: 960_000, outputLimit: 32_000 },
+    { id: "fusion", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER, contextLimit: 960_000, outputLimit: 32_000 },
   ]);
 
-  result = run("set", "plain", "--lead", LEAD, "--worker", WORKER);
+  result = run("set", "swarm", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
 
   result = run("list");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^wide\s+.*960000\s+32000$/m);
-  assert.match(result.stdout, /^plain\s+.*200000\*\s+8192\*$/m);
+  assert.match(result.stdout, /^fusion\s+.*960000\s+32000$/m);
+  assert.match(result.stdout, /^swarm\s+.*200000\*\s+8192\*$/m);
 
-  result = run("set", "wide", "--lead", LEAD, "--worker", WORKER, "--context", "100", "--output", "1");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--context", "100", "--output", "1");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /contextLimit 100 已钳制到 8000/);
   assert.match(result.stderr, /outputLimit 1 已钳制到 256/);
-  const clamped = JSON.parse(fs.readFileSync(file, "utf8")).pairs.find((pair) => pair.id === "wide");
+  const clamped = JSON.parse(fs.readFileSync(file, "utf8")).pairs.find((pair) => pair.id === "fusion");
   assert.equal(clamped.contextLimit, 8_000);
   assert.equal(clamped.outputLimit, 256);
 
-  result = run("set", "wide", "--lead", LEAD, "--worker", WORKER);
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
-  const after = JSON.parse(fs.readFileSync(file, "utf8")).pairs.find((pair) => pair.id === "wide");
+  const after = JSON.parse(fs.readFileSync(file, "utf8")).pairs.find((pair) => pair.id === "fusion");
   assert.equal("contextLimit" in after, false);
   assert.equal("outputLimit" in after, false);
 
-  result = run("set", "wide", "--lead", LEAD, "--worker", WORKER, "--context", "huge");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--context", "huge");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /--context 必须是整数/);
-  result = run("set", "wide", "--lead", LEAD, "--worker", WORKER, "--output", "wide");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--output", "wide");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /--output 必须是整数/);
 
@@ -1845,7 +1990,7 @@ test("explicit fallbacks reach the effective route list; a malformed one is skip
   });
   const lines = [];
   const loaded = loadPairs({ file, log: (line) => lines.push(line) });
-  const wired = loaded.pairs.find((pair) => pair.id === "wired");
+  const wired = loaded.pairs.find((pair) => pair.id === "fusion");
   // The malformed fallback is dropped at load (it would crash engine
   // construction), the own-lead duplicate is dropped, the rest survives in
   // order. createFusionEngine turns this list into leadRoutes — see
@@ -1865,12 +2010,15 @@ test("options.pairs: a non-empty array is the list; the file is not read for it"
   const loaded = loadPairs({ file, pairs: [{ id: "solo", lead: "p/l", worker: "p/w" }], log: (line) => lines.push(line) });
   assert.equal(loaded.source, "options");
   assert.equal(loaded.file, path.resolve(file));
-  // The saved table is the whole list: no injected auto, no file row.
-  assert.deepEqual(loaded.pairs, [{ id: "solo", name: "Fusion · l", lead: "p/l", worker: "p/w" }]);
-  assert.equal(lines.length, 0, "nothing was wrong, nothing was logged");
+  // The saved table is the whole list, folded into the modes: solo claims
+  // fusion; the legacy options divergence hint is gone (0.22.0), so the
+  // migration rename is the only line.
+  assert.deepEqual(loaded.pairs, [{ id: "fusion", name: "Fusion · l+w", lead: "p/l", worker: "p/w" }]);
+  assert.deepEqual(loaded.normalization.renamed, [{ from: "solo", to: "fusion" }]);
+  assert.equal(lines.filter((line) => /插件选项覆盖|以 pairs 组合为准/.test(line)).length, 0);
 });
 
-test("options.pairs: the saved auto row wins verbatim; legacy keys do not override it", (t) => {
+test("options.pairs: the saved auto row migrates to fusion; legacy keys do not override it", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [{ id: "x", lead: "f/l", worker: "f/w" }],
   });
@@ -1883,23 +2031,21 @@ test("options.pairs: the saved auto row wins verbatim; legacy keys do not overri
     log: (line) => lines.push(line),
   });
   assert.equal(loaded.source, "options");
+  // The custom name is dropped; limits and roles pass through.
   assert.deepEqual(loaded.pairs, [
-    { id: "auto", name: "面板里的 auto", lead: "saved/lead", worker: "saved/worker", contextLimit: 960_000 },
+    { id: "fusion", name: "Fusion · lead+worker", lead: "saved/lead", worker: "saved/worker", contextLimit: 960_000 },
   ]);
-  // One divergence line, and applyOptionOverrides never ran.
-  assert.ok(lines.some((line) => /以 pairs 组合为准，不覆盖/.test(line)), "the divergence is logged");
+  // applyOptionOverrides never ran on the options table.
   assert.equal(lines.some((line) => /插件选项覆盖/.test(line)), false, "no override log: the option pair is not applied");
 });
 
-test("options.pairs: matching legacy keys log nothing", (t) => {
-  // The name is provided: sanitize never rewrites a named row, so the
-  // verbatim deep-equal below proves no other field was touched either.
+test("options.pairs: matching legacy keys log nothing beyond the migration rename", (t) => {
   const pairs = [{ id: "auto", name: "面板里的 auto", lead: "p/a", worker: "p/w" }];
   const lines = [];
   const loaded = loadPairs({ file: path.join(tempDir(t), "missing.json"), pairs, leadModel: "p/a", workerModel: "p/w", log: (line) => lines.push(line) });
   assert.equal(loaded.source, "options");
-  assert.equal(lines.length, 0);
-  assert.deepEqual(loaded.pairs, pairs);
+  assert.deepEqual(loaded.pairs, [{ id: "fusion", name: "Fusion · a+w", lead: "p/a", worker: "p/w" }]);
+  assert.equal(lines.filter((line) => !/迁移为 fusion 模式/.test(line)).length, 0, "only the rename notice is logged");
 });
 
 test("options.pairs: empty array, non-array and sanitize-to-empty fall back to the file path", (t) => {
@@ -1907,9 +2053,11 @@ test("options.pairs: empty array, non-array and sanitize-to-empty fall back to t
     pairs: [{ id: "auto", name: "文件里的 auto", lead: "file/lead", worker: "file/worker", contextLimit: 123_456 }],
   });
   // `pairs: []` = the explicit 「回到 pairs.json」: the file (and its limits)
-  // wins again, and the legacy options still override the file auto.
+  // wins again, and the legacy options still override the file auto (then the
+  // row migrates to fusion).
   const empty = loadPairs({ file, pairs: [], leadModel: "other/pilot" });
   assert.equal(empty.source, "file");
+  assert.equal(empty.pairs[0].id, "fusion");
   assert.equal(empty.pairs[0].lead, "other/pilot");
   assert.equal("contextLimit" in empty.pairs[0], false, "a changed lead drops the file limit (applyOptionOverrides semantics)");
 
@@ -1927,7 +2075,7 @@ test("options.pairs: empty array, non-array and sanitize-to-empty fall back to t
   assert.ok(lines.some((line) => /跳过一条/.test(line)));
 });
 
-test("options.pairs: sanitize keeps hand names and CLI-set fields verbatim", () => {
+test("options.pairs: CLI-set fields pass through (the custom name is dropped); the kept mode row passes", () => {
   const raw = {
     id: "kimi31",
     name: "kimi31（限流中）",
@@ -1938,21 +2086,27 @@ test("options.pairs: sanitize keeps hand names and CLI-set fields verbatim", () 
     leadFallbacks: ["dumate/kimi-k3"],
     leadTimeoutMs: 240_000,
   };
-  const loaded = loadPairs({ file: path.join(os.tmpdir(), "fusion-no-such", "pairs.json"), pairs: [raw, { id: "auto", lead: "p/a", worker: "p/w" }] });
+  const loaded = loadPairs({ file: path.join(os.tmpdir(), "fusion-no-such", "pairs.json"), pairs: [raw, { id: "auto", lead: "p/a", worker: "p/w", workflow: "swarm" }] });
   assert.equal(loaded.source, "options");
-  // The loaded object passes through byte-for-byte: the panel's untouched-row
-  // rule rests on it.
-  assert.deepEqual(loaded.pairs.find((pair) => pair.id === "kimi31"), raw);
+  // kimi31 claims the fusion slot and is renamed; every field except the
+  // dropped custom name passes through byte-for-byte (0.22.0).
+  const { name: _dropped, ...rest } = raw;
+  assert.deepEqual(loaded.pairs.find((pair) => pair.id === "fusion"), { ...rest, id: "fusion", name: "Fusion · kimi-k31+hy4flash" });
+  assert.deepEqual(loaded.normalization.renamed, [
+    { from: "kimi31", to: "fusion" },
+    { from: "auto", to: "swarm" },
+  ]);
 });
 
-test("options.pairs: the list is capped at MAX_PAIRS and injects no auto", (t) => {
-  const thirteen = Array.from({ length: MAX_PAIRS + 1 }, (_, index) => ({ id: `p${index}`, lead: `p/l${index}`, worker: `p/w${index}` }));
+test("options.pairs: a long options table folds into the three modes with drops reported", (t) => {
+  const thirteen = Array.from({ length: 13 }, (_, index) => ({ id: `p${index}`, lead: `p/l${index}`, worker: `p/w${index}` }));
   const lines = [];
   const loaded = loadPairs({ file: path.join(tempDir(t), "missing.json"), pairs: thirteen, leadModel: "p/lead", log: (line) => lines.push(line) });
-  assert.equal(loaded.pairs.length, MAX_PAIRS);
-  assert.equal(loaded.pairs[0].id, "p0");
-  assert.ok(loaded.pairs.every((pair) => pair.id !== "auto"));
-  assert.ok(lines.some((line) => /超过 12 条/.test(line)));
+  assert.equal(loaded.pairs.length, 1, "all thirteen rows are legacy fusion rows");
+  assert.equal(loaded.pairs[0].id, "fusion");
+  assert.equal(loaded.pairs[0].lead, "p/l0");
+  assert.equal(loaded.normalization.dropped.length, 12);
+  assert.ok(lines.some((line) => /迁移丢弃组合 p12/.test(line)));
 });
 
 // ---- the pairs.js feed (the host -> panel mirror) ---------------------------
@@ -1966,7 +2120,7 @@ test("renderPairsJs: stable bytes, the feed global, full pair fields", () => {
   const pairs = [{ id: "auto", name: "Fusion · x", lead: "p/l", worker: "p/w", contextLimit: 960_000 }];
   const first = renderPairsJs(pairs);
   assert.equal(renderPairsJs(pairs), first, "identical pairs must render identical bytes");
-  assert.match(first, /\/\/ Generated by the Fusion plugin/);
+  assert.match(first, /\/\/ Generated by the Weave plugin/);
   assert.match(first, /window\.MAGPIE_FUSION_PAIRS = \[/);
   assert.match(first, /"contextLimit":960000/);
   assert.equal(renderPairsJs(null).includes("window.MAGPIE_FUSION_PAIRS = [];"), true);
@@ -2019,15 +2173,16 @@ test("config()/models() register by options.pairs when the file disagrees, and w
   const feedFile = path.join(dir, "pairs.js");
   const optionPairs = [
     { id: "auto", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER },
-    { id: "fromOptions", name: "Fusion · 远航", lead: "o/l", worker: "o/w" },
+    { id: "fromOptions", name: "Swarm · 远航", lead: "o/l", worker: "o/w", workflow: "swarm" },
   ];
   const plugin = await FusionPlugin({ magpie: {}, pairsFeedFile: feedFile, modelsCatalogFile: absentCatalog(dir) }, { pairs: optionPairs });
 
   const config = {};
   await plugin.config(config);
   const models = config.provider[PROVIDER_ID].models;
-  assert.deepEqual(Object.keys(models).sort(), ["auto", "fromOptions"], "the file row never registers");
-  assert.equal(models.fromOptions.name, "Fusion · 远航");
+  assert.deepEqual(Object.keys(models).sort(), ["fusion", "swarm"], "the file row never registers; legacy option ids migrate to modes");
+  assert.equal(models.swarm.name, "Swarm · l+w");
+  assert.equal(models.fusion.name, "Fusion · kimi-k31+hy4flash");
 
   // The feed mirrors the resolved options list, exactly as loadPairs produced it.
   const loaded = loadPairs({ file, pairs: optionPairs });
@@ -2036,38 +2191,67 @@ test("config()/models() register by options.pairs when the file disagrees, and w
   // provider.models() keeps serving the options list and refreshes the feed.
   fs.writeFileSync(file, JSON.stringify({ pairs: [{ id: "late", lead: "f/l", worker: "f/w" }] }), "utf8");
   const after = await plugin.provider.models(config.provider[PROVIDER_ID]);
-  assert.deepEqual(Object.keys(after).sort(), ["auto", "fromOptions"], "the options list still wins after a file edit");
-  assert.match(fs.readFileSync(feedFile, "utf8"), /"id":"fromOptions"/, "the feed still mirrors the options list");
+  assert.deepEqual(Object.keys(after).sort(), ["fusion", "swarm"], "the options list still wins after a file edit");
+  assert.match(fs.readFileSync(feedFile, "utf8"), /"id":"swarm"/, "the feed still mirrors the options list");
 });
 
-test("a deleted pair id is a ghost: unknown ids resolve to the first pair", () => {
+test("a deleted or disabled mode never resolves: no fallback to another combo", () => {
   const pairs = [
-    { id: "other", lead: "p/o", worker: "p/w" },
-    { id: "auto", lead: "p/a", worker: "p/w" },
-    { id: "gone", lead: "p/g", worker: "p/w" },
+    { id: "fusion", lead: "p/a", worker: "p/w" },
+    { id: "swarm", lead: "p/g", worker: "p/w", workflow: "swarm" },
   ];
-  const afterDelete = pairs.filter((pair) => pair.id !== "gone");
-  // config() keeps already-registered models (was.models merge), so the id
-  // stays in magpie's list: a request for it falls to the first available pair.
-  assert.equal(resolvePair(afterDelete, "gone").id, "other");
-  assert.equal(resolvePair(afterDelete, "weave/gone").id, "other");
-  assert.equal(resolvePair(afterDelete, "auto").id, "auto");
+  // 0.22.0: the pre-0.22.0 ghost behavior (a deleted id silently resolved to
+  // the first pair) is inverted — every non-enabled id is an explicit refusal.
+  const afterDelete = pairs.filter((pair) => pair.id !== "swarm");
+  const deleted = resolveModePair(afterDelete, "swarm");
+  assert.equal(deleted.pair, null);
+  assert.equal(deleted.error.modeErrorKind, "unconfigured");
+  const disabled = resolveModePair([{ ...pairs[0] }, { ...pairs[1], enabled: false }], "swarm");
+  assert.equal(disabled.pair, null);
+  assert.equal(disabled.error.modeErrorKind, "disabled");
+  const ghost = resolveModePair(afterDelete, "gone");
+  assert.equal(ghost.error.modeErrorKind, "unknown");
+  assert.equal(resolveModePair(afterDelete, "fusion").pair.id, "fusion");
 });
 
-// ---- schema-v2 hot save ------------------------------------------------------
+// ---- schema-v2 hot save + write-strict validation ----------------------------
 
-test("validatePairsStrict rejects bad rows, duplicates and overflow; empty and no-auto are valid", () => {
+test("validatePairEntries keeps legacy ids (hot read path); validatePairsStrict enforces the three-mode shape", () => {
   const auto = { id: "auto", lead: LEAD, worker: WORKER };
-  assert.deepEqual(validatePairsStrict([auto]).pairs.map((pair) => pair.id), ["auto"]);
+  // The hot READ path is per-entry strict only: legacy ids pass, and
+  // normalizePairsList renames them (0.21.x hot files stay readable).
+  assert.deepEqual(validatePairEntries([auto]).pairs.map((pair) => pair.id), ["auto"]);
+  assert.deepEqual(validatePairEntries([]), { pairs: [], error: "" });
+  assert.match(validatePairEntries([auto, "bad"]).error, /条目必须是对象/);
+  assert.match(validatePairEntries([auto, auto]).error, /重复 id auto/);
+
+  // The WRITE path: at most the three modes, id === workflow, fixed order.
   assert.deepEqual(validatePairsStrict([]), { pairs: [], error: "" });
-  assert.deepEqual(
-    validatePairsStrict([{ id: "other", lead: LEAD, worker: WORKER }]).pairs.map((pair) => pair.id),
-    ["other"],
+  assert.deepEqual(validatePairsStrict([{ id: "fusion", lead: LEAD, worker: WORKER }]).pairs.map((pair) => pair.id), ["fusion"]);
+  assert.match(validatePairsStrict([{ id: "auto", lead: LEAD, worker: WORKER }]).error, /auto: id 必须等于它的模式名 fusion（fusion\/swarm\/advisor）/);
+  assert.match(
+    validatePairsStrict([{ id: "fusion", lead: LEAD, worker: WORKER, workflow: "swarm" }]).error,
+    /fusion: id 必须等于它的模式名 swarm/,
   );
-  assert.match(validatePairsStrict([auto, "bad"]).error, /条目必须是对象/);
-  assert.match(validatePairsStrict([auto, auto]).error, /重复 id auto/);
-  const many = Array.from({ length: 13 }, (_, index) => ({ id: `p${index}`, lead: LEAD, worker: WORKER }));
-  assert.match(validatePairsStrict(many).error, /最多 12 条/);
+  assert.match(validatePairsStrict([{ id: "swarm", lead: LEAD, worker: WORKER }]).error, /swarm: id 必须等于它的模式名 fusion/);
+  assert.match(validatePairsStrict([{ id: "fusion", lead: LEAD, worker: WORKER }, "bad"]).error, /条目必须是对象/);
+  assert.match(
+    validatePairsStrict([{ id: "fusion", lead: LEAD, worker: WORKER }, { id: "fusion", lead: LEAD, worker: WORKER }]).error,
+    /重复 id fusion/,
+  );
+  assert.match(validatePairsStrict([{ id: "fusion", lead: LEAD, worker: WORKER, enabled: "yes" }]).error, /enabled 必须是 true 或 false/);
+  const many = Array.from({ length: 4 }, (_, index) => ({ id: `p${index}`, lead: LEAD, worker: WORKER }));
+  assert.match(validatePairsStrict(many).error, /pairs 最多 3 条（每种模式一条）/);
+
+  // A full three-mode write comes back in fixed order with enabled kept.
+  const three = validatePairsStrict([
+    { id: "advisor", lead: LEAD, worker: WORKER, workflow: "advisor" },
+    { id: "fusion", lead: LEAD, worker: WORKER, enabled: false },
+    { id: "swarm", lead: LEAD, worker: WORKER, workflow: "swarm" },
+  ]);
+  assert.equal(three.error, "");
+  assert.deepEqual(three.pairs.map((pair) => pair.id), ["fusion", "swarm", "advisor"]);
+  assert.equal(three.pairs[0].enabled, false);
 });
 
 test("hot:true outranks non-empty options.pairs and legacy lead/worker options", (t) => {
@@ -2080,6 +2264,9 @@ test("hot:true outranks non-empty options.pairs and legacy lead/worker options",
   assert.equal(loaded.source, "hot");
   assert.equal(loaded.hot, true);
   assert.equal(loaded.pairs[0].lead, "file/lead");
+  // 0.21.x hot files (an `auto` id) stay readable: the row migrates in memory.
+  assert.equal(loaded.pairs[0].id, "fusion");
+  assert.deepEqual(loaded.normalization.renamed, [{ from: "auto", to: "fusion" }]);
   assert.equal(loaded.revision, readPairsRevision(file));
 });
 
@@ -2096,12 +2283,15 @@ test("hot empty pairs table loads as a valid empty list", (t) => {
   assert.deepEqual(loaded.pairs, []);
 });
 
-test("legacy {pairs:[...]} behavior is unchanged", (t) => {
+test("legacy {pairs:[...]} file: option override then migration, read never writes", (t) => {
   const file = writePairsFile(tempDir(t), { pairs: [{ id: "auto", lead: "file/lead", worker: "file/worker" }] });
+  const before = fs.readFileSync(file, "utf8");
   const loaded = loadPairs({ file, leadModel: LEAD, workerModel: WORKER });
   assert.equal(loaded.source, "file");
   assert.equal(loaded.hot, false);
+  assert.equal(loaded.pairs[0].id, "fusion");
   assert.equal(loaded.pairs[0].lead, LEAD);
+  assert.equal(fs.readFileSync(file, "utf8"), before, "a legacy file is normalized in memory only");
 });
 
 test("missing or malformed hot:true fails closed instead of stale options", (t) => {

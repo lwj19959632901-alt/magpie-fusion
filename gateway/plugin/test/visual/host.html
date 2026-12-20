@@ -1,0 +1,102 @@
+<!doctype html>
+<!-- Visual-harness stand-in for Magpie's provider editor window. It draws the
+     names column with the 「Weave（织流）」 label and the .plugin-panel-body
+     box (1px line border, radius 10, card background, clipped), hosts the
+     sandboxed panel iframe, and answers the bridge protocol: hello,
+     options.get/set, text.copy (recorded), size (clamped 0..2400) and
+     on-demand theme pushes — each matched by event.source === the iframe.
+     Over a wallpaper it paints a flat picture and the bg-84% veil, with the
+     box in the precomputed 40% card. run.mjs drives it via /fixture.json. -->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+html, body { margin: 0; padding: 0; }
+body { font: 13px/1.45 var(--magpie-font, system-ui, sans-serif); color: var(--magpie-fg, CanvasText); }
+body:not(.wall) { background: var(--magpie-bg, Canvas); }
+body.wall { background: var(--picture, #000); }
+#veil { position: absolute; inset: 0; display: none; }
+body.wall #veil { display: block; background: var(--veil, transparent); }
+.editor { position: relative; display: grid; grid-template-columns: fit-content(132px) 1fr; gap: 8px;
+  width: calc(148px + var(--panel-w, 480px)); margin: 12px auto; padding: 0 8px; }
+.names { color: var(--magpie-fg, CanvasText); padding-top: 6px; }
+.plugin-panel-body { border: 1px solid var(--magpie-line, GrayText); border-radius: 10px;
+  background: var(--magpie-card, Canvas); overflow: clip; }
+#frame { display: block; width: 100%; height: 480px; border: 0; background: transparent; }
+html.gray, html.gray body { filter: grayscale(1); }
+</style>
+</head>
+<body>
+<div id="veil"></div>
+<div class="editor">
+  <div class="names">Weave（织流）</div>
+  <div class="plugin-panel-body" id="box"><iframe id="frame" sandbox="allow-scripts" allow=""></iframe></div>
+</div>
+<script>
+(() => {
+  const frame = document.getElementById("frame");
+  const pending = new Map();
+  let fixture = null;
+  let options = {};
+  window.__copied = [];
+  window.__pushes = [];
+  window.__pushTheme = (data) => {
+    window.__pushes.push(data);
+    frame.contentWindow.postMessage({ magpie: 1, event: "theme", data }, "*");
+  };
+
+  function reply(id, result) {
+    frame.contentWindow.postMessage({ magpie: 1, id, result }, "*");
+  }
+
+  window.addEventListener("message", (event) => {
+    if (!fixture || event.source !== frame.contentWindow) return;
+    const data = event.data;
+    if (!data || data.magpie !== 1) return;
+    if (data.method === "hello") {
+      reply(data.id, { provider: fixture.provider, theme: fixture.theme });
+      return;
+    }
+    if (data.method === "options.get") {
+      reply(data.id, JSON.parse(JSON.stringify(options)));
+      return;
+    }
+    if (data.method === "options.set") {
+      options = JSON.parse(JSON.stringify(data.params ?? {}));
+      reply(data.id, null);
+      return;
+    }
+    if (data.method === "text.copy") {
+      window.__copied.push(data.params && data.params.text);
+      if (data.id) reply(data.id, null);
+      return;
+    }
+    if (data.method === "size") {
+      const height = Math.max(0, Math.min(2400, Math.ceil(Number(data.params && data.params.height) || 0)));
+      frame.style.height = `${height}px`;
+    }
+  });
+
+  (async () => {
+    const params = new URLSearchParams(location.search);
+    fixture = await (await fetch("/fixture.json")).json();
+    options = fixture.options || {};
+    const root = document.documentElement;
+    for (const [key, value] of Object.entries(fixture.theme.tokens || {})) {
+      root.style.setProperty(`--magpie-${key}`, value);
+    }
+    root.style.setProperty("--panel-w", `${params.get("w") || "480"}px`);
+    if (params.get("gray") === "1") root.classList.add("gray");
+    if (fixture.picture) {
+      document.body.classList.add("wall");
+      root.style.setProperty("--picture", fixture.picture);
+      root.style.setProperty("--veil", fixture.veil);
+    }
+    frame.src = fixture.frameSrc;
+  })().catch((error) => {
+    document.body.insertAdjacentText("beforeend", `host fixture failed: ${error}`);
+  });
+})();
+</script>
+</body>
+</html>

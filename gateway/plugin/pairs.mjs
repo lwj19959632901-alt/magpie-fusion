@@ -1,21 +1,31 @@
-// gateway/plugin/pairs.mjs — preset Lead+Worker pairs, one model id each.
+// gateway/plugin/pairs.mjs — three fixed modes, one Lead+Worker combo each.
 //
 // Apache-2.0. Original to this repository.
 //
-// Magpie's plugin settings edit options as a raw JSON textarea (assets/
-// plugins.js optionsEditor), not as a form with model choices. The panel
-// (panel.html) is that form; besides it, every preset pair in
-// ~/.magpie-fusion/pairs.json (override: FUSION_PAIRS_FILE) is registered
-// as its own model id, so picking a model in Magpie's model list switches the
-// pair.
+// 0.22.0 ("three fixed modes"): Weave serves exactly three call ids —
+// weave/fusion, weave/swarm, weave/advisor — one combo per workflow, and the
+// model id IS the workflow name (users cannot edit ids). Only a mode that is
+// both configured (has a lead) and enabled is registered with Magpie and
+// served; a request for an unconfigured, disabled or unknown id gets an
+// explicit error, never a fallback to another combo (see resolveModePair).
 //
 // The list lives at ~/.magpie-fusion/pairs.json (override: the
 // FUSION_PAIRS_FILE environment variable) and is read fresh on every
 // loadPairs() call, so editing it needs no code change. Nothing here throws on
 // bad input: a missing, unreadable or malformed file falls back to the legacy
-// plugin options leadModel/workerModel as one "auto" pair ONLY when a lead is
-// actually configured; otherwise the list is empty. There is no injected
-// default lane: a pair named "auto" exists only when it is explicitly listed.
+// plugin options leadModel/workerModel as one "fusion" combo ONLY when a lead
+// is actually configured; otherwise the list is empty.
+//
+// Legacy migration (lazy, read-side only): older files may hold arbitrary ids
+// (an "auto" row, up to 12 rows, several rows of one workflow). normalizePairsList
+// folds every legacy document into the three-mode shape in memory — one kept
+// combo per mode, dropped/renamed rows reported — and reads NEVER write. The
+// first strict write (control-service save or the CLI) of a file that is
+// non-empty and not already a valid three-mode document backs the old bytes up
+// to <file>.legacy-<hash12>.bak (backupPairsFileIfNeeded) and rewrites the
+// document. Writes keep the invariant: at most 3 entries, id === workflow,
+// unique workflows, fixed order fusion, swarm, advisor, `enabled:false`
+// written only when disabled.
 //
 // Option precedence, second tier (2026-11-19, pair manager): a NON-EMPTY
 // plugin option `pairs` array is the runtime source of truth — the panel
@@ -59,16 +69,16 @@
 // route the outbound call straight back into this plugin, so those entries are
 // skipped (routes.mjs refuses them again at request time).
 //
-// Lead failover (2026-11-18): every pair may carry optional leadFallbacks (a
-// ordered list of fully-qualified model ids tried after the pair's own lead
-// fails with a switchable error) and leadTimeoutMs (the per-call fuse for lead
-// calls). When leadFallbacks is absent the default is derived from the OTHER
-// pairs' leads in file order — "stuck? switch to another pair's lead" is the
-// user's mental model. The options-derived pair has no other pairs to draw
-// from, so a missing file means no fallbacks. Sanitizing and derivation share
-// one rule set (sanitizeLeadFallbacks): dedupe, drop the pair's own lead,
-// refuse the weave provider segment (self-loop), skip ids that are not
-// routable model refs, cap at MAX_LEAD_FALLBACKS.
+// Lead failover (2026-11-18; explicit-only 0.22.0): every pair may carry
+// optional leadFallbacks (an ordered list of fully-qualified model ids tried
+// after the pair's own lead fails with a switchable error) and leadTimeoutMs
+// (the per-call fuse for lead calls). There is NO cross-mode derivation: a
+// pair without explicit leadFallbacks has exactly one route, its own lead —
+// silently dialing another mode's lead turned a one-mode failure into a
+// two-mode bill. Sanitizing shares one rule set (sanitizeLeadFallbacks):
+// dedupe, drop the pair's own lead, refuse the weave provider segment
+// (self-loop), skip ids that are not routable model refs, cap at
+// MAX_LEAD_FALLBACKS.
 //
 // Per-pair context/output limits (2026-11-18, catalog-aware 2026-11-25):
 // contextLimit/outputLimit are optional integer overrides for the model entry
@@ -137,8 +147,7 @@
 // "opus-anywhere"). A slash form must have a non-empty segment on both sides
 // of the first "/"; bare refs are kept whole. Anything else is refused at
 // load so one bad entry can only cost itself: a malformed sibling lead used to
-// survive sanitizing and then poison the derived fallback list of every other
-// pair at engine construction.
+// survive sanitizing and then fail the other pairs' engines at construction.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -155,9 +164,16 @@ export const PAIRS_ENV = "FUSION_PAIRS_FILE";
 export const PAIRS_FEED_FILENAME = "pairs.js";
 /** The global the feed assigns (see panel.js loadPairsFeed). */
 export const PAIRS_FEED_GLOBAL = "MAGPIE_FUSION_PAIRS";
-/** Legacy id kept for explicit compatibility; synthesized only from legacy options when no usable table exists. */
-export const DEFAULT_PAIR_ID = "auto";
-export const MAX_PAIRS = 12;
+/**
+ * The pre-0.22.0 "default lane" id. Migration-only: applyOptionOverrides
+ * still shadows a legacy file's `auto` row before normalizePairsList renames
+ * it to `fusion`; nothing ever SERVES an id named `auto` any more.
+ */
+export const LEGACY_AUTO_PAIR_ID = "auto";
+/**
+ * Lenient id shape for READING legacy files. Writes are stricter: the id must
+ * equal its workflow name (validatePairsStrict).
+ */
 export const PAIR_ID_PATTERN = /^[A-Za-z0-9._-]{1,40}$/;
 export const WEAVE_PROVIDER_SEGMENT = "weave";
 /** Pre-0.21.0 provider id; still refused as a self-route so old configs cannot loop. */
@@ -424,21 +440,39 @@ export function pairsLockFile(file) {
  * Shared cooperative lock for the service and CLI. A dead owner's lock is
  * recovered after 30 seconds. Manual/non-cooperating edits are protected only
  * by the caller's revision comparison, not by this lock.
+ *
+ * The sync (CLI) and async (control service) variants share ONE protocol
+ * implementation (createPairsLockSession): wx create, owner token, stale
+ * recovery with the .recovery sentinel, PAIRS_LOCK_BUSY on timeout. The only
+ * difference is the WAIT between retries: withPairsLock busy-waits with
+ * Atomics.wait (fine for the one-shot CLI), while withPairsLockAsync waits on
+ * a timer and never blocks the host's event loop (measured 2026-12-21: the
+ * sync wait froze the loop ~1.9 s of a 2 s foreign hold, on Node and Bun
+ * alike — and Magpie runs every plugin in one Bun process, so a panel save
+ * behind a slow CLI used to freeze every other plugin's streams).
  */
-export function withPairsLock(file, fn, { owner, staleMs = PAIRS_LOCK_STALE_MS, timeoutMs = 5_000, retryMs = 25 } = {}) {
+const PAIRS_LOCK_STEP_RETRY = 0;
+const PAIRS_LOCK_STEP_WAIT = 1;
+
+function createPairsLockSession(file, { owner, staleMs = PAIRS_LOCK_STALE_MS, timeoutMs = 5_000 } = {}) {
   const target = path.resolve(file);
   const lock = pairsLockFile(target);
   const recovery = `${lock}.recovery`;
   const token = typeof owner === "string" && owner ? owner : crypto.randomBytes(16).toString("hex");
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const deadline = Date.now() + timeoutMs;
-  const releaseOwned = (file, ownerToken) => {
+  const releaseOwned = (filePath, ownerToken) => {
     try {
-      const current = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (current.token === ownerToken) fs.unlinkSync(file);
+      const current = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (current.token === ownerToken) fs.unlinkSync(filePath);
     } catch {
       // Another cooperating writer may already have recovered/replaced it.
     }
+  };
+  const busyError = () => {
+    const error = new Error(`pairs lock busy: ${lock}`);
+    error.code = "PAIRS_LOCK_BUSY";
+    return error;
   };
   const recoverStale = () => {
     let fd;
@@ -497,47 +531,76 @@ export function withPairsLock(file, fn, { owner, staleMs = PAIRS_LOCK_STALE_MS, 
     }
     return true;
   };
-  for (;;) {
+  // One loop iteration minus the retry wait. Returns the held lock, or
+  // PAIRS_LOCK_STEP_RETRY (retry immediately) / PAIRS_LOCK_STEP_WAIT (retry
+  // after retryMs). Throws PAIRS_LOCK_BUSY at the deadline.
+  const step = () => {
+    let fd;
     try {
-      const fd = fs.openSync(lock, "wx");
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ token, pid: process.pid, createdAt: Date.now() }));
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      break;
+      fd = fs.openSync(lock, "wx");
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
       try {
         const age = Date.now() - fs.statSync(lock).mtimeMs;
         if (age >= staleMs) {
-          if (!recoverStale()) {
-            if (Date.now() >= deadline) {
-              const busy = new Error(`pairs lock busy: ${lock}`);
-              busy.code = "PAIRS_LOCK_BUSY";
-              throw busy;
-            }
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryMs);
-          }
-          continue;
+          if (recoverStale()) return PAIRS_LOCK_STEP_RETRY;
+          if (Date.now() >= deadline) throw busyError();
+          return PAIRS_LOCK_STEP_WAIT;
         }
       } catch (statErr) {
-        if (statErr?.code === "ENOENT") continue;
+        if (statErr?.code === "ENOENT") return PAIRS_LOCK_STEP_RETRY;
         throw statErr;
       }
-      if (Date.now() >= deadline) {
-        const error = new Error(`pairs lock busy: ${lock}`);
-        error.code = "PAIRS_LOCK_BUSY";
-        throw error;
-      }
+      if (Date.now() >= deadline) throw busyError();
+      return PAIRS_LOCK_STEP_WAIT;
+    }
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ token, pid: process.pid, createdAt: Date.now() }));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { token, target, release: () => releaseOwned(lock, token) };
+  };
+  return { step };
+}
+
+export function withPairsLock(file, fn, { owner, staleMs = PAIRS_LOCK_STALE_MS, timeoutMs = 5_000, retryMs = 25 } = {}) {
+  const session = createPairsLockSession(file, { owner, staleMs, timeoutMs });
+  for (;;) {
+    const outcome = session.step();
+    if (outcome === PAIRS_LOCK_STEP_RETRY) continue;
+    if (outcome === PAIRS_LOCK_STEP_WAIT) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryMs);
+      continue;
+    }
+    try {
+      return fn(outcome.token, outcome.target);
+    } finally {
+      outcome.release();
     }
   }
-  try {
-    return fn(token, target);
-  } finally {
-    releaseOwned(lock, token);
+}
+
+/**
+ * The same lock as withPairsLock for async callers (the control service's
+ * save/reset paths): waiting never blocks the event loop. fn may be sync or
+ * async; its value (or rejection) is awaited inside the held lock.
+ */
+export async function withPairsLockAsync(file, fn, { owner, staleMs = PAIRS_LOCK_STALE_MS, timeoutMs = 5_000, retryMs = 25 } = {}) {
+  const session = createPairsLockSession(file, { owner, staleMs, timeoutMs });
+  for (;;) {
+    const outcome = session.step();
+    if (outcome === PAIRS_LOCK_STEP_RETRY) continue;
+    if (outcome === PAIRS_LOCK_STEP_WAIT) {
+      await new Promise((resolve) => setTimeout(resolve, retryMs));
+      continue;
+    }
+    try {
+      return await fn(outcome.token, outcome.target);
+    } finally {
+      outcome.release();
+    }
   }
 }
 
@@ -560,7 +623,7 @@ export function defaultPairsFeedFile() {
  */
 export function renderPairsJs(pairs) {
   const entries = Array.isArray(pairs) ? pairs : [];
-  return `// Generated by the Fusion plugin (gateway/plugin/pairs.mjs). Do not edit.\nwindow.${PAIRS_FEED_GLOBAL} = ${JSON.stringify(entries)};\n`;
+  return `// Generated by the Weave plugin (gateway/plugin/pairs.mjs). Do not edit.\nwindow.${PAIRS_FEED_GLOBAL} = ${JSON.stringify(entries)};\n`;
 }
 
 /**
@@ -623,7 +686,7 @@ export function pairShortName(modelId) {
  * True when the id is `provider/model` shaped: both sides of the FIRST "/" are
  * non-empty after trimming ("kimi-k31" and "dumate/" are not). Routes.mjs
  * refuses anything else at construction time; checking here too keeps one bad
- * file entry from poisoning every other pair's derived fallbacks.
+ * file entry from costing any pair but itself.
  */
 export function isQualifiedModelId(modelId) {
   const raw = String(modelId ?? "").trim();
@@ -694,23 +757,25 @@ export function isWeaveSelfRef(modelId) {
 }
 
 /**
- * A requested model id as the pair-list key: trimmed, with one leading
- * "weave/" provider prefix (or the pre-0.21.0 legacy "fusion/" prefix)
- * stripped. Empty input stays empty so resolvePair falls back to the first
- * available pair rather than preferring "auto".
+ * A requested model id as the mode key: trimmed, with one leading "weave/"
+ * provider prefix (or the pre-0.21.0 legacy "fusion/" prefix) stripped. No
+ * suffix stripping here on purpose: Magpie removes :<effort> and [1m] marks
+ * before the plugin ever sees the id (measured 2026-12-21), so normalizePairId
+ * must not invent a second stripper. The retired pre-0.22.0 "auto" call id is
+ * NOT aliased to fusion: it refuses as unknown, so a stale client gets an
+ * actionable error instead of a silent redirect (0.22.0 decision).
  */
 export function normalizePairId(modelId) {
   const raw = String(modelId ?? "").trim();
-  const stripped = raw.replace(/^(?:weave|fusion)\//i, "").trim();
-  return stripped;
+  return raw.replace(/^(?:weave|fusion)\//i, "").trim();
 }
 
 /**
- * One rule set for every fallback list, explicit or derived: trim, drop empty
- * and non-string entries, dedupe (first wins), drop the pair's own lead, refuse
- * the weave provider segment (self-loop), skip ids that are not routable
- * model refs, cap at MAX_LEAD_FALLBACKS.
- * Returns the sanitized list; an empty result means "derive the default".
+ * The rule set for an explicit fallback list: trim, drop empty and non-string
+ * entries, dedupe (first wins), drop the pair's own lead, refuse the weave
+ * provider segment (self-loop), skip ids that are not routable model refs, cap
+ * at MAX_LEAD_FALLBACKS.
+ * Returns the sanitized list; an empty result means "no fallback routes".
  */
 export function sanitizeLeadFallbacks(rawList, ownLead, { log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
@@ -1080,9 +1145,10 @@ export function validatePair(raw, { log } = {}) {
     }
     workflow = raw.workflow.trim();
   }
-  const defaultName = `${WORKFLOW_DISPLAY_NAMES[workflow]} · ${pairShortName(lead)}`;
-  const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : defaultName;
-  const pair = { id, name, lead, worker };
+  // The display name is always computed from the mode and the two models
+  // (0.22.0 dropped the per-pair custom `name` field: a raw one is ignored
+  // and never carried into normalized output or strict writes).
+  const pair = { id, name: pairDisplayName(lead, worker, workflow), lead, worker };
   if (workflow !== DEFAULT_WORKFLOW) pair.workflow = workflow;
   if (raw.workflowOptions !== undefined && raw.workflowOptions !== null) {
     if (typeof raw.workflowOptions !== "object" || Array.isArray(raw.workflowOptions)) {
@@ -1103,6 +1169,14 @@ export function validatePair(raw, { log } = {}) {
     }
     const options = normalizeWorkflowOptions(workflow, raw.workflowOptions, { log: emit });
     if (Object.keys(options).length > 0) pair.workflowOptions = options;
+  }
+  // enabled (0.22.0): only a real boolean is meaningful, and only `false` is
+  // carried on the pair (an enabled mode is the default shape). A non-boolean
+  // refuses the whole entry: silently treating "false" as true would revive a
+  // mode the user parked.
+  if (raw.enabled !== undefined && raw.enabled !== null) {
+    if (typeof raw.enabled !== "boolean") return { error: `${id}: enabled 必须是 true 或 false` };
+    if (raw.enabled === false) pair.enabled = false;
   }
   if (Array.isArray(raw.leadFallbacks)) {
     const fallbacks = sanitizeLeadFallbacks(raw.leadFallbacks, lead, { log: emit });
@@ -1200,19 +1274,15 @@ export function validatePair(raw, { log } = {}) {
 }
 
 /**
- * Validate a raw list: bad entries are skipped+logged, ids deduplicated (first
- * wins) and the result capped at MAX_PAIRS.
+ * Validate a raw list leniently: bad entries are skipped+logged, ids
+ * deduplicated (first wins). No count cap — normalizePairsList keeps at most
+ * one combo per mode, so a longer legacy file simply feeds more drops.
  */
 export function sanitizePairs(rawList, { log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   const seen = new Set();
   const pairs = [];
-  let truncated = false;
   for (const raw of Array.isArray(rawList) ? rawList : []) {
-    if (pairs.length >= MAX_PAIRS) {
-      truncated = true;
-      break;
-    }
     const { pair, error } = validatePair(raw, { log: emit });
     if (error) {
       emit(`pairs: 跳过一条：${error}`);
@@ -1225,14 +1295,16 @@ export function sanitizePairs(rawList, { log } = {}) {
     seen.add(pair.id);
     pairs.push(pair);
   }
-  if (truncated) emit(`pairs: 超过 ${MAX_PAIRS} 条，其余已忽略`);
   return pairs;
 }
 
-/** Strict hot-save validation: no skipped rows, deduplication or truncation. */
-export function validatePairsStrict(rawList, { log } = {}) {
+/**
+ * Strict per-entry validation for the hot read path: every row must validate
+ * and ids must be unique (no skipping, no truncation, no mode rules). One bad
+ * row fails the whole document — a hot file fails closed, never half-serves.
+ */
+export function validatePairEntries(rawList, { log } = {}) {
   if (!Array.isArray(rawList)) return { pairs: [], error: "pairs 必须是数组" };
-  if (rawList.length > MAX_PAIRS) return { pairs: [], error: `pairs 最多 ${MAX_PAIRS} 条` };
   const seen = new Set();
   const pairs = [];
   for (const raw of rawList) {
@@ -1243,6 +1315,253 @@ export function validatePairsStrict(rawList, { log } = {}) {
     pairs.push(pair);
   }
   return { pairs, error: "" };
+}
+
+/**
+ * Strict WRITE validation (control service save, the CLI): at most one combo
+ * per mode, and the id IS the workflow name (fusion/swarm/advisor). Returns
+ * the list re-sorted into the fixed mode order so every writer persists the
+ * same byte shape. The id/workflow tie is what makes "one combo per mode"
+ * verifiable from the file alone.
+ */
+export function validatePairsStrict(rawList, { log } = {}) {
+  if (!Array.isArray(rawList)) return { pairs: [], error: "pairs 必须是数组" };
+  if (rawList.length > WORKFLOWS.length) return { pairs: [], error: "pairs 最多 3 条（每种模式一条）" };
+  const entries = validatePairEntries(rawList, { log });
+  if (entries.error) return { pairs: [], error: entries.error };
+  for (const pair of entries.pairs) {
+    const workflow = resolveWorkflow(pair);
+    if (pair.id !== workflow) {
+      return { pairs: [], error: `${pair.id}: id 必须等于它的模式名 ${workflow}（fusion/swarm/advisor）` };
+    }
+  }
+  const pairs = [];
+  for (const mode of WORKFLOWS) {
+    const kept = entries.pairs.find((pair) => pair.id === mode);
+    if (kept) pairs.push(kept);
+  }
+  return { pairs, error: "" };
+}
+
+/** The pair's enabled state: absent means enabled (only `false` is written). */
+export function isPairEnabled(pair) {
+  return pair?.enabled !== false;
+}
+
+/** The pairs that may serve and register: configured AND enabled, list order. */
+export function servedPairs(pairs) {
+  return (Array.isArray(pairs) ? pairs : []).filter(isPairEnabled);
+}
+
+/**
+ * Fold a validated entry list into the three-mode shape (0.22.0): one kept
+ * combo per mode in the fixed order fusion, swarm, advisor; every other row is
+ * dropped or renamed, with a log line each. entries must already have passed
+ * per-entry validation (validatePair), in file order.
+ *
+ * Mode assignment: an entry claims the slot of its workflow (a missing
+ * workflow is fusion — legacy rows were all fusion). Within one mode the row
+ * whose id equals the mode name wins; otherwise the first row in file order
+ * wins and is renamed to the mode. A row whose id names ANOTHER mode never
+ * claims that mode's slot (an `swarm` id with a fusion/no workflow stays
+ * fusion material, so it cannot evict a real swarm row).
+ *
+ * Legacy auto step, only for a non-hot file that is the active source: when
+ * options leadModel/workerModel are non-empty and an `auto` row exists,
+ * applyOptionOverrides runs FIRST (the panel's legacy options must shadow the
+ * file row before the row is renamed to fusion).
+ *
+ * Returns { pairs, dropped, renamed }; dropped/renamed entries are
+ * {id, workflow, lead} (dropped) / {from, to} (renamed) for the migration
+ * report. Never throws on validated input.
+ */
+export function normalizePairsList(entries, { leadModel, workerModel, log } = {}) {
+  const emit = typeof log === "function" ? log : () => {};
+  const list = (Array.isArray(entries) ? entries : []).filter((pair) => pair && typeof pair === "object" && !Array.isArray(pair));
+  const optionLead = typeof leadModel === "string" ? leadModel.trim() : "";
+  const optionWorker = typeof workerModel === "string" ? workerModel.trim() : "";
+  let rows = list;
+  if ((optionLead || optionWorker) && list.some((pair) => pair.id === LEGACY_AUTO_PAIR_ID)) {
+    rows = applyOptionOverrides(list, { leadModel: optionLead, workerModel: optionWorker, log: emit });
+  }
+  const dropped = [];
+  const renamed = [];
+  const pairs = [];
+  for (const mode of WORKFLOWS) {
+    const candidates = rows.filter((pair) => resolveWorkflow(pair) === mode);
+    if (!candidates.length) continue;
+    const exact = candidates.find((pair) => pair.id === mode);
+    const kept = exact ?? candidates[0];
+    for (const candidate of candidates) {
+      if (candidate === kept) continue;
+      emit(`pairs: 迁移丢弃组合 ${candidate.id}（${resolveWorkflow(candidate)}，lead ${candidate.lead}）：${mode} 模式保留 ${kept.id}`);
+      dropped.push({ id: candidate.id, workflow: resolveWorkflow(candidate), lead: candidate.lead });
+    }
+    if (kept.id !== mode) {
+      emit(`pairs: 组合 ${kept.id} 迁移为 ${mode} 模式（调用 id weave/${mode}）`);
+      renamed.push({ from: kept.id, to: mode });
+    }
+    pairs.push({ ...kept, id: mode });
+  }
+  return { pairs, dropped, renamed };
+}
+
+/**
+ * True when the bytes hold a valid three-mode document: a hot schema-v2 doc
+ * whose pairs pass WRITE-strict validation (id === workflow, unique, at most
+ * the three modes). A legacy doc (no hot flag, arbitrary ids) is never a
+ * three-mode document — it is what backupPairsFileIfNeeded preserves before
+ * the first strict write rewrites it.
+ */
+export function isThreeModeDocument(bytes) {
+  let doc;
+  try {
+    doc = JSON.parse(Buffer.isBuffer(bytes) ? bytes.toString("utf8") : String(bytes ?? ""));
+  } catch {
+    return false;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return false;
+  if (doc.schemaVersion !== HOT_SCHEMA_VERSION || doc.hot !== true || !Array.isArray(doc.pairs)) return false;
+  return validatePairsStrict(doc.pairs).error === "";
+}
+
+/**
+ * The backup path for one lazy migration: the pairs file plus
+ * ".legacy-<first 12 hex of the SHA-256 of the replaced bytes>.bak", in the
+ * same directory. Content-addressed: a second migration of the same bytes
+ * finds its own backup already there, and two different legacy contents can
+ * never collide under one name.
+ */
+export function pairsBackupFile(file, bytes) {
+  const hash = crypto.createHash("sha256").update(bytes ?? "").digest("hex").slice(0, 12);
+  return `${path.resolve(file)}.legacy-${hash}.bak`;
+}
+
+/**
+ * Lazy-migration backup, run INSIDE the pairs lock right before a strict
+ * write replaces the file: when the current bytes are non-empty and not
+ * already a valid three-mode document, they are copied to the content-addressed
+ * backup (created with flag `wx` and fsync — never overwritten). An existing
+ * backup with identical bytes is fine (that migration already happened);
+ * different bytes abort with code pairs_backup_conflict so a hand edit never
+ * silently destroys somebody else's preserved file. The log line carries no
+ * path (operator logs must not leak local paths). Returns the backup path when
+ * one was written, null when the file needs none.
+ */
+export function backupPairsFileIfNeeded(file, { log } = {}) {
+  const emit = typeof log === "function" ? log : () => {};
+  const target = path.resolve(file);
+  let bytes;
+  try {
+    bytes = fs.readFileSync(target);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
+  if (bytes.length === 0) return null;
+  if (isThreeModeDocument(bytes)) return null;
+  const backup = pairsBackupFile(target, bytes);
+  let fd;
+  try {
+    fd = fs.openSync(backup, "wx");
+  } catch (err) {
+    if (err?.code !== "EEXIST") throw err;
+    if (fs.readFileSync(backup).equals(bytes)) return backup;
+    const conflict = new Error("pairs 旧配置备份已存在但内容不同；已中止写入，请手工对比备份后再试");
+    conflict.code = "pairs_backup_conflict";
+    throw conflict;
+  }
+  try {
+    fs.writeFileSync(fd, bytes);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  emit("pairs: 旧配置已备份（pairs.json.legacy-*.bak），pairs.json 将按三种模式重写");
+  return backup;
+}
+
+/** A public, path-free rendering of a loadPairs error (control service /state). */
+export function publicPairsError(error) {
+  const text = String(error ?? "");
+  if (!text) return "";
+  if (text.includes("不存在")) return "hot pairs 文件不存在";
+  if (text.includes("读取失败")) return "hot pairs 读取失败";
+  if (text.includes("格式不正确") || text.includes("文档必须是对象")) return "hot pairs 格式不正确";
+  return "hot pairs 校验失败";
+}
+
+/**
+ * The error code for every "this mode cannot serve" refusal. Magpie's retry
+ * engine never matches it (it is not a status and names no upstream), and
+ * index.mjs maps it to a plain 400 with x-should-retry: false — no failover,
+ * no model bench.
+ */
+export const MODE_ERROR_CODE = "weave_mode_not_configured";
+
+/** A weave_mode_not_configured Error: refusal kind + user-facing message. */
+function modeError(kind, message) {
+  const error = new Error(message);
+  error.code = MODE_ERROR_CODE;
+  error.modeErrorKind = kind;
+  return error;
+}
+
+/**
+ * The pair for a requested call id — ENABLED pairs only, no fallback to
+ * another combo (0.22.0). resolution: an exact enabled hit wins; otherwise the
+ * refusal is `unknown` (not one of the three mode ids), `disabled` (the mode's
+ * row exists with enabled:false) or `unconfigured` (a mode id with no row).
+ * Returns { pair, error: null } on a hit, else { pair: null, error }.
+ *
+ * options.unavailable is the path-free pairs-unavailable reason (a hot file
+ * error or a readError): it makes EVERY id refuse with the hot-error wording,
+ * because serving a stale in-memory list behind a broken hot file is exactly
+ * the silent fallback 0.22.0 removed.
+ */
+export function resolveModePair(pairs, requestedId, { unavailable } = {}) {
+  const enabledIds = servedPairs(pairs).map((pair) => pair.id);
+  const configured = enabledIds.length ? enabledIds.join("、") : "无";
+  const unavailableMessage = String(unavailable ?? "").trim();
+  if (unavailableMessage) {
+    return {
+      pair: null,
+      error: modeError(
+        "unavailable",
+        `Weave 的 pairs 配置当前不可用（${unavailableMessage}），所有调用 id 暂停服务。请在 Weave 面板重试加载或修复 pairs.json 后再试。`,
+      ),
+    };
+  }
+  const wanted = normalizePairId(requestedId);
+  const enabled = servedPairs(pairs);
+  const hit = enabled.find((pair) => pair.id === wanted);
+  if (hit) return { pair: hit, error: null };
+  if (WORKFLOWS.includes(wanted)) {
+    const row = (Array.isArray(pairs) ? pairs : []).find((pair) => pair && pair.id === wanted);
+    if (row) {
+      return {
+        pair: null,
+        error: modeError(
+          "disabled",
+          `Weave 的 ${wanted} 模式已停用（调用 id weave/${wanted}）。已配置的调用 id：${configured}。请在 Weave 面板启用后再试。`,
+        ),
+      };
+    }
+    return {
+      pair: null,
+      error: modeError(
+        "unconfigured",
+        `Weave 的 ${wanted} 模式还没有配置（调用 id weave/${wanted}）。已配置的调用 id：${configured}。请在 Weave 面板配置后再试。`,
+      ),
+    };
+  }
+  return {
+    pair: null,
+    error: modeError(
+      "unknown",
+      `Weave 只有 weave/fusion、weave/swarm、weave/advisor 三个调用 id，请求里的 id 不是其中之一。已配置的调用 id：${configured}。`,
+    ),
+  };
 }
 
 /**
@@ -1294,7 +1613,7 @@ export function applyOptionOverrides(pairs, { leadModel, workerModel, log } = {}
   const optionLead = typeof leadModel === "string" ? leadModel.trim() : "";
   const optionWorker = typeof workerModel === "string" ? workerModel.trim() : "";
   if (!optionLead && !optionWorker) return list;
-  const index = list.findIndex((pair) => pair && pair.id === DEFAULT_PAIR_ID);
+  const index = list.findIndex((pair) => pair && pair.id === LEGACY_AUTO_PAIR_ID);
   if (index < 0) return list;
   const auto = list[index];
   const lead = optionLead || auto.lead;
@@ -1347,21 +1666,27 @@ export function applyOptionOverrides(pairs, { leadModel, workerModel, log } = {}
  *                mean "not set" and leave the historical file path untouched.
  *   log          one-line logger for fallbacks and skipped entries
  *
- * Returns { pairs, source, file, hot, revision, error? }. A schema-v2
- * `{schemaVersion:2, hot:true, pairs:[...]}` document outranks every option.
- * Missing/malformed hot documents fail closed instead of using stale options.
- * Legacy documents keep their historical sanitizing/fallback behavior.
- * Never throws.
+ * Returns { pairs, source, file, hot, revision, error?, readError?,
+ * normalization? }. A schema-v2 `{schemaVersion:2, hot:true, pairs:[...]}`
+ * document outranks every option. Missing/malformed hot documents fail closed
+ * instead of using stale options. readError marks a degraded NON-hot state
+ * (an existing file that cannot be read or parsed). normalization is the
+ * migration report { dropped, renamed } when the read folded legacy rows.
+ * Never throws, and NEVER writes: migration is lazy (backupPairsFileIfNeeded
+ * runs inside the first strict WRITE, not here).
  */
 export function loadPairs({ file, leadModel, workerModel, pairs, hot = false, log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   const resolvedFile = resolvePairsFile({ file });
   const optionLead = readOptionModel("leadModel", leadModel, { log: emit });
   const optionWorker = readOptionModel("workerModel", workerModel, { log: emit });
+  // The legacy options-only lane: a missing/unusable file and a configured
+  // leadModel synthesize the fusion mode's combo. 0.22.0 gives it the FIXED
+  // mode id — the old "auto" lane is migration material, never a served id.
   const builtIn = optionLead
     ? {
-        id: DEFAULT_PAIR_ID,
-        name: `Fusion · ${pairShortName(optionLead)}`,
+        id: DEFAULT_WORKFLOW,
+        name: pairDisplayName(optionLead, optionWorker || optionLead, DEFAULT_WORKFLOW),
         lead: optionLead,
         worker: optionWorker || optionLead,
       }
@@ -1395,9 +1720,12 @@ export function loadPairs({ file, leadModel, workerModel, pairs, hot = false, lo
       error = `hot pairs 格式不正确（需要 schemaVersion:${HOT_SCHEMA_VERSION}, hot:true, pairs:[...]）`;
     }
     if (!error) {
-      const strict = validatePairsStrict(doc.pairs, { log: emit });
+      const strict = validatePairEntries(doc.pairs, { log: emit });
       if (strict.error) error = strict.error;
-      else return { pairs: strict.pairs, source: "hot", file: resolvedFile, hot: true, revision };
+      else {
+        const normalized = normalizePairsList(strict.pairs, { log: emit });
+        return { pairs: normalized.pairs, source: "hot", file: resolvedFile, hot: true, revision, normalization: { dropped: normalized.dropped, renamed: normalized.renamed } };
+      }
     }
     emit(`pairs: ${resolvedFile} ${error}；hot 模式拒绝回退到旧选项`);
     return { pairs: [], source: "hot-error", file: resolvedFile, hot: true, revision, error };
@@ -1409,15 +1737,8 @@ export function loadPairs({ file, leadModel, workerModel, pairs, hot = false, lo
   if (Array.isArray(pairs) && pairs.length > 0) {
     const list = sanitizePairs(pairs, { log: emit });
     if (list.length > 0) {
-      const auto = list.find((pair) => pair.id === DEFAULT_PAIR_ID);
-      // applyOptionOverrides is deliberately NOT applied here. A disagreement
-      // with legacy plugin options is logged as a hint, never applied.
-      if (auto && ((optionLead && optionLead !== auto.lead) || (optionWorker && optionWorker !== auto.worker))) {
-        emit(
-          `pairs: 插件选项 leadModel/workerModel 与已保存 pairs 组合的 auto（lead ${auto.lead}，worker ${auto.worker}）不一致；以 pairs 组合为准，不覆盖`,
-        );
-      }
-      return { pairs: list, source: "options", file: resolvedFile, hot: false, revision };
+      const normalized = normalizePairsList(list, { log: emit });
+      return { pairs: normalized.pairs, source: "options", file: resolvedFile, hot: false, revision, normalization: { dropped: normalized.dropped, renamed: normalized.renamed } };
     }
     // A non-empty array that sanitizes to nothing is hand-edited garbage:
     // fall through to the file.
@@ -1425,63 +1746,52 @@ export function loadPairs({ file, leadModel, workerModel, pairs, hot = false, lo
 
   if (!disk.exists || parseError) {
     const reason = !disk.exists ? "文件不存在" : parseError;
+    // readError: an EXISTING file that could not be read/parsed is degraded
+    // state — reported separately from the option fallback so every mode
+    // refuses with the unavailable wording instead of serving stale options.
+    const readError = disk.exists && parseError ? parseError : "";
     if (builtIn) {
-      emit(`pairs: ${resolvedFile} ${reason}，使用插件选项 leadModel/workerModel 组成的 auto 配对`);
-      return { pairs: [builtIn], source: "default", file: resolvedFile, hot: false, revision };
+      emit(`pairs: ${resolvedFile} ${reason}，使用插件选项 leadModel/workerModel 组成的 fusion 配对`);
+      return { pairs: [builtIn], source: "default", file: resolvedFile, hot: false, revision, readError };
     }
     emit(`pairs: ${resolvedFile} ${reason}，且未配置 leadModel；组合列表为空`);
-    return { pairs: [], source: "empty", file: resolvedFile, hot: false, revision };
+    return { pairs: [], source: "empty", file: resolvedFile, hot: false, revision, readError };
   }
   if (!doc || typeof doc !== "object" || Array.isArray(doc) || !Array.isArray(doc.pairs)) {
+    const reason = `格式不正确（需要 { "pairs": [...] }）`;
     if (builtIn) {
-      emit(`pairs: ${resolvedFile} 格式不正确（需要 { "pairs": [...] }），使用插件选项 leadModel/workerModel 组成的 auto 配对`);
-      return { pairs: [builtIn], source: "default", file: resolvedFile, hot: false, revision };
+      emit(`pairs: ${resolvedFile} ${reason}，使用插件选项 leadModel/workerModel 组成的 fusion 配对`);
+      return { pairs: [builtIn], source: "default", file: resolvedFile, hot: false, revision, readError: reason };
     }
-    emit(`pairs: ${resolvedFile} 格式不正确（需要 { "pairs": [...] }），且未配置 leadModel；组合列表为空`);
-    return { pairs: [], source: "empty", file: resolvedFile, hot: false, revision };
+    emit(`pairs: ${resolvedFile} ${reason}，且未配置 leadModel；组合列表为空`);
+    return { pairs: [], source: "empty", file: resolvedFile, hot: false, revision, readError: reason };
   }
 
-  let list = sanitizePairs(doc.pairs, { log: emit });
-  // The legacy "auto" id is only special when the file (or the options table
-  // above) explicitly defines it: plugin options may override its lead/worker.
-  // There is no injected default lane; deleting auto from the file removes it.
-  if (list.some((pair) => pair.id === DEFAULT_PAIR_ID)) {
-    list = applyOptionOverrides(list, { leadModel: optionLead, workerModel: optionWorker, log: emit });
-  }
-  return { pairs: list, source: "file", file: resolvedFile, hot: false, revision };
-}
-
-/**
- * Pure resolver: the pair for a requested model id (exact id after stripping
- * "weave/"), falling back to the first available pair for unknown ids. An
- * explicit "auto" row has no special priority here. Returns null for an empty
- * list.
- */
-export function resolvePair(pairs, requestedId) {
-  const list = Array.isArray(pairs) ? pairs.filter((pair) => pair && typeof pair === "object") : [];
-  const wanted = normalizePairId(requestedId);
-  return list.find((pair) => pair.id === wanted) ?? list[0] ?? null;
+  const sanitized = sanitizePairs(doc.pairs, { log: emit });
+  // Lazy migration: legacy option overrides shadow a file `auto` row inside
+  // normalizePairsList (and only there — hot reads and the options table never
+  // apply them), then every legacy id folds into its mode's slot. Reads NEVER
+  // write: the first strict write backs up and rewrites (backupPairsFileIfNeeded).
+  const normalized = normalizePairsList(sanitized, { leadModel: optionLead, workerModel: optionWorker, log: emit });
+  return { pairs: normalized.pairs, source: "file", file: resolvedFile, hot: false, revision, normalization: { dropped: normalized.dropped, renamed: normalized.renamed } };
 }
 
 /**
  * The effective lead route model ids for one pair, tried in this order by
- * driveLead: the pair's own lead first, then the fallbacks. An explicit
- * leadFallbacks array (already sanitized by validatePair, re-sanitized here —
- * the helper is idempotent) wins; without one the default is derived from the
- * OTHER pairs' leads in file order ("stuck? switch to another pair's lead").
- * The same validation rules apply to derived entries; a pair without siblings
- * (the options-derived pair of a missing file) simply has no fallbacks.
- * Duplicates are removed here as the last line of defence, so a hand-built
- * pair (or a hand-built engine call) cannot dial the same route twice in one
- * step; the healthy file path never hits this branch.
+ * driveLead: the pair's own lead first, then its EXPLICIT leadFallbacks
+ * (already sanitized by validatePair, re-sanitized here — the helper is
+ * idempotent). 0.22.0 removed the cross-mode derivation: no leadFallbacks
+ * means exactly one route, the pair's own lead — a stuck mode must be
+ * configured out of its hole explicitly, never rescued by silently dialing
+ * another mode's lead. Duplicates are removed here as the last line of
+ * defence, so a hand-built pair (or a hand-built engine call) cannot dial the
+ * same route twice in one step; the healthy file path never hits this branch.
  */
-export function resolveLeadRoutes(pair, pairs, { log } = {}) {
+export function resolveLeadRoutes(pair, { log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   const ownLead = String(pair?.lead ?? "").trim();
-  const list = Array.isArray(pairs) ? pairs : [];
-  const explicit = Array.isArray(pair?.leadFallbacks) ? pair.leadFallbacks : null;
-  const candidates = explicit ?? list.filter((other) => other && other !== pair).map((other) => other?.lead);
-  const fallbacks = sanitizeLeadFallbacks(candidates, ownLead, { log: emit });
+  const explicit = Array.isArray(pair?.leadFallbacks) ? pair.leadFallbacks : [];
+  const fallbacks = sanitizeLeadFallbacks(explicit, ownLead, { log: emit });
   const routes = [];
   for (const id of [ownLead, ...fallbacks]) {
     const trimmed = String(id ?? "").trim();
@@ -1608,17 +1918,16 @@ export function resolvePairWorkerTools(pair) {
 }
 
 /**
- * The per-pair engine cache signature: the RESOLVED effective route list plus
- * leadTimeoutMs, maxLeadSteps, leadCooldownMs, leadContextBudgetBytes,
- * leadTools and workerTools (and the worker, which is still a construction
- * input), not the explicit pair config — a change in ANOTHER pair's lead
- * changes this pair's derived default fallbacks and must invalidate the cached
- * engine. A maxLeadSteps change must rebuild too: the coordinator reads it from
- * engine construction (config), not per turn; the same holds for
- * leadCooldownMs, leadContextBudgetBytes and the leadTools and workerTools
- * ceilings. index.mjs keys its engine Map on this string.
+ * The per-pair engine cache signature: the RESOLVED effective route list (the
+ * pair's own lead plus its explicit fallbacks) plus leadTimeoutMs,
+ * maxLeadSteps, leadCooldownMs, leadContextBudgetBytes, leadTools and
+ * workerTools (and the worker, which is still a construction input), not the
+ * explicit pair config. A maxLeadSteps change must rebuild too: the
+ * coordinator reads it from engine construction (config), not per turn; the
+ * same holds for leadCooldownMs, leadContextBudgetBytes and the leadTools and
+ * workerTools ceilings. index.mjs keys its engine Map on this string.
  * options.routes accepts a resolveLeadRoutes result already computed by the
- * caller, so a request does not resolve (and log derivation notices) twice.
+ * caller, so a request does not resolve the list twice.
  * options.imageForward is the pair's image-forwarding flag
  * (resolveImageForward); it enters the key because the coordinator reads it
  * from engine construction, so a catalog flip that changes it must rebuild the
@@ -1627,8 +1936,8 @@ export function resolvePairWorkerTools(pair) {
  * it to both ensureEngine and retireReplacedEngines — a mismatch would retire
  * every engine on each pairs edit.
  */
-export function engineCacheKey(pair, pairs, { log, routes, imageForward } = {}) {
-  const list = Array.isArray(routes) ? routes : resolveLeadRoutes(pair, pairs, { log });
+export function engineCacheKey(pair, { log, routes, imageForward } = {}) {
+  const list = Array.isArray(routes) ? routes : resolveLeadRoutes(pair, { log });
   const leadTools = JSON.stringify(resolveLeadTools(pair));
   const workerTools = JSON.stringify(resolvePairWorkerTools(pair));
   const workflow = resolveWorkflow(pair);

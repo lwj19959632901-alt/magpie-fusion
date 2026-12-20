@@ -51,36 +51,38 @@ test("pairs-cli hot set uses the shared lock, preserves schema-v2 and never read
   const { file, controlFile, env } = fixture(t);
   const before = readPairsRevision(file);
   const metadata = fs.readFileSync(controlFile, "utf8");
-  const result = run(env, "set", "voyager", "--lead", LEAD, "--worker", WORKER);
+  const result = run(env, "set", "swarm", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /auto 将按文件自身 lead\/worker 迁移为 fusion 模式/, "the auto-row warning names the missing option override");
   const doc = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal(doc.schemaVersion, 2);
   assert.equal(doc.hot, true);
-  assert.deepEqual(doc.pairs.map((pair) => pair.id), ["auto", "voyager"]);
+  assert.deepEqual(doc.pairs.map((pair) => pair.id), ["fusion", "swarm"], "the legacy auto row folds into fusion, the new mode lands in fixed order");
   assert.notEqual(readPairsRevision(file), before);
   assert.equal(fs.existsSync(pairsLockFile(file)), false);
   assert.equal(fs.readFileSync(controlFile, "utf8"), metadata);
 });
 
-test("pairs-cli hot mode accepts a table without auto and preserves other rows", (t) => {
+test("pairs-cli hot mode folds a legacy row into its mode slot and keeps the new mode", (t) => {
   const { file, env } = fixture(t, [{ id: "other", lead: LEAD, worker: WORKER }]);
-  const result = run(env, "set", "voyager", "--lead", LEAD, "--worker", WORKER);
+  const result = run(env, "set", "swarm", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
   const doc = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.deepEqual(doc.pairs.map((pair) => pair.id), ["other", "voyager"]);
+  assert.deepEqual(doc.pairs.map((pair) => pair.id), ["fusion", "swarm"]);
+  assert.deepEqual(doc.pairs[0].lead, LEAD, "the folded fusion row keeps its models");
   assert.equal(fs.existsSync(pairsLockFile(file)), false);
 });
 
 test("pairs-cli concurrent hot writers serialize through the shared lock", async (t) => {
   const { file, env } = fixture(t);
   const [one, two] = await Promise.all([
-    runAsync(env, "set", "one", "--lead", LEAD, "--worker", WORKER),
-    runAsync(env, "set", "two", "--lead", LEAD, "--worker", WORKER),
+    runAsync(env, "set", "swarm", "--lead", LEAD, "--worker", WORKER),
+    runAsync(env, "set", "advisor", "--lead", LEAD, "--worker", WORKER),
   ]);
   assert.equal(one.status, 0, one.stderr);
   assert.equal(two.status, 0, two.stderr);
   const doc = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.deepEqual(doc.pairs.map((pair) => pair.id).sort(), ["auto", "one", "two"]);
+  assert.deepEqual(doc.pairs.map((pair) => pair.id), ["fusion", "swarm", "advisor"]);
   assert.equal(fs.existsSync(pairsLockFile(file)), false);
 });
 
@@ -115,7 +117,7 @@ fs.readFileSync = function(file, ...args) {
   const task = spawnAsync(
     { ...env, FUSION_CLI_TEST_SIGNAL: signal, FUSION_CLI_TEST_RELEASE: release },
     ["--import", pathToFileURL(hook).href],
-    ["set", "voyager", "--lead", LEAD, "--worker", WORKER],
+    ["set", "swarm", "--lead", LEAD, "--worker", WORKER],
   );
   try {
     const deadline = Date.now() + 5_000;
@@ -139,6 +141,6 @@ fs.readFileSync = function(file, ...args) {
   assert.equal(doc.hot, true);
   assert.equal(doc.schemaVersion, 2);
   assert.equal(fs.existsSync(signal), false, "the CLI's first pairs read happened under the shared lock");
-  assert.deepEqual(doc.pairs.map((pair) => pair.id).sort(), ["auto", "voyager"]);
+  assert.deepEqual(doc.pairs.map((pair) => pair.id), ["fusion", "swarm"]);
   assert.equal(fs.existsSync(pairsLockFile(file)), false);
 });

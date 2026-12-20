@@ -17,10 +17,12 @@ import { fileURLToPath } from "node:url";
 import {
   HOT_SCHEMA_VERSION,
   atomicWriteFileSync,
+  backupPairsFileIfNeeded,
   loadPairs,
+  publicPairsError,
   readPairsRevision,
   validatePairsStrict,
-  withPairsLock,
+  withPairsLockAsync,
   writePairsDocumentAtomic,
 } from "./pairs.mjs";
 
@@ -120,15 +122,53 @@ export function probeFusionService(port, { timeoutMs = 500 } = {}) {
   });
 }
 
+// Served as ./ui/session.js and injected before panel.js: reads the bootstrap
+// query, exposes the token meta as window.FUSION_TOKEN, and — before the
+// history.replaceState below — applies a #weave-theme=<base64url JSON>
+// fragment from Magpie's theme handoff ({v:1, dark, wall, copy, tokens}).
+// Only the listed token keys with string values are honored; the fragment must
+// never run code or inject markup. replaceState is wrapped: it can throw in
+// Chromium's opaque-origin sandboxed frame, and a throw must not kill the
+// token read.
 const SESSION_JS = `(() => {
   "use strict";
+  const root = document.documentElement;
+  const hash = window.location.hash || "";
+  const mark = "#weave-theme=";
+  if (hash.indexOf(mark) === 0) {
+    try {
+      let encoded = hash.slice(mark.length);
+      encoded = encoded.replace(/-/g, "+").replace(/_/g, "/");
+      while (encoded.length % 4) encoded += "=";
+      const parsed = JSON.parse(decodeURIComponent(escape(atob(encoded))));
+      if (parsed && typeof parsed === "object" && parsed.v === 1) {
+        const dark = parsed.dark === true;
+        root.setAttribute("data-theme", dark ? "dark" : "light");
+        root.style.colorScheme = dark ? "dark" : "light only";
+        if (parsed.wall === true) root.setAttribute("data-magpie-wall", "");
+        if (parsed.copy === true) root.dataset.weaveCopy = "1";
+        const keys = ["bg", "card", "fg", "fg-2", "muted", "faint", "line", "accent", "accent-soft", "accent-fg", "green", "red", "amber", "font", "code", "pane"];
+        const tokens = parsed.tokens && typeof parsed.tokens === "object" ? parsed.tokens : {};
+        for (const key of keys) {
+          const value = tokens[key];
+          if (typeof value === "string") root.style.setProperty("--magpie-" + key, value);
+        }
+      }
+    } catch (themeError) {
+      // A broken theme fragment is ignored: the panel still loads un-themed.
+    }
+  }
   const params = new URLSearchParams(window.location.search);
   const returned = params.get("return");
   if (returned) window.FUSION_RETURN_URL = returned;
   params.delete("bootstrap");
   params.delete("return");
   const query = params.toString();
-  window.history.replaceState(null, "", window.location.pathname + (query ? "?" + query : "") + window.location.hash);
+  try {
+    window.history.replaceState(null, "", window.location.pathname + (query ? "?" + query : "") + window.location.hash);
+  } catch (replaceError) {
+    // Opaque-origin sandboxes can refuse replaceState; the URL simply stays.
+  }
   const meta = document.querySelector('meta[name="fusion-token"]');
   window.FUSION_TOKEN = meta && meta.content ? meta.content : "";
 })();\n`;
@@ -211,15 +251,6 @@ function renderErrorPage(message) {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Weave</title></head><body><p>${escapeHtml(message)}</p></body></html>`;
 }
 
-function publicPairsError(error) {
-  const text = String(error ?? "");
-  if (!text) return "";
-  if (text.includes("不存在")) return "hot pairs 文件不存在";
-  if (text.includes("读取失败")) return "hot pairs 读取失败";
-  if (text.includes("格式不正确") || text.includes("文档必须是对象")) return "hot pairs 格式不正确";
-  return "hot pairs 校验失败";
-}
-
 function renderUi(panelHtml, token, port) {
   const viewport = '<meta name="viewport" content="width=device-width, initial-scale=1">';
   const sessionScript = '<script src="./ui/session.js"></script>';
@@ -279,11 +310,21 @@ export async function createControlService({
   const nonces = new Map();
   const panelHtml = fs.readFileSync(path.join(pluginDir, "panel.html"), "utf8");
   const panelJs = fs.readFileSync(path.join(pluginDir, "panel.js"), "utf8");
+
+  /** { pending, dropped, renamed } from a loadPairs normalization report, or null. */
+  const migrationReport = (normalization) => {
+    const dropped = Array.isArray(normalization?.dropped) ? normalization.dropped : [];
+    const renamed = Array.isArray(normalization?.renamed) ? normalization.renamed : [];
+    if (!dropped.length && !renamed.length) return null;
+    return { pending: true, dropped, renamed };
+  };
+
   let runtime = {
     hot: Boolean(persistedHot || initialState?.hot),
     revision: initialState?.revision ?? readPairsRevision(pairsFile),
     pairs: Array.isArray(initialState?.pairs) ? initialState.pairs : [],
     error: publicPairsError(initialState?.error),
+    migration: migrationReport(initialState?.normalization),
   };
   let actualPort = port;
   let closed = false;
@@ -297,6 +338,9 @@ export async function createControlService({
       revision: loaded.revision,
       pairs: loaded.pairs,
       error: publicPairsError(loaded.error),
+      // The lazy-migration report (0.22.0): a legacy file that folded into the
+      // three-mode shape is "pending" until the first strict write rewrites it.
+      migration: migrationReport(loaded.normalization),
     };
     return runtime;
   };
@@ -306,6 +350,7 @@ export async function createControlService({
     hot: runtime.hot,
     revision: runtime.revision,
     pairs: runtime.pairs,
+    ...(runtime.migration ? { migration: runtime.migration } : {}),
     ...(runtime.error ? { error: runtime.error } : {}),
   });
 
@@ -381,16 +426,23 @@ export async function createControlService({
     writeQueue = run.catch(() => {});
     return run;
   };
-  const savePairs = (body) => enqueue(() => {
+  const savePairs = (body) => enqueue(async () => {
     if (typeof body.expectedRevision !== "string" || !/^[0-9a-f]{64}$/.test(body.expectedRevision)) {
       throw new HttpError(400, "expectedRevision must be a SHA-256 hex string");
     }
     const strict = validatePairsStrict(body.pairs);
     if (strict.error) throw new HttpError(400, strict.error);
-    return withPairsLock(pairsFile, () => {
+    // withPairsLockAsync: the save waits on timers, never on Atomics.wait —
+    // the sync lock froze the whole Bun process (every plugin's streams) for
+    // the full wait when a CLI held the lock (measured 2026-12-21).
+    return withPairsLockAsync(pairsFile, () => {
       const currentRevision = readPairsRevision(pairsFile);
       if (currentRevision !== body.expectedRevision) throw new HttpError(409, "pairs changed; refetch state and retry");
       const before = pairSignature(runtime.pairs);
+      // Lazy migration: the first strict write of a legacy (non three-mode)
+      // document backs its bytes up before rewriting. Code pairs_backup_conflict
+      // aborts here and is mapped to 500 below.
+      backupPairsFileIfNeeded(pairsFile, { log });
       writePairsDocumentAtomic(pairsFile, { schemaVersion: HOT_SCHEMA_VERSION, hot: true, pairs: strict.pairs });
       reload(true);
       if (typeof onApplied === "function") onApplied(runtime);
@@ -402,7 +454,7 @@ export async function createControlService({
       };
     });
   });
-  const resetPairs = () => enqueue(() => withPairsLock(pairsFile, () => {
+  const resetPairs = () => enqueue(() => withPairsLockAsync(pairsFile, () => {
     if (!runtime.hot) throw new HttpError(400, "hot mode is not active; save once before reset");
     reload(true);
     if (runtime.error) throw new HttpError(500, runtime.error);
@@ -500,6 +552,9 @@ export async function createControlService({
         } else if (err?.code === "PAIRS_LOCK_BUSY") {
           status = 409;
           message = "pairs lock busy";
+        } else if (err?.code === "pairs_backup_conflict") {
+          status = 500;
+          message = "pairs legacy backup conflict";
         }
         if (status === 500) log(`control service error: ${message}`);
         sendJson(res, status, { ok: false, error: message }, jsonApi ? origin : undefined);

@@ -21,24 +21,28 @@
 // "fusion/...") is refused (self-loop). The panel (panel.js) saves the pair table and clears the
 // legacy leadModel/workerModel options.
 //
-// Magpie's plugin settings edit options as a raw JSON textarea (assets/
-// plugins.js optionsEditor), so there is no model picker there. The provider
-// panel (panel.html) is that picker. Besides it, every preset pair in
-// ~/.magpie-fusion/pairs.json (override: FUSION_PAIRS_FILE) is registered
-// as its own model id; choosing that model in Magpie's model list switches the
-// pair. There is no built-in default pair: an "auto" row exists only when
-// explicitly listed, a legacy non-hot file keeps the old rule that non-empty
-// leadModel/workerModel override an explicit auto row, and legacy option roles
-// synthesize a fallback auto row only when no usable file/options table exists
-// (pairs.mjs). See pairs.mjs / pairs-cli.mjs.
+// Three fixed modes (0.22.0): Weave serves exactly the three call ids
+// weave/fusion, weave/swarm, weave/advisor — one Lead+Worker combo per mode,
+// configured in ~/.magpie-fusion/pairs.json (override: FUSION_PAIRS_FILE) and
+// lazily migrated from legacy files by pairs.mjs. Only a mode that is both
+// configured and enabled is registered with Magpie: while the pairs state is
+// healthy the registered model map is EXACTLY the enabled modes (ghost ids
+// from earlier edits are dropped), and a request for an unconfigured, disabled
+// or unknown id gets an explicit 400 (code weave_mode_not_configured,
+// x-should-retry: false) — never a silent fallback to another combo. Degraded
+// states (hot-file error, unreadable file) keep the historical additive
+// behavior instead. Legacy leadModel/workerModel options still synthesize the
+// fusion combo when nothing usable exists (pairs.mjs). See pairs.mjs /
+// pairs-cli.mjs.
 //
 // The provider panel's model list lives in .generated/models.js (servable like
 // a sibling of panel.html, but under a dot-prefixed directory the host's
 // pathsStamp walk skips — yetone/magpie#7198), refreshed off the request path
 // by models.mjs.
 //
-// Lead failover (2026-11-18): a pair may set leadFallbacks (ordered fallback
-// lead ids; absent = derived from the other pairs' leads) and leadTimeoutMs
+// Lead failover (2026-11-18; explicit-only 0.22.0): a pair may set
+// leadFallbacks (ordered fallback lead ids; absent = the pair's own lead
+// only, no cross-mode derivation) and leadTimeoutMs
 // (the per-lead-call fuse, default 180 s). A pair may also set maxLeadSteps
 // (2026-11-19): the per-segment Lead loop budget handed to the coordinator as
 // config.maxLeadSteps (default 8; a lead that burns it mid-segment pauses the
@@ -87,10 +91,11 @@ import { createModelsCatalogRefresher, defaultModelsFile, deleteLegacyGeneratedF
 import {
   DEFAULT_CONTEXT_LIMIT,
   DEFAULT_OUTPUT_LIMIT,
-  DEFAULT_PAIR_ID,
+  MODE_ERROR_CODE,
   engineCacheKey,
   loadPairs,
   normalizePairId,
+  publicPairsError,
   readPairsRevision,
   resolveContextLimit,
   resolveImageForward,
@@ -102,13 +107,14 @@ import {
   resolveLeadTools,
   resolveMaxContext,
   resolveMaxLeadSteps,
+  resolveModePair,
   resolveOutputLimit,
-  resolvePair,
   resolvePairWorkerTools,
   resolvePairsFile,
   resolveVerifierModel,
   resolveWorkflow,
   resolveWorkflowOptions,
+  servedPairs,
   writePairsJs,
 } from "./pairs.mjs";
 import { runWithMagpieSession } from "./routes.mjs";
@@ -162,20 +168,31 @@ export const AUTO_MODEL = Object.freeze({
   also: ["@ai-sdk/openai"],
 });
 
-function jsonError(status, message) {
-  return Response.json({ type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message } }, { status });
+function jsonError(status, message, { code, headers } = {}) {
+  return Response.json(
+    { type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message, ...(code ? { code } : {}) } },
+    { status, headers },
+  );
 }
 
-/** jsonError in the caller's dialect (P1-7): OpenAI Chat and Responses get their own error shapes. */
-function dialectError(status, message, dialect) {
-  const body = { type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message } };
+/**
+ * jsonError in the caller's dialect (P1-7): OpenAI Chat and Responses get
+ * their own error shapes. `code` (e.g. weave_mode_not_configured) is carried
+ * in the OpenAI and Responses bodies; the Anthropic body stays type + message.
+ * `headers` rides on the Response (the 400 mode refusal sends
+ * x-should-retry: false so Magpie passes it to the client with no failover
+ * and no bench — a 404 or a "model not found" wording would bench the whole
+ * weave account, yetone/magpie@5674a65 internal/gateway/fallback.go:2826).
+ */
+function dialectError(status, message, dialect, { code, headers } = {}) {
+  const body = { type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message, ...(code ? { code } : {}) } };
   if (dialect === "openai") {
-    return Response.json(openAiErrorBody(body), { status });
+    return Response.json(openAiErrorBody(body), { status, headers });
   }
   if (dialect === "responses") {
-    return Response.json(responsesErrorBody(body), { status });
+    return Response.json(responsesErrorBody(body), { status, headers });
   }
-  return jsonError(status, message);
+  return jsonError(status, message, { code, headers });
 }
 
 /** Deterministic JSON for option values (object keys sorted, arrays ordered). */
@@ -424,13 +441,14 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   const currentRouteStateSignature = () =>
     `${optionsSignature ?? ""}\n${pairsState?.revision ?? ""}\n${pairsState?.source ?? ""}\n${pairsState?.error ?? ""}`;
   const buildRouteCache = () => {
-    const pairs = pairsState?.pairs ?? [];
+    // Only ENABLED pairs serve (0.22.0): a disabled mode's engine must retire
+    // at the same refresh as removing it would.
+    const pairs = servedPairs(pairsState?.pairs);
     const catalog = readCatalogSnapshot();
     const signature = currentRouteStateSignature();
     if (routeCacheStateSignature === signature) {
       if (routeCacheCatalog !== catalog) {
         for (const pair of pairs) {
-          if (!pair || typeof pair !== "object") continue;
           const entry = routeCache.get(pair.id);
           if (entry) entry.imageForward = imageForwardForPair(pair, catalog);
         }
@@ -440,10 +458,9 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     }
     const next = new Map();
     for (const pair of pairs) {
-      if (!pair || typeof pair !== "object") continue;
       let routes = [];
       try {
-        routes = resolveLeadRoutes(pair, pairs, { log });
+        routes = resolveLeadRoutes(pair, { log });
       } catch (err) {
         log(`lead routes failed: ${err?.message ?? err}`);
       }
@@ -454,13 +471,12 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     routeCacheCatalog = catalog;
   };
   const routeInfoFor = (pair) => {
-    const id = pair?.id || DEFAULT_PAIR_ID;
+    const id = pair?.id;
     const cached = routeCache.get(id);
     if (cached) return cached;
-    const pairs = pairsState?.pairs ?? [];
     let routes = [];
     try {
-      routes = resolveLeadRoutes(pair, pairs, { log });
+      routes = resolveLeadRoutes(pair, { log });
     } catch (err) {
       log(`lead routes failed: ${err?.message ?? err}`);
     }
@@ -506,15 +522,22 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     }
     return pairsState;
   };
+  /** The path-free degraded reason: a hot-file error, or an unreadable legacy file. */
+  const pairsUnavailableReason = (state) => {
+    if (!state || typeof state !== "object") return "";
+    if (state.error) return publicPairsError(state.error);
+    if (state.readError) return "pairs 文件读取失败";
+    return "";
+  };
   const pairForRequest = (model) => {
     const wanted = normalizePairId(model);
-    // Options-only changes are picked up on the next request for an id the
-    // current state already knows (e.g. "auto"). Unknown ids keep the forced
-    // reload + rate-limit behavior below, so repeated bad ids cannot amplify IO.
-    const known = pairsState !== null && (pairsState.pairs ?? []).some((pair) => pair?.id === wanted);
+    // "known" means an ENABLED id (0.22.0): options-only changes are picked up
+    // on the next request for one. Unknown/disabled ids keep the forced reload
+    // + rate-limit behavior below, so repeated bad ids cannot amplify IO.
+    const known = pairsState !== null && servedPairs(pairsState.pairs).some((pair) => pair?.id === wanted);
     refreshPairsState(false, { checkOptions: known });
-    const pair = resolvePair(readPairs().pairs, wanted);
-    if (pair && pair.id === wanted) return pair;
+    const first = resolveModePair(readPairs().pairs, wanted, { unavailable: pairsUnavailableReason(pairsState) });
+    if (first.pair) return first.pair;
     // Unknown (or renamed) id: options may have changed without a file edit.
     // The forced reload is a full read + hash; rate-limit it so repeated bad
     // ids cannot amplify IO. A real file change has already been picked up by
@@ -524,7 +547,12 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       lastUnknownRefreshAt = stamp;
       refreshPairsState(true);
     }
-    return resolvePair(pairsState.pairs, wanted);
+    const second = resolveModePair(pairsState.pairs, wanted, { unavailable: pairsUnavailableReason(pairsState) });
+    if (second.pair) return second.pair;
+    // 0.22.0: an unconfigured, disabled or unknown mode is an explicit
+    // refusal, never a fallback to another combo. providerFetch maps it to
+    // the 400 weave_mode_not_configured contract.
+    throw second.error;
   };
 
   /** Map<pair id, engine record>; retired records stay alive for in-flight bodies. */
@@ -549,7 +577,9 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     }
   };
   const retireReplacedEngines = () => {
-    const pairs = pairsState?.pairs ?? [];
+    // Only ENABLED pairs keep their engines (0.22.0): disabling a mode
+    // retires its engine at the same refresh as removing it would.
+    const pairs = servedPairs(pairsState?.pairs);
     for (const [id, record] of engines) {
       const pair = pairs.find((entry) => entry.id === id);
       if (!pair) {
@@ -558,7 +588,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       }
       try {
         const info = routeInfoFor(pair);
-        const key = engineCacheKey(pair, pairs, { routes: info.routes, imageForward: info.imageForward });
+        const key = engineCacheKey(pair, { routes: info.routes, imageForward: info.imageForward });
         if (key !== record.key) retireRecord(id, record);
       } catch (err) {
         retireRecord(id, record);
@@ -567,14 +597,11 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     }
   };
   const ensureEngine = (pair) => {
-    const leadModel = pair?.lead ?? "";
-    if (!leadModel) {
-      throw new Error(
-        "Weave 插件未配置 leadModel：请在 magpie 插件设置里填全限定模型 id（如 dumate/kimi-k31），或在 ~/.magpie-fusion/pairs.json 里定义配对",
-      );
-    }
-    const id = pair?.id || DEFAULT_PAIR_ID;
-    const workerModel = pair?.worker || leadModel;
+    // pairForRequest only ever hands over an enabled, configured pair: lead
+    // and id are always non-empty here (the old unconfigured-lead guard moved
+    // to the 400 mode refusal).
+    const id = pair.id;
+    const workerModel = pair?.worker || pair.lead;
     // 0.15 workflow switching: every pair row picks one of fusion/swarm/
     // advisor plus its normalized options. workflowOptions (and the Swarm
     // verifier model) enter engineCacheKey through pairs.mjs, so changing a
@@ -584,15 +611,11 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     const workflowOptions = resolveWorkflowOptions(pair);
     const verifierModel = workflow === "swarm" ? resolveVerifierModel(pair) : "";
     const configuredMaxVerifierSteps = workflowOptions.maxVerifierSteps;
-    // The cache signature is the RESOLVED effective lead route list (this
-    // pair's lead + its fallbacks, derived from the other pairs when the pair
-    // configures none) plus leadTimeoutMs, maxLeadSteps and the worker — not
-    // the explicit pair config, so changing ANOTHER pair's lead rebuilds this
-    // pair's engine, and so does a step-budget change (the coordinator reads
-    // maxLeadSteps from engine construction, not per turn).
-    const pairs = readPairs().pairs;
-    // Reuse the route list cached for this pairsState: resolving it here would
-    // rebuild the list and replay derivation notices on every request.
+    // The cache signature is the RESOLVED effective lead route list (the
+    // pair's own lead plus its explicit fallbacks — 0.22.0 removed the
+    // cross-mode derivation) plus leadTimeoutMs, maxLeadSteps and the worker.
+    // Reuse the route list cached for this pairsState: resolving it here
+    // would rebuild the list on every request.
     const routeInfo = routeInfoFor(pair);
     const leadModels = routeInfo.routes;
     const leadTimeoutMs = resolveLeadTimeoutMs(pair);
@@ -620,7 +643,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     // and hands them to the Worker. Taken from the same route cache entry
     // retireReplacedEngines uses, so both cache-key call sites agree.
     const imageForward = routeInfo.imageForward;
-    const key = engineCacheKey(pair, pairs, { routes: leadModels, imageForward });
+    const key = engineCacheKey(pair, { routes: leadModels, imageForward });
     let record = engines.get(id);
     if (record && (record.retired || record.key !== key)) {
       retireRecord(id, record);
@@ -797,11 +820,21 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     let lease;
     let pair;
     try {
-      // Exact pair id ("weave/" stripped; legacy "fusion/" accepted too); unknown ids fall back to the first pair.
+      // Exact mode id ("weave/" stripped; legacy "fusion/" and the pre-0.22.0
+      // "auto" accepted too). An unconfigured, disabled or unknown id throws
+      // the weave_mode_not_configured refusal — never a fallback.
       pair = pairForRequest(parsed.model);
       lease = acquireEngine(pair);
     } catch (err) {
       if (err?.code === "plugin_disposed") return dialectError(503, "Weave 插件正在关闭，已拒绝新请求", dialect);
+      if (err?.code === MODE_ERROR_CODE) {
+        // Plain 400, code in the OpenAI/Responses bodies, x-should-retry:
+        // false, no Retry-After: Magpie passes it to the client untouched (no
+        // failover, no bench — retryable() at yetone/magpie@5674a65
+        // internal/gateway/fallback.go:2826 treats 404 as retryable and would
+        // bench the whole weave account).
+        return dialectError(400, String(err?.message ?? err), dialect, { code: MODE_ERROR_CODE, headers: { "x-should-retry": "false" } });
+      }
       return dialectError(400, String(err?.message ?? err), dialect);
     }
     if (disposed) {
@@ -922,7 +955,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
             if (healthy) {
               resetControlRetry();
               if (!temporaryHostLogged) {
-                log(`control service paused: healthy Fusion on port ${metadata.port} owns the metadata (this host's port ${configuredServicePort})`);
+                log(`control service paused: healthy Weave on port ${metadata.port} owns the metadata (this host's port ${configuredServicePort})`);
                 temporaryHostLogged = true;
               }
               scheduleControlRetry();
@@ -955,7 +988,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
               if (healthy) {
                 resetControlRetry();
                 if (!standbyLogged) {
-                  log(`port 127.0.0.1:${configuredServicePort} is occupied by healthy Fusion; read-only standby retry enabled`);
+                  log(`port 127.0.0.1:${configuredServicePort} is occupied by healthy Weave; read-only standby retry enabled`);
                   standbyLogged = true;
                 }
               } else {
@@ -1019,21 +1052,25 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       // it is a sync file read, never a gateway fetch (deadlock red line).
       const catalog = readCatalogSnapshot();
       if (catalog === null) log("models catalog snapshot unavailable; pair limits fall back to defaults");
-      const models = modelsFromPairs(pairsState.pairs, catalog);
+      const models = modelsFromPairs(servedPairs(pairsState.pairs), catalog);
       config.provider[PROVIDER_ID] = {
         name: PROVIDER_NAME,
         npm: "@ai-sdk/anthropic",
         api: SENTINEL_BASE_URL,
         website: PROVIDER_WEBSITE,
         ...was,
-        models: {
-          // P1-1: was.models first, the freshly computed entries last — a stale
-          // registered limit (the historical 200000) must never shadow a fresh
-          // catalog-derived one. Ids no pair produces any more still linger
-          // here until the next host start (documented behavior).
-          ...(was.models ?? {}),
-          ...models,
-        },
+        // 0.22.0 registry rule: while the pairs state is healthy the
+        // registered map is EXACTLY the enabled modes — ghost/legacy ids from
+        // earlier edits (including Magpie's carried-over was.models) are
+        // dropped. Degraded states keep the historical additive merge (P1-1:
+        // fresh entries last, so a stale registered limit never shadows a
+        // fresh catalog-derived one).
+        models: pairsUnavailableReason(pairsState)
+          ? {
+              ...(was.models ?? {}),
+              ...models,
+            }
+          : models,
       };
       // The panel's pair-list feed mirrors the just-resolved list (local disk
       // only; failures are swallowed inside writePairsJs).
@@ -1086,20 +1123,33 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       id: PROVIDER_ID,
       /**
        * Magpie's provider page calls this for 「重新获取模型」. config() only
-       * runs at host start, so re-read the pairs file here and merge the fresh
-       * ids into the registered map: file pairs win on an id collision, and an
-       * already-registered model is never dropped. A broken pairs file must
-       * never break model listing, so any failure keeps the old map.
+       * runs at host start, so re-read the pairs file here and refresh the
+       * registered map IN PLACE (Magpie keeps the same object). 0.22.0
+       * registry rule: while the pairs state is healthy, ids not in the fresh
+       * enabled set are deleted and the fresh ones defined — the map becomes
+       * exactly the enabled modes. A degraded state keeps the historical
+       * additive behavior: hot-error leaves the list untouched, readError
+       * merges only. A failure never breaks model listing.
        *
-       * The map is mutated in place and the same object is returned, which is
-       * what Magpie (and the skeleton test) expects.
+       * The catalog is never touched/fetched here: this hook runs in magpie's
+       * provider-listing path and would deadlock against the gateway (the
+       * models.mjs red line).
        */
       async models(provider) {
         const target = provider && typeof provider === "object" ? (provider.models ??= {}) : {};
         try {
           refreshPairsState(true);
-          const fresh = modelsFromPairs(pairsState.pairs, readCatalogSnapshot());
-          for (const [id, model] of Object.entries(fresh)) defineOwn(target, id, model);
+          const fresh = modelsFromPairs(servedPairs(pairsState.pairs), readCatalogSnapshot());
+          if (!pairsUnavailableReason(pairsState)) {
+            for (const id of Object.keys(target)) {
+              if (!Object.prototype.hasOwnProperty.call(fresh, id)) delete target[id];
+            }
+          }
+          if (!pairsState.error) {
+            // readError still merges the (options- or legacy-derived) fresh
+            // set; a hot error leaves the registered list untouched.
+            for (const [id, model] of Object.entries(fresh)) defineOwn(target, id, model);
+          }
         } catch (err) {
           log(`models refresh failed: ${err?.message ?? err}`);
         }

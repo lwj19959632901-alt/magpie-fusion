@@ -6,6 +6,7 @@
 // Run with: node --test test/*.test.mjs (from gateway/plugin).
 import test, { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +16,8 @@ import FusionPlugin from "../index.mjs";
 import {
   MODELS_FAILURE_TTL_MS,
   MODELS_GLOBAL,
+  MODELS_RETRY_BACKOFF_MS,
+  MODELS_RETRY_INTERVAL_MS,
   MODELS_TTL_MS,
   catalogFromModelsPayload,
   createModelsCatalogRefresher,
@@ -35,6 +38,33 @@ function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-models-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
+}
+
+/**
+ * A deterministic scheduleImpl/clearImpl pair: timers are captured, never run
+ * on their own, and fireNext() drives them by hand. Keeps the self-scheduled
+ * retry/periodic timers (0.22.0) out of the assertions' way.
+ */
+function fakeScheduler() {
+  const scheduled = [];
+  return {
+    scheduled,
+    scheduleImpl: (callback, delayMs) => {
+      const entry = { callback, delayMs, cleared: false, fired: false };
+      scheduled.push(entry);
+      return entry;
+    },
+    clearImpl: (handle) => {
+      if (handle) handle.cleared = true;
+    },
+    pending: () => scheduled.filter((entry) => !entry.cleared && !entry.fired),
+    fireNext: () => {
+      const entry = scheduled.find((item) => !item.cleared && !item.fired);
+      if (!entry) throw new Error("no pending timer");
+      entry.fired = true;
+      entry.callback();
+    },
+  };
 }
 
 /** A gateway-shaped /v1/models payload. */
@@ -424,20 +454,28 @@ test("refresher: a fetch failure logs and resolves null (never throws), and a la
   const lines = [];
   let calls = 0;
   let fail = true;
+  const scheduler = fakeScheduler();
   const refresher = createModelsCatalogRefresher({
     file,
     ttlMs: 0,
     log: (line) => lines.push(line),
+    ...scheduler,
     fetchImpl: async () => {
       calls += 1;
       if (fail) throw new Error("ECONNREFUSED");
       return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
     },
   });
+  t.after(() => refresher.close());
   assert.equal(await refresher.refresh(), null);
   assert.equal(calls, 1);
   assert.equal(fs.existsSync(file), false);
   assert.ok(lines.some((line) => /模型清单刷新失败/.test(line)));
+  assert.deepEqual(
+    scheduler.pending().map((entry) => entry.delayMs),
+    [MODELS_RETRY_BACKOFF_MS[0]],
+    "the failure booked its own retry at the first backoff step",
+  );
 
   fail = false;
   const result = await refresher.refresh({ force: true });
@@ -449,18 +487,26 @@ test("refresher: TTL skips a second attempt; force overrides it", async (t) => {
   const dir = tempDir(t);
   let calls = 0;
   const hits = [];
+  const scheduler = fakeScheduler();
   const refresher = createModelsCatalogRefresher({
     file: path.join(dir, "models.js"),
     ttlMs: MODELS_TTL_MS,
+    ...scheduler,
     fetchImpl: async () => {
       calls += 1;
       hits.push(calls);
       return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
     },
   });
+  t.after(() => refresher.close());
   await refresher.refresh();
   assert.equal(await refresher.refresh(), null, "within the TTL nothing is fetched");
   assert.equal(calls, 1);
+  assert.deepEqual(
+    scheduler.pending().map((entry) => entry.delayMs),
+    [MODELS_TTL_MS],
+    "the success booked its periodic refresh at the TTL",
+  );
   await refresher.refresh({ force: true });
   assert.equal(calls, 2);
 });
@@ -480,6 +526,7 @@ test("refresher: single-flight folds concurrent refreshes into one fetch", async
       return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
     },
   });
+  t.after(() => refresher.close());
   const a = refresher.refresh();
   const b = refresher.refresh();
   assert.equal(a, b, "the second caller joins the in-flight run");
@@ -488,38 +535,41 @@ test("refresher: single-flight folds concurrent refreshes into one fetch", async
   assert.equal(calls, 1);
 });
 
-test("refresher: a failure backs off for the short TTL, a success for the long one", async (t) => {
+test("refresher: a failure gates manual retries for the failure TTL, a success for the TTL", async (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "models.js");
-  assert.deepEqual([MODELS_FAILURE_TTL_MS, MODELS_TTL_MS], [60_000, 600_000]);
+  assert.deepEqual([MODELS_FAILURE_TTL_MS, MODELS_TTL_MS], [60_000, 60_000]);
   let clock = 1_000_000;
   let calls = 0;
   let fail = true;
+  const scheduler = fakeScheduler();
   const refresher = createModelsCatalogRefresher({
     file,
     ttlMs: MODELS_TTL_MS,
     failureTtlMs: MODELS_FAILURE_TTL_MS,
     now: () => clock,
+    ...scheduler,
     fetchImpl: async () => {
       calls += 1;
       if (fail) throw new Error("ECONNREFUSED");
       return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
     },
   });
+  t.after(() => refresher.close());
   assert.equal(await refresher.refresh(), null);
   assert.equal(calls, 1);
 
   clock += 30_000;
-  assert.equal(await refresher.refresh(), null, "inside the failure TTL nothing is retried");
+  assert.equal(await refresher.refresh(), null, "inside the failure TTL no manual retry runs");
   assert.equal(calls, 1);
 
   fail = false;
   clock += 31_000;
-  assert.deepEqual(await refresher.refresh(), { changed: true, count: 4 }, "after ~60 s the retry runs");
+  assert.deepEqual(await refresher.refresh(), { changed: true, count: 4 }, "after ~60 s the manual retry runs");
   assert.equal(calls, 2);
 
-  clock += 120_000;
-  assert.equal(await refresher.refresh(), null, "a success uses the 10-minute TTL");
+  clock += 59_000;
+  assert.equal(await refresher.refresh(), null, "a success gates manual refreshes for the 60 s TTL");
   assert.equal(calls, 2);
 });
 
@@ -530,9 +580,11 @@ test("refresher: the fetch carries an abort timeout and a hung socket clears sta
   const keepAlive = setTimeout(() => {}, 5_000);
   t.after(() => clearTimeout(keepAlive));
   const seen = [];
+  const scheduler = fakeScheduler();
   const refresher = createModelsCatalogRefresher({
     file: path.join(dir, "models.js"),
     timeoutMs: 30,
+    ...scheduler,
     fetchImpl: (url, init) => {
       seen.push(init);
       return new Promise((resolve, reject) => {
@@ -540,6 +592,7 @@ test("refresher: the fetch carries an abort timeout and a hung socket clears sta
       });
     },
   });
+  t.after(() => refresher.close());
   const started = Date.now();
   assert.equal(await refresher.refresh(), null, "a hung fetch resolves null, never hangs the refresher");
   assert.ok(Date.now() - started < 2000);
@@ -658,6 +711,7 @@ test("refresher: touch() schedules on a timer and never blocks the caller", asyn
       return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
     },
   });
+  t.after(() => refresher.close());
   const returned = refresher.touch();
   assert.equal(returned, undefined, "touch is fire-and-forget");
   assert.equal(calls, 0, "the fetch is not started synchronously");
@@ -667,6 +721,180 @@ test("refresher: touch() schedules on a timer and never blocks the caller", asyn
   refresher.touch();
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(calls, 1);
+});
+
+test("refresher: a failed start retries on its own backoff until the gateway answers (no touch needed)", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  let calls = 0;
+  const scheduler = fakeScheduler();
+  const refresher = createModelsCatalogRefresher({
+    file,
+    ...scheduler,
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls < 3) throw new Error("ECONNREFUSED");
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  t.after(() => refresher.close());
+
+  assert.equal(await refresher.refresh(), null, "the gateway is not up yet");
+  assert.deepEqual(
+    scheduler.pending().map((entry) => entry.delayMs),
+    [MODELS_RETRY_BACKOFF_MS[0]],
+  );
+
+  scheduler.fireNext();
+  await refresher.refresh(); // joins the in-flight scheduled run
+  assert.equal(calls, 2, "the scheduled retry ran without any touch()");
+  assert.deepEqual(
+    scheduler.pending().map((entry) => entry.delayMs),
+    [MODELS_RETRY_BACKOFF_MS[1]],
+    "the second failure stepped the backoff up",
+  );
+
+  scheduler.fireNext();
+  await refresher.refresh();
+  assert.equal(calls, 3);
+  assert.match(fs.readFileSync(file, "utf8"), /window\.MAGPIE_FUSION_MODELS = \[/);
+  assert.deepEqual(
+    scheduler.pending().map((entry) => entry.delayMs),
+    [MODELS_TTL_MS],
+    "the recovered refresher went back to the periodic TTL",
+  );
+});
+
+test("refresher: steady-state failures retry every 30 s after the backoff ladder", async (t) => {
+  const dir = tempDir(t);
+  let calls = 0;
+  const scheduler = fakeScheduler();
+  const refresher = createModelsCatalogRefresher({
+    file: path.join(dir, "models.js"),
+    ...scheduler,
+    fetchImpl: async () => {
+      calls += 1;
+      throw new Error("ECONNREFUSED");
+    },
+  });
+  t.after(() => refresher.close());
+
+  assert.equal(await refresher.refresh(), null);
+  const seen = [MODELS_RETRY_BACKOFF_MS[0]];
+  for (let i = 0; i < MODELS_RETRY_BACKOFF_MS.length + 1; i += 1) {
+    scheduler.fireNext();
+    await refresher.refresh();
+    seen.push(scheduler.pending().at(-1)?.delayMs);
+  }
+  assert.equal(calls, MODELS_RETRY_BACKOFF_MS.length + 2);
+  assert.deepEqual(
+    seen,
+    [...MODELS_RETRY_BACKOFF_MS, MODELS_RETRY_INTERVAL_MS, MODELS_RETRY_INTERVAL_MS],
+    "1s/2s/4s/8s/16s, then the 30 s steady state",
+  );
+});
+
+test("refresher: a success re-fetches periodically without any touch()", async (t) => {
+  const dir = tempDir(t);
+  let calls = 0;
+  const scheduler = fakeScheduler();
+  const refresher = createModelsCatalogRefresher({
+    file: path.join(dir, "models.js"),
+    ...scheduler,
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  t.after(() => refresher.close());
+
+  await refresher.refresh();
+  assert.equal(calls, 1);
+  assert.deepEqual(
+    scheduler.pending().map((entry) => entry.delayMs),
+    [MODELS_TTL_MS],
+  );
+
+  scheduler.fireNext();
+  await refresher.refresh();
+  assert.equal(calls, 2, "the periodic timer refreshed without a config()/request touch");
+  assert.deepEqual(
+    scheduler.pending().map((entry) => entry.delayMs),
+    [MODELS_TTL_MS],
+    "each success books the next periodic refresh",
+  );
+});
+
+test("refresher: close() clears both the retry and the periodic timer", async (t) => {
+  const dir = tempDir(t);
+  let calls = 0;
+  let fail = true;
+  const scheduler = fakeScheduler();
+  const refresher = createModelsCatalogRefresher({
+    file: path.join(dir, "models.js"),
+    ...scheduler,
+    fetchImpl: async () => {
+      calls += 1;
+      if (fail) throw new Error("ECONNREFUSED");
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+
+  assert.equal(await refresher.refresh(), null);
+  assert.equal(scheduler.pending().length, 1, "the retry is pending");
+  refresher.close();
+  assert.equal(scheduler.pending().length, 0, "close cleared the pending retry");
+  assert.equal(scheduler.scheduled[0].cleared, true);
+
+  fail = false;
+  const again = createModelsCatalogRefresher({
+    file: path.join(dir, "models.js"),
+    ...scheduler,
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
+    },
+  });
+  await again.refresh();
+  const periodic = scheduler.pending().at(-1);
+  assert.equal(periodic.delayMs, MODELS_TTL_MS);
+  again.close();
+  assert.equal(periodic.cleared, true, "close cleared the periodic timer");
+  assert.equal(calls, 2);
+});
+
+test("refresher: unref'd self-retry timers never keep the host process alive", async (t) => {
+  const dir = tempDir(t);
+  const script = path.join(dir, "refresher-child.mjs");
+  fs.writeFileSync(script, `
+import { createModelsCatalogRefresher } from ${JSON.stringify(new URL("../models.mjs", import.meta.url).href)};
+const refresher = createModelsCatalogRefresher({
+  file: ${JSON.stringify(path.join(dir, "models.js"))},
+  fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+  log() {},
+});
+await refresher.refresh({ force: true });
+refresher.touch();
+process.stdout.write("main-done\\n");
+`);
+  const child = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+  });
+  const result = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      resolve({ timeout: true, status: null });
+    }, 10_000);
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      resolve({ timeout: false, status });
+    });
+  });
+  assert.equal(result.timeout, false, "the child exited on its own: pending retry timers are unref'd");
+  assert.equal(result.status, 0);
+  assert.match(stdout, /main-done/);
 });
 
 test("plugin wiring: config() touches the catalog, provider.models() does NOT fetch (P1-3)", async (t) => {
@@ -754,9 +982,9 @@ describe("config() model declarations", () => {
     const config = {};
     await plugin.config(config);
     const models = config.provider.weave.models;
-    assert.deepEqual(Object.keys(models), ["solo"]);
-    const solo = models.solo;
-    assert.equal(solo.reasoning, true);
-    assert.deepEqual(solo.variants, { max: {} });
+    assert.deepEqual(Object.keys(models), ["fusion"], "the legacy solo row folds into the fusion mode");
+    const fusion = models.fusion;
+    assert.equal(fusion.reasoning, true);
+    assert.deepEqual(fusion.variants, { max: {} });
   });
 });

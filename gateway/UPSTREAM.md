@@ -292,6 +292,62 @@ only the list of non-public IPv4/IPv6 ranges and the rule that judges the IPv4
 address inside an IPv4-mapped, NAT64 or 6to4 address were taken, reimplemented
 in JavaScript. The tests are original. No Magpie core files were modified.
 
+## 0.22.0 provenance (2026-12-21)
+
+0.22.0 ("three fixed modes") reduces the plugin to exactly three call ids
+(`weave/fusion`, `weave/swarm`, `weave/advisor`), one Lead+Worker combo per
+mode, with lazy pairs.json migration, an explicit 400 contract for
+unknown/disabled/unconfigured ids, explicit-only lead fallbacks, an async
+control-service save lock, a self-refreshing member-model catalog, and a new
+three-card themed panel. No upstream source files were copied; the code is
+original to this repository. The ideas below were studied from public
+upstreams:
+
+1. **A fixed named slot per scenario** — the mode id IS the workflow name, and
+   routing resolves one configured combo per named slot: studied from
+   `musistudio/claude-code-router` @ `1a4462a92362e8c41d4539dc1a79fb85fccf9559`
+   (`src/utils/router.ts` `getUseModel`, MIT) and from the fixed role sets of
+   `Aider-AI/aider` @ `5dc9490bb35f9729ef2c95d00a19ccd30c26339c`
+   (`aider/models.py`, `architect_coder.py`, Apache-2.0). Ideas only, no code.
+2. **Content-hashed config backups** — the first strict write of a legacy
+   pairs.json backs the original bytes up to
+   `pairs.json.legacy-<first 12 hex of the bytes' SHA-256>.bak` (wx + fsync,
+   never overwritten, a conflicting same-name backup aborts with
+   `pairs_backup_conflict`): idea from `musistudio/claude-code-router` @
+   `6b6ca0cbc47398fb95d55cf01cc5734d45da1130` (`config-repository.ts`, MIT).
+   Idea only, no code.
+3. **A fixed code-defined model id set** — the served id list is defined in
+   code, not user data: idea from `magpie-community/plugins` @
+   `282c9182f5af464aa9b0565d1194218c5ee0cd99`
+   (`packages/openai-decisions/index.mjs`, MIT). Idea only, no code.
+4. **The retry contract** — why an unserved mode answers 400 with
+   `x-should-retry: false` and never "model not found" wording:
+   `yetone/magpie` @ `5674a65bf175347b400ee65e589e4ad758e25948`
+   (`internal/gateway/fallback.go` `retryable` ~L2826,
+   `internal/provider/plugins.go` `ModelUnserved` ~L1156, MIT). Magpie consumes
+   the header while re-serializing, so clients see a plain 400 with no failover
+   and no model bench.
+5. **Theme tokens / pane / wallpaper contract and the bridge behavior** —
+   `yetone/magpie` @ `5674a65` (`internal/gui/pluginpages.js:33-66`,
+   `internal/gui/pagebridge.js:134-144` + `271-298`,
+   `internal/gui/assets/app.css`, MIT); the theme-across-navigation handoff idea
+   from `magpie-community/plugins` window-warmup @ `282c918` (`page/boot.js` +
+   `web/app.ts`, MIT) — we use a URL fragment because the 302 rebuilds the
+   query, plus a live theme listener that re-applies changes on the control
+   page.
+6. **Measured host behaviors (2026-12-21)** — Magpie hands the plugin the bare
+   mode id and strips `:effort`/`[1m]` suffixes before the plugin sees them; an
+   unregistered `weave/*` id IS forwarded to the plugin (which is why the
+   explicit 400 matters); image support for a mode is decided by Magpie at its
+   gateway from the declared `modalities.input`; `provider.models()` is re-read
+   only at start, hourly, or on a manual refresh; a contended save busy-wait
+   froze the single Bun process that runs all plugins (~1.9 s for a 2 s lock
+   hold); disconnect via `init.signal`; the Bun runtime was identified from
+   state.json. These were measured in an isolated sandbox, not read from
+   source.
+
+No Magpie core files were modified.
+
 ## Reference headers
 
 Files carrying adapted material carry a provenance comment in their header

@@ -22,7 +22,7 @@ function tempDir(t) {
 }
 
 function hotDoc(lead = LEAD, worker = WORKER, extra = []) {
-  return { schemaVersion: 2, hot: true, pairs: [{ id: "auto", lead, worker }, ...extra] };
+  return { schemaVersion: 2, hot: true, pairs: [{ id: "fusion", lead, worker }, ...extra] };
 }
 
 async function makePlugin(t, { createEngine, pairs = hotDoc(), input = {} } = {}) {
@@ -51,7 +51,7 @@ async function installedFetch(plugin) {
   return installed.fetch;
 }
 
-const ask = (fetchImpl, model = "auto") =>
+const ask = (fetchImpl, model = "fusion") =>
   fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
@@ -132,7 +132,7 @@ test("engine.close(): healthy coordinator reaches store.close()", () => {
 test("dispose: closes every cached engine once, in parallel-safe order, and is idempotent", async (t) => {
   const closes = new Map();
   const { plugin } = await makePlugin(t, {
-    pairs: hotDoc(LEAD, WORKER, [{ id: "beta", lead: "p/b-lead", worker: "p/b-worker" }]),
+    pairs: hotDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
     createEngine(options) {
       const id = options.leadModels[0];
       closes.set(id, 0);
@@ -145,8 +145,8 @@ test("dispose: closes every cached engine once, in parallel-safe order, and is i
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  assert.equal((await ask(fetchImpl, "auto")).status, 200);
-  assert.equal((await ask(fetchImpl, "beta")).status, 200);
+  assert.equal((await ask(fetchImpl, "fusion")).status, 200);
+  assert.equal((await ask(fetchImpl, "swarm")).status, 200);
   assert.equal(closes.size, 2);
   assert.deepEqual([...closes.values()], [0, 0]);
 
@@ -160,21 +160,21 @@ test("dispose: closes every cached engine once, in parallel-safe order, and is i
 test("dispose: one engine.close() throwing does not prevent the others from closing", async (t) => {
   const closed = [];
   const { plugin } = await makePlugin(t, {
-    pairs: hotDoc(LEAD, WORKER, [{ id: "beta", lead: "p/b-lead", worker: "p/b-worker" }]),
+    pairs: hotDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
     createEngine(options) {
       const id = options.leadModels[0];
       return {
         respond: async () => new Response("ok"),
         close() {
           closed.push(id);
-          if (id === LEAD) throw new Error("auto close boom");
+          if (id === LEAD) throw new Error("fusion close boom");
         },
       };
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  assert.equal((await ask(fetchImpl, "auto")).status, 200);
-  assert.equal((await ask(fetchImpl, "beta")).status, 200);
+  assert.equal((await ask(fetchImpl, "fusion")).status, 200);
+  assert.equal((await ask(fetchImpl, "swarm")).status, 200);
   await plugin.dispose();
   assert.deepEqual(closed.sort(), [LEAD, "p/b-lead"].sort(), "both engines were attempted");
   await plugin.dispose();
@@ -203,13 +203,13 @@ test("dispose: closes retired engines still draining even after a newer generati
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const active = await ask(fetchImpl, "auto");
+  const active = await ask(fetchImpl, "fusion");
   assert.equal(active.status, 200);
   assert.equal(generation, 1);
 
   // New generation replaces the cache entry while gen 1 is still draining.
   writePairsDocumentAtomic(pairsFile, hotDoc("p/new-lead", "p/new-worker"));
-  const next = await ask(fetchImpl, "auto");
+  const next = await ask(fetchImpl, "fusion");
   assert.equal(await next.text(), "new");
   assert.equal(generation, 2);
   assert.equal(closes.get(1), 0, "retired gen 1 still owns an active body before dispose");
@@ -247,7 +247,7 @@ test("routing load: reports per-model concurrency percentage while responses are
   const reports = [];
   const streams = [];
   const { plugin } = await makePlugin(t, {
-    pairs: hotDoc(LEAD, WORKER, [{ id: "beta", lead: "p/b-lead", worker: "p/b-worker" }]),
+    pairs: hotDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
     input: {
       magpie: {
         log() {},
@@ -276,29 +276,29 @@ test("routing load: reports per-model concurrency percentage while responses are
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const first = await ask(fetchImpl, "auto");
-  const second = await ask(fetchImpl, "auto");
+  const first = await ask(fetchImpl, "fusion");
+  const second = await ask(fetchImpl, "fusion");
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
   assert.deepEqual(reports, [
-    { provider: "weave", loads: { auto: 50 } },
-    { provider: "weave", loads: { auto: 100 } },
+    { provider: "weave", loads: { fusion: 50 } },
+    { provider: "weave", loads: { fusion: 100 } },
   ]);
 
   streams[0]();
   assert.equal(await first.text(), "ok");
-  assert.deepEqual(reports[2], { provider: "weave", loads: { auto: 50 } });
+  assert.deepEqual(reports[2], { provider: "weave", loads: { fusion: 50 } });
   streams[1]();
   assert.equal(await second.text(), "ok");
-  assert.deepEqual(reports[3], { provider: "weave", loads: { auto: 0 } });
+  assert.deepEqual(reports[3], { provider: "weave", loads: { fusion: 0 } });
 
-  // A non-auto pair reports under its own listed model id.
-  const beta = await ask(fetchImpl, "beta");
-  assert.equal(beta.status, 200);
-  assert.deepEqual(reports[4], { provider: "weave", loads: { beta: 50 } });
+  // Another mode reports under its own listed model id.
+  const swarm = await ask(fetchImpl, "swarm");
+  assert.equal(swarm.status, 200);
+  assert.deepEqual(reports[4], { provider: "weave", loads: { swarm: 50 } });
   streams[2]();
-  assert.equal(await beta.text(), "ok");
-  assert.deepEqual(reports[5], { provider: "weave", loads: { beta: 0 } });
+  assert.equal(await swarm.text(), "ok");
+  assert.deepEqual(reports[5], { provider: "weave", loads: { swarm: 0 } });
 });
 
 test("routing load: an engine failure releases the slot and reports idle", async (t) => {
@@ -325,15 +325,15 @@ test("routing load: an engine failure releases the slot and reports idle", async
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const failed = await ask(fetchImpl, "auto");
+  const failed = await ask(fetchImpl, "fusion");
   assert.equal(failed.status, 500);
-  assert.deepEqual(reports, [{ auto: 50 }, { auto: 0 }]);
+  assert.deepEqual(reports, [{ fusion: 50 }, { fusion: 0 }]);
 
   fail = false;
-  const served = await ask(fetchImpl, "auto");
+  const served = await ask(fetchImpl, "fusion");
   assert.equal(served.status, 200);
   assert.equal(await served.text(), "ok");
-  assert.deepEqual(reports.slice(2), [{ auto: 50 }, { auto: 0 }]);
+  assert.deepEqual(reports.slice(2), [{ fusion: 50 }, { fusion: 0 }]);
 });
 
 test("routing load: a throwing magpie.load does not break requests and logs once", async (t) => {
@@ -361,7 +361,7 @@ test("routing load: a throwing magpie.load does not break requests and logs once
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const res = await ask(fetchImpl, "auto");
+  const res = await ask(fetchImpl, "fusion");
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "ok");
   assert.equal(calls, 2, "acquire and release both attempted the report");
@@ -388,12 +388,12 @@ test("routing session: the incoming x-magpie-session reaches engine.respond asyn
   const withSession = await fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "sess-plugin-1" },
-    body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "fusion", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(withSession.status, 200);
   await withSession.text();
 
-  const withoutSession = await ask(fetchImpl, "auto");
+  const withoutSession = await ask(fetchImpl, "fusion");
   assert.equal(withoutSession.status, 200);
   await withoutSession.text();
   assert.deepEqual(seen, [

@@ -53,46 +53,50 @@ async function makePlugin(t, { clockRef, options }) {
 test("unknown-id force refresh is rate-limited but a real file change refreshes immediately", async (t) => {
   assert.ok(UNKNOWN_REFRESH_MIN_INTERVAL_MS >= 500 && UNKNOWN_REFRESH_MIN_INTERVAL_MS <= 1000);
   const clockRef = { value: 100_000 };
-  const options = { leadModel: "p/lead-one", workerModel: "p/worker" };
+  const options = {};
   const { pairsFile, builds, ask } = await makePlugin(t, { clockRef, options });
 
-  // First unknown id performs the forced options reload once.
-  assert.equal((await ask("ghost")).status, 200);
-  assert.deepEqual(builds, [["p/lead-one"]]);
+  // First unknown id performs the forced options reload once, then refuses
+  // with the 400 contract: an unconfigured mode lists the configured ids.
+  const first = await ask("swarm");
+  assert.equal(first.status, 400);
+  const firstBody = await first.json();
+  assert.equal(firstBody.error.code, "weave_mode_not_configured");
+  assert.match(firstBody.error.message, /swarm 模式还没有配置/);
+  assert.match(firstBody.error.message, /已配置的调用 id：fusion/);
 
   // Options change without a file edit: inside the window the forced refresh
-  // is skipped, so repeated unknown ids never rebuild the engine.
-  options.leadModel = "p/lead-two";
+  // is skipped, so the now-configured swarm mode still refuses.
+  options.pairs = [{ id: "swarm", workflow: "swarm", lead: "p/lead-two", worker: "p/worker" }];
   clockRef.value += 100;
-  assert.equal((await ask("ghost")).status, 200);
-  assert.equal((await ask("another-ghost")).status, 200);
-  assert.equal((await ask("third-ghost")).status, 200);
-  assert.equal(builds.length, 1, "repeated unknown-id requests inside the window performed no forced refresh");
+  assert.equal((await ask("swarm")).status, 400);
+  assert.equal((await ask("swarm")).status, 400);
+  assert.equal(builds.length, 0, "refused ids never build an engine, refreshed or not");
 
   // Just before the window closes the guard still holds.
   clockRef.value = 100_000 + UNKNOWN_REFRESH_MIN_INTERVAL_MS - 1;
-  assert.equal((await ask("still-ghost")).status, 200);
-  assert.equal(builds.length, 1);
+  assert.equal((await ask("swarm")).status, 400);
+  assert.equal(builds.length, 0);
 
   // Once the interval elapses, the next unknown id forces a reload and the
-  // options change is picked up.
+  // options change is picked up: swarm now serves.
   clockRef.value = 100_000 + UNKNOWN_REFRESH_MIN_INTERVAL_MS;
-  assert.equal((await ask("ghost")).status, 200);
-  assert.equal(builds.length, 2);
-  assert.deepEqual(builds[1], ["p/lead-two"]);
+  assert.equal((await ask("swarm")).status, 200);
+  assert.deepEqual(builds, [["p/lead-two"]]);
 
-  // A real file change inside a fresh window refreshes immediately: the new
-  // "ghost" pair resolves directly through the stat change, no wait needed.
+  // A real file change inside a fresh window refreshes immediately: the file's
+  // new swarm row resolves directly through the stat change, no wait needed.
+  delete options.pairs;
   clockRef.value += 10;
   writePairsDocumentAtomic(pairsFile, {
     schemaVersion: 2,
     hot: true,
     pairs: [
-      { id: "auto", lead: LEAD, worker: WORKER },
-      { id: "ghost", lead: "p/file-lead", worker: "p/file-worker" },
+      { id: "fusion", lead: LEAD, worker: WORKER },
+      { id: "swarm", workflow: "swarm", lead: "p/file-lead", worker: "p/file-worker" },
     ],
   });
-  assert.equal((await ask("ghost")).status, 200);
-  assert.equal(builds.length, 3, "the file change was detected at the next request");
-  assert.equal(builds[2][0], "p/file-lead", "the new pair's lead is the primary route");
+  assert.equal((await ask("swarm")).status, 200);
+  assert.equal(builds.length, 2, "the file change was detected at the next request");
+  assert.equal(builds[1][0], "p/file-lead", "the file row's lead is the primary route");
 });

@@ -1,6 +1,12 @@
 <!doctype html>
-<!-- Launcher shell: panel.js authorizes Weave, then navigates to the control
-     service. The service reuses this markup for its authenticated control page. -->
+<!-- Weave mode panel: three fixed mode sections (Fusion / Swarm / Advisor).
+     The launcher shell (inside Magpie) loads the bridge + panel.js, authorizes
+     the Weave provider, then navigates to the control service. The service
+     reuses this same markup for its authenticated control page, so both pages
+     share one skeleton: structure is final from first paint, data only fills
+     it in. control-service.mjs renderUi requires the viewport meta, the
+     bridge script tag and the panel.js tag below, each exactly once, and no
+     inline script. -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -11,146 +17,388 @@
 <script src="_magpie/bridge.js"></script>
 <script src="panel.js" defer></script>
 <style>
-:root { color-scheme: light dark; --line: var(--magpie-line, ButtonBorder);
-  --muted: var(--magpie-muted, GrayText); --card: var(--magpie-card, Canvas); }
-* { box-sizing: border-box; min-width: 0; }
-body { margin: 0; padding: 12px 4px 8px; font: 13px/1.45 system-ui, sans-serif;
-  color: var(--magpie-fg, CanvasText); overflow-wrap: anywhere; }
-h2, h3, p { margin: 0; }
-button, input, select { max-width: 100%; font: inherit; border-radius: 7px; }
-button { padding: 5px 10px; white-space: normal; overflow-wrap: anywhere; }
-button:enabled, summary { cursor: pointer; }
-:focus-visible, .segment:focus-within { outline: 2px solid currentColor; outline-offset: 2px; }
-/* Magpie caps frames at 2400px. Scroll long lists locally, not past Save. */
-.panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px;
-  max-width: 720px; max-height: 2360px; overflow: auto; padding: 4px; }
-.head, .pair-head, .row, .mode-head { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; }
-.head h2 { font-size: 16px; letter-spacing: -0.01em; }
-.where, .notes, .status, .mode-state, .roles, #reopen, .linkish { font-size: 12px; color: var(--muted); }
-.tip, .mode-card, .pair-row { padding: 10px; border-radius: 10px;
-  background: var(--card); border: 1px solid var(--line); }
-.modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.mode-card { display: flex; flex-direction: column; justify-content: space-between; gap: 8px; }
-.mode-head { justify-content: space-between; gap: 2px 6px; margin-bottom: 3px; }
-.mode-head h3 { font-size: 15px; }
-.roles { margin-top: 2px; }
-.mode-links { display: grid; gap: 6px; max-height: 150px; overflow: auto; }
-.mode-link { display: grid; gap: 2px; text-align: left; padding: 6px 8px;
-  background: transparent; color: inherit; border: 1px solid var(--line); }
-.mode-link:enabled:hover, .mode-link:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
-.mode-name, .pair-name, .pair-row label { font-weight: 600; }
-.mode-action { font-size: 12px; text-decoration: underline; }
-.mode-link code, .pair-id { font-size: 12px; white-space: normal; user-select: text; }
-.pairs { display: grid; gap: 10px; max-height: 600px; overflow: auto; }
-.pair-row { display: grid; gap: 8px; scroll-margin: 4px; }
-.pair-row:focus-within { border-color: currentColor; }
-.pair-mode { padding: 1px 6px; font-weight: 600; font-size: 12px;
-  border-radius: 5px; border: 1px solid currentColor; }
-.pair-draft, #dirty { font-weight: 600; font-size: 12px; }
-.pair-delete { margin-left: auto; padding: 2px 10px; font-size: 12px; }
-.pair-workflow { border: 0; margin: 0; padding: 0; }
-.pair-workflow legend { padding: 0 0 3px; font-size: 12px; color: var(--muted); }
-.segments { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
-.segments .segment { display: flex; align-items: center; justify-content: center; gap: 5px;
-  padding: 5px 2px; border: 1px solid var(--line); border-radius: 7px; cursor: pointer; font-weight: 400; }
-.segment input { margin: 0; flex: none; }
-.segment input:checked + span { font-weight: 700; }
-.segments .segment:has(:checked) { border-color: currentColor; background: ButtonFace; color: ButtonText; }
-.pair-fields, .pair-workflow-options { display: grid; gap: 3px 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.pair-fields > label, .pair-workflow-options > label { grid-row: 1; }
-.pair-row select, .pair-row input[type="text"], .pair-row input[type="number"] { width: 100%; padding: 5px 7px; }
-.pair-row [aria-invalid="true"] { border: 2px solid currentColor; }
-.pair-error, .status.bad { font-size: 12px; font-weight: 600; color: var(--magpie-danger, #b3261e); }
-.linkish { border: none; background: none; text-decoration: underline; padding: 3px; }
-.status { flex-basis: 100%; max-height: 150px; overflow: auto; }
-.status:empty { display: none; }
-.status.ok { color: inherit; }
-.notes p { margin-top: 5px; }
-@media (prefers-color-scheme: dark) {
-  .pair-error, .status.bad { color: var(--magpie-danger, #ffb4ab); }
+/* Host tokens only; system colors and hex appear only as var() fallbacks.
+   Magpie has no danger token — errors use --magpie-red. */
+:root{--w-ink:var(--magpie-fg,CanvasText);--w-ink-2:var(--magpie-fg-2,var(--magpie-muted,GrayText));
+ --w-quiet:var(--magpie-muted,GrayText);--w-rule:var(--magpie-line,GrayText);
+ --w-field:var(--magpie-pane,var(--magpie-card,Field));--w-accent:var(--magpie-accent,Highlight);
+ --w-on-accent:var(--magpie-accent-fg,HighlightText);--w-ok:var(--magpie-green,CanvasText);
+ --w-draft:var(--magpie-amber,CanvasText);--w-bad:var(--magpie-red,CanvasText);
+ --w-font:var(--magpie-font,system-ui,sans-serif);--w-code:var(--magpie-code,ui-monospace,monospace);
+ --w-display:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;
+ --w-tint:transparent;--w-ring:var(--w-accent)}
+@supports (color:color-mix(in srgb,red 50%,transparent)){
+ :root{--w-tint:color-mix(in srgb,var(--w-ink) 4%,transparent);
+  --w-ring:color-mix(in srgb,var(--w-accent) 22%,transparent)}
+ html[data-magpie-wall]{--w-rule:color-mix(in srgb,var(--w-ink) 14%,transparent);
+  /* Raw amber on the wallpaper card mix falls under 4.5:1: pull the draft
+     ink 35% toward the foreground when a wallpaper is up. */
+  --w-draft:color-mix(in srgb,var(--magpie-amber,CanvasText) 65%,var(--w-ink))}
+ /* 4% of a light ink on a dark card is barely visible; raise it in dark. */
+ html[data-theme="dark"]{--w-tint:color-mix(in srgb,var(--w-ink) 7%,transparent)}}
+/* Over a wallpaper muted text is not re-inked by the host: use fg-2 there. */
+html[data-magpie-wall]{--w-quiet:var(--w-ink-2)}
+html,body{margin:0;padding:0;background:transparent}
+body{font:13px/1.45 var(--w-font);color:var(--w-ink)}
+*,*::before,*::after{box-sizing:border-box;min-width:0}
+h3,p{margin:0}
+button,select,input,summary{font:inherit;color:inherit}
+button:enabled,summary{cursor:pointer}
+select:focus-visible,input:focus-visible,button:focus-visible,summary:focus-visible,a:focus-visible{
+ outline:2px solid var(--w-accent);outline-offset:2px}
+[hidden]{display:none!important}
+
+.panel{max-width:720px;padding:2px}
+.intro{padding:2px 6px 8px;font-size:12px;color:var(--w-quiet)}
+.foreign{padding:12px 6px;font-size:12px;color:var(--w-ink-2)}
+
+/* A banner is a ruled row above Fusion. */
+.banner{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;
+ padding:9px 16px;border-bottom:1px solid var(--w-rule);font-size:12px}
+.banner-glyph{color:var(--w-bad);font-weight:700;flex:none}
+.banner[data-kind="info"] .banner-glyph{color:var(--w-quiet)}
+.banner-text{margin:0;flex:1 1 200px;color:var(--w-ink)}
+.banner-action{flex:none}
+.banner-reopen{flex:none;color:var(--w-accent)}
+
+/* The vertical ruled stack of mode editors. */
+.modes{border-top:1px solid var(--w-rule)}
+.mode{position:relative;padding:14px 16px;border-bottom:1px solid var(--w-rule)}
+.mode:focus-within{background:var(--w-tint)}
+.rail{position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--w-accent);
+ transform:scaleY(0);transform-origin:top}
+.mode[data-rail="1"] .rail{transform:scaleY(1)}
+.mode[data-state="error"] .rail{background:var(--w-bad);transform:scaleY(1)}
+.rail.rail-in{animation:rail-in 240ms ease-out}
+@keyframes rail-in{from{transform:scaleY(0)}to{transform:scaleY(1)}}
+
+.mode-head{display:flex;align-items:baseline;gap:3px 8px;flex-wrap:wrap}
+.mark{width:18px;height:18px;flex:none;align-self:center;color:var(--w-ink-2)}
+.mode-name{font:600 15px/1.3 var(--w-display);letter-spacing:0}
+.purpose{flex:1 1 140px;font-size:12px;color:var(--w-quiet)}
+.chip{display:inline-flex;align-items:center;gap:5px;flex:none;
+ font-size:12px;color:var(--w-quiet)}
+.chip-glyph{width:12px;height:12px;flex:none}
+.chip-glyph .g{opacity:0;transition:opacity 160ms ease}
+.chip[data-chip="loading"] .g-open,.chip[data-chip="unconfigured"] .g-ring,
+.chip[data-chip="draft"] .g-half,.chip[data-chip="saved"] .g-disc,
+.chip[data-chip="disabled"] .g-bars,.chip[data-chip="error"] .g-x,
+.chip[data-chip="unavailable"] .g-dashed{opacity:1}
+.chip[data-chip="draft"]{color:var(--w-draft)}
+.chip[data-chip="saved"]{color:var(--w-accent)}
+.chip[data-chip="error"] .chip-glyph{color:var(--w-bad)}
+.chip-note{font-size:12px;color:inherit}
+.chip-note::before{content:"· "}
+.switch-wrap{display:inline-flex;align-items:center;gap:6px;flex:none;margin-left:auto}
+.switch-label{font-size:12px;color:var(--w-ink-2)}
+
+/* 28×16 pill on a ≥24px tall target. Off-state borders use --w-quiet so the
+   track stays ≥3:1 against the field fill. */
+.switch{width:28px;height:24px;min-height:24px;padding:0;border:0;background:transparent;
+ display:inline-flex;align-items:center;flex:none}
+.sw-track{display:block;width:28px;height:16px;border-radius:8px;background:var(--w-field);
+ border:1px solid var(--w-quiet);position:relative;
+ transition:background-color 180ms cubic-bezier(.2,.8,.2,1),border-color 180ms cubic-bezier(.2,.8,.2,1)}
+.sw-thumb{position:absolute;left:1px;top:1px;width:12px;height:12px;border-radius:50%;
+ background:var(--w-quiet);
+ transition:transform 180ms cubic-bezier(.2,.8,.2,1),background-color 180ms cubic-bezier(.2,.8,.2,1)}
+.switch[aria-checked="true"] .sw-track{background:var(--w-accent);border-color:var(--w-accent)}
+.switch[aria-checked="true"] .sw-thumb{transform:translateX(12px);background:var(--w-on-accent)}
+.switch:disabled{opacity:.6}
+
+.callid-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px}
+.callid-label{font-size:12px;color:var(--w-ink-2)}
+.callid{font-size:12px;font-family:var(--w-code);color:var(--w-ink);user-select:text}
+.tag{font-size:11px;color:var(--w-quiet);border:1px solid var(--w-rule);border-radius:4px;padding:0 5px}
+.copy{display:inline-flex;align-items:center;gap:4px;font-size:12px}
+.copy-check{display:inline-block;width:1em;opacity:0;transform:scale(.55);color:var(--w-ok);
+ transition:opacity 160ms ease}
+.copy.done .copy-check{animation:copy-pop 260ms cubic-bezier(.2,.8,.2,1) forwards}
+@keyframes copy-pop{0%{opacity:0;transform:scale(.55)}60%{opacity:1;transform:scale(1.16)}
+ 100%{opacity:1;transform:scale(1)}}
+
+.fields{display:grid;grid-template-columns:repeat(2,minmax(200px,1fr));gap:6px 12px;margin-top:8px}
+.field{display:flex;flex-direction:column;gap:2px}
+.flabel{font-size:12px;color:var(--w-ink-2)}
+.hint{font-size:11px;color:var(--w-ink-2)}
+.picker{display:block}
+select,input[type="text"],input[type="number"]{width:100%;height:27px;padding:3px 7px;
+ font-size:12.5px;color:var(--w-ink);background:var(--w-field);
+ border:1px solid var(--w-rule);border-radius:7px}
+input.num{width:72px}
+select:disabled,input:disabled{color:var(--w-ink-2);opacity:1}
+select:focus-visible,input:focus-visible{border-color:var(--w-accent);box-shadow:0 0 0 3px var(--w-ring)}
+.field select[aria-invalid="true"],.field input[aria-invalid="true"]{border:1.5px solid var(--w-bad)}
+button{min-height:27px;min-width:24px;padding:3px 10px;font-size:12.5px;color:var(--w-ink);
+ background:var(--w-field);border:1px solid var(--w-rule);border-radius:6px}
+button:disabled{opacity:.55;cursor:default}
+
+.err{font-size:12px;color:var(--w-ink-2)}
+.err:not([hidden]){animation:err-in 180ms ease-out}
+@keyframes err-in{from{opacity:0;transform:translateY(-2px)}to{opacity:1;transform:none}}
+
+.mode-foot{display:flex;align-items:flex-start;gap:8px;margin-top:8px}
+.opts{flex:1 1 auto}
+.opts summary{display:flex;align-items:baseline;gap:8px;min-height:24px;padding:3px 0;
+ font-size:12px;color:var(--w-ink-2);border-radius:6px}
+.opts-title{font-weight:600}
+.opts-values{color:var(--w-quiet)}
+.opts-body{padding:2px 0 4px;display:grid;grid-template-columns:repeat(2,minmax(200px,1fr));gap:6px 12px}
+.opts[open] .opts-body{animation:opts-in 240ms ease-out}
+@keyframes opts-in{from{opacity:0;transform:translateY(4px);filter:blur(2px)}
+ to{opacity:1;transform:none;filter:none}}
+.clear{flex:none;margin-left:auto;font-size:12px}
+
+.foot{padding:10px 16px}
+.dirty{display:flex;align-items:center;gap:6px;min-height:18px;margin-bottom:6px;
+ font-size:12px;color:var(--w-ink);visibility:hidden}
+.dirty.on{visibility:visible}
+.dirty-glyph{color:var(--w-draft)}
+.actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+#save[aria-disabled="true"]{opacity:.55}
+#save.primary-on{background:var(--w-accent);border-color:var(--w-accent);color:var(--w-on-accent);opacity:1}
+.confirm{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;font-size:12px}
+.confirm-text{flex:1 1 200px;color:var(--w-ink)}
+.status{min-height:18px;font-size:12px;color:var(--w-ink-2)}
+.notes{padding:6px 16px 12px;font-size:12px;color:var(--w-quiet)}
+.notes summary{display:list-item;min-height:24px;padding:3px 0;color:var(--w-ink-2);border-radius:6px}
+.notes p{margin-top:6px}
+
+/* First reveal (launcher only; panel.js adds .reveal then .revealed once). */
+.reveal .mode{opacity:0;transform:translateY(6px);filter:blur(3px)}
+.reveal.revealed .mode{opacity:1;transform:none;filter:none;
+ transition:opacity 320ms cubic-bezier(.23,1,.32,1),transform 320ms cubic-bezier(.23,1,.32,1),
+ filter 320ms cubic-bezier(.23,1,.32,1)}
+.reveal.revealed .mode:nth-child(2){transition-delay:40ms}
+.reveal.revealed .mode:nth-child(3){transition-delay:80ms}
+
+/* Medium: the header wraps; fields stay two columns of ≥200px. */
+@media (max-width:559px){
+ .mode{padding:12px 14px}
+ .purpose{flex-basis:100%;order:5}
+ .fields,.opts-body{grid-template-columns:repeat(2,minmax(200px,1fr))}
 }
-@media (max-width: 499px) {
-  .modes { grid-template-columns: minmax(0, 1fr); gap: 6px; }
-  .mode-card { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); align-items: center; padding: 7px; }
-  .mode-links { max-height: 112px; }
-  .pair-fields, .pair-workflow-options { grid-template-columns: minmax(0, 1fr); }
-  .pair-fields > label, .pair-workflow-options > label { grid-row: auto; }
+/* Narrow: one column; the mark no longer indents the body; footer buttons on
+   their own row. */
+@media (max-width:379px){
+ .mode{padding:10px 12px}
+ .fields,.opts-body{grid-template-columns:minmax(0,1fr)}
+ .actions{justify-content:stretch}
+ .actions button{flex:1 1 auto}
+ .banner,.foot{padding-left:12px;padding-right:12px}
+ .notes{padding-left:12px;padding-right:12px}
 }
-@media (max-width: 299px) {
-  .mode-card, .segments { grid-template-columns: minmax(0, 1fr); }
-  .segments .segment { justify-content: flex-start; padding-left: 6px; }
+@media (prefers-reduced-motion:reduce){
+ .reveal .mode{transform:none;filter:none}
+ .reveal.revealed .mode{transition:opacity 120ms linear;transition-delay:0s}
+ .chip-glyph .g{transition:none}
+ .opts[open] .opts-body{animation:none}
+ .err:not([hidden]){animation:none}
+ .sw-track,.sw-thumb{transition:none}
+ .rail.rail-in{animation:none}
+ .copy.done .copy-check{animation:none}
+ .copy-check{transition:none}
 }
-[hidden] { display: none !important; }
 </style>
 </head>
 <body>
-<section class="panel" aria-labelledby="fusion-title">
-  <div class="head">
-    <h2 id="fusion-title">Weave</h2>
-    <span class="where" id="where" hidden></span>
+<main class="panel" id="panel" lang="zh-CN">
+  <p class="intro" id="intro">启用并保存后，在本供应商页点「重新获取模型」，再按调用 id 选用。</p>
+  <p class="foreign" id="foreign" hidden>此面板只管理 Weave 供应商的模式。</p>
+
+  <div class="banner" id="banner" hidden>
+    <span class="banner-glyph" id="banner-glyph" aria-hidden="true">×</span>
+    <p class="banner-text" id="banner-text"></p>
+    <button type="button" class="banner-action" id="banner-action" hidden></button>
+    <a class="banner-reopen" id="reopen" hidden>返回 Magpie 重新打开</a>
   </div>
 
-  <p class="tip" id="foreign" hidden></p>
-
-  <div class="modes" id="workflow-cards" role="group" aria-label="协作模式与调用 id" hidden>
-    <section class="mode-card" aria-labelledby="mode-fusion">
-      <div>
-        <div class="mode-head"><h3 id="mode-fusion">Fusion</h3><span class="mode-state" id="state-fusion">加载中</span></div>
-        <p>日常委派，分工执行与验收</p>
-        <p class="roles">Lead + Sidekick</p>
+  <div class="modes" id="modes">
+    <section class="mode" id="mode-fusion" data-state="loading" aria-labelledby="mode-name-fusion">
+      <span class="rail" aria-hidden="true"></span>
+      <header class="mode-head">
+        <svg class="mark" viewBox="0 0 18 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 5c5 0 9 8 14 8"/><path d="M2 13c5 0 9-8 14-8"/></svg>
+        <h3 class="mode-name" id="mode-name-fusion">Fusion</h3>
+        <p class="purpose">日常委派，分工执行与验收</p>
+        <span class="chip" id="chip-fusion" data-chip="loading">
+          <svg class="chip-glyph" viewBox="0 0 18 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle class="g g-ring" cx="9" cy="9" r="6.5"/><path class="g g-open" d="M15.5 9a6.5 6.5 0 1 1-3.2-5.6"/><path class="g g-half" d="M9 2.5a6.5 6.5 0 0 0 0 13z" fill="currentColor" stroke="none"/><circle class="g g-disc" cx="9" cy="9" r="6.5" fill="currentColor" stroke="none"/><path class="g g-bars" d="M6.5 4v10M11.5 4v10"/><path class="g g-x" d="M5 5l8 8M13 5l-8 8"/><circle class="g g-dashed" cx="9" cy="9" r="6.5" stroke-dasharray="2.5 2.2"/></svg>
+          <span class="chip-text">加载中</span>
+        </span>
+        <span class="chip-note" id="chip-note-fusion" hidden></span>
+        <span class="switch-wrap">
+          <span class="switch-label">启用</span>
+          <button type="button" class="switch" id="switch-fusion" role="switch" aria-checked="false" aria-label="启用 Fusion" disabled><span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span></button>
+        </span>
+      </header>
+      <div class="callid-row">
+        <span class="callid-label">调用 id</span>
+        <code class="callid" id="callid-fusion">weave/fusion</code>
+        <span class="tag" id="tag-fusion" hidden>未注册</span>
+        <button type="button" class="copy" id="copy-fusion" aria-label="复制调用 id weave/fusion"><span class="copy-check" aria-hidden="true">✓</span><span class="copy-label">复制</span></button>
       </div>
-      <div class="mode-links" id="links-fusion" hidden></div>
-      <button type="button" id="create-fusion" aria-describedby="state-fusion" disabled>一键创建 Fusion</button>
-    </section>
-    <section class="mode-card" aria-labelledby="mode-swarm">
-      <div>
-        <div class="mode-head"><h3 id="mode-swarm">Swarm</h3><span class="mode-state" id="state-swarm">加载中</span></div>
-        <p>拆分任务，多路并行协作</p>
-        <p class="roles">协调者 + 工人</p>
+      <div class="fields">
+        <div class="field">
+          <label class="flabel" for="lead-fusion">Lead</label>
+          <span class="picker"><select id="lead-fusion" data-mode="fusion" data-role="lead" disabled><option value="">加载中…</option></select></span>
+          <p class="hint">处理日常请求、安排工作并审查结果</p>
+          <p class="err" id="err-lead-fusion" hidden></p>
+        </div>
+        <div class="field">
+          <label class="flabel" for="worker-fusion">Sidekick</label>
+          <span class="picker"><select id="worker-fusion" data-mode="fusion" data-role="worker" disabled><option value="">（未设置——与 Lead 相同）</option></select></span>
+          <p class="hint">执行委派的任务；留空则与 Lead 相同</p>
+          <p class="err" id="err-worker-fusion" hidden></p>
+        </div>
       </div>
-      <div class="mode-links" id="links-swarm" hidden></div>
-      <button type="button" id="create-swarm" aria-describedby="state-swarm" disabled>一键创建 Swarm</button>
-    </section>
-    <section class="mode-card" aria-labelledby="mode-advisor">
-      <div>
-        <div class="mode-head"><h3 id="mode-advisor">Advisor</h3><span class="mode-state" id="state-advisor">加载中</span></div>
-        <p>主模型动手，顾问只读审阅</p>
-        <p class="roles">主模型 + 顾问</p>
+      <div class="mode-foot">
+        <details class="opts" id="opts-fusion" hidden>
+          <summary id="opts-sum-fusion"><span class="opts-title">工作流选项</span><span class="opts-values" id="opts-values-fusion"></span></summary>
+          <div class="opts-body"></div>
+        </details>
+        <button type="button" class="clear" id="clear-fusion" data-mode="fusion" disabled>清空此模式</button>
       </div>
-      <div class="mode-links" id="links-advisor" hidden></div>
-      <button type="button" id="create-advisor" aria-describedby="state-advisor" disabled>一键创建 Advisor</button>
+    </section>
+
+    <section class="mode" id="mode-swarm" data-state="loading" aria-labelledby="mode-name-swarm">
+      <span class="rail" aria-hidden="true"></span>
+      <header class="mode-head">
+        <svg class="mark" viewBox="0 0 18 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 9h5"/><path d="M7 9c3 0 4-5 9-5"/><path d="M7 9h9"/><path d="M7 9c3 0 4 5 9 5"/><circle cx="7" cy="9" r="1.8" fill="currentColor" stroke="none"/></svg>
+        <h3 class="mode-name" id="mode-name-swarm">Swarm</h3>
+        <p class="purpose">拆分任务，多路并行协作</p>
+        <span class="chip" id="chip-swarm" data-chip="loading">
+          <svg class="chip-glyph" viewBox="0 0 18 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle class="g g-ring" cx="9" cy="9" r="6.5"/><path class="g g-open" d="M15.5 9a6.5 6.5 0 1 1-3.2-5.6"/><path class="g g-half" d="M9 2.5a6.5 6.5 0 0 0 0 13z" fill="currentColor" stroke="none"/><circle class="g g-disc" cx="9" cy="9" r="6.5" fill="currentColor" stroke="none"/><path class="g g-bars" d="M6.5 4v10M11.5 4v10"/><path class="g g-x" d="M5 5l8 8M13 5l-8 8"/><circle class="g g-dashed" cx="9" cy="9" r="6.5" stroke-dasharray="2.5 2.2"/></svg>
+          <span class="chip-text">加载中</span>
+        </span>
+        <span class="chip-note" id="chip-note-swarm" hidden></span>
+        <span class="switch-wrap">
+          <span class="switch-label">启用</span>
+          <button type="button" class="switch" id="switch-swarm" role="switch" aria-checked="false" aria-label="启用 Swarm" disabled><span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span></button>
+        </span>
+      </header>
+      <div class="callid-row">
+        <span class="callid-label">调用 id</span>
+        <code class="callid" id="callid-swarm">weave/swarm</code>
+        <span class="tag" id="tag-swarm" hidden>未注册</span>
+        <button type="button" class="copy" id="copy-swarm" aria-label="复制调用 id weave/swarm"><span class="copy-check" aria-hidden="true">✓</span><span class="copy-label">复制</span></button>
+      </div>
+      <div class="fields">
+        <div class="field">
+          <label class="flabel" for="lead-swarm">协调者</label>
+          <span class="picker"><select id="lead-swarm" data-mode="swarm" data-role="lead" disabled><option value="">加载中…</option></select></span>
+          <p class="hint">拆分并分派任务</p>
+          <p class="err" id="err-lead-swarm" hidden></p>
+        </div>
+        <div class="field">
+          <label class="flabel" for="worker-swarm">工人</label>
+          <span class="picker"><select id="worker-swarm" data-mode="swarm" data-role="worker" disabled><option value="">（未设置——与协调者相同）</option></select></span>
+          <p class="hint">并行执行子任务；留空则与协调者相同</p>
+          <p class="err" id="err-worker-swarm" hidden></p>
+        </div>
+      </div>
+      <div class="mode-foot">
+        <details class="opts" id="opts-swarm">
+          <summary id="opts-sum-swarm"><span class="opts-title">工作流选项</span><span class="opts-values" id="opts-values-swarm"></span></summary>
+          <div class="opts-body">
+            <div class="field">
+              <label class="flabel" for="opt-swarm-maxWorkers">最大并发</label>
+              <input class="num" id="opt-swarm-maxWorkers" data-mode="swarm" data-option="maxWorkers" type="number" min="1" max="4" step="1" disabled>
+              <p class="hint">1–4，默认 3</p>
+              <p class="err" id="err-maxWorkers-swarm" hidden></p>
+            </div>
+            <div class="field">
+              <label class="flabel" for="opt-swarm-verifierModel">验证者模型</label>
+              <span class="picker"><select id="opt-swarm-verifierModel" data-mode="swarm" data-option="verifierModel" disabled><option value="">（同工人）</option></select></span>
+              <p class="hint">留空则与工人相同</p>
+              <p class="err" id="err-verifierModel-swarm" hidden></p>
+            </div>
+          </div>
+        </details>
+        <button type="button" class="clear" id="clear-swarm" data-mode="swarm" disabled>清空此模式</button>
+      </div>
+    </section>
+
+    <section class="mode" id="mode-advisor" data-state="loading" aria-labelledby="mode-name-advisor">
+      <span class="rail" aria-hidden="true"></span>
+      <header class="mode-head">
+        <svg class="mark" viewBox="0 0 18 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 12h14"/><path d="M4 12c1-6 9-6 10 0" stroke-dasharray="2 2.2"/></svg>
+        <h3 class="mode-name" id="mode-name-advisor">Advisor</h3>
+        <p class="purpose">主模型动手，顾问只读审阅</p>
+        <span class="chip" id="chip-advisor" data-chip="loading">
+          <svg class="chip-glyph" viewBox="0 0 18 18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle class="g g-ring" cx="9" cy="9" r="6.5"/><path class="g g-open" d="M15.5 9a6.5 6.5 0 1 1-3.2-5.6"/><path class="g g-half" d="M9 2.5a6.5 6.5 0 0 0 0 13z" fill="currentColor" stroke="none"/><circle class="g g-disc" cx="9" cy="9" r="6.5" fill="currentColor" stroke="none"/><path class="g g-bars" d="M6.5 4v10M11.5 4v10"/><path class="g g-x" d="M5 5l8 8M13 5l-8 8"/><circle class="g g-dashed" cx="9" cy="9" r="6.5" stroke-dasharray="2.5 2.2"/></svg>
+          <span class="chip-text">加载中</span>
+        </span>
+        <span class="chip-note" id="chip-note-advisor" hidden></span>
+        <span class="switch-wrap">
+          <span class="switch-label">启用</span>
+          <button type="button" class="switch" id="switch-advisor" role="switch" aria-checked="false" aria-label="启用 Advisor" disabled><span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span></button>
+        </span>
+      </header>
+      <div class="callid-row">
+        <span class="callid-label">调用 id</span>
+        <code class="callid" id="callid-advisor">weave/advisor</code>
+        <span class="tag" id="tag-advisor" hidden>未注册</span>
+        <button type="button" class="copy" id="copy-advisor" aria-label="复制调用 id weave/advisor"><span class="copy-check" aria-hidden="true">✓</span><span class="copy-label">复制</span></button>
+      </div>
+      <div class="fields">
+        <div class="field">
+          <label class="flabel" for="lead-advisor">主模型</label>
+          <span class="picker"><select id="lead-advisor" data-mode="advisor" data-role="lead" disabled><option value="">加载中…</option></select></span>
+          <p class="hint">执行任务</p>
+          <p class="err" id="err-lead-advisor" hidden></p>
+        </div>
+        <div class="field">
+          <label class="flabel" for="worker-advisor">顾问</label>
+          <span class="picker"><select id="worker-advisor" data-mode="advisor" data-role="worker" disabled><option value="">（未设置——与主模型相同）</option></select></span>
+          <p class="hint">只读审阅；留空则与主模型相同</p>
+          <p class="err" id="err-worker-advisor" hidden></p>
+        </div>
+      </div>
+      <div class="mode-foot">
+        <details class="opts" id="opts-advisor">
+          <summary id="opts-sum-advisor"><span class="opts-title">工作流选项</span><span class="opts-values" id="opts-values-advisor"></span></summary>
+          <div class="opts-body">
+            <div class="field">
+              <label class="flabel" for="opt-advisor-mode">咨询方式</label>
+              <select id="opt-advisor-mode" data-mode="advisor" data-option="mode" disabled>
+                <option value="on_demand">按需</option>
+                <option value="proactive">定期</option>
+              </select>
+              <p class="err" id="err-mode-advisor" hidden></p>
+            </div>
+            <div class="field">
+              <label class="flabel" for="opt-advisor-reviewEverySteps">每 N 步审阅一次</label>
+              <input class="num" id="opt-advisor-reviewEverySteps" data-mode="advisor" data-option="reviewEverySteps" type="number" min="1" max="50" step="1" disabled>
+              <p class="hint">1–50，默认 10；仅「定期」使用</p>
+              <p class="err" id="err-reviewEverySteps-advisor" hidden></p>
+            </div>
+          </div>
+        </details>
+        <button type="button" class="clear" id="clear-advisor" data-mode="advisor" disabled>清空此模式</button>
+      </div>
     </section>
   </div>
 
-  <p id="intro">选择组合即可定位编辑。每条组合可选 Fusion / Swarm / Advisor 工作流，没有内置默认组合。草稿尚未生效，请先「保存组合」。在 Magpie 的 Weave 供应商页点「重新获取模型」，再按组合名或调用 id（如 weave/&lt;组合 id&gt;）选择。</p>
-  <p class="tip" id="feed-note" hidden></p>
+  <footer class="foot" id="foot">
+    <p class="dirty" id="dirty"><span class="dirty-glyph" aria-hidden="true">◐</span>有未保存的更改：<span id="dirty-modes"></span></p>
+    <div class="actions" id="actions">
+      <button type="button" id="discard" hidden>放弃更改</button>
+      <button type="button" class="primary" id="save" aria-disabled="true">保存 Weave 模式</button>
+    </div>
+    <div class="confirm" id="confirm" hidden>
+      <p class="confirm-text" id="confirm-text">放弃所有未保存的更改，并从 pairs.json 重新读取？</p>
+      <button type="button" id="confirm-keep">保留更改</button>
+      <button type="button" id="confirm-discard">放弃并重新读取</button>
+    </div>
+    <p class="status" id="status" role="status" aria-live="polite"></p>
+  </footer>
 
-  <!-- The rows are rendered by panel.js (CSP has no inline script). -->
-  <div id="pairs-list" class="pairs"></div>
-
-  <div class="row">
-    <button type="button" id="add-pair" disabled>＋ 新建组合</button>
-    <button type="button" id="save" disabled>保存组合</button>
-    <span id="dirty" hidden>有未保存的更改</span>
-    <button type="button" id="reset-pairs" class="linkish" hidden disabled>回到 pairs.json</button>
-    <button type="button" id="retry" hidden disabled>重试加载</button>
-    <a id="reopen" hidden>返回 Magpie 重新打开</a>
-    <span class="status" id="status" role="status" aria-live="polite">正在加载组合与模型…</span>
-  </div>
-  <div class="row tip" id="reset-confirm" role="group" aria-labelledby="reset-question" hidden>
-    <p id="reset-question">重置会放弃所有未保存的更改，确定继续？</p>
-    <button type="button" id="cancel-reset" disabled>保留草稿</button>
-    <button type="button" id="discard-reset" disabled>放弃草稿并重置</button>
-  </div>
-
-  <details class="notes" id="tip">
-    <summary>选模型与保存提示</summary>
-    <p>Fusion：选择 Lead 和 Sidekick。Lead 处理日常请求、安排工作并审查结果；Sidekick 执行委派的任务。</p>
-    <p>省钱提示：Lead 选强模型，Sidekick 选便宜得多的模型。Swarm 可设置工人并发数和验证者，Advisor 可按需或定期咨询顾问。</p>
-    <p>新建与删除先记在本地，「保存组合」才落盘。热保存后下一条请求生效，进行中的请求沿用原组合，不重启 Magpie；仅旧版保存会重启宿主。</p>
-    <p id="delete-note">已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到当前第一个可用组合。</p>
+  <details class="notes" id="notes">
+    <summary id="notes-sum">说明</summary>
+    <p>省钱：Lead、协调者、主模型选强模型；Sidekick、工人、顾问选便宜得多的模型。</p>
+    <p>更改先记在本页，点「保存 Weave 模式」才写入。保存后下一条请求生效，进行中的请求沿用原设置，不重启 Magpie。</p>
+    <p>停用或未配置的模式不会注册；还在用旧调用 id 的请求会收到明确的报错，提示改用哪个 id。</p>
     <p>没有独立的上下文压缩模型：压缩由客户端按声明的上下文上限驱动。</p>
   </details>
-</section>
+</main>
 </body>
 </html>

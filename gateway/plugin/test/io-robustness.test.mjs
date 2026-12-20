@@ -3,7 +3,7 @@
 //   - invalid servicePort fails fast without retrying;
 //   - EADDRINUSE on a non-Fusion owner rewrites online metadata to disabled;
 //   - options-only edits reload known pairs and rebuild engines;
-//   - route derivation notices are emitted once per pair state;
+//   - the route cache is stable per pair state and options edits reroute;
 //   - dispose drains active requests with a bounded deadline and aborts turns;
 //   - onSettled releases leases even when a response body is never consumed;
 //   - SSE sink boundary fixes (writeHead after destroy/end, late JSON error head);
@@ -32,7 +32,7 @@ function tempDir(t) {
 }
 
 function hotDoc(lead = LEAD, worker = WORKER, extra = []) {
-  return { schemaVersion: 2, hot: true, pairs: [{ id: "auto", lead, worker }, ...extra] };
+  return { schemaVersion: 2, hot: true, pairs: [{ id: "fusion", lead, worker }, ...extra] };
 }
 
 async function installedFetch(plugin) {
@@ -40,7 +40,7 @@ async function installedFetch(plugin) {
   return installed.fetch;
 }
 
-const ask = (fetchImpl, model = "auto") =>
+const ask = (fetchImpl, model = "fusion") =>
   fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
@@ -97,7 +97,7 @@ test("control metadata write failures never reject plugin creation, hot save or 
     method: "POST",
     headers: { "content-type": "application/json", "x-fusion-token": service.token },
     body: JSON.stringify({
-      pairs: [{ id: "auto", lead: "p/new-lead", worker: "p/new-worker" }],
+      pairs: [{ id: "fusion", lead: "p/new-lead", worker: "p/new-worker" }],
       expectedRevision: readPairsRevision(pairsFile),
     }),
   });
@@ -215,15 +215,15 @@ test("options-only change reloads a known pair and rebuilds its engine", async (
   );
   t.after(() => plugin.dispose());
   const fetchImpl = await installedFetch(plugin);
-  const first = await ask(fetchImpl, "auto");
+  const first = await ask(fetchImpl, "fusion");
   assert.equal(await first.text(), "ok");
   assert.deepEqual(builds, [["opt/one"]]);
 
   optionLead = "opt/two";
   optionWorker = "opt/w2";
-  const second = await ask(fetchImpl, "auto");
+  const second = await ask(fetchImpl, "fusion");
   assert.equal(await second.text(), "ok");
-  assert.deepEqual(builds, [["opt/one"], ["opt/two"]], "the options-only change rebuilt the known auto pair");
+  assert.deepEqual(builds, [["opt/one"], ["opt/two"]], "the options-only change rebuilt the known fusion pair");
   assert.equal(closed, 1, "the replaced engine was retired and closed");
 });
 
@@ -260,40 +260,36 @@ test("options-only pairs array change rebuilds the engine and direct options win
   );
   t.after(() => plugin.dispose());
   const fetchImpl = await installedFetch(plugin);
-  assert.equal(await (await ask(fetchImpl, "auto")).text(), "ok");
+  assert.equal(await (await ask(fetchImpl, "fusion")).text(), "ok");
   assert.deepEqual(builds, [["direct/lead"]], "direct options outrank magpie.option");
 
   options.leadModel = "direct/two";
-  assert.equal(await (await ask(fetchImpl, "auto")).text(), "ok");
+  assert.equal(await (await ask(fetchImpl, "fusion")).text(), "ok");
   assert.deepEqual(builds, [["direct/lead"], ["direct/two"]]);
 
   options.pairs = [
     { id: "auto", lead: "pairs/lead", worker: "pairs/worker" },
-    { id: "beta", lead: "pairs/beta", worker: "pairs/worker" },
+    { id: "beta", workflow: "swarm", lead: "pairs/beta", worker: "pairs/worker" },
   ];
-  assert.equal(await (await ask(fetchImpl, "beta")).text(), "ok");
-  assert.deepEqual(builds[2], ["pairs/beta", "pairs/lead"], "the options pairs array created beta with a derived fallback");
+  assert.equal(await (await ask(fetchImpl, "swarm")).text(), "ok");
+  assert.deepEqual(builds[2], ["pairs/beta"], "the options pairs array created swarm with exactly its own lead route");
 });
 
-test("route derivation notices are emitted once per pair state and reused across requests", async (t) => {
+test("route cache is stable per pair state and an options edit produces the new route list", async (t) => {
   const dir = tempDir(t);
   const pairsFile = path.join(dir, "pairs.json");
   fs.writeFileSync(
     pairsFile,
     JSON.stringify({
-      pairs: [
-        { id: "auto", lead: "x/same", worker: "x/w" },
-        { id: "beta", lead: "x/same", worker: "x/w" },
-      ],
+      pairs: [{ id: "auto", lead: "x/same", worker: "x/w", leadFallbacks: ["x/fb1"] }],
     }),
     "utf8",
   );
-  const logs = [];
   const builds = [];
   const options = { leadModel: "x/same", workerModel: "x/w" };
   const plugin = await FusionPlugin(
     {
-      magpie: { log: (line) => logs.push(line) },
+      magpie: { log() {} },
       pairsFile,
       pairsFeedFile: path.join(dir, "pairs.js"),
       modelsCatalogFile: path.join(dir, "models.js"),
@@ -308,18 +304,15 @@ test("route derivation notices are emitted once per pair state and reused across
   );
   t.after(() => plugin.dispose());
   const fetchImpl = await installedFetch(plugin);
-  const noticeCount = () => logs.filter((line) => /自己的 lead/.test(line)).length;
-  const initial = noticeCount();
-  assert.ok(initial >= 2, "startup computed the derived routes once per pair");
   for (let i = 0; i < 3; i += 1) {
-    assert.equal(await (await ask(fetchImpl, "auto")).text(), "ok");
+    assert.equal(await (await ask(fetchImpl, "fusion")).text(), "ok");
   }
-  assert.equal(noticeCount(), initial, "repeated requests never replay derivation notices");
   assert.equal(builds.length, 1, "the cached routes keep the engine cache key stable");
+  assert.deepEqual(builds[0], ["x/same", "x/fb1"], "routes are the own lead plus its explicit fallbacks");
 
   options.leadModel = "x/other";
-  assert.equal(await (await ask(fetchImpl, "auto")).text(), "ok");
-  assert.deepEqual(builds.at(-1), ["x/other", "x/same"], "the options edit produced the new derived route list");
+  assert.equal(await (await ask(fetchImpl, "fusion")).text(), "ok");
+  assert.deepEqual(builds.at(-1), ["x/other", "x/fb1"], "the options edit produced the new route list (fallbacks stay the file's)");
 });
 
 // ---- dispose / lease lifecycle --------------------------------------------
@@ -356,7 +349,7 @@ test("dispose drains with a bounded deadline, force-closes, rejects new requests
     {},
   );
   const fetchImpl = await installedFetch(plugin);
-  const active = await ask(fetchImpl, "auto");
+  const active = await ask(fetchImpl, "fusion");
   assert.equal(active.status, 200);
 
   const started = Date.now();
@@ -366,7 +359,7 @@ test("dispose drains with a bounded deadline, force-closes, rejects new requests
   assert.ok(elapsed < 1_000, `dispose was bounded (${elapsed}ms)`);
   assert.equal(closes, 1, "an active legacy engine is force-closed at the deadline");
 
-  const rejected = await ask(fetchImpl, "auto");
+  const rejected = await ask(fetchImpl, "fusion");
   assert.equal(rejected.status, 503, "a disposed plugin rejects new requests");
   const rejectedBody = await rejected.json();
   assert.equal(rejectedBody.type, "error");
@@ -420,9 +413,9 @@ test("onSettled releases the lease once when the turn settles even if the body i
   );
   t.after(() => plugin.dispose());
   const fetchImpl = await installedFetch(plugin);
-  const active = await ask(fetchImpl, "auto");
+  const active = await ask(fetchImpl, "fusion");
   assert.equal(active.status, 200);
-  assert.deepEqual(reports, [{ auto: 50 }]);
+  assert.deepEqual(reports, [{ fusion: 50 }]);
 
   writePairsDocumentAtomic(pairsFile, hotDoc("p/new-lead", "p/new-worker"));
   await plugin.provider.models({ models: {} });
@@ -432,7 +425,7 @@ test("onSettled releases the lease once when the turn settles even if the body i
   settle();
   settle();
   assert.equal(closes, 1, "onSettled released the retired engine while the body stayed unread");
-  assert.deepEqual(reports, [{ auto: 50 }, { auto: 0 }], "repeated onSettled never double-releases");
+  assert.deepEqual(reports, [{ fusion: 50 }, { fusion: 0 }], "repeated onSettled never double-releases");
   await active.body.cancel();
   assert.equal(closes, 1);
 });
@@ -480,7 +473,7 @@ test("dispose aborts an in-flight real-engine turn and the request settles with 
     {},
   );
   const fetchImpl = await installedFetch(plugin);
-  const pending = ask(fetchImpl, "auto");
+  const pending = ask(fetchImpl, "fusion");
   await started;
   const disposeStarted = Date.now();
   await plugin.dispose();

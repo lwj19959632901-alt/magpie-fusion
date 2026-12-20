@@ -743,7 +743,7 @@ test("engine level: session-key headers feed resolveSessionKey; source is logged
 test("plugin surface: an openai request round-trips chat.completion through providerFetch", async (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "pairs.json");
-  fs.writeFileSync(file, JSON.stringify({ pairs: [{ id: "auto", lead: "x/a", worker: "x/w", clientLabel: "acme-ide" }] }), "utf8");
+  fs.writeFileSync(file, JSON.stringify({ pairs: [{ id: "fusion", lead: "x/a", worker: "x/w", clientLabel: "acme-ide" }] }), "utf8");
   usePairsFile(t, file);
   const llm = textLlm("openai surface answer");
   const plugin = await FusionPlugin(
@@ -760,7 +760,7 @@ test("plugin surface: an openai request round-trips chat.completion through prov
     method: "POST",
     headers: { "content-type": "application/json", "x-fusion-session": "oa-surf-1", "x-fusion-client": "acme-ide" },
     body: JSON.stringify({
-      model: "auto",
+      model: "fusion",
       stream: false,
       max_completion_tokens: 64,
       user: "tenant-42",
@@ -780,7 +780,7 @@ test("plugin surface: an openai request round-trips chat.completion through prov
   const res2 = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "anthropic-surf-1" },
-    body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "fusion", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   const body2 = await res2.json();
   assert.equal(body2.type, "message", "anthropic requests keep the anthropic shape through the same code path");

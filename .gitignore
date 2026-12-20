@@ -31,3 +31,6 @@ Thumbs.db
 gateway/plugin/models.js
 gateway/plugin/pairs.js
 gateway/plugin/.generated/
+
+# The Weave panel visual harness writes screenshots and report.json here.
+gateway/plugin/test/visual/out/

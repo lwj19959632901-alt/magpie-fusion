@@ -65,8 +65,8 @@ after(() => {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.21.1");
-  assert.equal(rootManifest.version, "0.21.1");
+  assert.equal(manifest.version, "0.22.0");
+  assert.equal(rootManifest.version, "0.22.0");
   assert.equal(manifest.name, "magpie-fusion");
   assert.equal(manifest.type, "module");
   assert.equal(manifest.main, "./index.mjs");
@@ -174,18 +174,21 @@ test("keyless loader: no account returns {}, an account returns the sentinel fet
   assert.equal(typeof installed.fetch, "function");
 });
 
-test("plugin fetch without leadModel returns a clear 400 instead of connecting anywhere", async () => {
+test("plugin fetch without any configured mode refuses with the 400 contract instead of connecting anywhere", async () => {
   const plugin = await FusionPlugin({ magpie: {} }, {});
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "s1" },
-    body: JSON.stringify({ model: "auto", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "fusion", stream: true, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(res.status, 400);
+  assert.equal(res.headers.get("x-should-retry"), "false");
   const body = await res.json();
   assert.equal(body.type, "error");
-  assert.match(body.error.message, /leadModel/);
+  assert.equal(body.error.code, "weave_mode_not_configured");
+  assert.match(body.error.message, /fusion 模式还没有配置/);
+  assert.match(body.error.message, /已配置的调用 id：无/);
 
   const badJson = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",

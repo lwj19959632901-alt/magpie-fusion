@@ -28,11 +28,17 @@
 // 🔴 When it is refreshed: never inside provider.models(). That hook runs in
 // magpie's provider-listing path, and fetching this gateway's /v1/models from
 // there invites a wait loop. Instead the refresher is single-flight, TTL'd
-// (~10 min after success, ~60 s after a failure so one bad start does not
-// strand the panel on text inputs for ten minutes) and fire-and-forget:
-// callers `touch()` it and move on; the fetch happens on a timer, never
-// awaited. Each fetch carries an abort timeout, so a hung loopback socket
-// cannot keep the refresher "running" forever.
+// (60 s after success, ~60 s after a failure) and fire-and-forget: callers
+// `touch()` it and move on; the fetch happens on a timer, never awaited.
+// 0.22.0: the refresher also schedules ITSELF — after a failed fetch it
+// retries with backoff (1 s, 2 s, 4 s, 8 s, 16 s, then every 30 s) and after
+// a success it re-fetches at the TTL, so the snapshot is never more than
+// about a minute old even with no traffic (measured 2026-12-21: the host's
+// first fetch raced the gateway and failed, and with no retry a modality fix
+// stayed invisible for 209+ s — Magpie re-reads provider.models() only at
+// start, hourly, or on a manual refresh). Every timer is unref'd and close()
+// drops them all. Each fetch carries an abort timeout, so a hung loopback
+// socket cannot keep the refresher "running" forever.
 //
 // The catalog source is GET <gateway>/v1/models (MAGPIE_ADDR, default
 // http://127.0.0.1:3425 — the same gateway the plugin already calls for every
@@ -72,10 +78,17 @@ export const MODELS_FILENAME = "models.js";
  * TTL refresh here can no longer restart the host in a loop.
  */
 export const GENERATED_DIRNAME = ".generated";
-/** How long a SUCCESSFUL refresh is trusted before another try. */
-export const MODELS_TTL_MS = 10 * 60 * 1000;
-/** How long a FAILED refresh is trusted: short, so the panel recovers quickly. */
+/**
+ * How long a SUCCESSFUL refresh is trusted before another try — and how soon
+ * the refresher re-fetches on its own (0.22.0: down from 10 min, so a
+ * snapshot is never more than about a minute old even with no traffic).
+ */
+export const MODELS_TTL_MS = 60 * 1000;
+/** How long a FAILED refresh is trusted for manual refresh()/touch() gating. */
 export const MODELS_FAILURE_TTL_MS = 60 * 1000;
+/** Backoff steps after a failed fetch; afterwards the steady retry interval. */
+export const MODELS_RETRY_BACKOFF_MS = Object.freeze([1_000, 2_000, 4_000, 8_000, 16_000]);
+export const MODELS_RETRY_INTERVAL_MS = 30 * 1000;
 /** Abort a catalog fetch that hangs (a loopback socket can stay open forever). */
 export const MODELS_REQUEST_TIMEOUT_MS = 8 * 1000;
 /** The provider segment that means "this plugin" — never offered. */
@@ -352,14 +365,19 @@ async function readJson(res, url) {
  *   touch()             schedule a refresh (fire-and-forget, never awaited)
  *   refresh({force})    run one now; resolves { changed, count } or null when
  *                       skipped/failed/closed — never rejects
- *   close()             drop a pending scheduled run and abort an in-flight
+ *   close()             drop every pending timer and abort an in-flight
  *                       fetch; after close nothing is fetched or written
  *
- * Single-flight: touch()s while a fetch is in flight are folded into it.
- * TTL: after a SUCCESS another touch() within ttlMs does nothing; after a
- * FAILURE another touch() within failureTtlMs does nothing, so a dead gateway
- * costs one connection attempt per short window instead of locking the panel
- * out of a catalog for ten minutes. Every fetch is aborted after timeoutMs.
+ * Single-flight: touch()s while a fetch is in flight are folded into it, and
+ * touch() while a self-scheduled retry/refresh is pending folds into that
+ * timer. TTL: after a SUCCESS another manual refresh()/touch() within ttlMs
+ * does nothing; after a FAILURE another one within failureTtlMs does nothing.
+ * Self-scheduling (0.22.0): every settled run books its own follow-up — a
+ * success re-fetches at ttlMs, a failure retries after backoff
+ * (MODELS_RETRY_BACKOFF_MS, then MODELS_RETRY_INTERVAL_MS steady state) —
+ * until close(). Scheduled runs bypass the TTL gate (the timer IS the gate).
+ * All timers are unref'd: a refresher never keeps a process alive.
+ * scheduleImpl/clearImpl are the test seam for driving timers by hand.
  */
 export function createModelsCatalogRefresher({
   log,
@@ -372,17 +390,33 @@ export function createModelsCatalogRefresher({
   weaveProvider = WEAVE_PROVIDER_SEGMENT,
   now = () => Date.now(),
   writeImpl = writeModelsFile,
+  scheduleImpl = (callback, delayMs) => {
+    const handle = setTimeout(callback, delayMs);
+    handle.unref?.();
+    return handle;
+  },
+  clearImpl = (handle) => clearTimeout(handle),
 } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   let running = null;
   let activeController = null;
   let lastAttempt = 0;
   let lastFailed = false;
+  let failureRetryIndex = 0;
   let timer = null;
   let closed = false;
 
   /** Within the window appropriate to the last attempt's outcome. */
   const withinTtl = () => Boolean(lastAttempt) && now() - lastAttempt < (lastFailed ? failureTtlMs : ttlMs);
+
+  const scheduleNext = (delayMs) => {
+    if (closed || timer) return;
+    timer = scheduleImpl(() => {
+      timer = null;
+      // A scheduled run is itself the gate: skip the TTL check.
+      void refresh({ force: true });
+    }, delayMs);
+  };
 
   const run = async (controller) => {
     if (closed) return null;
@@ -408,13 +442,26 @@ export function createModelsCatalogRefresher({
     activeController = controller;
     running = run(controller)
       .then((result) => {
-        if (!closed) lastFailed = false;
+        if (!closed) {
+          lastFailed = false;
+          failureRetryIndex = 0;
+          // Periodic refresh: the snapshot is never more than about one TTL
+          // old, even when no config()/request ever touches the refresher.
+          scheduleNext(ttlMs);
+        }
         return result;
       })
       .catch((err) => {
         if (closed) return null;
         lastFailed = true;
         emit(`models: 模型清单刷新失败（面板将退化为手填）：${err?.message ?? err}`);
+        // Self-retry with backoff: the host start's first fetch races the
+        // gateway, and without a retry a dead start stranded the panel on
+        // text inputs until the next request (measured 2026-12-21).
+        const delay =
+          failureRetryIndex < MODELS_RETRY_BACKOFF_MS.length ? MODELS_RETRY_BACKOFF_MS[failureRetryIndex] : MODELS_RETRY_INTERVAL_MS;
+        failureRetryIndex += 1;
+        scheduleNext(delay);
         return null;
       })
       .finally(() => {
@@ -430,19 +477,15 @@ export function createModelsCatalogRefresher({
     // request-heavy host does not schedule one no-op timer per request.
     if (withinTtl()) return;
     // 0 ms: the fetch starts on its own tick, after the caller (config() or a
-    // request) has returned. unref(): a test process must not wait for it.
-    timer = setTimeout(() => {
-      timer = null;
-      void refresh();
-    }, 0);
-    timer.unref?.();
+    // request) has returned.
+    scheduleNext(0);
   };
 
   const close = () => {
     if (closed) return;
     closed = true;
     if (timer) {
-      clearTimeout(timer);
+      clearImpl(timer);
       timer = null;
     }
     if (activeController) {

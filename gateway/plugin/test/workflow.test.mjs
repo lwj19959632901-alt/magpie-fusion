@@ -70,20 +70,21 @@ test("workflow: default fusion, enum values, invalid falls back with a log", () 
 test("validatePair: fusion is the default and keeps the legacy shape byte-compatible", () => {
   const plain = validatePair({ id: "ok", lead: LEAD, worker: WORKER });
   assert.equal(plain.error, undefined);
-  assert.deepEqual(plain.pair, { id: "ok", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER });
+  assert.deepEqual(plain.pair, { id: "ok", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER });
   assert.equal("workflow" in plain.pair, false, "fusion never writes the workflow key");
   assert.equal("workflowOptions" in plain.pair, false);
 
   const explicit = validatePair({ id: "ok", lead: LEAD, worker: WORKER, workflow: "fusion", workflowOptions: {} });
-  assert.deepEqual(explicit.pair, { id: "ok", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER });
+  assert.deepEqual(explicit.pair, { id: "ok", name: "Fusion · kimi-k31+hy4flash", lead: LEAD, worker: WORKER });
 
   const swarm = validatePair({ id: "sw", lead: LEAD, worker: WORKER, workflow: "swarm" });
   assert.equal(swarm.pair.workflow, "swarm");
-  assert.equal(swarm.pair.name, "Swarm · kimi-k31");
+  assert.equal(swarm.pair.name, "Swarm · kimi-k31+hy4flash");
 
+  // 0.22.0: the custom `name` field is deleted — it is ignored, never kept.
   const advisor = validatePair({ id: "ad", lead: LEAD, worker: WORKER, workflow: "advisor", name: "My Advisor" });
   assert.equal(advisor.pair.workflow, "advisor");
-  assert.equal(advisor.pair.name, "My Advisor");
+  assert.equal(advisor.pair.name, "Advisor · kimi-k31+hy4flash");
 
   const invalid = validatePair({ id: "bad", lead: LEAD, worker: WORKER, workflow: "swarm2" });
   assert.match(invalid.error, /bad: workflow 必须是 fusion\/swarm\/advisor/);
@@ -355,55 +356,60 @@ test("applyOptionOverrides preserves workflow fields and recomputes a workflow-p
 
 test("engineCacheKey: workflow and normalized workflowOptions participate", () => {
   const base = { id: "alpha", lead: "p/a", worker: "p/w" };
-  const key = engineCacheKey(base, [base]);
-  assert.equal(engineCacheKey({ ...base, workflow: "fusion" }, [base]), key, "explicit fusion equals default");
+  const key = engineCacheKey(base);
+  assert.equal(engineCacheKey({ ...base, workflow: "fusion" }), key, "explicit fusion equals default");
   assert.equal(
-    engineCacheKey({ ...base, workflowOptions: { maxVerifierSteps: 500 } }, [base]),
-    engineCacheKey({ ...base, workflowOptions: { maxVerifierSteps: 64 } }, [base]),
+    engineCacheKey({ ...base, workflowOptions: { maxVerifierSteps: 500 } }),
+    engineCacheKey({ ...base, workflowOptions: { maxVerifierSteps: 64 } }),
     "clamped equals explicit clamp",
   );
-  assert.notEqual(engineCacheKey({ ...base, workflow: "swarm" }, [base]), key);
-  assert.notEqual(engineCacheKey({ ...base, workflow: "advisor" }, [base]), key);
+  assert.notEqual(engineCacheKey({ ...base, workflow: "swarm" }), key);
+  assert.notEqual(engineCacheKey({ ...base, workflow: "advisor" }), key);
   assert.notEqual(
-    engineCacheKey({ ...base, workflow: "swarm", workflowOptions: { maxWorkers: 2 } }, [base]),
-    engineCacheKey({ ...base, workflow: "swarm", workflowOptions: { maxWorkers: 3 } }, [base]),
+    engineCacheKey({ ...base, workflow: "swarm", workflowOptions: { maxWorkers: 2 } }),
+    engineCacheKey({ ...base, workflow: "swarm", workflowOptions: { maxWorkers: 3 } }),
   );
   assert.notEqual(
-    engineCacheKey({ ...base, workflow: "swarm", workflowOptions: { verifierModel: "p/v1" } }, [base]),
-    engineCacheKey({ ...base, workflow: "swarm", workflowOptions: { verifierModel: "p/v2" } }, [base]),
+    engineCacheKey({ ...base, workflow: "swarm", workflowOptions: { verifierModel: "p/v1" } }),
+    engineCacheKey({ ...base, workflow: "swarm", workflowOptions: { verifierModel: "p/v2" } }),
   );
 });
 
-test("validatePairsStrict accepts workflow rows and refuses an invalid workflow", () => {
+test("validatePairsStrict accepts mode rows and refuses an invalid workflow or a mode/id mismatch", () => {
   const ok = validatePairsStrict([
-    { id: "auto", lead: LEAD, worker: WORKER },
-    { id: "sw", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { maxWorkers: 2 } },
+    { id: "fusion", lead: LEAD, worker: WORKER },
+    { id: "swarm", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { maxWorkers: 2 } },
   ]);
   assert.equal(ok.error, "");
   assert.equal(ok.pairs[1].workflow, "swarm");
   assert.deepEqual(ok.pairs[1].workflowOptions, { maxWorkers: 2 });
 
-  const bad = validatePairsStrict([{ id: "auto", lead: LEAD, worker: WORKER, workflow: "x" }]);
+  const bad = validatePairsStrict([{ id: "fusion", lead: LEAD, worker: WORKER, workflow: "x" }]);
   assert.match(bad.error, /workflow 必须是/);
+  // 0.22.0: the id IS the workflow name — a legacy id or a mismatched
+  // workflow field fails the write-strict path (the read path migrates it).
+  const legacyId = validatePairsStrict([{ id: "sw", lead: LEAD, worker: WORKER, workflow: "swarm" }]);
+  assert.match(legacyId.error, /sw: id 必须等于它的模式名 swarm（fusion\/swarm\/advisor）/);
+  const noWorkflow = validatePairsStrict([{ id: "swarm", lead: LEAD, worker: WORKER }]);
+  assert.match(noWorkflow.error, /swarm: id 必须等于它的模式名 fusion/);
 });
 
 // ---- CLI ------------------------------------------------------------------
 
-test("pairs-cli: --workflow/--workflow-options/--verifier-model round-trip and list column", (t) => {
+test("pairs-cli: mode targets, --workflow-options/--verifier-model round-trip and list columns", (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "pairs.json");
   const env = { ...process.env, FUSION_PAIRS_FILE: file };
   const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { env, encoding: "utf8" });
 
+  // 0.22.0: the set target IS the mode — no --workflow flag any more.
   let result = run(
     "set",
-    "sw",
+    "swarm",
     "--lead",
     LEAD,
     "--worker",
     WORKER,
-    "--workflow",
-    "swarm",
     "--workflow-options",
     '{"maxWorkers":9,"maxWorkerSteps":0}',
     "--verifier-model",
@@ -413,8 +419,8 @@ test("pairs-cli: --workflow/--workflow-options/--verifier-model round-trip and l
   const saved = JSON.parse(fs.readFileSync(file, "utf8")).pairs;
   assert.deepEqual(saved, [
     {
-      id: "sw",
-      name: "Swarm · kimi-k31",
+      id: "swarm",
+      name: "Swarm · kimi-k31+hy4flash",
       lead: LEAD,
       worker: WORKER,
       workflow: "swarm",
@@ -422,39 +428,41 @@ test("pairs-cli: --workflow/--workflow-options/--verifier-model round-trip and l
     },
   ]);
 
-  result = run("set", "plain", "--lead", LEAD, "--worker", WORKER);
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER);
   assert.equal(result.status, 0, result.stderr);
-  const plain = JSON.parse(fs.readFileSync(file, "utf8")).pairs.find((pair) => pair.id === "plain");
+  const plain = JSON.parse(fs.readFileSync(file, "utf8")).pairs.find((pair) => pair.id === "fusion");
   assert.equal("workflow" in plain, false);
   assert.equal("workflowOptions" in plain, false);
+  // The write order is the fixed mode order: fusion before swarm.
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).pairs.map((pair) => pair.id), ["fusion", "swarm"]);
 
   result = run("list");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^id\s+name\s+workflow\s+lead\s+worker\s+fallbacks\s+timeout\s+steps\s+context\s+output$/m);
-  assert.match(result.stdout, /^sw\s+Swarm · kimi-k31\s+swarm\s/m);
-  assert.match(result.stdout, /^plain\s+Fusion · kimi-k31\s+fusion\s/m);
-  assert.doesNotMatch(result.stdout, /^auto\s/m, "no default auto row is listed");
+  assert.match(result.stdout, /^id\s+call-id\s+workflow\s+enabled\s+lead\s+worker\s+fallbacks\s+timeout\s+steps\s+context\s+output$/m);
+  assert.match(result.stdout, /^swarm\s+weave\/swarm\s+swarm\s/m);
+  assert.match(result.stdout, /^fusion\s+weave\/fusion\s+fusion\s/m);
 
   // Validation errors exit 2 and leave the file untouched.
   const before = fs.readFileSync(file, "utf8");
-  result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--workflow", "bogus");
-  assert.equal(result.status, 2);
-  assert.match(result.stderr, /workflow 必须是 fusion\/swarm\/advisor/);
-  result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--workflow", "swarm", "--verifier-model", "weave/auto");
+  result = run("set", "swarm", "--lead", LEAD, "--worker", WORKER, "--verifier-model", "weave/auto");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /verifierModel 不能指向 weave 自身/);
-  result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--workflow-options", "not-json");
+  result = run("set", "swarm", "--lead", LEAD, "--worker", WORKER, "--workflow-options", "not-json");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /--workflow-options 不是合法 JSON/);
-  result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--workflow-options", "[]");
+  result = run("set", "swarm", "--lead", LEAD, "--worker", WORKER, "--workflow-options", "[]");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /--workflow-options 必须是 JSON 对象/);
-  result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--verifier-model", "dumate/kimi-k31");
+  result = run("set", "fusion", "--lead", LEAD, "--worker", WORKER, "--verifier-model", "dumate/kimi-k31");
   assert.equal(result.status, 2);
-  assert.match(result.stderr, /--verifier-model 只适用于 --workflow swarm/);
-  result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--workflow", "advisor", "--verifier-model", "dumate/kimi-k31");
+  assert.match(result.stderr, /--verifier-model 只适用于 set swarm/);
+  result = run("set", "advisor", "--lead", LEAD, "--worker", WORKER, "--verifier-model", "dumate/kimi-k31");
   assert.equal(result.status, 2);
-  assert.match(result.stderr, /--verifier-model 只适用于 --workflow swarm/);
+  assert.match(result.stderr, /--verifier-model 只适用于 set swarm/);
+  // --workflow is a usage error (exit 1) with the migration hint, not a write.
+  result = run("set", "swarm", "--lead", LEAD, "--worker", WORKER, "--workflow", "swarm");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /--workflow 已移除/);
   assert.equal(fs.readFileSync(file, "utf8"), before, "failed set calls never edit the file");
 });
 
@@ -609,7 +617,7 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel and f
       schemaVersion: 2,
       hot: true,
       pairs: [
-        { id: "auto", lead: LEAD, worker: WORKER },
+        { id: "auto", lead: LEAD, worker: WORKER, workflowOptions: { maxVerifierSteps: 20 } },
         {
           id: "sw",
           lead: LEAD,
@@ -618,7 +626,6 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel and f
           workflowOptions: { maxWorkers: 2, verifierModel: "dumate/verifier" },
         },
         { id: "ad", lead: LEAD, worker: WORKER, workflow: "advisor", workflowOptions: { mode: "proactive" } },
-        { id: "fu", lead: LEAD, worker: WORKER, workflowOptions: { maxVerifierSteps: 20 } },
       ],
     }),
     "utf8",
@@ -655,10 +662,11 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel and f
   const config = {};
   await plugin.config(config);
   const models = config.provider.weave.models;
-  assert.equal(models.auto.name, "Fusion · kimi-k31");
-  assert.equal(models.sw.name, "Swarm · kimi-k31");
-  assert.equal(models.ad.name, "Advisor · kimi-k31");
-  assert.equal(models.fu.name, "Fusion · kimi-k31", "fusion keeps its prefix and default name");
+  // The 0.21.x hot ids migrate to the three fixed mode ids (0.22.0).
+  assert.deepEqual(Object.keys(models), ["fusion", "swarm", "advisor"]);
+  assert.equal(models.fusion.name, "Fusion · kimi-k31+hy4flash");
+  assert.equal(models.swarm.name, "Swarm · kimi-k31+hy4flash");
+  assert.equal(models.advisor.name, "Advisor · kimi-k31+hy4flash");
 
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const ask = (model) =>
@@ -668,13 +676,12 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel and f
       body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
     });
 
-  assert.equal((await ask("sw")).status, 200);
-  assert.equal((await ask("ad")).status, 200);
-  assert.equal((await ask("fu")).status, 200);
-  assert.equal((await ask("auto")).status, 200);
-  assert.equal(captured.length, 4, "one engine build per distinct pair");
+  assert.equal((await ask("swarm")).status, 200);
+  assert.equal((await ask("advisor")).status, 200);
+  assert.equal((await ask("fusion")).status, 200);
+  assert.equal(captured.length, 3, "one engine build per mode");
 
-  const [sw, ad, fu, auto] = captured;
+  const [sw, ad, fu] = captured;
   assert.equal(sw.workflow, "swarm");
   assert.deepEqual(sw.workflowOptions, { maxWorkers: 2, verifierModel: "dumate/verifier" });
   assert.equal(sw.verifierModel, "dumate/verifier");
@@ -689,8 +696,4 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel and f
   assert.deepEqual(fu.workflowOptions, { maxVerifierSteps: 20 });
   assert.equal(fu.verifierModel, "");
   assert.equal(fu.config.maxVerifierSteps, 20);
-
-  assert.equal(auto.workflow, "fusion");
-  assert.deepEqual(auto.workflowOptions, {});
-  assert.equal("maxVerifierSteps" in auto.config, false, "the default fusion config shape stays 0.13-compatible");
 });

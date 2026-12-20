@@ -6,9 +6,10 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 
 import { createControlService, probeFusionService } from "../control-service.mjs";
-import { loadPairs, readPairsRevision, writePairsDocumentAtomic } from "../pairs.mjs";
+import { loadPairs, pairsBackupFile, readPairsRevision, writePairsDocumentAtomic } from "../pairs.mjs";
 
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PANEL_HTML = fs.readFileSync(path.join(PLUGIN_DIR, "panel.html"), "utf8");
@@ -33,7 +34,7 @@ function fixture(t, { nonceTtlMs = 60_000, now = Date.now, panelHtml = PANEL_HTM
   writePairsDocumentAtomic(pairsFile, {
     schemaVersion: 2,
     hot: true,
-    pairs: [{ id: "auto", lead: LEAD, worker: WORKER }],
+    pairs: [{ id: "fusion", lead: LEAD, worker: WORKER }],
   });
   return { dir, pluginDir, pairsFile, nonceTtlMs, now };
 }
@@ -180,7 +181,7 @@ test("control service: body cap returns 413 and strict validation returns 400", 
   const invalid = await request(base, "/pairs", {
     method: "POST",
     headers: auth(service),
-    body: JSON.stringify({ pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, { id: "auto", lead: LEAD, worker: WORKER }], expectedRevision: state.revision }),
+    body: JSON.stringify({ pairs: [{ id: "fusion", lead: LEAD, worker: WORKER }, { id: "fusion", lead: LEAD, worker: WORKER }], expectedRevision: state.revision }),
   });
   assert.equal(invalid.status, 400);
   assert.match(JSON.parse(invalid.text).error, /重复 id/);
@@ -193,7 +194,7 @@ test("control service: valid atomic save, revision conflict and reset reload", a
     method: "POST",
     headers: auth(service),
     body: JSON.stringify({
-      pairs: [{ id: "auto", lead: LEAD, worker: "glm/glm-5.3" }],
+      pairs: [{ id: "fusion", lead: LEAD, worker: "glm/glm-5.3" }],
       expectedRevision: first.revision,
     }),
   });
@@ -206,14 +207,14 @@ test("control service: valid atomic save, revision conflict and reset reload", a
   const conflict = await request(base, "/pairs", {
     method: "POST",
     headers: auth(service),
-    body: JSON.stringify({ pairs: [{ id: "auto", lead: LEAD, worker: WORKER }], expectedRevision: first.revision }),
+    body: JSON.stringify({ pairs: [{ id: "fusion", lead: LEAD, worker: WORKER }], expectedRevision: first.revision }),
   });
   assert.equal(conflict.status, 409);
 
   writePairsDocumentAtomic(pairsFile, {
     schemaVersion: 2,
     hot: true,
-    pairs: [{ id: "auto", lead: "file/new-lead", worker: "file/new-worker" }],
+    pairs: [{ id: "fusion", lead: "file/new-lead", worker: "file/new-worker" }],
   });
   const reset = await request(base, "/reset", { method: "POST", headers: auth(service) });
   assert.equal(reset.status, 200);
@@ -285,7 +286,7 @@ test("control service: concurrent POSTs serialize to one 200 and one 409", async
   const post = (worker) => request(base, "/pairs", {
     method: "POST",
     headers: auth(service),
-    body: JSON.stringify({ pairs: [{ id: "auto", lead: LEAD, worker }], expectedRevision: state.revision }),
+    body: JSON.stringify({ pairs: [{ id: "fusion", lead: LEAD, worker }], expectedRevision: state.revision }),
   });
   const results = await Promise.all([post("p/one"), post("p/two")]);
   assert.deepEqual(results.map((result) => result.status).sort(), [200, 409]);
@@ -382,7 +383,7 @@ test("control service: exact same-origin requests can save while mismatches stay
     method: "POST",
     headers: auth(service, origin),
     body: JSON.stringify({
-      pairs: [{ id: "auto", lead: LEAD, worker: "p/same-origin" }],
+      pairs: [{ id: "fusion", lead: LEAD, worker: "p/same-origin" }],
       expectedRevision: JSON.parse(state.text).revision,
     }),
   });
@@ -556,13 +557,155 @@ test("control service: renderUi self-check fails explicitly without disabling th
     method: "POST",
     headers: auth(service, origin),
     body: JSON.stringify({
-      pairs: [{ id: "auto", lead: LEAD, worker: "p/after-template-error" }],
+      pairs: [{ id: "fusion", lead: LEAD, worker: "p/after-template-error" }],
       expectedRevision: JSON.parse(state.text).revision,
     }),
   });
   assert.equal(saved.status, 200);
   assert.equal(JSON.parse(saved.text).pairs[0].worker, "p/after-template-error");
   for (const line of logs) assert.equal(line.includes(dir), false);
+});
+
+test("control service: /state reports a pending migration and the first save backs the legacy file up", async (t) => {
+  const logs = [];
+  const f = fixture(t);
+  writePairsDocumentAtomic(f.pairsFile, {
+    schemaVersion: 2,
+    hot: true,
+    pairs: [
+      { id: "auto", lead: LEAD, worker: WORKER },
+      { id: "voyager", workflow: "swarm", lead: "p/v-lead", worker: "p/v-worker" },
+    ],
+  });
+  const legacyBytes = fs.readFileSync(f.pairsFile);
+  const service = await createControlService({
+    pairsFile: f.pairsFile,
+    servicePort: 0,
+    persistedHot: true,
+    initialState: loadPairs({ file: f.pairsFile, hot: true }),
+    pluginDir: f.pluginDir,
+    nonceTtlMs: f.nonceTtlMs,
+    now: f.now,
+    log: (line) => logs.push(line),
+  });
+  t.after(() => service.close());
+  const base = `http://127.0.0.1:${service.port}`;
+
+  const state = JSON.parse((await request(base, "/state", { headers: auth(service) })).text);
+  assert.deepEqual(state.migration, {
+    pending: true,
+    dropped: [],
+    renamed: [{ from: "auto", to: "fusion" }, { from: "voyager", to: "swarm" }],
+  });
+  assert.deepEqual(state.pairs.map((pair) => pair.id), ["fusion", "swarm"]);
+
+  const saved = await request(base, "/pairs", {
+    method: "POST",
+    headers: auth(service),
+    body: JSON.stringify({
+      pairs: [
+        { id: "fusion", lead: LEAD, worker: WORKER },
+        { id: "swarm", workflow: "swarm", lead: "p/v-lead", worker: "p/v-worker" },
+      ],
+      expectedRevision: state.revision,
+    }),
+  });
+  assert.equal(saved.status, 200);
+  const backupFile = pairsBackupFile(f.pairsFile, legacyBytes);
+  assert.equal(fs.readFileSync(backupFile).equals(legacyBytes), true, "the backup preserves the exact replaced bytes");
+
+  const after = JSON.parse((await request(base, "/state", { headers: auth(service) })).text);
+  assert.equal(after.migration, undefined, "the strict write cleared the pending migration");
+
+  const second = await request(base, "/pairs", {
+    method: "POST",
+    headers: auth(service),
+    body: JSON.stringify({
+      pairs: [{ id: "fusion", lead: LEAD, worker: "p/second" }],
+      expectedRevision: after.revision,
+    }),
+  });
+  assert.equal(second.status, 200);
+  assert.deepEqual(
+    fs.readdirSync(f.dir).filter((name) => name.endsWith(".bak")),
+    [path.basename(backupFile)],
+    "a second strict write never writes a second backup",
+  );
+  for (const line of logs) {
+    assert.equal(line.includes(f.dir), false, "log lines carry no local paths");
+    assert.equal(line.includes(service.token), false);
+  }
+});
+
+test("control service: session.js applies the weave-theme fragment and survives sandbox failures", async (t) => {
+  const { base } = await start(t);
+  const sessionJs = (await request(base, "/ui/session.js")).text;
+  const theme = {
+    v: 1,
+    dark: true,
+    wall: true,
+    copy: true,
+    tokens: { bg: "#101418", card: 42, "fg-2": "#abcdef", bogus: "#ffffff" },
+  };
+  const encode = (value) => `#weave-theme=${Buffer.from(JSON.stringify(value), "utf8").toString("base64url")}`;
+
+  const run = (hash = encode(theme), { replaceStateThrows = false } = {}) => {
+    const attrs = new Map();
+    const styleProps = new Map();
+    const root = {
+      setAttribute: (name, value) => attrs.set(name, value),
+      style: { setProperty: (name, value) => styleProps.set(name, value) },
+      dataset: {},
+    };
+    const calls = [];
+    const sandbox = {
+      document: {
+        documentElement: root,
+        querySelector: (selector) => (selector === 'meta[name="fusion-token"]' ? { content: "tok-abc" } : null),
+      },
+      window: {
+        location: {
+          hash,
+          search: "?bootstrap=secret&return=http%3A%2F%2Fexample%2Fweave",
+          pathname: "/ui",
+        },
+        history: {
+          replaceState: (...args) => {
+            if (replaceStateThrows) throw new Error("sandboxed");
+            calls.push(args);
+          },
+        },
+      },
+      URLSearchParams,
+      atob,
+      escape,
+      decodeURIComponent,
+    };
+    vm.runInNewContext(sessionJs, sandbox);
+    return { attrs, styleProps, root, calls, window: sandbox.window };
+  };
+
+  const themed = run();
+  assert.equal(themed.attrs.get("data-theme"), "dark");
+  assert.equal(themed.root.style.colorScheme, "dark");
+  assert.equal(themed.attrs.get("data-magpie-wall"), "");
+  assert.equal(themed.root.dataset.weaveCopy, "1");
+  assert.equal(themed.styleProps.get("--magpie-bg"), "#101418");
+  assert.equal(themed.styleProps.get("--magpie-fg-2"), "#abcdef");
+  assert.equal(themed.styleProps.has("--magpie-card"), false, "non-string token values are ignored");
+  assert.equal(themed.styleProps.has("--magpie-bogus"), false, "unknown token keys are ignored");
+  assert.deepEqual(themed.calls[0][2], `/ui${encode(theme)}`, "the query is scrubbed; the theme fragment stays");
+  assert.equal(themed.window.FUSION_TOKEN, "tok-abc");
+  assert.equal(themed.window.FUSION_RETURN_URL, "http://example/weave");
+
+  const wrongVersion = run(encode({ ...theme, v: 2 }));
+  assert.equal(wrongVersion.attrs.has("data-theme"), false, "an unknown theme version is ignored wholesale");
+  const garbage = run("#weave-theme=!!!not-base64!!!");
+  assert.equal(garbage.attrs.has("data-theme"), false, "a broken fragment is ignored, not fatal");
+  assert.equal(garbage.window.FUSION_TOKEN, "tok-abc");
+
+  const sandboxed = run(encode(theme), { replaceStateThrows: true });
+  assert.equal(sandboxed.window.FUSION_TOKEN, "tok-abc", "a replaceState refusal cannot kill the token read");
 });
 
 test("control service: responses and logs do not expose request bodies, tokens or local paths", async (t) => {

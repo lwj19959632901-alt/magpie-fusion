@@ -1,7 +1,8 @@
 // Lead-failover plugin tests: the engine's effective route list and fuse
 // (createFusionEngine surface, the self-loop sentinel on fallbacks), the
-// per-pair engine cache keying on the RESOLVED route list (a change in ANOTHER
-// pair's lead rebuilds this pair's engine), the engine-level REAL mapping —
+// per-pair engine cache keying on the RESOLVED route list (0.22.0: the list is
+// the pair's own lead plus its EXPLICIT leadFallbacks — no cross-mode
+// derivation), the engine-level REAL mapping —
 // real gateway/llm.mjs callMessages over an injected fetchImpl, proving that
 // an unreachable/aborted primary surfaces the right llm_* code end to end and
 // that llm_aborted never fails over — and the Lead step budget
@@ -188,12 +189,12 @@ test("createFusionEngine without any lead model keeps the configuration error", 
 
 // ---- the engine cache keys on the RESOLVED route list ------------------------
 //
-// The key composition itself (another pair's lead change invalidates this
-// pair's derived list, a worker change does not) is asserted directly in
-// pairs.test.mjs. At the plugin surface the fix from the same batch changed
-// what is observable: a provider-less sibling lead is now SKIPPED at load, so
-// it can no longer make an engine rebuild fail. This test pins that contagion
-// fix end to end.
+// The key composition itself (the pair's OWN resolved routes + worker + image
+// flag; another mode's lead change does NOT invalidate it — 0.22.0 removed the
+// cross-mode derivation) is asserted directly in pairs.test.mjs. At the plugin
+// surface the fix from the same batch changed what is observable: a malformed
+// sibling lead is now SKIPPED at load, so it can no longer make an engine
+// rebuild fail. This test pins that contagion fix end to end.
 
 test("engine cache: a malformed sibling lead is skipped instead of poisoning this pair", async (t) => {
   const dir = tempDir(t);
@@ -201,8 +202,8 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
   const write = (pairs) =>
     fs.writeFileSync(file, JSON.stringify({ pairs }), "utf8");
   write([
-    { id: "alpha", lead: "x/a", worker: "x/w" },
-    { id: "beta", lead: "x/b", worker: "x/w" },
+    { id: "fusion", lead: "x/a", worker: "x/w" },
+    { id: "swarm", workflow: "swarm", lead: "x/b", worker: "x/w" },
   ]);
   usePairsFile(t, file);
   const logLines = [];
@@ -230,7 +231,7 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
       method: "POST",
       headers: { "content-type": "application/json", "x-magpie-session": session },
       body: JSON.stringify({
-        model: "alpha",
+        model: "fusion",
         stream: false,
         messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_never_issued", content: "x" }] }],
       }),
@@ -238,7 +239,7 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
     return { status: res.status, body: await res.json() };
   };
 
-  // 1) alpha's derived fallback is x/b: the engine builds, the turn runs.
+  // 1) fusion's route list is exactly its own lead: the engine builds, the turn runs.
   const first = await ask("cache-1");
   assert.equal(first.status, 200);
   assert.equal(responseText(first.body), "fusion-lead-marker");
@@ -247,13 +248,13 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
     "the degrade must log the orphaned ids",
   );
 
-  // 2) beta's lead becomes a malformed slash ref. Beta is SKIPPED at load
-  //    (with a notice), so alpha's derived route list stays clean and alpha
-  //    keeps serving. Before the fix this single bad entry made every derived
-  //    pair fail to serve.
+  // 2) swarm's lead becomes a malformed slash ref. Swarm is SKIPPED at load
+  //    (with a notice); fusion's route list is its own lead only (0.22.0: no
+  //    cross-mode derivation), so fusion keeps serving. Before the fix this
+  //    single bad entry made every derived pair fail to serve.
   write([
-    { id: "alpha", lead: "x/a", worker: "x/w" },
-    { id: "beta", lead: "no-slash-b/", worker: "x/w" },
+    { id: "fusion", lead: "x/a", worker: "x/w" },
+    { id: "swarm", workflow: "swarm", lead: "no-slash-b/", worker: "x/w" },
   ]);
   const provider = { models: {} };
   await plugin.provider.models(provider);
@@ -266,17 +267,17 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
     "the skip must be logged",
   );
 
-  // 3) Repairing beta's lead brings it back, and alpha still serves.
+  // 3) Repairing swarm's lead brings it back, and fusion still serves.
   write([
-    { id: "alpha", lead: "x/a", worker: "x/w" },
-    { id: "beta", lead: "x/b2", worker: "x/w" },
+    { id: "fusion", lead: "x/a", worker: "x/w" },
+    { id: "swarm", workflow: "swarm", lead: "x/b2", worker: "x/w" },
   ]);
   await plugin.provider.models(provider);
   const third = await ask("cache-3");
   assert.equal(third.status, 200);
   assert.equal(responseText(third.body), "fusion-lead-marker");
   const reloaded = loadPairs({ file });
-  assert.deepEqual(reloaded.pairs.map((pair) => pair.id), ["alpha", "beta"]);
+  assert.deepEqual(reloaded.pairs.map((pair) => pair.id), ["fusion", "swarm"]);
 });
 
 // ---- image forwarding ("retina"): engine cache keying ------------------------
@@ -333,12 +334,12 @@ const snapshotWith = (entries) =>
   `window.MAGPIE_FUSION_MODELS = ${JSON.stringify(entries.map(([id, input]) => ({ id, provider: id.split("/")[0], model: id.split("/")[1], name: id, context: 200_000, output: 8_192, input })))};\n`;
 
 const RETINA_PAIRS = [
-  { id: "auto", lead: "x/text-lead", worker: "x/vision-worker" },
-  { id: "sibling", lead: "x/vision-worker", worker: "x/text-lead" },
+  { id: "fusion", lead: "x/text-lead", worker: "x/vision-worker" },
+  { id: "swarm", workflow: "swarm", lead: "x/vision-worker", worker: "x/text-lead" },
 ];
 
 test("(h) engineCacheKey: a pairs edit that does not change modality never retires the engine (flag identical at both call sites)", async (t) => {
-  // Forwarding is ON for auto (text Lead + vision Worker). The engine cache
+  // Forwarding is ON for fusion (text Lead + vision Worker). The engine cache
   // key ends in the flag, and BOTH index.mjs call sites (ensureEngine and
   // retireReplacedEngines) must resolve it identically — if they disagreed,
   // every pairs refresh would retire the cached engine and the next request
@@ -346,31 +347,32 @@ test("(h) engineCacheKey: a pairs edit that does not change modality never retir
   const catalog = snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text", "image"]]]);
   const { plugin, builds, ask, editPairs } = await retinaPlugin(t, { pairs: RETINA_PAIRS, catalog });
 
-  assert.equal((await ask("retina-h-1", "auto")).status, 200);
-  assert.equal(builds.length, 1, "the first request builds auto's engine");
+  assert.equal((await ask("retina-h-1", "fusion")).status, 200);
+  assert.equal(builds.length, 1, "the first request builds fusion's engine");
   assert.deepEqual(
     builds[0],
     { maxLeadSteps: 8, leadTools: null, workerTools: null, imageForward: true, leadCooldownMs: 60_000 },
     "the flag and the cooldown default reach the coordinator config",
   );
 
-  // A pairs edit that leaves auto's lead/worker (hence its modality) alone:
-  // a new sibling pair. refreshPairsState -> retireReplacedEngines runs here.
+  // A pairs edit that leaves fusion's lead/worker (hence its modality) alone:
+  // a duplicate fusion row (folds into the fusion slot and is dropped).
+  // refreshPairsState -> retireReplacedEngines runs here.
   await editPairs([...RETINA_PAIRS, { id: "extra", lead: "x/text-lead", worker: "x/text-lead" }]);
-  assert.equal((await ask("retina-h-2", "auto")).status, 200);
+  assert.equal((await ask("retina-h-2", "fusion")).status, 200);
   assert.equal(builds.length, 1, "no rebuild: both call sites agreed the flag is still true");
 
-  // Renaming a sibling's worker and changing an unrelated pair field: same.
+  // Changing the OTHER mode's fields (worker, maxLeadSteps, workerTools): same.
   await editPairs([
-    { id: "auto", lead: "x/text-lead", worker: "x/vision-worker" },
-    { id: "sibling", lead: "x/vision-worker", worker: "x/text-lead", maxLeadSteps: 4, workerTools: ["Read"] },
+    { id: "fusion", lead: "x/text-lead", worker: "x/vision-worker" },
+    { id: "swarm", workflow: "swarm", lead: "x/vision-worker", worker: "x/text-lead", maxLeadSteps: 4, workerTools: ["Read"] },
   ]);
-  assert.equal((await ask("retina-h-3", "auto")).status, 200);
-  assert.equal(builds.length, 1, "still no rebuild for auto");
+  assert.equal((await ask("retina-h-3", "fusion")).status, 200);
+  assert.equal(builds.length, 1, "still no rebuild for fusion");
 
   // config() refreshes pairs too (refreshPairsState(true)) — same invariant.
   await plugin.config({});
-  assert.equal((await ask("retina-h-4", "auto")).status, 200);
+  assert.equal((await ask("retina-h-4", "fusion")).status, 200);
   assert.equal(builds.length, 1, "config() must not retire it either");
 
   await plugin.dispose();
@@ -382,17 +384,17 @@ test("(h) engineCacheKey: a modality flip in the catalog rebuilds the engine wit
   // construction. This is the case the key's trailing flag exists for.
   const { plugin, builds, ask, catalogFile } = await retinaPlugin(t, { pairs: RETINA_PAIRS, catalog: null });
 
-  assert.equal((await ask("retina-h-flip-1", "auto")).status, 200);
+  assert.equal((await ask("retina-h-flip-1", "fusion")).status, 200);
   assert.equal(builds.length, 1);
   assert.equal(builds[0].imageForward, false, "no snapshot: forwarding is off");
 
   fs.writeFileSync(catalogFile, snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text", "image"]]]), "utf8");
-  assert.equal((await ask("retina-h-flip-2", "auto")).status, 200);
+  assert.equal((await ask("retina-h-flip-2", "fusion")).status, 200);
   assert.equal(builds.length, 2, "the catalog flip rebuilt the engine");
   assert.equal(builds[1].imageForward, true);
 
   // Steady state afterwards: the same request does not rebuild again.
-  assert.equal((await ask("retina-h-flip-3", "auto")).status, 200);
+  assert.equal((await ask("retina-h-flip-3", "fusion")).status, 200);
   assert.equal(builds.length, 2);
 
   await plugin.dispose();
@@ -404,10 +406,10 @@ test("(i) leadContextBudgetBytes: a configured 0 (off) reaches the coordinator c
   // their config object keeps the pre-aging shape (the coordinator's own
   // default applies), so an explicit 0 is the case that must be forwarded.
   const { plugin, builds, ask } = await retinaPlugin(t, {
-    pairs: [{ id: "auto", lead: "x/text-lead", worker: "x/vision-worker", leadContextBudgetBytes: 0 }],
+    pairs: [{ id: "fusion", lead: "x/text-lead", worker: "x/vision-worker", leadContextBudgetBytes: 0 }],
     catalog: null,
   });
-  assert.equal((await ask("aging-config-1", "auto")).status, 200);
+  assert.equal((await ask("aging-config-1", "fusion")).status, 200);
   assert.equal(builds.length, 1);
   assert.equal(builds[0].leadContextBudgetBytes, 0);
   await plugin.dispose();
@@ -740,7 +742,7 @@ test("plugin surface: a pair's maxLeadSteps reaches the engine config (ensureEng
   const file = path.join(dir, "pairs.json");
   fs.writeFileSync(
     file,
-    JSON.stringify({ pairs: [{ id: "auto", lead: "x/a", worker: "x/w", maxLeadSteps: 2 }] }),
+    JSON.stringify({ pairs: [{ id: "fusion", lead: "x/a", worker: "x/w", maxLeadSteps: 2 }] }),
     "utf8",
   );
   usePairsFile(t, file);
@@ -773,7 +775,7 @@ test("plugin surface: a pair's maxLeadSteps reaches the engine config (ensureEng
   const response = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "plugin-cap-1" },
-    body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "fusion", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(response.status, 200);
   const text = responseText(await response.json());
