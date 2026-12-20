@@ -65,8 +65,8 @@ after(() => {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.20.1");
-  assert.equal(rootManifest.version, "0.20.1");
+  assert.equal(manifest.version, "0.21.0");
+  assert.equal(rootManifest.version, "0.21.0");
   assert.equal(manifest.name, "magpie-fusion");
   assert.equal(manifest.type, "module");
   assert.equal(manifest.main, "./index.mjs");
@@ -100,7 +100,7 @@ test("PROVIDER_WEBSITE matches the root package.json repository URL", () => {
 
 // ---- config / auth / provider hooks ---------------------------------------
 
-test("plugin config registers fusion without injecting a default auto model", async () => {
+test("plugin config registers weave without injecting a default auto model", async () => {
   // pairsFeed:false keeps this test off the pairs.js feed write (config()
   // mirrors the resolved list beside panel.html at runtime).
   const plugin = await FusionPlugin({ magpie: {}, pairsFeed: false }, {});
@@ -144,12 +144,12 @@ test("plugin config registers fusion without injecting a default auto model", as
   const method = plugin.auth.methods[0];
   assert.equal(method.type, "api");
   assert.equal(method.keyless, true);
-  assert.equal(method.label, "本机 Fusion（无需密钥）");
+  assert.equal(method.label, "本机 Weave（无需密钥）");
   assert.match(method.label, /无需密钥/);
   assert.deepEqual(method.labels, {
-    zh: "本机 Fusion（无需密钥）",
-    "zh-TW": "本機 Fusion（無需金鑰）",
-    en: "Local Fusion (no API key)",
+    zh: "本机 Weave（无需密钥）",
+    "zh-TW": "本機 Weave（無需金鑰）",
+    en: "Local Weave (no API key)",
   });
   for (const [locale, text] of Object.entries(method.labels)) {
     assert.equal(typeof text, "string", `labels.${locale} must be a string`);
@@ -177,7 +177,7 @@ test("keyless loader: no account returns {}, an account returns the sentinel fet
 test("plugin fetch without leadModel returns a clear 400 instead of connecting anywhere", async () => {
   const plugin = await FusionPlugin({ magpie: {} }, {});
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
-  const res = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+  const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "s1" },
     body: JSON.stringify({ model: "auto", stream: true, messages: [{ role: "user", content: "hi" }] }),
@@ -187,7 +187,7 @@ test("plugin fetch without leadModel returns a clear 400 instead of connecting a
   assert.equal(body.type, "error");
   assert.match(body.error.message, /leadModel/);
 
-  const badJson = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+  const badJson = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: "{not json",
@@ -294,9 +294,11 @@ test("routes: MAGPIE_ADDR selects the gateway base URL with loopback normalizati
   assert.equal(auto.provider, "auto");
   assert.equal(auto.model, "glm-5.3:high[1m]");
   assert.equal(auto.role, "worker");
-  assert.throws(() => resolveMagpieRoute("fusion", { env: {} }), /不能指向 fusion 自身/);
-  assert.throws(() => resolveMagpieRoute("Fusion:high[1m]", { env: {} }), /不能指向 fusion 自身/);
-  assert.throws(() => resolveMagpieRoute("Fusion/auto", { env: {} }), /不能指向 fusion 自身/);
+  assert.throws(() => resolveMagpieRoute("weave", { env: {} }), /不能指向 weave 自身/);
+  assert.throws(() => resolveMagpieRoute("Weave:high[1m]", { env: {} }), /不能指向 weave 自身/);
+  assert.throws(() => resolveMagpieRoute("Weave/auto", { env: {} }), /不能指向 weave 自身/);
+  assert.throws(() => resolveMagpieRoute("fusion", { env: {} }), /不能指向 weave 自身/, "legacy provider id stays refused");
+  assert.throws(() => resolveMagpieRoute("Fusion/auto", { env: {} }), /不能指向 weave 自身/);
 });
 
 test("routes: internal calls forward the incoming x-magpie-session when one is set", async () => {
@@ -364,8 +366,8 @@ test("routes: createMagpieCallLlm asserts the sentinel before any HTTP write", a
     },
   });
   await assert.rejects(
-    callLlm({ route: { providerId: "magpie", modelId: "fusion/auto", baseUrl: MAGPIE_BASE_URL, apiKey: MAGPIE_API_KEY } }),
-    /lead\/worker 不能指向 fusion 自身/,
+    callLlm({ route: { providerId: "magpie", modelId: "weave/auto", baseUrl: MAGPIE_BASE_URL, apiKey: MAGPIE_API_KEY } }),
+    /lead\/worker 不能指向 weave 自身/,
   );
   assert.equal(calls, 0);
   assert.equal(fetches, 0);

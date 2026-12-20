@@ -76,7 +76,7 @@ async function installedFetch(plugin) {
   return installed.fetch;
 }
 
-const ask = (fetchImpl, model = "auto") => fetchImpl("http://127.0.0.1:1/fusion/v1/messages", {
+const ask = (fetchImpl, model = "auto") => fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
   method: "POST",
   body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
 });

@@ -104,7 +104,7 @@ function parseSse(text) {
   return events;
 }
 
-const RESPONSES_URL = "http://127.0.0.1:1/fusion/v1/responses";
+const RESPONSES_URL = "http://127.0.0.1:1/weave/v1/responses";
 
 test("providerFetch: Responses JSON request normalizes input/tools and returns a Responses body", async (t) => {
   const { fetch, calls } = await makePlugin(t, () => jsonResponse(anthropicMessage()));
@@ -337,7 +337,7 @@ test("providerFetch: Responses errors use the Responses envelope and hide intern
   const failedText = await failed.text();
   assert.equal(failedText.includes("secret sqlite"), false, "internal error text never reaches the client");
   const failedBody = JSON.parse(failedText);
-  assert.equal(failedBody.error.message, "Fusion 插件内部错误");
+  assert.equal(failedBody.error.message, "Weave 插件内部错误");
   assert.equal(failedBody.error.type, "api_error");
   assert.equal(failedBody.error.param, null);
 

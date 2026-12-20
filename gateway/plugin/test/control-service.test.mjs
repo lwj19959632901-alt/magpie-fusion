@@ -223,7 +223,7 @@ test("control service: valid atomic save, revision conflict and reset reload", a
 test("control service: bootstrap nonce is one-time and expires; unauthorized UI has no token", async (t) => {
   let clock = 1_000;
   const { base, service } = await start(t, { nonceTtlMs: 50, now: () => clock });
-  const returned = "http://127.0.0.1:3425/fusion";
+  const returned = "http://127.0.0.1:3425/weave";
   const corsBootstrap = await request(base, service.createBootstrapPath(returned), { headers: { "sec-fetch-mode": "cors" } });
   assert.equal(corsBootstrap.status, 403, "an opaque-origin fetch cannot mint a bootstrap nonce");
   const bootstrap = service.createBootstrapPath(returned);
@@ -455,7 +455,7 @@ test("control service: CORS is limited to JSON API while HTML and static assets 
   assert.equal(denied.status, 403);
   assert.equal(denied.headers["access-control-allow-origin"], undefined);
 
-  const opened = await request(base, service.createBootstrapPath("http://127.0.0.1:3425/fusion"), {
+  const opened = await request(base, service.createBootstrapPath("http://127.0.0.1:3425/weave"), {
     headers: { origin: "null", "sec-fetch-mode": "navigate" },
   });
   assert.equal(opened.status, 302);
@@ -530,7 +530,7 @@ test("control service: renderUi self-check fails explicitly without disabling th
     const { base, service, dir } = await start(t, { panelHtml, log: (line) => logs.push(line) });
     const origin = `http://127.0.0.1:${service.port}`;
     assert.equal((await request(base, "/ping")).status, 200, `${label}: service stays available`);
-    const opened = await request(base, service.createBootstrapPath("http://127.0.0.1:3425/fusion"), {
+    const opened = await request(base, service.createBootstrapPath("http://127.0.0.1:3425/weave"), {
       headers: { origin, "sec-fetch-mode": "navigate" },
     });
     assert.equal(opened.status, 302, label);

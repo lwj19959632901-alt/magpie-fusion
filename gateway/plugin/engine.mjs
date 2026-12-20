@@ -149,7 +149,7 @@ function errorFrame(raw) {
         ? error
         : typeof parsed?.message === "string" && parsed.message
           ? parsed.message
-          : "Fusion 插件错误";
+          : "Weave 插件错误";
   return `event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message } })}\n\n`;
 }
 
@@ -356,7 +356,7 @@ export function createFusionEngine(options = {}) {
   const leadModels = [...new Set(requestedLeads)];
   if (!options.leadModel && !leadModels.length) {
     throw new Error(
-      "Fusion 插件未配置 leadModel：请在 magpie 插件设置里填全限定模型 id（如 dumate/kimi-k31）",
+      "Weave 插件未配置 leadModel：请在 magpie 插件设置里填全限定模型 id（如 dumate/kimi-k31）",
     );
   }
   const primaryLeadModel = leadModels[0] ?? options.leadModel;
@@ -372,7 +372,7 @@ export function createFusionEngine(options = {}) {
         : options.workflow;
   if (!WORKFLOWS.includes(requestedWorkflow)) {
     throw new Error(
-      `Fusion 插件 workflow 不合法：${JSON.stringify(options.workflow ?? null)}（只支持 ${WORKFLOWS.join("/")}）`,
+      `Weave 插件 workflow 不合法：${JSON.stringify(options.workflow ?? null)}（只支持 ${WORKFLOWS.join("/")}）`,
     );
   }
   const workflow = requestedWorkflow;
@@ -492,7 +492,7 @@ export function createFusionEngine(options = {}) {
     };
     const errorBody = (message, type = "api_error") =>
       JSON.stringify({ type: "error", error: { type, message } });
-    const genericErrorMessage = "Fusion 插件内部错误";
+    const genericErrorMessage = "Weave 插件内部错误";
     const abortMessage = "请求已中止";
 
     // A pre-aborted signal must never start a normal turn or produce a 200

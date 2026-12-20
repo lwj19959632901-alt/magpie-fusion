@@ -227,9 +227,9 @@ test("validatePair: workflowOptions validation, verifierModel rules, and emissio
       lead: LEAD,
       worker: WORKER,
       workflow: "swarm",
-      workflowOptions: { verifierModel: "fusion/auto" },
+      workflowOptions: { verifierModel: "weave/auto" },
     }).error,
-    /verifierModel 不能指向 fusion 自身/,
+    /verifierModel 不能指向 weave 自身/,
   );
   assert.match(
     validatePair({ id: "bad", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: 5 } })
@@ -250,20 +250,24 @@ test("validatePair: workflowOptions validation, verifierModel rules, and emissio
 
 test("self-loop sentinel is case-insensitive for pair lead/worker, verifierModel and fallbacks", () => {
   assert.match(
-    validatePair({ id: "l", lead: "Fusion/auto", worker: WORKER }).error,
-    /lead\/worker 不能指向 fusion 自身/,
+    validatePair({ id: "l", lead: "Weave/auto", worker: WORKER }).error,
+    /lead\/worker 不能指向 weave 自身/,
+  );
+  assert.match(
+    validatePair({ id: "l", lead: "weave", worker: WORKER }).error,
+    /lead\/worker 不能指向 weave 自身/,
   );
   assert.match(
     validatePair({ id: "l", lead: "fusion", worker: WORKER }).error,
-    /lead\/worker 不能指向 fusion 自身/,
+    /lead\/worker 不能指向 weave 自身/,
   );
   assert.match(
-    validatePair({ id: "l", lead: "Fusion:high[1m]", worker: WORKER }).error,
-    /lead\/worker 不能指向 fusion 自身/,
+    validatePair({ id: "l", lead: "Weave:high[1m]", worker: WORKER }).error,
+    /lead\/worker 不能指向 weave 自身/,
   );
   assert.match(
-    validatePair({ id: "w", lead: LEAD, worker: "FUSION/auto" }).error,
-    /lead\/worker 不能指向 fusion 自身/,
+    validatePair({ id: "w", lead: LEAD, worker: "WEAVE/auto" }).error,
+    /lead\/worker 不能指向 weave 自身/,
   );
   assert.match(
     validatePair({
@@ -271,9 +275,9 @@ test("self-loop sentinel is case-insensitive for pair lead/worker, verifierModel
       lead: LEAD,
       worker: WORKER,
       workflow: "swarm",
-      workflowOptions: { verifierModel: "Fusion/auto" },
+      workflowOptions: { verifierModel: "Weave/auto" },
     }).error,
-    /verifierModel 不能指向 fusion 自身/,
+    /verifierModel 不能指向 weave 自身/,
   );
   assert.match(
     validatePair({
@@ -281,23 +285,30 @@ test("self-loop sentinel is case-insensitive for pair lead/worker, verifierModel
       lead: LEAD,
       worker: WORKER,
       workflow: "swarm",
-      workflowOptions: { verifierModel: "fusion:high[1m]" },
+      workflowOptions: { verifierModel: "weave:high[1m]" },
     }).error,
-    /verifierModel 不能指向 fusion 自身/,
+    /verifierModel 不能指向 weave 自身/,
   );
   const lines = [];
   const fallback = validatePair(
-    { id: "f", lead: LEAD, worker: WORKER, leadFallbacks: ["Fusion/auto", "Dumate/Kimi-K31"] },
+    { id: "f", lead: LEAD, worker: WORKER, leadFallbacks: ["Weave/auto", "Dumate/Kimi-K31"] },
     { log: (line) => lines.push(line) },
   );
   assert.equal(fallback.error, undefined);
   assert.deepEqual(fallback.pair.leadFallbacks, ["Dumate/Kimi-K31"]);
-  assert.ok(lines.some((line) => /fallback Fusion\/auto 指向 fusion 自身，已跳过/.test(line)));
+  assert.ok(lines.some((line) => /fallback Weave\/auto 指向 weave 自身，已跳过/.test(line)));
+  const legacyFallback = validatePair(
+    { id: "f2", lead: LEAD, worker: WORKER, leadFallbacks: ["Fusion/auto"] },
+    { log: (line) => lines.push(line) },
+  );
+  assert.equal(legacyFallback.error, undefined);
+  assert.equal("leadFallbacks" in legacyFallback.pair, false);
+  assert.ok(lines.some((line) => /fallback Fusion\/auto 指向 weave 自身，已跳过/.test(line)));
   // normalizeWorkflowOptions drops a mixed-case or suffixed bare self-ref on loose paths too.
-  const loose = normalizeWorkflowOptions("swarm", { verifierModel: "FUSION/auto" }, { log: (line) => lines.push(line) });
+  const loose = normalizeWorkflowOptions("swarm", { verifierModel: "WEAVE/auto" }, { log: (line) => lines.push(line) });
   assert.equal("verifierModel" in loose, false);
-  assert.ok(lines.some((line) => /cannot|不能指向 fusion 自身/.test(line)));
-  const looseBare = normalizeWorkflowOptions("swarm", { verifierModel: "Fusion:high[1m]" }, { log: (line) => lines.push(line) });
+  assert.ok(lines.some((line) => /cannot|不能指向 weave 自身/.test(line)));
+  const looseBare = normalizeWorkflowOptions("swarm", { verifierModel: "Weave:high[1m]" }, { log: (line) => lines.push(line) });
   assert.equal("verifierModel" in looseBare, false);
   assert.equal(normalizeWorkflowOptions("swarm", { verifierModel: "Opus anywhere" }).verifierModel, "Opus anywhere");
 });
@@ -429,9 +440,9 @@ test("pairs-cli: --workflow/--workflow-options/--verifier-model round-trip and l
   result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--workflow", "bogus");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /workflow 必须是 fusion\/swarm\/advisor/);
-  result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--workflow", "swarm", "--verifier-model", "fusion/auto");
+  result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--workflow", "swarm", "--verifier-model", "weave/auto");
   assert.equal(result.status, 2);
-  assert.match(result.stderr, /verifierModel 不能指向 fusion 自身/);
+  assert.match(result.stderr, /verifierModel 不能指向 weave 自身/);
   result = run("set", "bad", "--lead", LEAD, "--worker", WORKER, "--workflow-options", "not-json");
   assert.equal(result.status, 2);
   assert.match(result.stderr, /--workflow-options 不是合法 JSON/);
@@ -510,12 +521,12 @@ test("engine dispatch: fusion is the default and hands the Fusion coordinator th
     "auto/glm-5.3:high[1m]",
   );
   assert.throws(
-    () => options.resolveRoute("Fusion:high[1m]", "swarm-worker"),
-    (err) => err.code === "fusion_self_route" && /fusion 自身/.test(err.message),
+    () => options.resolveRoute("Weave:high[1m]", "swarm-worker"),
+    (err) => err.code === "weave_self_route" && /weave 自身/.test(err.message),
   );
   assert.throws(
-    () => options.resolveRoute("fusion/auto", "swarm-worker"),
-    (err) => err.code === "fusion_self_route" && /fusion 自身/.test(err.message),
+    () => options.resolveRoute("weave/auto", "swarm-worker"),
+    (err) => err.code === "weave_self_route" && /weave 自身/.test(err.message),
   );
 });
 
@@ -556,19 +567,19 @@ test("engine dispatch: swarm routes the optional verifier model through the self
   assert.equal(plain.seen().verifierRoute, plain.seen().workerRoute);
   assert.equal(plain.seen().verifierRoute.role, "worker");
 
-  // An explicit fusion/... verifier model is refused at construction.
+  // An explicit weave/... verifier model is refused at construction.
   assert.throws(
     () =>
       createFusionEngine({
         leadModel: "dumate/lead",
         workflow: "swarm",
-        verifierModel: "fusion/auto",
+        verifierModel: "weave/auto",
         store: createGatewayStore({ file: ":memory:" }),
         prompts: PROMPTS,
         callLlm: async () => ({}),
         log: () => {},
       }),
-    (err) => err.code === "fusion_self_route" && /lead\/worker 不能指向 fusion 自身/.test(err.message),
+    (err) => err.code === "weave_self_route" && /lead\/worker 不能指向 weave 自身/.test(err.message),
   );
 });
 
@@ -643,7 +654,7 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel and f
 
   const config = {};
   await plugin.config(config);
-  const models = config.provider.fusion.models;
+  const models = config.provider.weave.models;
   assert.equal(models.auto.name, "Fusion · kimi-k31");
   assert.equal(models.sw.name, "Swarm · kimi-k31");
   assert.equal(models.ad.name, "Advisor · kimi-k31");
@@ -651,7 +662,7 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel and f
 
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const ask = (model) =>
-    installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+    installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),

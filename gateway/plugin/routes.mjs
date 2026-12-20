@@ -13,8 +13,8 @@
 //
 // Two hard rules live here:
 //   1. 🔴 self-loop sentinel — the provider segment of an outbound model id
-//      (or a bare "fusion") must never mean this plugin. "fusion/auto" would
-//      route the request straight back into this plugin (infinite recursion),
+//      (or a bare "weave", or the legacy "fusion") must never mean this plugin.
+//      "weave/auto" would route the request straight back into this plugin (infinite recursion),
 //      for the Lead and the Worker alike. assertOutboundRoute() re-checks
 //      right before every HTTP write.
 //   2. outbound HTTP uses node:http, never globalThis.fetch: the Magpie host
@@ -34,7 +34,10 @@ export const MAGPIE_SESSION_HEADER = "x-magpie-session";
 /** Loopback is keyless; Magpie accepts any value, this one is self-describing. */
 export const MAGPIE_API_KEY = "magpie";
 /** The provider segment that means "this plugin". */
-export const FUSION_PROVIDER_SEGMENT = "fusion";
+export const WEAVE_PROVIDER_SEGMENT = "weave";
+/** Pre-0.21.0 provider id; still refused as a self-route. */
+export const LEGACY_PROVIDER_SEGMENT = "fusion";
+const SELF_PROVIDER_SEGMENTS = Object.freeze([WEAVE_PROVIDER_SEGMENT, LEGACY_PROVIDER_SEGMENT]);
 
 /**
  * The local gateway base URL from MAGPIE_ADDR. The host sets it to the
@@ -117,7 +120,7 @@ function withMagpieSessionHeader(init, session) {
 }
 
 /** The exact wording the plan requires in both the Lead and Worker refusals. */
-export const SELF_ROUTE_MESSAGE = "lead/worker 不能指向 fusion 自身";
+export const SELF_ROUTE_MESSAGE = "lead/worker 不能指向 weave 自身";
 
 function nonEmpty(value) {
   return typeof value === "string" && value.trim() !== "";
@@ -165,15 +168,15 @@ function stripBareRouteSuffix(raw) {
 
 /**
  * 🔴 The self-loop sentinel. Throws when an outbound model reference names
- * this plugin: provider segment "fusion" or the bare reference "fusion"
- * itself (with any :<effort>/[1m] suffix Magpie strips). role is only used to
- * say which route was refused.
+ * this plugin: provider segment "weave" (or the pre-0.21.0 legacy "fusion")
+ * or the bare reference itself (with any :<effort>/[1m] suffix Magpie
+ * strips). role is only used to say which route was refused.
  */
-export function assertNotFusionRoute(modelId, { role = "lead" } = {}) {
+export function assertNotWeaveRoute(modelId, { role = "lead" } = {}) {
   const { provider, fullId } = splitMagpieModelId(modelId);
   const segment = provider || stripBareRouteSuffix(fullId);
-  if (segment.toLowerCase() === FUSION_PROVIDER_SEGMENT) {
-    throw fusionError("fusion_self_route", `${SELF_ROUTE_MESSAGE}（${role} 路由 ${modelId} 会以 fusion/auto 回到本插件）`, {
+  if (SELF_PROVIDER_SEGMENTS.includes(segment.toLowerCase())) {
+    throw fusionError("weave_self_route", `${SELF_ROUTE_MESSAGE}（${role} 路由 ${modelId} 会以 weave/<id> 回到本插件）`, {
       role,
       modelId,
     });
@@ -189,7 +192,7 @@ export function assertNotFusionRoute(modelId, { role = "lead" } = {}) {
  * name/id, or a bare model id; `providerId` is only the receipt label.
  */
 export function resolveMagpieRoute(modelId, { role = "lead", env = process.env } = {}) {
-  assertNotFusionRoute(modelId, { role });
+  assertNotWeaveRoute(modelId, { role });
   const { provider, model, fullId } = splitMagpieModelId(modelId);
   return {
     providerId: "magpie",
@@ -213,7 +216,7 @@ export function assertOutboundRoute(route, { role } = {}) {
   if (!route || typeof route !== "object") {
     throw fusionError("magpie_route_required", "出站调用缺少解析后的 magpie 路由", { route: route ?? null });
   }
-  return assertNotFusionRoute(route.modelId, { role: role ?? route.role ?? "lead" });
+  return assertNotWeaveRoute(route.modelId, { role: role ?? route.role ?? "lead" });
 }
 
 /**

@@ -9,7 +9,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { createFusionEngine } from "../gateway/plugin/engine.mjs";
-import { assertNotFusionRoute, assertOutboundRoute, resolveMagpieRoute } from "../gateway/plugin/routes.mjs";
+import { assertNotWeaveRoute, assertOutboundRoute, resolveMagpieRoute } from "../gateway/plugin/routes.mjs";
 import { createGatewayStore } from "../gateway/store.mjs";
 
 const LEAD = "dumate/kimi-k31";
@@ -307,41 +307,41 @@ test("mixed-owner tool_result ids degrade like other orphans and drop the residu
 
 // ---- 🔴 self-loop sentinel ------------------------------------------------
 
-test("self-loop: leadModel fusion/auto is refused at construction", () => {
+test("self-loop: leadModel weave/auto is refused at construction", () => {
   assert.throws(
     () =>
       createFusionEngine({
-        leadModel: "fusion/auto",
+        leadModel: "weave/auto",
         store: createGatewayStore({ file: ":memory:" }),
         callLlm: textLlm(),
         log: () => {},
       }),
-    (err) => /lead\/worker 不能指向 fusion 自身/.test(err.message) && err.code === "fusion_self_route",
+    (err) => /lead\/worker 不能指向 weave 自身/.test(err.message) && err.code === "weave_self_route",
   );
 });
 
-test("self-loop: workerModel fusion/auto is refused at construction", () => {
+test("self-loop: workerModel weave/auto is refused at construction", () => {
   assert.throws(
     () =>
       createFusionEngine({
         leadModel: LEAD,
-        workerModel: "fusion/auto",
+        workerModel: "weave/auto",
         store: createGatewayStore({ file: ":memory:" }),
         callLlm: textLlm(),
         log: () => {},
       }),
-    (err) => /lead\/worker 不能指向 fusion 自身/.test(err.message) && err.code === "fusion_self_route",
+    (err) => /lead\/worker 不能指向 weave 自身/.test(err.message) && err.code === "weave_self_route",
   );
 });
 
 test("self-loop: runtime assertion runs before every outbound HTTP write", () => {
   assert.throws(
-    () => assertOutboundRoute({ modelId: "fusion/auto" }),
-    /lead\/worker 不能指向 fusion 自身/,
+    () => assertOutboundRoute({ modelId: "weave/auto" }),
+    /lead\/worker 不能指向 weave 自身/,
   );
   assert.throws(
-    () => assertNotFusionRoute("fusion/auto", { role: "worker" }),
-    /lead\/worker 不能指向 fusion 自身/,
+    () => assertNotWeaveRoute("weave/auto", { role: "worker" }),
+    /lead\/worker 不能指向 weave 自身/,
   );
   assert.doesNotThrow(() => assertOutboundRoute(resolveMagpieRoute(LEAD)));
 });

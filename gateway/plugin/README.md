@@ -1,16 +1,30 @@
 # Weave（magpie-fusion）
 
 把 **Fusion / Swarm / Advisor 三种工作流**挂到 Magpie 上，按「一组预设对
-（pair）= 一个模型 id」暴露（`fusion/<pair id>`，没有内置默认组合）。每条对用 `workflow`
+（pair）= 一个模型 id」暴露（`weave/<pair id>`，没有内置默认组合）。每条对用 `workflow`
 选择工作流（缺省 `fusion`），并复用 `lead` / `worker` 两个模型槽。请求进入
 Magpie 后，插件在本进程内完成编排：规划、委派、共享看板、独立验收、顾问审阅；
 工具调用以 `tool_use` 注入客户端，由客户端原生执行后以 `tool_result` 续请求，
 最后自己产出 Anthropic Messages 响应。插件不会连接任何远程端点：`api` 字段是
-不可达哨兵 `http://127.0.0.1:1/fusion`，所有响应由 `loader.fetch` 自产。
+不可达哨兵 `http://127.0.0.1:1/weave`，所有响应由 `loader.fetch` 自产。
 
-对外插件清单名称为 **Weave（织流）**；`provider id` 仍是 `fusion`、模型前缀仍是
-`fusion/*`，所以已有 Magpie 配置、模型选择器里的 `fusion/...` 与数据目录
-`~/.magpie-fusion/` 无需迁移。
+对外插件清单名称为 **Weave（织流）**；0.21.0 起 `provider id` 为 `weave`、模型前缀为
+`weave/*`（旧 `fusion/...` 选择需重新选为 `weave/...`，并用 `magpie plugin login weave`
+或 UI「本机 Weave（无需密钥）」重新登录一次）；数据目录 `~/.magpie-fusion/`、
+环境变量与 SQLite 结构保持兼容。
+
+## 0.21.0 调用 id 前缀改名（2026-12-20）
+
+- **provider id / 调用 id**：provider id 从 `fusion` 改为 `weave`，模型调用 id 统一为
+  `weave/<pair id>`；不可达哨兵改为 `http://127.0.0.1:1/weave`，面板/授权/错误文案与
+  日志前缀同步为 Weave（`[weave]` / `[weave-plugin]`）。`workflow` 枚举 `fusion` /
+  `swarm` / `advisor` 与显示名 `Fusion · ...` 保持不变。
+- **兼容与自环**：请求里的旧 `fusion/<pair id>` 仍规范化到同一组合；出站引用中的
+  `fusion/...` 与裸 `fusion` 继续按自环拒绝；模型目录同时过滤 `weave/*` 与旧
+  `fusion/*`。数据目录 `~/.magpie-fusion/`、`FUSION_PAIRS_FILE` /
+  `FUSION_MAGPIE_DATA_DIR`、`gateway-fusion.db` 与 schema 不变。
+- **升级**：Magpie 模型选择器/客户端里的 `fusion/<pair id>` 改为 `weave/<pair id>`；
+  插件账号用 `magpie plugin login weave` 或在 UI 用「本机 Weave（无需密钥）」重新登录。
 
 ## 0.20.1 移除旧 auto 默认车道与关闭本地遥测（2026-12-20）
 
@@ -35,7 +49,7 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 
 - **原生 OpenAI Responses API**：模型在原有 `npm: "@ai-sdk/anthropic"` 之上声明
   `also: ["@ai-sdk/openai"]`，`/v1/responses` 原样 relay 到插件 `fetch`；
-  `/v1/models` 的 `fusion/<id>.native_endpoints` 同时列出 `/v1/responses` 与
+  `/v1/models` 的 `weave/<id>.native_endpoints` 同时列出 `/v1/responses` 与
   `/v1/messages`。新增 `gateway/responses-codec.mjs`：请求归一化
   （`instructions` / `input` / `tools` / `function_call` / `function_call_output` /
   `max_output_tokens`）、Responses JSON、SSE 事件流（`response.created` /
@@ -46,7 +60,7 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
   Anthropic 默认。宿主不支持 `also` 或未声明时仍由 Magpie 翻译回 Anthropic
   （兼容路径已实测）。不声明 `compaction` / `seals`。
 - **三模式显式面板入口**：顶部 Fusion / Swarm / Advisor 三张模式卡片显示各模式
-  状态（未配置 / 已保存 / 草稿）、已有组合与调用 id `fusion/<id>`，点击定位；
+  状态（未配置 / 已保存 / 草稿）、已有组合与调用 id `weave/<id>`，点击定位；
   该模式尚无具名组合时提供「一键创建」草稿（克隆首个可用组合或旧选项的角色模型，
   新 id 同会话不复用，保存后生效）。行内 workflow 改为三选一分段控件，新增未保存
   提示、重置二次确认、加载状态与窄屏布局。
@@ -89,13 +103,13 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 - 模型条目透传 `maxContext`：仅当目录快照中主 Lead 的 `maxContext` 为正且大于该 pair 的 `limit.context` 时输出（经 `normalizeContextLimit` 钳制），否则省略。
 - 懒加载面板尺寸监听：可选 `ResizeObserver` 观察 `documentElement`/`body` 并按帧合并回调；无 `ResizeObserver` 时不报错、保持原有 `postSize` / window resize 行为。
 - **路由与网关地址**：内部出站调用与模型目录刷新都按 `input`/宿主注入的 `MAGPIE_ADDR` 解析网关（默认 `http://127.0.0.1:3425`；`0.0.0.0`/`[::]`/`:port` 归一回环，非 http 或畸形值回落默认）。`group/<id>` 路由组 id 可直接用作 lead/worker/verifier 模型。
-- **会话与负载**：客户端 `x-magpie-session` 透传到内部 Lead/Worker/verifier 回连调用，Magpie 路由追踪、会话亲和与 `stays=session` 路由组能看到真实执行模型；每个 pair 模型请求进入/释放时用 `input.magpie.load("fusion", {<pair id>: 0–100+})` 上报并发占用（`magpie.maxConcurrency = 2` 在途 2 个记 100%，空闲 0%），供「Busy models last」路由读取；宿主没有 `magpie.load` 时静默跳过，上报抛错不影响请求。0.1.6854 / 0.1.6855 是宿主侧过时配置与路由视图修复，无新增插件契约字段。
+- **会话与负载**：客户端 `x-magpie-session` 透传到内部 Lead/Worker/verifier 回连调用，Magpie 路由追踪、会话亲和与 `stays=session` 路由组能看到真实执行模型；每个 pair 模型请求进入/释放时用 `input.magpie.load("weave", {<pair id>: 0–100+})` 上报并发占用（`magpie.maxConcurrency = 2` 在途 2 个记 100%，空闲 0%），供「Busy models last」路由读取；宿主没有 `magpie.load` 时静默跳过，上报抛错不影响请求。0.1.6854 / 0.1.6855 是宿主侧过时配置与路由视图修复，无新增插件契约字段。
 
 ## Magpie 路由组适配（0.17.0）
 
 - **模型引用**：`leadModel` / `workerModel`、pair 的 `lead`/`worker`/`leadFallbacks` 与 Swarm `verifierModel` 接受 `provider/model`、`group/<id>` / `auto/<model>`（可带 `:<effort>` / 尾部 `[1m]`），以及 `GroupFor` 可解析的裸组名/id（`Opus anywhere`、`opus-anywhere`）或裸模型 id（`glm-5.3`）；`dumate/`、`/x` 等畸形斜杠仍拒绝。
 - **目录与面板**：`maxContext` 多一级 `max_context_window` 回退；路由组条目按精确/裸别名/slug/`auto-<slug>`/显示名匹配主 Lead 元数据，歧义时不猜测；面板把这些 `group/*`、`auto/*` 条目放进最前的「路由组」分组，其余按 provider 分组，手填裸组名可校验并保存。
-- **自环与递归边界**：`fusion/...` 与裸 `fusion`（含 `:<effort>`/`[1m]`）继续拒绝。⚠ `/v1/models` 不含路由组成员列表，插件无法检测包含 `fusion/*` 的路由组；若把它用作模型槽会回连本插件递归，请让路由组排除 `fusion` 自身。
+- **自环与递归边界**：`weave/...` 与裸 `weave`（含 `:<effort>`/`[1m]`），以及旧 `fusion/...` / 裸 `fusion` 继续拒绝。⚠ `/v1/models` 不含路由组成员列表，插件无法检测包含 `weave/*`（或旧 `fusion/*`）的路由组；若把它用作模型槽会回连本插件递归，请让路由组排除 `weave` 与 `fusion`。
 
 ## 安装
 
@@ -107,8 +121,8 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 magpie plugin add github:lwj19959632901-alt/magpie-fusion
 
 # 2. 登录一次（keyless 方法也要一条账号条目，Magpie 才会运行 loader）
-magpie plugin login fusion
-# 或在 Magpie UI 里点 Weave -> 使用「本机 Fusion（无需密钥）」登录
+magpie plugin login weave
+# 或在 Magpie UI 里点 Weave -> 使用「本机 Weave（无需密钥）」登录
 
 # 3. 重启 Magpie 完成首次安装；之后改组合不需要重启
 ```
@@ -117,8 +131,8 @@ magpie plugin login fusion
 Weave 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 `magpie plugin add <仓库根目录或本目录路径>` 原地运行。
 
-配置至少一条组合后，`curl http://127.0.0.1:3425/v1/models | grep fusion` 应出现
-对应的 `"id":"fusion/<组合 id>"`（0.20.1 起没有内置 `fusion/auto`）。
+配置至少一条组合后，`curl http://127.0.0.1:3425/v1/models | grep weave` 应出现
+对应的 `"id":"weave/<组合 id>"`（0.21.0 起没有内置 `weave/auto`，旧 `fusion/auto` 也不再注册）。
 
 > **代码布局依赖（必读）**：`gateway/plugin` 目录**不自包含**。`index.mjs` /
 > `engine.mjs` / `routes.mjs` 用相对路径复用仓库里的 `gateway/*.mjs` 与
@@ -163,7 +177,7 @@ Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切
   加载时回落 `fusion` 并打一行日志。
 - `workflowOptions` 必须是对象；只保留该工作流的已知字段（未知字段忽略并 log），
   数字字段按表中范围 clamp，数字字符串也接受（面板/CLI 表单值）。
-- Swarm 的 `workflowOptions.verifierModel` 非空时必须是可路由模型引用（`provider/model`、路由组引用或裸组名），且不能指向 `fusion` 自身（含裸 `fusion` 与后缀形式）；非 Swarm 工作流里的 `verifierModel` 被忽略。
+- Swarm 的 `workflowOptions.verifierModel` 非空时必须是可路由模型引用（`provider/model`、路由组引用或裸组名），且不能指向 `weave` 自身（含裸 `weave` 与后缀形式；旧 `fusion` 同样拒绝）；非 Swarm 工作流里的 `verifierModel` 被忽略。
 - **只有非 `fusion` 行写出 `workflow` 字段**；`workflowOptions` 只在归一化后有键时
   写出。默认 `fusion` 行的 JSON 形状与 0.13 完全一致，旧文件零迁移。
 - 工作流、归一化选项与解析出的 verifier 路由都进入 `engineCacheKey`；改动后面板/
@@ -172,10 +186,10 @@ Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切
   `Advisor · ...`；未自定义名字的 pair 默认 `Fusion|Swarm|Advisor · <lead 短名>`。
   0.20.1 起不再注入默认 `auto`；未配置任何组合时不会注册模型。
 
-🔴 **自环拒绝**：`fusion/...` 与裸 `fusion`（含 `:<effort>` / `[1m]` 后缀）一律拒绝
-（Lead 与 Worker 两路、Swarm verifier、leadFallbacks，构造时与每次出站 HTTP 前各
-断言一次），错误文案「lead/worker 不能指向 fusion 自身」。
-把 `leadModel` 配成 `fusion/...` 等于让插件递归调用自己。选项值若不是合法模型引用
+🔴 **自环拒绝**：`weave/...` 与裸 `weave`（含 `:<effort>` / `[1m]` 后缀），以及旧
+`fusion/...` 与裸 `fusion` 一律拒绝（Lead 与 Worker 两路、Swarm verifier、
+leadFallbacks，构造时与每次出站 HTTP 前各断言一次），错误文案「lead/worker 不能指向
+weave 自身」。把 `leadModel` 配成 `weave/...` 等于让插件递归调用自己。选项值若不是合法模型引用
 （例如手改 `plugins.json` 写成 `kimi-k31/` 或 `/kimi-k31`），加载时会 **忽略该值并打
 一行 log**，不会让每个请求都 400；裸组名/裸模型 id（如 `kimi-k31`、`opus-anywhere`）
 是合法引用，会保留。
@@ -191,7 +205,7 @@ Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切
 
 ## 热保存（无需重启 Magpie）
 
-Weave 面板是**启动器**：先通过 Magpie 的 Fusion provider 授权门，再让自身 iframe
+Weave 面板是**启动器**：先通过 Magpie 的 Weave provider 授权门，再让自身 iframe
 导航到 `127.0.0.1:39427` 的 loopback 控制页；桌面端 Sandbox 不能 fetch，这条
 导航是唯一通道（Web 模式优先使用 `magpie.service`，没有则回退控制端口）。
 控制页复用同一份 `panel.js`，从 `GET /state` 读权威组合，保存走
@@ -248,7 +262,7 @@ Weave 面板是**启动器**：先通过 Magpie 的 Fusion provider 授权门，
 `id` 只允许 `[A-Za-z0-9._-]`、1–40 字符，`lead`/`worker` 必须是
 `provider/model` 形式的非空 id，最多 12 条。`auto` 不是保留或必需 id：0.20.1 起
 不再注入或要求默认车道，想用这个名字就显式写一条普通组合。provider 段是
-`fusion` 的条目会被跳过（自环，和 options 里填 `fusion/...` 同样拒绝）。
+`weave` 或旧 `fusion` 的条目会被跳过（自环，和 options 里填 `weave/...` / `fusion/...` 同样拒绝）。
 完全不填插件选项也可以：只要文件里有可用配对，插件就直接用文件里的配置；
 既没填 `leadModel` 也没有可用配对时组合表为空（不注册模型）。
 
@@ -370,8 +384,8 @@ JSON textarea**，`pairs` 数组会原文整段显示在里面。要改组合请
 - **选项为空 → 文件原样生效**（包括自定义 `name` 与两个上限）。
 - 只填了其中一个选项时按 key 各自覆盖：另一个仍用文件值。
 - 选项值不是 `provider/model` 形式 → 忽略该值并 log；两个都非法则完全按文件。
-  注意 `fusion/...` 是合法形状，**不在加载期丢弃**：它会在每次出站前被
-  `routes.mjs` 断言拒绝（文案「lead/worker 不能指向 fusion 自身」），这比
+  注意 `weave/...` 与旧 `fusion/...` 是合法形状，**不在加载期丢弃**：它们会在每次出站前被
+  `routes.mjs` 断言拒绝（文案「lead/worker 不能指向 weave 自身」），这比
   静默忽略后继续用别的 lead 更容易发现。
 
 ### Lead 保险丝、步预算与自动换 lead（failover）
@@ -390,7 +404,7 @@ JSON textarea**，`pairs` 数组会原文整段显示在里面。要改组合请
 ```
 
 - **`leadFallbacks`**：备用 lead 的全限定 id 列表，**按序尝试**。校验：去重、
-  排除本组合自己的 lead、拒绝 `fusion/...` 段（自环）、最多 **4** 条。
+  排除本组合自己的 lead、拒绝 `weave/...` 或旧 `fusion/...` 段（自环）、最多 **4** 条。
   **未配置时默认 = 文件里其它组合的 lead，按文件顺序**——「卡住就换，正好
   换到另一组的 lead」。没有文件（只有 options 派生的 auto）时自然没有备用。
   显式列表会被清洗后原样使用；写了但全部非法时回落到派生默认。
@@ -425,7 +439,7 @@ JSON textarea**，`pairs` 数组会原文整段显示在里面。要改组合请
 8000–4000000）/ `outputLimit`（输出，钳 256–65536）；② 目录快照
 （`.generated/models.js`）里该组合 **Lead** 的真实窗口（同样经过钳制，
 取不到或不是正数则跳过）；③ 历史默认 **200000 / 8192**。解析结果就是
-Magpie 里 `fusion/<id>` 模型条目的 `limit`：客户端按声明的上下文算预算与
+Magpie 里 `weave/<id>` 模型条目的 `limit`：客户端按声明的上下文算预算与
 压缩时机，声明小了会过早压缩。
 
 - **声明反映的是主 Lead 的窗口，`leadFallbacks` 的窗口不反映**：客户端
@@ -441,7 +455,7 @@ Magpie 里 `fusion/<id>` 模型条目的 `limit`：客户端按声明的上下�
 
 ### 输入模态与图片转发（视网膜）
 
-`fusion/<id>` 声明的 `modalities.input` 不再硬编码 `["text"]`，而是按**数据
+`weave/<id>` 声明的 `modalities.input` 不再硬编码 `["text"]`，而是按**数据
 路径**派生（`pairs.mjs` 的 `resolveInputModalities` / `resolveImageForward`）：
 
 - **基础 = 主 Lead 的输入模态**（客户端内容全部流向 Lead；目录里查不到时
@@ -482,11 +496,11 @@ Magpie 里 `fusion/<id>` 模型条目的 `limit`：客户端按声明的上下�
 模型」）或 `config()`（宿主启动）重算后才更新。无目录时每个已配置组合仍回落
 到内置的 `AUTO_MODEL` 默认值（`["text"]`）；没有组合时不注册模型。
 
-🔴 **客户端侧运维注意**：客户端配置里 `fusion/<id>` 规则的
+🔴 **客户端侧运维注意**：客户端配置里 `weave/<id>` 规则的
 `supportsImage` 是**按配对成立的事实**，不是常量。该组合以后若换到纯文本
 Lead，这条规则必须再翻回去（否则客户端会给一个不收图片的 Lead 发图，由成员
-API 直接拒绝）。换组合后核对：`magpie provider refresh fusion` 后看
-`/v1/models` 里 `fusion/<id>` 的 `modalities.input`，再同步规则。
+API 直接拒绝）。换组合后核对：`magpie provider refresh weave` 后看
+`/v1/models` 里 `weave/<id>` 的 `modalities.input`，再同步规则。
 
 🔴 **信任边界（转发开启时）**：图片像素改走 **Worker 的供应商**。当 Lead 与
 Worker 属于不同厂商时，用户的图片会流向一个客户端本没有直接投递的第三方
@@ -546,7 +560,7 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
    步预算（钳 1–64，默认 8；不填 = 回到默认）。`--workflow` 选择
    `fusion|swarm|advisor`（不填仍是 fusion，旧命令行为不变）；`--workflow-options`
    接受 JSON 对象并用与插件相同的规则校验/clamp；`--verifier-model` 是 swarm 的
-   语法糖（等价于 `workflowOptions.verifierModel`，同样拒绝 `fusion/...` 自环）。
+   语法糖（等价于 `workflowOptions.verifierModel`，同样拒绝 `weave/...` 与旧 `fusion/...` 自环）。
    `list` 会显示每组的 `workflow` 列（缺省 `fusion`）、fallback 链、timeout 与
    steps（steps 带 `*` = 文件未显式设置）。退出码：0 成功、1 用法错误、
    2 IO/校验错误。
@@ -574,7 +588,7 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
 **组合列表管理器**：
 
 - **三张模式卡片（0.20）**：面板顶部固定展示 Fusion / Swarm / Advisor 三张卡片，
-  每张显示状态（未配置 / 已保存 / 草稿）、该模式下的组合及调用 id `fusion/<id>`，
+  每张显示状态（未配置 / 已保存 / 草稿）、该模式下的组合及调用 id `weave/<id>`，
   点击定位到对应行（显式 auto 行也是普通 Fusion 行）；该模式没有组合时显示「一键
   创建」按钮，创建本地草稿（克隆首个可用组合或旧选项的 lead/worker，清空不兼容的
   `workflowOptions`，新 id 同会话不复用），需点「保存组合」才落盘。
@@ -600,7 +614,7 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
   死令牌等失败态下写控件保持禁用，并给出对应原因。
 - **加载校验**：读取 raw 行时 `workflow` 缺省 `fusion`、`workflowOptions` 浅拷贝
   对象；非法 workflow 枚举、非对象 `workflowOptions` 或非法 swarm
-  `verifierModel`（非 `provider/model` 或 `fusion/...`）显示**行内错误**并阻止
+  `verifierModel`（非 `provider/model` 或 `weave/...` / 旧 `fusion/...`）显示**行内错误**并阻止
   保存，而不是静默改名或丢弃。
 - **它写什么**：热模式写 schema-v2 `pairs.json`（整张表 + `expectedRevision`），
   不写 `pairs`/`leadModel`/`workerModel` 选项。旧版回退仍把整份 options map
@@ -623,7 +637,7 @@ Worker 属于不同厂商时，用户的图片会流向一个客户端本没有�
   「文件侧组合未加载，保存已锁定以免遮蔽 pairs.json」——不许在看不见文件的情况下盲写。
 - **模型清单从哪来**：面板沙箱 `connect-src 'none'`，读不到网关；宿主侧
   `models.mjs` 定时（TTL ~10 分钟、单飞、fire-and-forget）从
-  `<MAGPIE_ADDR>/v1/models`（默认 `http://127.0.0.1:3425`）取目录，过滤 `fusion/*`（自环），按
+  `<MAGPIE_ADDR>/v1/models`（默认 `http://127.0.0.1:3425`）取目录，过滤 `weave/*` 与旧 `fusion/*`（自环），按
   provider 分组排序后原子写入插件目录 `.generated/` 下的 `models.js`
   （`window.MAGPIE_FUSION_MODELS`）。刷新**不经过** `provider.models()`
   那条供应商列表路径，避免和网关互等。`models.js` 是运行时产物：落在
@@ -665,7 +679,7 @@ Advisor 共用同一个库与 schema，未新增迁移版本。
 
 Weave 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/事件、Swarm 看板消息与
 verdict 在数据库 `~/.magpie-fusion/gateway-fusion.db`，运行日志（含
-`[fusion-plugin]` 前缀行）写入 Magpie 自己的日志。控制服务 `GET /state` 暴露各
+`[weave-plugin]` 前缀行）写入 Magpie 自己的日志。控制服务 `GET /state` 暴露各
 工作流状态（`workflow`、Fusion 的验证状态与委派计数、Swarm 的
 workers/verifier/board、Advisor 的 mode/mainSteps/consultations/deliveryReviews/
 lastAdviceStatus；分角色 usage 在默认关闭的本地统计下为全零/空）。旧的 3426
@@ -691,7 +705,7 @@ lastAdviceStatus；分角色 usage 在默认关闭的本地统计下为全零/�
   路由追踪与会话亲和使用。宿主不保留 metadata 时，两个 system 与首条 user 文本都相同的
   并发会话会撞同一个键——这是文档化的降级条件。
 - **并发与负载**：`magpie.maxConcurrency = 2`，按 2 个并发会话保守设置。每个
-  pair 模型请求进入/释放时以 `input.magpie.load("fusion", {<pair id>: 百分比})`
+  pair 模型请求进入/释放时以 `input.magpie.load("weave", {<pair id>: 百分比})`
   上报并发占用（2 个在途为 100%，空闲 0%），供 Magpie「Busy models last」路由
   读取；无该钩子或上报异常时静默降级，不影响响应。
 - **客户端方言**：Anthropic 是默认且恒等方言（字节不变）。0.20 起模型声明
@@ -702,7 +716,7 @@ lastAdviceStatus；分角色 usage 在默认关闭的本地统计下为全零/�
 - **原生 Responses 的边界**：流式失败时 `response.failed.response.output` 固定为
   空数组（规范允许）；多个文本块合并进同一 message item 的多个 `output_text`
   content part；不声明 `compaction` / `seals`（Weave 不实现），宿主不会为
-  `fusion/*` 模型提供该能力。调用工具时工具仍由客户端执行，插件只转发
+  `weave/*` 模型提供该能力。调用工具时工具仍由客户端执行，插件只转发
   `function_call`/`function_call_output` 并保留 `call_id`。
 - **仅插件工作流模式**：旧网关的 echo / lead 模式不再提供（那是 Magpie 自身
   能力与测试开关），3426 独立网关在迁移验收后退役。三种工作流全部复用客户端
@@ -729,7 +743,7 @@ lastAdviceStatus；分角色 usage 在默认关闭的本地统计下为全零/�
   转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
   把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
 
-## 测试（0.20.1）
+## 测试（0.21.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -740,7 +754,7 @@ node --test test/*.test.mjs                        # 336/336 pass
 
 2026-12-20 实测，两项全绿，`git diff --check` 干净；隔离 Magpie 0.1.6925 真机冒烟
 `11/11` 通过（Anthropic 非流式/流式、Responses 非流式/流式、多段上游文本合并、
-工具往返、流式工具调用、错误信封、旧 `fusion/auto` 不出现），且 `gateway_tasks`
+工具往返、流式工具调用、错误信封、`weave/demo` 出现且旧 `fusion/demo` 不出现），且 `gateway_tasks`
 有记录而三张本地统计表均为 0 行。
 
 ## 冒烟（M3）
@@ -750,19 +764,19 @@ node --test test/*.test.mjs                        # 336/336 pass
 curl -N http://127.0.0.1:3425/v1/messages \
   -H 'content-type: application/json' \
   -H 'x-magpie-session: smoke-1' \
-  -d '{"model":"fusion/demo","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"你好"}]}'
+  -d '{"model":"weave/demo","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"你好"}]}'
 
 # 原生 OpenAI Responses（模型声明 also 后）
-curl -s http://127.0.0.1:3425/v1/models | grep -A3 'fusion/demo'   # demo = 你的组合 id
+curl -s http://127.0.0.1:3425/v1/models | grep -A3 'weave/demo'   # demo = 你的组合 id
 curl -s http://127.0.0.1:3425/v1/responses \
   -H 'content-type: application/json' \
-  -d '{"model":"fusion/demo","stream":false,"input":[{"role":"user","content":[{"type":"input_text","text":"你好"}]}]}'
+  -d '{"model":"weave/demo","stream":false,"input":[{"role":"user","content":[{"type":"input_text","text":"你好"}]}]}'
 ```
 
 首个输出到达后响应提交，首包为 `event: ping`，随后是
 `message_start` → `content_block_*` → `message_delta` → `message_stop`。
 首个输出前若上游拒绝，得到的是带真实状态码与重试头的 JSON 错误响应。
-`/v1/models` 的 `fusion/demo.native_endpoints` 包含 `/v1/responses` 时，Responses 返回插件原生事件流
+`/v1/models` 的 `weave/demo.native_endpoints` 包含 `/v1/responses` 时，Responses 返回插件原生事件流
 （`response.created` → `response.output_item.*` → `response.completed`）与原生顶层
 响应 id（`msg_fusion_*`；message item id 形如 `msg_msg_fusion_*`）。多文本块合并为
 同一 message item 的多个 `output_text` content part，`output_item.done` 在回合结束

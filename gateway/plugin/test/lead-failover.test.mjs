@@ -143,13 +143,13 @@ test("createFusionEngine: a fusion fallback is refused at construction (self-loo
   assert.throws(
     () =>
       createFusionEngine({
-        leadModels: ["dumate/kimi-k31", "fusion/auto"],
+        leadModels: ["dumate/kimi-k31", "weave/auto"],
         workerModel: "workbuddy/hy4flash",
         store: memoryStore(),
         callLlm: async () => ({ content: [] }),
         log: () => {},
       }),
-    (err) => err.code === "fusion_self_route" && /lead\/worker 不能指向 fusion 自身/.test(err.message),
+    (err) => err.code === "weave_self_route" && /lead\/worker 不能指向 weave 自身/.test(err.message),
   );
 });
 
@@ -226,7 +226,7 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
   // turn degrades into a fresh one answered by the fake — the marker text is
   // the "the pair still serves" proof, no network needed.
   const ask = async (session) => {
-    const res = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+    const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json", "x-magpie-session": session },
       body: JSON.stringify({
@@ -308,7 +308,7 @@ async function retinaPlugin(t, { pairs, catalog }) {
   );
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const ask = async (session, model) => {
-    const res = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+    const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json", "x-magpie-session": session },
       // An unregistered tool_result id reaches handleTurn (past engine
@@ -531,7 +531,7 @@ test("engine level: a client abort surfaces llm_aborted and never fails over", a
 
 // ---- degraded (soft-throttle) responses trigger failover --------------------
 //
-// Real shape observed on fusion/kimi31 (lead=dumate/kimi-k31) under rate
+// Real shape observed on weave/kimi31 (lead=dumate/kimi-k31) under rate
 // limiting: HTTP 200, stop_reason "end_turn", content a single EMPTY thinking
 // block — no text the client could ever read. textOf() correctly collects
 // nothing, and none of the transport-level SWITCHABLE_LEAD_ERROR_CODES fire,
@@ -770,7 +770,7 @@ test("plugin surface: a pair's maxLeadSteps reaches the engine config (ensureEng
     {},
   );
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
-  const response = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+  const response = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "plugin-cap-1" },
     body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] }),

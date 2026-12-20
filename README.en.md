@@ -2,18 +2,25 @@
 
 **Weave** publishes **three multi-model workflows — Fusion, Swarm and Advisor** —
 as a **Magpie provider plugin**: every preset pair is exposed as one model id
-(`fusion/<pair id>`; no built-in default pair) and selects its workflow with `workflow`. A request
+(`weave/<pair id>`; no built-in default pair) and selects its workflow with `workflow`. A request
 enters Magpie, the plugin orchestrates in-process (planning, delegation, shared
 board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.20.1` (user-facing name **Weave**; repo/package name
-  `magpie-fusion`, provider id `fusion`, model prefix `fusion/*`, data dir
-  `~/.magpie-fusion` and SQLite schema stay compatible — no migration for 0.13
-  users.)
+- Version: `0.21.0` (user-facing name **Weave**; repo/package name
+  `magpie-fusion`, provider id `weave`, model prefix `weave/*`; data dir
+  `~/.magpie-fusion` and SQLite schema stay compatible. Existing `fusion/...`
+  model selections must be re-selected as `weave/...`, and the plugin needs a
+  fresh login via "Local Weave (no key needed)".)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
+
+## 0.21.0 call-id prefix rename (2026-12-20)
+
+- **Provider id and call ids**: the Magpie provider id changes from `fusion` to `weave`, so every pair's model call id is now `weave/<pair id>` (panel, `/v1/models`, model picker, error messages and log prefixes `[weave]`/`[weave-plugin]` follow). The unreachable sentinel becomes `http://127.0.0.1:1/weave`, and the auth label becomes "Local Weave (no API key)". The `workflow` enum (`fusion`/`swarm`/`advisor`) and display names (`Fusion · ...`) are unchanged.
+- **Compatibility**: the data dir `~/.magpie-fusion/`, env vars `FUSION_PAIRS_FILE` / `FUSION_MAGPIE_DATA_DIR`, SQLite filename/schema, and repo/package name `magpie-fusion` are unchanged. Incoming legacy `fusion/<pair id>` requests still normalize to the same pair, while outbound model refs starting with `fusion/...` or bare `fusion` remain refused as self-routes so old configs cannot recurse; the model catalog drops both `weave/*` and legacy `fusion/*`.
+- **Upgrade**: re-select existing `fusion/<pair id>` entries in Magpie or clients as `weave/<pair id>`; sign in again with `magpie plugin login weave` or "Local Weave (no key needed)" in the Magpie UI.
 
 ## 0.20.1 Built-in auto lane removed and local telemetry off (2026-12-20)
 
@@ -44,8 +51,8 @@ response itself.
 
 Checked against Magpie 0.1.6912–0.1.6923 (the only plugin-side change in that range is folder-plugin discovery via `magpie-plugin.json`; the plugin runtime contract, `also` routing and protocol mapping are unchanged; release 0.1.6923 is a TUI-only change (tuidrive screen-read optimization); isolated gateway smoke measured on the latest release 0.1.6923):
 
-- **Native OpenAI Responses API**: every model declares `also: ["@ai-sdk/openai"]` alongside its existing `npm: "@ai-sdk/anthropic"` (Anthropic Messages), so Magpie relays `/v1/responses` straight to the plugin `fetch`; `/v1/models` now lists both `/v1/responses` and `/v1/messages` in `fusion/<id>.native_endpoints`. New `gateway/responses-codec.mjs` normalizes requests (`instructions` / `input` / `tools` / `function_call` / `function_call_output` / `max_output_tokens`), produces Responses JSON and SSE events (`response.created` / `in_progress` / `output_item.*` / `content_part.*` / `output_text.*` / `function_call_arguments.*` / `completed` / `failed`, with monotonic `sequence_number`), and returns Responses error envelopes for malformed input, cancel/499, 503 and generic 500. Dialect detection order: explicit header/body → Responses markers → OpenAI markers → endpoint path (`/responses`, `/chat/completions`) → Anthropic default. Hosts without `also` support (or an old plugin) still get Magpie's Anthropic translation path for `/v1/responses` (verified). `compaction` / `seals` are intentionally not declared.
-- **Explicit three-mode panel entry**: the Weave panel now opens with Fusion / Swarm / Advisor mode cards showing each mode's state (unconfigured / saved / draft), its saved or draft pairs with call id `fusion/<id>`, and focus-on-edit links; a one-click create button appears only when that mode has no named pair yet (drafts clone the first usable pair or legacy option roles, reuse no id in the session, and take effect only after Save). Each row's workflow selector is now a three-way segmented control; added an unsaved-changes indicator, reset confirmation, loading status and narrow-screen layout.
+- **Native OpenAI Responses API**: every model declares `also: ["@ai-sdk/openai"]` alongside its existing `npm: "@ai-sdk/anthropic"` (Anthropic Messages), so Magpie relays `/v1/responses` straight to the plugin `fetch`; `/v1/models` now lists both `/v1/responses` and `/v1/messages` in `weave/<id>.native_endpoints`. New `gateway/responses-codec.mjs` normalizes requests (`instructions` / `input` / `tools` / `function_call` / `function_call_output` / `max_output_tokens`), produces Responses JSON and SSE events (`response.created` / `in_progress` / `output_item.*` / `content_part.*` / `output_text.*` / `function_call_arguments.*` / `completed` / `failed`, with monotonic `sequence_number`), and returns Responses error envelopes for malformed input, cancel/499, 503 and generic 500. Dialect detection order: explicit header/body → Responses markers → OpenAI markers → endpoint path (`/responses`, `/chat/completions`) → Anthropic default. Hosts without `also` support (or an old plugin) still get Magpie's Anthropic translation path for `/v1/responses` (verified). `compaction` / `seals` are intentionally not declared.
+- **Explicit three-mode panel entry**: the Weave panel now opens with Fusion / Swarm / Advisor mode cards showing each mode's state (unconfigured / saved / draft), its saved or draft pairs with call id `weave/<id>`, and focus-on-edit links; a one-click create button appears only when that mode has no named pair yet (drafts clone the first usable pair or legacy option roles, reuse no id in the session, and take effect only after Save). Each row's workflow selector is now a three-way segmented control; added an unsaved-changes indicator, reset confirmation, loading status and narrow-screen layout.
 - **Control service and engine lifecycle**: `probeFusionService` bounds connect/headers/body with one deadline; the control page template is self-checked, `Origin: null` CORS is limited to JSON APIs, errors are sanitized, and aborted/oversized bodies are handled. `dispose()` is idempotent, rejects new leases with 503, aborts active turns and drains with a bounded wait before force-closing; leases release in `onSettled`. The config signature covers `leadModel` / `workerModel` / `pairs`, route derivation is cached by signature, control-service ports fail fast on invalid values, metadata write failures are non-fatal, EADDRINUSE probes health / read-only standby with exponential backoff; SSE boundaries, late JSON errors, 499 aborts, generic 500 text, headers and content-length are hardened.
 - **Backend reliability**: coordinator abort/eviction safety; session-bridge cancel classification and downstream CoW fix; storage idempotent caps, state cache, indexes, `PAUSED` opt-in and `error` column; pairs/models revision TTL caches, collision-free `engineCacheKey`, model-refresh close abort; LLM SSE incremental parsing rewritten as a cursor scan.
 - **Verification**: see Tests below; isolated Magpie 0.1.6923 smoke passed 10/10 (Anthropic non-stream/stream regression, Responses non-stream/stream, multi-block upstream text merge, tool call/result round-trip, streaming tool call, error envelope).
@@ -82,7 +89,7 @@ Adapted to Magpie 0.1.6860–0.1.6870 gateway model-unserved refusal caching (#2
 - **Model references**: `leadModel` / `workerModel` / pair `lead` / `worker` / `leadFallbacks` / Swarm `verifierModel` accept qualified `provider/model` ids, routing-group refs `group/<id>` / `auto/<model>` (with Magpie's `:<effort>` and trailing `[1m]` suffixes), and bare group names/ids or bare model ids accepted by Magpie's `GroupFor` (e.g. `Opus anywhere`, `opus-anywhere`, `glm-5.3`). Malformed slash forms (`dumate/`, `/x`) stay rejected.
 - **Catalog metadata**: `/v1/models` parsing adds a `max_context_window` fallback (`maxContext` → `max_context` → `max_context_window`). Routing-group rows supply primary-Lead context, output, `maxContext` and input modalities through suffix-stripped exact refs, bare id/name, slug, `auto-<slug>`, and display-name/slug matching; ambiguous aliases yield no entry and fall back to defaults.
 - **Panel**: `group/*` and `auto/*` catalog rows are collected into a first dedicated `路由组` optgroup, while other models remain grouped by provider; hand-entered bare group names validate and save, and hints/errors match.
-- **Self-loop boundary**: `fusion/...` and bare `fusion` (including `:<effort>`/`[1m]` suffixes) remain refused. ⚠ Magpie's `/v1/models` does not expose routing-group membership, so the plugin cannot detect a group containing `fusion/*` at runtime; using such a group as Lead/Worker/verifier routes back into Weave and recurses — keep `fusion` itself out of groups used as routes.
+- **Self-loop boundary**: `weave/...` and bare `weave` (including `:<effort>`/`[1m]` suffixes), plus the pre-0.21.0 `fusion/...` and bare `fusion`, are refused. ⚠ Magpie's `/v1/models` does not expose routing-group membership, so the plugin cannot detect a group containing `weave/*` (or legacy `fusion/*`) at runtime; using such a group as Lead/Worker/verifier routes back into Weave and recurses — keep both `weave` and `fusion` out of groups used as routes.
 
 ## Workflows
 
@@ -131,14 +138,14 @@ to `gateway/plugin/index.mjs`; the `magpie` manifest is named `Weave`):
 magpie plugin add github:lwj19959632901-alt/magpie-fusion
 
 # 2. Log in once (even the keyless method needs an account entry)
-magpie plugin login fusion
-# or in the Magpie UI: Weave -> "Local Fusion (no key needed)"
+magpie plugin login weave
+# or in the Magpie UI: Weave -> "Local Weave (no key needed)"
 
 # 3. Restart Magpie once; pair edits after that need no restart
 ```
 
-After installing, `curl http://127.0.0.1:3425/v1/models | grep fusion` should
-list the corresponding `"id":"fusion/<pair id>"` once at least one pair is configured (there is no built-in `fusion/auto` as of 0.20.1). Full documentation (Chinese) lives in
+After installing, `curl http://127.0.0.1:3425/v1/models | grep weave` should
+list the corresponding `"id":"weave/<pair id>"` once at least one pair is configured (there is no built-in `weave/auto` as of 0.21.0; legacy `fusion/auto` is no longer registered). Full documentation (Chinese) lives in
 [README.md](README.md) and [gateway/plugin/README.md](gateway/plugin/README.md).
 
 ## Configuration (options)
@@ -158,7 +165,7 @@ Each pair may also carry `workflow` (`fusion`/`swarm`/`advisor`, default
 `fusion`) and `workflowOptions`. Unknown option keys are dropped and logged;
 numbers are clamped; a non-empty Swarm `verifierModel` must be a routable model
 ref (qualified, routing-group, or bare group name) and must not point at
-`fusion` itself. The
+`weave` itself (legacy `fusion` is also refused). The
 workflow, normalized options and resolved verifier route are part of the engine
 cache key, so a change takes effect on the next request while in-flight requests
 drain on the old engine. Model display names use the workflow prefix
@@ -178,8 +185,8 @@ node gateway/plugin/pairs-cli.mjs set advisor --lead workbuddy/hy4flash --worker
   --workflow advisor --workflow-options '{"mode":"proactive","reviewEverySteps":8}'
 ```
 
-The self-loop sentinel refuses `fusion/...` and bare `fusion` (including
-`:<effort>`/`[1m]` suffixes) for `leadModel`, `workerModel`, `leadFallbacks`, a
+The self-loop sentinel refuses `weave/...`, bare `weave`, legacy `fusion/...` and
+bare `fusion` (including `:<effort>`/`[1m]` suffixes) for `leadModel`, `workerModel`, `leadFallbacks`, a
 Swarm `verifierModel` and per-worker model overrides, both at construction and
 before every outbound HTTP write. Outbound calls follow the host's
 `MAGPIE_ADDR` (default `http://127.0.0.1:3425`) over `node:http`.
@@ -191,9 +198,9 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
-Measured for 0.20.1 (2026-12-20): engine/workflow layer `415/415` pass, plugin
+Measured for 0.21.0 (2026-12-20): engine/workflow layer `415/415` pass, plugin
 layer `336/336` pass, `git diff --check` clean; isolated Magpie 0.1.6925 smoke
 `11/11` pass (Anthropic and native Responses JSON/SSE, multi-block upstream text
-merge, tool round-trip, streaming tool call, error envelope, legacy `fusion/auto`
-absent), with `gateway_tasks` rows present and all three local telemetry tables
+merge, tool round-trip, streaming tool call, error envelope, `weave/demo` present
+and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all three local telemetry tables
 at 0 rows during the isolated smoke.

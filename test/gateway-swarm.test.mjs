@@ -299,7 +299,9 @@ test("tools helpers: verifierToolsFor keeps only shell tools within the ceiling;
   assert.equal(isShellTool("Edit"), false);
   assert.equal(isShellTool("Write"), false);
   assert.equal(isShellTool("Read"), false);
-  assert.ok(selfRouteProblem({ providerId: "fusion", modelId: "fusion/x" }));
+  assert.ok(selfRouteProblem({ providerId: "weave", modelId: "weave/x" }));
+  assert.ok(selfRouteProblem({ providerId: "magpie", modelId: "weave/worker" }));
+  assert.ok(selfRouteProblem({ providerId: "fusion", modelId: "fusion/x" }), "legacy provider id stays refused");
   assert.ok(selfRouteProblem({ providerId: "magpie", modelId: "fusion/worker" }));
   assert.equal(selfRouteProblem({ providerId: "magpie", modelId: "anthropic/claude" }), null);
   assert.equal(selfRouteProblem({ providerId: "p", modelId: "m" }), null);
@@ -2846,7 +2848,7 @@ test("swarm_spawn workerModel resolves via resolveRoute and rejects self/missing
     if (spec === "good/model") {
       return { providerId: "p-good", modelId: "good-model", baseUrl: "http://127.0.0.1:5/v1", apiKey: "k" };
     }
-    if (spec === "fusion/self") return { providerId: "fusion", modelId: "fusion/self", baseUrl: "x", apiKey: "k" };
+    if (spec === "weave/self") return { providerId: "weave", modelId: "weave/self", baseUrl: "x", apiKey: "k" };
     throw new Error("unknown model");
   };
   const h = makeHarness({
@@ -2865,7 +2867,7 @@ test("swarm_spawn workerModel resolves via resolveRoute and rejects self/missing
             "swarm_spawn",
             {
               workers: [
-                { name: "self", mode: "text", goal: "g1", brief: "b1", workerModel: "fusion/self" },
+                { name: "self", mode: "text", goal: "g1", brief: "b1", workerModel: "weave/self" },
                 { name: "missing", mode: "text", goal: "g2", brief: "b2", workerModel: "nope/model" },
                 { name: "ok", mode: "text", goal: "g3", brief: "b3", workerModel: "good/model" },
               ],
@@ -2890,7 +2892,7 @@ test("swarm_spawn workerModel resolves via resolveRoute and rejects self/missing
   assert.equal(turn.sink.status, 200);
   assert.deepEqual(turn.assistant.content, [{ type: "text", text: "完成。" }]);
   assert.equal(state.spawnError.is_error, true);
-  assert.match(state.spawnError.content, /fusion\/self/);
+  assert.match(state.spawnError.content, /weave\/self/);
   assert.match(state.spawnError.content, /自环/);
   assert.match(state.spawnError.content, /解析失败/);
   const info = h.coordinator.stateInfo("sess-swarm");
@@ -2916,7 +2918,7 @@ test("verifierModel resolves through resolveRoute and rejects a fusion self-loop
         ? { providerId: "p-verifier-x", modelId: "verifier-x", baseUrl: "http://127.0.0.1:4/v1", apiKey: "k" }
         : { providerId: "p-good", modelId: "good-model", baseUrl: "http://127.0.0.1:5/v1", apiKey: "k" };
     }
-    if (spec === "fusion/self") return { providerId: "fusion", modelId: "fusion/self", baseUrl: "x", apiKey: "k" };
+    if (spec === "weave/self") return { providerId: "weave", modelId: "weave/self", baseUrl: "x", apiKey: "k" };
     throw new Error("unknown model");
   };
   assert.throws(
@@ -2930,7 +2932,7 @@ test("verifierModel resolves through resolveRoute and rejects a fusion self-loop
         leadRoute: LEAD_ROUTE,
         workerRoute: WORKER_ROUTE,
         verifierRoute: undefined,
-        workflowOptions: { verifierModel: "fusion/self" },
+        workflowOptions: { verifierModel: "weave/self" },
         resolveRoute,
       }),
     (err) => err.code === "swarm_route_self_loop",

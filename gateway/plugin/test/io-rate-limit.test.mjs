@@ -43,7 +43,7 @@ async function makePlugin(t, { clockRef, options }) {
   t.after(() => plugin.dispose());
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const ask = (model) =>
-    installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+    installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
       method: "POST",
       body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
     });

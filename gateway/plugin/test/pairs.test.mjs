@@ -48,7 +48,7 @@ import {
   defaultPairsFile,
   defaultPairsFeedFile,
   engineCacheKey,
-  isFusionSelfRef,
+  isWeaveSelfRef,
   isQualifiedModelId,
   isRoutableModelId,
   isRoutingGroupRef,
@@ -349,29 +349,35 @@ test("option values that are not routable model refs are ignored with a notice (
   assert.equal(grouped.pairs[0].worker, "group/team-pool");
   assert.equal(grouped.pairs[0].name, "Fusion · Opus anywhere+team-pool");
 
-  // A fusion/... or bare fusion value IS routable shaped, so load keeps it:
-  // routes.mjs refuses it with the exact self-loop message (P1-4's note).
-  const loop = loadPairs({ file, leadModel: "fusion/auto" });
-  assert.equal(loop.pairs[0].lead, "fusion/auto");
+  // A weave/... value (and the pre-0.21.0 legacy fusion/... form) IS
+  // routable shaped, so load keeps it: routes.mjs refuses it with the exact
+  // self-loop message (P1-4's note).
+  const loop = loadPairs({ file, leadModel: "weave/auto" });
+  assert.equal(loop.pairs[0].lead, "weave/auto");
   assert.equal(loop.pairs[0].worker, "file/worker");
-  const bareLoop = loadPairs({ file, leadModel: "fusion" });
-  assert.equal(bareLoop.pairs[0].lead, "fusion");
+  const legacyLoop = loadPairs({ file, leadModel: "fusion/auto" });
+  assert.equal(legacyLoop.pairs[0].lead, "fusion/auto");
+  const bareLoop = loadPairs({ file, leadModel: "weave" });
+  assert.equal(bareLoop.pairs[0].lead, "weave");
+  const legacyBare = loadPairs({ file, leadModel: "fusion" });
+  assert.equal(legacyBare.pairs[0].lead, "fusion");
 });
 
 // ---- validation -----------------------------------------------------------
 
-test("self-loop pairs (fusion provider segment) are skipped and logged", (t) => {
+test("self-loop pairs (weave or legacy fusion provider segment) are skipped and logged", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [
-      { id: "loop-lead", lead: "fusion/auto", worker: WORKER },
-      { id: "loop-worker", lead: LEAD, worker: "fusion/other" },
+      { id: "loop-lead", lead: "weave/auto", worker: WORKER },
+      { id: "loop-worker", lead: LEAD, worker: "weave/other" },
+      { id: "legacy-loop", lead: "fusion/auto", worker: WORKER },
       { id: "fine", lead: LEAD, worker: WORKER },
     ],
   });
   const lines = [];
   const loaded = loadPairs({ file, leadModel: LEAD, workerModel: WORKER, log: (line) => lines.push(line) });
   assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["fine"]);
-  assert.equal(lines.filter((line) => /不能指向 fusion 自身/.test(line)).length, 2);
+  assert.equal(lines.filter((line) => /不能指向 weave 自身/.test(line)).length, 3);
 });
 
 test("duplicate ids are deduplicated (first wins)", (t) => {
@@ -416,11 +422,17 @@ test("bare routing-group refs are accepted; malformed slash forms and fusion sel
   assert.equal(isRoutableModelId("Opus anywhere"), true);
   assert.equal(isRoutableModelId("group/opus-anywhere"), true);
   assert.equal(isRoutableModelId("auto/glm-5.3:high[1m]"), true);
-  assert.equal(isFusionSelfRef("fusion"), true);
-  assert.equal(isFusionSelfRef("Fusion:high[1m]"), true);
-  assert.equal(isFusionSelfRef("fusion/auto"), true);
-  assert.equal(isFusionSelfRef("group/fusion"), false);
-  assert.equal(isFusionSelfRef("fusion-pro"), false);
+  assert.equal(isWeaveSelfRef("weave"), true);
+  assert.equal(isWeaveSelfRef("Weave:high[1m]"), true);
+  assert.equal(isWeaveSelfRef("weave/auto"), true);
+  assert.equal(isWeaveSelfRef("WEAVE/auto"), true);
+  assert.equal(isWeaveSelfRef("fusion"), true, "the pre-0.21.0 provider id stays refused");
+  assert.equal(isWeaveSelfRef("Fusion:high[1m]"), true);
+  assert.equal(isWeaveSelfRef("fusion/auto"), true);
+  assert.equal(isWeaveSelfRef("group/weave"), false);
+  assert.equal(isWeaveSelfRef("weave-pro"), false);
+  assert.equal(isWeaveSelfRef("group/fusion"), false);
+  assert.equal(isWeaveSelfRef("fusion-pro"), false);
   assert.equal(isRoutableModelId("dumate/"), false);
   assert.equal(isRoutableModelId("/kimi-k31"), false);
   assert.equal(isRoutableModelId("  "), false);
@@ -442,9 +454,11 @@ test("bare routing-group refs are accepted; malformed slash forms and fusion sel
   assert.equal(validatePair({ id: "x", lead: "Opus anywhere", worker: "group/team-pool" }).error, undefined);
   assert.match(validatePair({ id: "x", lead: "dumate/", worker: WORKER }).error, /不是 provider\/model 或路由组名形式/);
   assert.match(validatePair({ id: "x", lead: LEAD, worker: "/kimi-k31" }).error, /不是 provider\/model 或路由组名形式/);
-  assert.match(validatePair({ id: "x", lead: "fusion", worker: WORKER }).error, /不能指向 fusion 自身/);
-  assert.match(validatePair({ id: "x", lead: "Fusion:high[1m]", worker: WORKER }).error, /不能指向 fusion 自身/);
-  assert.match(validatePair({ id: "x", lead: "fusion/auto", worker: WORKER }).error, /不能指向 fusion 自身/);
+  assert.match(validatePair({ id: "x", lead: "weave", worker: WORKER }).error, /不能指向 weave 自身/);
+  assert.match(validatePair({ id: "x", lead: "Weave:high[1m]", worker: WORKER }).error, /不能指向 weave 自身/);
+  assert.match(validatePair({ id: "x", lead: "weave/auto", worker: WORKER }).error, /不能指向 weave 自身/);
+  assert.match(validatePair({ id: "x", lead: "fusion", worker: WORKER }).error, /不能指向 weave 自身/);
+  assert.match(validatePair({ id: "x", lead: "Fusion/auto", worker: WORKER }).error, /不能指向 weave 自身/);
 });
 
 test("the list is capped at MAX_PAIRS", (t) => {
@@ -466,18 +480,20 @@ test("the list is capped at MAX_PAIRS", (t) => {
 
 // ---- pure resolver --------------------------------------------------------
 
-test("resolvePair: exact ids, fusion/ prefix stripping, unknown -> first pair", () => {
+test("resolvePair: exact ids, weave/ prefix stripping, unknown -> first pair", () => {
   const pairs = [
     { id: "alt", name: "A", lead: "p/alt", worker: "p/alt2" },
     { id: "auto", name: "B", lead: LEAD, worker: WORKER },
   ];
   assert.equal(resolvePair(pairs, "alt").id, "alt");
-  assert.equal(resolvePair(pairs, "fusion/alt").id, "alt");
+  assert.equal(resolvePair(pairs, "weave/alt").id, "alt");
+  assert.equal(resolvePair(pairs, "fusion/alt").id, "alt", "legacy prefix still normalizes");
   assert.equal(resolvePair(pairs, "auto").id, "auto", "an explicit auto row is still reachable by id");
   assert.equal(resolvePair(pairs, "nope").id, "alt", "unknown ids pick the first row, not auto");
   assert.equal(resolvePair(pairs, "").id, "alt");
   assert.equal(resolvePair(pairs, undefined).id, "alt");
   assert.equal(resolvePair(null, "alt"), null);
+  assert.equal(normalizePairId("weave/alt"), "alt");
   assert.equal(normalizePairId("fusion/alt"), "alt");
   assert.equal(normalizePairId("  "), "");
 });
@@ -533,7 +549,7 @@ test("pairs-cli set/list/remove round-trip against FUSION_PAIRS_FILE", (t) => {
   assert.equal(result.status, 1);
   result = run("set", "x", "--lead", LEAD);
   assert.equal(result.status, 1);
-  result = run("set", "x", "--lead", "fusion/auto", "--worker", WORKER);
+  result = run("set", "x", "--lead", "weave/auto", "--worker", WORKER);
   assert.equal(result.status, 2);
 });
 
@@ -677,7 +693,7 @@ test("contract: a pairs file alone can serve (no leadModel option); 400 needs no
   // done with the file's own lead/worker) and degrades into a fresh turn the
   // fake answers — proving the file pair served without any plugin option.
   const ask = async (model) => {
-    const res = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+    const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json", "x-magpie-session": "contract" },
       body: JSON.stringify({
@@ -705,7 +721,7 @@ test("no leadModel and no usable pairs file keeps the historical 400", async (t)
   usePairsFile(t, path.join(dir, "missing.json"));
   const plugin = await FusionPlugin({ magpie: {}, modelsCatalogFile: absentCatalog(dir) }, {});
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
-  const res = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+  const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "contract-empty" },
     body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] }),
@@ -733,7 +749,7 @@ test("provider fetch routes a model id to its pair; unknown ids fall back to the
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
 
   const ask = async (model, content = "hi") => {
-    const res = await installed.fetch("http://127.0.0.1:1/fusion/v1/messages", {
+    const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json", "x-magpie-session": `pairs-${String(model)}` },
       body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content }] }),
@@ -747,7 +763,7 @@ test("provider fetch routes a model id to its pair; unknown ids fall back to the
   assert.deepEqual(other.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
   assert.ok(lines.some((line) => /leadModel auto-lead\/ 不是 provider\/model 或路由组名形式，已忽略/.test(line)));
 
-  const prefixed = await ask("fusion/other", bogusToolResult);
+  const prefixed = await ask("weave/other", bogusToolResult);
   assert.equal(prefixed.status, 200);
   assert.deepEqual(prefixed.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
 
@@ -765,7 +781,7 @@ test("provider fetch routes a model id to its pair; unknown ids fall back to the
 
 // ---- lead failover: leadFallbacks validation ---------------------------------
 
-test("leadFallbacks: dedupe, self-exclusion, fusion rejection and the 4-entry cap", () => {
+test("leadFallbacks: dedupe, self-exclusion, weave/legacy fusion rejection and the 4-entry cap", () => {
   assert.equal(MAX_LEAD_FALLBACKS, 4);
   const lines = [];
   const { pair, error } = validatePair(
@@ -773,14 +789,14 @@ test("leadFallbacks: dedupe, self-exclusion, fusion rejection and the 4-entry ca
       id: "fb",
       lead: "p/l0",
       worker: "p/w0",
-      leadFallbacks: ["p/f1", "p/f1", "p/l0", "fusion/x", "p/f2", "p/f3", "p/f4", "p/f5"],
+      leadFallbacks: ["p/f1", "p/f1", "p/l0", "weave/x", "p/f2", "p/f3", "p/f4", "p/f5"],
     },
     { log: (line) => lines.push(line) },
   );
   assert.equal(error, undefined);
   assert.deepEqual(pair.leadFallbacks, ["p/f1", "p/f2", "p/f3", "p/f4"]);
   assert.ok(lines.some((line) => /自己的 lead/.test(line)), "the pair's own lead is dropped with a log line");
-  assert.ok(lines.some((line) => /fusion 自身/.test(line)), "a fusion fallback is refused with a log line");
+  assert.ok(lines.some((line) => /weave 自身/.test(line)), "a fusion fallback is refused with a log line");
   assert.ok(lines.some((line) => /超过 4 条/.test(line)), "the cap truncation is logged");
   // sanitizeLeadFallbacks is the same rule set on its own.
   assert.deepEqual(sanitizeLeadFallbacks(["p/f1", "p/f1", "p/l0"], "p/l0"), ["p/f1"]);
@@ -791,7 +807,7 @@ test("leadFallbacks: non-arrays are ignored; an all-invalid explicit list falls 
   const lines = [];
   const kept = validatePair({ id: "x", lead: "p/l", worker: "p/w", leadFallbacks: "not-an-array" }, { log: (line) => lines.push(line) });
   assert.equal("leadFallbacks" in kept.pair, false);
-  const emptied = validatePair({ id: "x", lead: "p/l", worker: "p/w", leadFallbacks: ["fusion/loop", "p/l"] }, { log: () => {} });
+  const emptied = validatePair({ id: "x", lead: "p/l", worker: "p/w", leadFallbacks: ["weave/loop", "p/l"] }, { log: () => {} });
   assert.equal("leadFallbacks" in emptied.pair, false, "all-invalid explicit fallbacks must not disable failover silently");
 });
 
@@ -1554,7 +1570,7 @@ test("file-load path: validatePair notices reach the loadPairs log", (t) => {
         lead: "p/l",
         worker: "p/w",
         leadTimeoutMs: 100,
-        leadFallbacks: ["p/l", "fusion/x", "noprop/", "p/f1", "p/f2", "p/f3", "p/f4", "p/f5"],
+        leadFallbacks: ["p/l", "weave/x", "noprop/", "p/f1", "p/f2", "p/f3", "p/f4", "p/f5"],
         contextLimit: 100,
         outputLimit: 1,
       },
@@ -1566,7 +1582,7 @@ test("file-load path: validatePair notices reach the loadPairs log", (t) => {
   // these notices was silently dropped on the real file-load path.
   assert.ok(lines.some((line) => /leadTimeoutMs 100 已钳制到 5000/.test(line)), "timeout clamp reaches the log");
   assert.ok(lines.some((line) => /自己的 lead/.test(line)), "own-lead fallback drop reaches the log");
-  assert.ok(lines.some((line) => /fusion 自身/.test(line)), "fusion fallback drop reaches the log");
+  assert.ok(lines.some((line) => /weave 自身/.test(line)), "fusion fallback drop reaches the log");
   assert.ok(lines.some((line) => /noprop\/ 不是 provider\/model 或路由组名形式/.test(line)), "malformed fallback drop reaches the log");
   assert.ok(lines.some((line) => /超过 4 条/.test(line)), "fallback cap reaches the log");
   assert.ok(lines.some((line) => /contextLimit 100 已钳制到 8000/.test(line)), "context clamp reaches the log");
@@ -1729,9 +1745,9 @@ test("pairs-cli set --fallback/--timeout round-trip; list shows the chain and ti
   assert.match(result.stderr, /--timeout 必须是毫秒数/);
 
   // A fusion-segment fallback is dropped with a log line, not a hard error.
-  result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER, "--fallback", "fusion/auto");
+  result = run("set", "kimi31", "--lead", LEAD, "--worker", WORKER, "--fallback", "weave/auto");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /fusion 自身/);
+  assert.match(result.stderr, /weave 自身/);
   const dropped = JSON.parse(fs.readFileSync(file, "utf8")).pairs[0];
   assert.equal("leadFallbacks" in dropped, false, "an all-invalid fallback list falls back to derivation");
 
@@ -2034,7 +2050,7 @@ test("a deleted pair id is a ghost: unknown ids resolve to the first pair", () =
   // config() keeps already-registered models (was.models merge), so the id
   // stays in magpie's list: a request for it falls to the first available pair.
   assert.equal(resolvePair(afterDelete, "gone").id, "other");
-  assert.equal(resolvePair(afterDelete, "fusion/gone").id, "other");
+  assert.equal(resolvePair(afterDelete, "weave/gone").id, "other");
   assert.equal(resolvePair(afterDelete, "auto").id, "auto");
 });
 

@@ -990,7 +990,7 @@ export function createCoordinator(options = {}) {
     `- 你还有 ${FUSION_TOOL_SUBMIT}（仅 takeover 后）、${FUSION_TOOL_READ_STATE}、${FUSION_TOOL_TAKEOVER}、${FUSION_TOOL_FINISH}。\n` +
     `- Worker 的工具调用会以本会话的 tool_use 出现，由 ${clientLabel} 的原生权限面执行；用户拒绝时你会看到拒绝结果。\n` +
     `- 工单冻结的验收命令（checks）在 Worker 提交 completed 报告后，由全新上下文的独立验收器通过客户端 shell 工具执行（${clientLabel} 的原生权限与拒绝仍然生效）；accept 会如实记录当前 verification（verified / failed / unverified）。验收失败（failed）时 accept 需传有实质理由的 verificationOverride，且仍记为 failed；未验证（unverified）必须如实说明。\n` +
-    `- Worker 路由：${workerRoute.providerId}/${workerRoute.modelId}。状态见 magpie 网关的 Fusion 插件（任务记录与运行日志在 magpie 日志里）。\n`;
+    `- Worker 路由：${workerRoute.providerId}/${workerRoute.modelId}。状态见 magpie 网关的 Weave 插件（任务记录与运行日志在 magpie 日志里）。\n`;
 
   /** Promote one session to "most recently used" (LRU key + idle TTL anchor). */
   function touchSession(session, nowValue = nowMs()) {
@@ -1822,7 +1822,7 @@ export function createCoordinator(options = {}) {
       session.deferredFusion = [];
     }
     const stepLimitText =
-      `[fusion] Lead 内部循环达到 ${config.maxLeadSteps} 步上限，本轮暂停。用 fusion_read_state 查看状态后再继续。` +
+      `[weave] Lead 内部循环达到 ${config.maxLeadSteps} 步上限，本轮暂停。用 fusion_read_state 查看状态后再继续。` +
       `步上限可通过组合配置调整。`;
     emit.texts.push(stepLimitText);
     if (writer) writeSealedText(writer, stepLimitText);

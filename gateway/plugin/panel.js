@@ -1,4 +1,4 @@
-// gateway/plugin/panel.js — the Fusion pair-list manager in two modes.
+// gateway/plugin/panel.js — the Weave pair-list manager in two modes.
 //
 // Apache-2.0. Original to this repository.
 //
@@ -52,10 +52,10 @@
 // pairs.json the panel cannot even see.
 //
 // 🔴 Magpie draws a `provider`-slot panel in EVERY saved provider's editor,
-// while the options written here belong to the Fusion plugin. init() checks
+// while the options written here belong to the Weave plugin. init() checks
 // the editor's provider id first: another provider gets a one-line note,
 // every writable control is hidden and save() refuses — a panel opened in,
-// say, DuMate's editor can never re-route Fusion. Only the Fusion provider's
+// say, DuMate's editor can never re-route Weave. Only the Weave provider's
 // editor is writable; a missing or foreign provider context fails closed.
 (() => {
   "use strict";
@@ -75,7 +75,8 @@
   // (the host-side failure TTL is the other half of that budget).
   const RETRY_DELAYS_MS = [250, 750, 1500, 2500];
   const RECHECK_MS = 2000;
-  const FUSION_PROVIDER = "fusion";
+  const WEAVE_PROVIDER = "weave";
+  const LEGACY_PROVIDER = "fusion";
   const ROUTING_GROUP_PROVIDERS = ["group", "auto"];
   const MAX_PAIRS = 12;
   const PAIR_ID_RE = /^[A-Za-z0-9._-]{1,40}$/;
@@ -116,11 +117,11 @@
     },
   };
   const VERIFIER_MODEL_ERROR = "验证者模型：";
-  const FOREIGN_PROVIDER_NOTE = "此面板只管理 Fusion 供应商的 Lead/Sidekick。";
+  const FOREIGN_PROVIDER_NOTE = "此面板只管理 Weave 供应商的 Lead/Sidekick。";
   const MISSING_FEED_WARNING =
     "文件侧组合未加载，保存已锁定以免遮蔽 pairs.json——重试或重启宿主后再保存。";
   const DELETE_NOTE = "已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到当前第一个可用组合。";
-  const REFRESH_NOTE = "请在 Magpie 的 Fusion 供应商页点「重新获取模型」，再选择对应组合名或调用 id。";
+  const REFRESH_NOTE = "请在 Magpie 的 Weave 供应商页点「重新获取模型」，再选择对应组合名或调用 id。";
 
   const els = {};
   /** row key -> that row's rendered view (keyed reconciliation, see renderRows). */
@@ -286,15 +287,19 @@
     return cut > 0 ? raw.slice(0, cut).trim() : raw;
   }
 
-  /** True when a ref routes back to this plugin (fusion/... or bare fusion). */
+  /** True when a ref routes back to this plugin (weave/... or legacy fusion/..., or the bare provider name). */
   function isSelfModelRef(value) {
     const raw = typeof value === "string" ? value.trim() : "";
     if (!raw) return false;
-    if (raw.includes("/")) return providerSegmentOf(raw).toLowerCase() === FUSION_PROVIDER;
+    if (raw.includes("/")) {
+      const segment = providerSegmentOf(raw).toLowerCase();
+      return segment === WEAVE_PROVIDER || segment === LEGACY_PROVIDER;
+    }
     let bare = raw;
     if (bare.endsWith("[1m]")) bare = bare.slice(0, -4).trim();
     bare = bare.replace(/:(none|minimal|low|medium|high|xhigh|max|off)$/i, "").trim();
-    return bare.toLowerCase() === FUSION_PROVIDER;
+    const segment = bare.toLowerCase();
+    return segment === WEAVE_PROVIDER || segment === LEGACY_PROVIDER;
   }
 
   function isRoutingGroupModel(model) {
@@ -326,7 +331,7 @@
     const out = [];
     for (const entry of raw) {
       const split = splitId(entry && entry.id);
-      if (!split || split.provider.toLowerCase() === FUSION_PROVIDER || seen.has(split.id)) continue;
+      if (!split || split.provider.toLowerCase() === WEAVE_PROVIDER || split.provider.toLowerCase() === LEGACY_PROVIDER || seen.has(split.id)) continue;
       seen.add(split.id);
       out.push({
         id: split.id,
@@ -500,7 +505,7 @@
   function validateChoice(value, { required }) {
     if (!value) return required ? "请选择一个模型（provider/model 或路由组名）" : "";
     if (!isModelRef(value)) return "请用 provider/model 或路由组名形式，例如 dumate/kimi-k31 或 opus-anywhere";
-    if (isSelfModelRef(value)) return "不能选 fusion 自身（会递归回本插件）";
+    if (isSelfModelRef(value)) return "不能选 weave 自身（会递归回本插件）";
     return "";
   }
 
@@ -573,7 +578,7 @@
     const raw = value.trim();
     if (!raw) return "";
     if (!isModelRef(raw)) return "请用 provider/model 或路由组名形式，例如 dumate/kimi-k31 或 opus-anywhere";
-    if (isSelfModelRef(raw)) return "不能选 fusion 自身（会递归回本插件）";
+    if (isSelfModelRef(raw)) return "不能选 weave 自身（会递归回本插件）";
     return "";
   }
 
@@ -972,7 +977,7 @@
     const head = rowHeadName(row);
     const badge = row.id;
     const modeText = WORKFLOW_DISPLAY_NAMES[workflow];
-    const callText = `调用 id: fusion/${row.id || "（无 id）"}`;
+    const callText = `调用 id: weave/${row.id || "（无 id）"}`;
     const draft = isRowDraft(row);
     const deletable = true;
     const text = row.error ? ERROR_PREFIX + row.error : "";
@@ -1239,7 +1244,7 @@
         links.hidden = !rows.length;
         for (const row of rows) {
           const name = rowHeadName(row) || "（未命名）";
-          const call = `fusion/${row.id || "（无 id）"}`;
+          const call = `weave/${row.id || "（无 id）"}`;
           const link = document.createElement("button");
           link.type = "button";
           link.className = "mode-link";
@@ -1600,7 +1605,7 @@
 
   /**
    * Magpie draws this panel in every provider's editor, but it edits the
-   * Fusion plugin's options. Any other provider gets the note and no writable
+   * Weave plugin's options. Any other provider gets the note and no writable
    * controls; save() refuses too, so nothing can ever be written from there.
    */
   function showForeignProvider() {
@@ -1765,7 +1770,7 @@
     const target = `${base}${bootstrap}${separator}return=${encodeURIComponent(window.location.href)}`;
     setPhase("loading");
     updateControls();
-    setStatus("正在打开 Fusion 热保存编辑器…", "");
+    setStatus("正在打开 Weave 热保存编辑器…", "");
     window.location.href = target;
   }
 
@@ -2422,8 +2427,8 @@
       els.where.textContent = provider.name;
       els.where.hidden = false;
     }
-    // Only the Fusion provider's editor may write these options.
-    if (!provider || provider.id !== FUSION_PROVIDER) {
+    // Only the Weave provider's editor may write these options.
+    if (!provider || provider.id !== WEAVE_PROVIDER) {
       showForeignProvider();
       postSize();
       return;
@@ -2443,7 +2448,7 @@
     if (control && control.hot === true) {
       state.saveLocked = true;
       setPhase("error", "hot_unavailable");
-      els.feedNote.textContent = "Fusion 已处于 hot 模式，但控制服务未就绪；保存已禁用，请修复端口/服务后重新打开。";
+      els.feedNote.textContent = "Weave 已处于 hot 模式，但控制服务未就绪；保存已禁用，请修复端口/服务后重新打开。";
       els.feedNote.hidden = false;
       setStatus("hot 控制服务不可用；不会回退写入 Magpie 选项。", "bad");
       return;

@@ -78,7 +78,7 @@ id 规则: ${PAIR_ID_PATTERN.source}（1-40 字符），最多 ${MAX_PAIRS} 条�
 lead/worker: 必须是 provider/model 形式（如 dumate/kimi-k31）
 workflow: ${WORKFLOWS.join("/")}，缺省 fusion；每条预设对选择一种工作流
 workflow-options: JSON 对象，按工作流校验并钳制（如 swarm 的 maxWorkers；advisor 的 mode）
-verifier-model: swarm 的验证者模型（等价于 workflowOptions.verifierModel，不能指向 fusion 自身）
+verifier-model: swarm 的验证者模型（等价于 workflowOptions.verifierModel，不能指向 weave 自身）
 fallback: 可重复，按给出顺序替换整条列表（不填 = 按文件里其它组合的 lead 依次派生）
 timeout: lead 单次调用保险丝，毫秒，钳 5000-600000，默认 180000
 lead-steps: Lead 单段内部循环的步数预算，钳 ${MIN_MAX_LEAD_STEPS}-${MAX_MAX_LEAD_STEPS}，默认 ${DEFAULT_MAX_LEAD_STEPS}

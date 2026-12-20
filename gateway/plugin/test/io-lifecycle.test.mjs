@@ -52,7 +52,7 @@ async function installedFetch(plugin) {
 }
 
 const ask = (fetchImpl, model = "auto") =>
-  fetchImpl("http://127.0.0.1:1/fusion/v1/messages", {
+  fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
@@ -281,24 +281,24 @@ test("routing load: reports per-model concurrency percentage while responses are
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
   assert.deepEqual(reports, [
-    { provider: "fusion", loads: { auto: 50 } },
-    { provider: "fusion", loads: { auto: 100 } },
+    { provider: "weave", loads: { auto: 50 } },
+    { provider: "weave", loads: { auto: 100 } },
   ]);
 
   streams[0]();
   assert.equal(await first.text(), "ok");
-  assert.deepEqual(reports[2], { provider: "fusion", loads: { auto: 50 } });
+  assert.deepEqual(reports[2], { provider: "weave", loads: { auto: 50 } });
   streams[1]();
   assert.equal(await second.text(), "ok");
-  assert.deepEqual(reports[3], { provider: "fusion", loads: { auto: 0 } });
+  assert.deepEqual(reports[3], { provider: "weave", loads: { auto: 0 } });
 
   // A non-auto pair reports under its own listed model id.
   const beta = await ask(fetchImpl, "beta");
   assert.equal(beta.status, 200);
-  assert.deepEqual(reports[4], { provider: "fusion", loads: { beta: 50 } });
+  assert.deepEqual(reports[4], { provider: "weave", loads: { beta: 50 } });
   streams[2]();
   assert.equal(await beta.text(), "ok");
-  assert.deepEqual(reports[5], { provider: "fusion", loads: { beta: 0 } });
+  assert.deepEqual(reports[5], { provider: "weave", loads: { beta: 0 } });
 });
 
 test("routing load: an engine failure releases the slot and reports idle", async (t) => {
@@ -385,7 +385,7 @@ test("routing session: the incoming x-magpie-session reaches engine.respond asyn
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const withSession = await fetchImpl("http://127.0.0.1:1/fusion/v1/messages", {
+  const withSession = await fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "sess-plugin-1" },
     body: JSON.stringify({ model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] }),

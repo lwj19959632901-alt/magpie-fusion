@@ -67,7 +67,7 @@
 // user's mental model. The options-derived pair has no other pairs to draw
 // from, so a missing file means no fallbacks. Sanitizing and derivation share
 // one rule set (sanitizeLeadFallbacks): dedupe, drop the pair's own lead,
-// refuse the fusion provider segment (self-loop), skip ids that are not
+// refuse the weave provider segment (self-loop), skip ids that are not
 // routable model refs, cap at MAX_LEAD_FALLBACKS.
 //
 // Per-pair context/output limits (2026-11-18, catalog-aware 2026-11-25):
@@ -159,7 +159,10 @@ export const PAIRS_FEED_GLOBAL = "MAGPIE_FUSION_PAIRS";
 export const DEFAULT_PAIR_ID = "auto";
 export const MAX_PAIRS = 12;
 export const PAIR_ID_PATTERN = /^[A-Za-z0-9._-]{1,40}$/;
-export const FUSION_PROVIDER_SEGMENT = "fusion";
+export const WEAVE_PROVIDER_SEGMENT = "weave";
+/** Pre-0.21.0 provider id; still refused as a self-route so old configs cannot loop. */
+export const LEGACY_PROVIDER_SEGMENT = "fusion";
+const SELF_PROVIDER_SEGMENTS = Object.freeze([WEAVE_PROVIDER_SEGMENT, LEGACY_PROVIDER_SEGMENT]);
 /** Catalog provider prefixes Magpie gives routing-group entries. */
 export const ROUTING_GROUP_PROVIDERS = Object.freeze(["group", "auto"]);
 /** At most this many fallback leads after the pair's own lead. */
@@ -601,7 +604,7 @@ export function writePairsJs(pairs, file = defaultPairsFeedFile(), { fsImpl = fs
 
 /**
  * The provider segment of a model id: text before the first "/". An id without
- * a slash is its own segment, so "fusion" alone is refused like "fusion/auto".
+ * a slash is its own segment, so "weave" alone is refused like "weave/auto".
  */
 export function providerSegment(modelId) {
   const raw = String(modelId ?? "").trim();
@@ -677,33 +680,35 @@ function groupSlug(value) {
 }
 
 /**
- * True when a ref routes back to this plugin's provider: a "fusion/..."
- * provider segment, or the bare name "fusion" (including a bare ref carrying
- * the :<effort>/[1m] suffix Magpie strips before provider lookup).
+ * True when a ref routes back to this plugin's provider: a "weave/..."
+ * provider segment (or the pre-0.21.0 legacy "fusion/..."), or the bare
+ * provider name (including a bare ref carrying the :<effort>/[1m] suffix
+ * Magpie strips before provider lookup).
  */
-export function isFusionSelfRef(modelId) {
+export function isWeaveSelfRef(modelId) {
   if (typeof modelId !== "string") return false;
   const raw = modelId.trim();
   if (!raw) return false;
-  if (raw.includes("/")) return providerSegment(raw).toLowerCase() === FUSION_PROVIDER_SEGMENT;
-  return stripRoutingGroupRefSuffix(raw).toLowerCase() === FUSION_PROVIDER_SEGMENT;
+  if (raw.includes("/")) return SELF_PROVIDER_SEGMENTS.includes(providerSegment(raw).toLowerCase());
+  return SELF_PROVIDER_SEGMENTS.includes(stripRoutingGroupRefSuffix(raw).toLowerCase());
 }
 
 /**
  * A requested model id as the pair-list key: trimmed, with one leading
- * "fusion/" provider prefix stripped. Empty input stays empty so resolvePair
- * falls back to the first available pair rather than preferring "auto".
+ * "weave/" provider prefix (or the pre-0.21.0 legacy "fusion/" prefix)
+ * stripped. Empty input stays empty so resolvePair falls back to the first
+ * available pair rather than preferring "auto".
  */
 export function normalizePairId(modelId) {
   const raw = String(modelId ?? "").trim();
-  const stripped = raw.replace(/^fusion\//i, "").trim();
+  const stripped = raw.replace(/^(?:weave|fusion)\//i, "").trim();
   return stripped;
 }
 
 /**
  * One rule set for every fallback list, explicit or derived: trim, drop empty
  * and non-string entries, dedupe (first wins), drop the pair's own lead, refuse
- * the fusion provider segment (self-loop), skip ids that are not routable
+ * the weave provider segment (self-loop), skip ids that are not routable
  * model refs, cap at MAX_LEAD_FALLBACKS.
  * Returns the sanitized list; an empty result means "derive the default".
  */
@@ -722,8 +727,8 @@ export function sanitizeLeadFallbacks(rawList, ownLead, { log } = {}) {
       emit(`pairs: fallback ${id} 是本组合自己的 lead，已跳过`);
       continue;
     }
-    if (isFusionSelfRef(id)) {
-      emit(`pairs: fallback ${id} 指向 fusion 自身，已跳过`);
+    if (isWeaveSelfRef(id)) {
+      emit(`pairs: fallback ${id} 指向 weave 自身，已跳过`);
       continue;
     }
     if (!isRoutableModelId(id)) {
@@ -881,8 +886,8 @@ export function normalizeWorkflowOptions(workflow, raw, { log } = {}) {
         emit(`pairs: ${wf} workflowOptions.${key} ${candidate} 不是 provider/model 或路由组名形式，已忽略`);
         continue;
       }
-      if (isFusionSelfRef(candidate)) {
-        emit(`pairs: ${wf} workflowOptions.${key} 不能指向 fusion 自身，已忽略`);
+      if (isWeaveSelfRef(candidate)) {
+        emit(`pairs: ${wf} workflowOptions.${key} 不能指向 weave 自身，已忽略`);
         continue;
       }
       out[key] = candidate;
@@ -1065,8 +1070,8 @@ export function validatePair(raw, { log } = {}) {
   if (!worker) return { error: `${id}: worker 必须是非空模型 id` };
   if (!isRoutableModelId(lead)) return { error: `${id}: lead ${lead} 不是 provider/model 或路由组名形式（如 dumate/kimi-k31、opus-anywhere）` };
   if (!isRoutableModelId(worker)) return { error: `${id}: worker ${worker} 不是 provider/model 或路由组名形式（如 workbuddy/hy4flash、opus-anywhere）` };
-  if (isFusionSelfRef(lead) || isFusionSelfRef(worker)) {
-    return { error: `${id}: lead/worker 不能指向 fusion 自身` };
+  if (isWeaveSelfRef(lead) || isWeaveSelfRef(worker)) {
+    return { error: `${id}: lead/worker 不能指向 weave 自身` };
   }
   let workflow = DEFAULT_WORKFLOW;
   if (raw.workflow !== undefined && raw.workflow !== null && !(typeof raw.workflow === "string" && raw.workflow.trim() === "")) {
@@ -1092,8 +1097,8 @@ export function validatePair(raw, { log } = {}) {
       if (verifier && !isRoutableModelId(verifier)) {
         return { error: `${id}: workflowOptions.verifierModel ${verifier} 不是 provider/model 或路由组名形式` };
       }
-      if (verifier && isFusionSelfRef(verifier)) {
-        return { error: `${id}: workflowOptions.verifierModel 不能指向 fusion 自身` };
+      if (verifier && isWeaveSelfRef(verifier)) {
+        return { error: `${id}: workflowOptions.verifierModel 不能指向 weave 自身` };
       }
     }
     const options = normalizeWorkflowOptions(workflow, raw.workflowOptions, { log: emit });
@@ -1246,7 +1251,7 @@ export function validatePairsStrict(rawList, { log } = {}) {
  * plugins.json must not turn every request into a 400 for a value the rest of
  * the file cannot use.
  *
- * A fusion/... (or bare "fusion") value is NOT dropped here: it is routable
+ * A weave/... (or bare "weave", or legacy fusion/...) value is NOT dropped here: it is routable
  * shaped, and routes.mjs refuses it (with the exact self-loop message) before
  * every outbound write. Silently ignoring it would leave the pair using some
  * other lead — a dead configuration nobody notices.
@@ -1448,7 +1453,7 @@ export function loadPairs({ file, leadModel, workerModel, pairs, hot = false, lo
 
 /**
  * Pure resolver: the pair for a requested model id (exact id after stripping
- * "fusion/"), falling back to the first available pair for unknown ids. An
+ * "weave/"), falling back to the first available pair for unknown ids. An
  * explicit "auto" row has no special priority here. Returns null for an empty
  * list.
  */

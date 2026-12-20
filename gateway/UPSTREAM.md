@@ -22,7 +22,7 @@ Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 
 | # | Source | Version | What was taken | Where it lives now | Why | What changed |
 |---|--------|---------|----------------|--------------------|-----|--------------|
-| 1 | `aa2246740/dsh-model-fusion` (https://github.com/aa2246740/dsh-model-fusion), `src/host/native-selection.ts:11-14` | 0.2.11 (npm package == GitHub HEAD, verified 2026-11-18) | The Fusion selection constants: `FUSION_PROVIDER` / `FUSION_MODEL` / `isFusionSelection` | `gateway/plugin/routes.mjs` (provider/model split) | These three lines are the whole "Fusion is a provider named X with a model named auto" contract; copying them keeps DSH semantics as the reference point | Provider id is now `fusion` (the Magpie provider id); predicate rewritten from TS arrow to plain JS function, same semantics |
+| 1 | `aa2246740/dsh-model-fusion` (https://github.com/aa2246740/dsh-model-fusion), `src/host/native-selection.ts:11-14` | 0.2.11 (npm package == GitHub HEAD, verified 2026-11-18) | The Fusion selection constants: `FUSION_PROVIDER` / `FUSION_MODEL` / `isFusionSelection` | `gateway/plugin/routes.mjs` (provider/model split) | These three lines are the whole "Fusion is a provider named X with a model named auto" contract; copying them keeps DSH semantics as the reference point | Provider id is now `weave` (the Magpie provider id; `fusion` through 0.20.1); predicate rewritten from TS arrow to plain JS function, same semantics |
 | 2 | same repo, `src/dsh-model-fusion.ts:41-48` (apply() assembly line) | 0.2.11 | The startup shape: read config -> build store/routes -> install selection (as a commented skeleton, not literal code) | `gateway/server.mjs` `createGatewayServer()` (routes -> state -> listen order) | DSH's apply() shows what minimal fusion assembly needs; Stage 1 keeps only config + routes + call state | All Cordis `ctx.effect` / adapter registration replaced by a plain HTTP server; no store in Stage 1 (SQLite lands in Stage 2) |
 | 5 | same repo, `src/host/coordinator.ts:1246-1385` (delegate) | 0.2.11 | Work-order construction, the `mode` split (`implement`/`explore`/`text`), allowedPaths/checks freeze, the "settle the current writer first" refusal | `gateway/coordinator.mjs` `buildWorkOrder()` + the `fusion_delegate` branch of `dispatchFusionTool()` | The order is the contract the Worker is briefed with and the Lead reviews against; the shape must stay recognisable | No write leases, no effects registry, no workspace snapshot (Stage 2 records `baseSnapshot: "gateway:v1-no-snapshot"`); dispatch goes to an in-gateway Worker loop instead of `ctx.subagents`; `block=false` accepted but logged as unsupported (blocking semantics always) |
 | 6 | same repo, `src/host/coordinator.ts:1392-1405` (`#requirements`) | 0.2.11 | Verbatim-quote validation: 1-20 quotes, 4-600 chars, whitespace-insensitive containment in the user's own messages, paraphrase rejected with the missing quotes named | `gateway/coordinator.mjs` `normalizeRequirements()` + `assertRequirementQuotes()` | A Worker "personalising" a required literal is the failure mode this check exists for; the Lead must not paraphrase requirements | Throws a `FusionError` (`requirements_*`) instead of `Error`; the request text list comes from the sanitized client transcript instead of DSH session events; `implement` still requires at least one quote, `explore`/`text` do not |
@@ -137,8 +137,9 @@ ZCode-era code (2026-12-19), the pins above remain the reference.
   valid `slot` values are `agents`, `usage`, `settings`, `provider`; at most 8
   panels per plugin. This plugin keeps its existing `provider` panel unchanged.
 - This plugin's declaration: `magpie.panels = [{ "slot": "provider", "file": "panel.html", "title": "Weave" }]`
-  (title was `Fusion` through 0.13; the 0.15 rename keeps provider id `fusion` and
-  model prefix `fusion/*`).
+  (title was `Fusion` through 0.13; 0.15 renamed the title to Weave while keeping
+  provider id `fusion`; 0.21.0 renames provider id and model prefix to `weave` /
+  `weave/*`).
   The former `magpie.page = { "title": "Fusion", "file": "page.html" }` is gone.
 
 ### Bridge / events / directory rules (source)
@@ -151,7 +152,7 @@ ZCode-era code (2026-12-19), the pins above remain the reference.
 - Provider-slot panels receive `context.provider = { id, name }`; a frame with
   no provider context is rejected by the panel gate (foreign note, no writable
   controls). The bridge exposes no page/panel mode flag; the panel is writable
-  only when `context.provider.id === "fusion"`.
+  only when `context.provider.id === "weave"`.
 - Sidebar mount (`internal/gui/assets/pluginpages.js`) now has no plugin page
   to mount (see the retired sidebar page above); panels mount into Magpie's own
   pages and receive `magpie:contextchange` with the row's provider.
@@ -164,7 +165,7 @@ ZCode-era code (2026-12-19), the pins above remain the reference.
 ### What is original to this repo
 
 - `panel.html` / `panel.js` — the provider-slot pair-list manager: provider gate
-  (Fusion provider writable; missing/foreign provider read-only), control-service
+  (Weave provider writable; missing/foreign provider read-only), control-service
   launcher navigation, catalog retry, text-input fallback, full get→merge→set,
   unchanged-pair no-op and restart wording. The retired `page.html` was a thin
   shell around the same `panel.js`; both it and `page-mode.js` are gone.
@@ -218,8 +219,8 @@ and readiness gating, and the panel workflow editor.
 **Explicitly deferred / known deviations**: no worktree isolation or subprocess
 execution; proactive advisor cannot stream tokens; advisor has no client-visible
 UI row; Swarm concurrency is LLM-wave concurrency, not concurrent tool execution;
-cache keep-alive for waiting Leads is deferred; repo/package name and provider id
-remain `magpie-fusion` / `fusion` for compatibility.
+cache keep-alive for waiting Leads is deferred; repo/package name remains
+`magpie-fusion`; provider id was `fusion` in 0.15–0.20.1 and becomes `weave` in 0.21.0.
 
 ## 0.18 gateway retry-contract adaptation — provenance (2026-12-20)
 
@@ -263,6 +264,18 @@ new tests (`test/gateway-responses-codec.test.mjs`,
 `gateway/plugin/test/responses-wiring.test.mjs`,
 `gateway/plugin/test/io-robustness.test.mjs`, `test/gateway-store.test.mjs`).
 No Magpie core files were modified.
+
+## 0.21.0 provider-id rename — provenance (2026-12-20)
+
+No upstream source files were copied. The provider id and model call-id prefix
+were renamed from `fusion` to `weave` (`weave/<pair id>`, sentinel
+`http://127.0.0.1:1/weave`, auth label "Local Weave (no API key)"). The
+pre-0.21.0 `fusion/...` and bare `fusion` references remain refused as
+self-routes, and incoming legacy `fusion/<pair id>` requests still normalize to
+the same pair. The workflow enum (`fusion`/`swarm`/`advisor`), data directory
+`~/.magpie-fusion/`, environment variables, SQLite database name/schema and
+repo/package name `magpie-fusion` are unchanged. No Magpie core files were
+modified.
 
 ## Reference headers
 

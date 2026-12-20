@@ -41,7 +41,7 @@ async function installedFetch(plugin) {
 }
 
 const ask = (fetchImpl, model = "auto") =>
-  fetchImpl("http://127.0.0.1:1/fusion/v1/messages", {
+  fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
@@ -699,7 +699,7 @@ test("respond: a pre-header turn failure returns a generic 500 JSON error withou
     assert.match(response.headers.get("content-type") ?? "", /application\/json/);
     const body = await response.json();
     assert.equal(body.type, "error");
-    assert.equal(body.error.message, "Fusion 插件内部错误");
+    assert.equal(body.error.message, "Weave 插件内部错误");
     assert.ok(!body.error.message.includes("statement has been finalized"));
     assert.ok(lines.some((line) => line.includes("statement has been finalized")));
   } finally {

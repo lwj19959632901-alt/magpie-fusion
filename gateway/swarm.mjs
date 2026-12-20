@@ -159,7 +159,7 @@ const WORKER_SPAWN_PROPERTIES = {
   allowedPaths: { ...stringList, description: "implement 必填且非空；并行 implement worker 之间必须互不重叠。" },
   checks: CHECKS_SCHEMA,
   dependsOn: { ...stringList, description: "依赖的 worker 名称（须已存在或同批，不可成环）。" },
-  workerModel: { type: "string", description: "可选的 worker 模型 id（经 resolveRoute 解析；不可指向 fusion 自身）。" },
+  workerModel: { type: "string", description: "可选的 worker 模型 id（经 resolveRoute 解析；不可指向 weave 自身）。" },
   reworkFeedback: { type: "string", description: "给已存在 worker 的非空返工反馈。" },
 };
 
@@ -427,7 +427,8 @@ function stripInternalClientTools(clientTools = []) {
 
 /**
  * Self-loop sentinel: a route whose provider segment is this plugin's own id
- * ("fusion") is rejected (WORKFLOW §3.1 invariant 2). Returns a message or null.
+ * ("weave", or the pre-0.21.0 legacy "fusion") is rejected (WORKFLOW §3.1
+ * invariant 2). Returns a message or null.
  */
 export function selfRouteProblem(route) {
   if (!route || typeof route !== "object") return "路由不是对象";
@@ -435,8 +436,8 @@ export function selfRouteProblem(route) {
   const modelId = typeof route.modelId === "string" ? route.modelId.trim() : "";
   if (!providerId || !modelId) return "路由缺少 providerId/modelId";
   const segment = providerId === "magpie" ? modelId.split("/")[0] : providerId;
-  if (segment.toLowerCase() === "fusion") {
-    return `路由 ${providerId}/${modelId} 指向本插件自身（fusion），拒绝自环`;
+  if (segment.toLowerCase() === "weave" || segment.toLowerCase() === "fusion") {
+    return `路由 ${providerId}/${modelId} 指向本插件自身（weave），拒绝自环`;
   }
   return null;
 }

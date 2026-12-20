@@ -190,11 +190,11 @@ test("panel.js: row ids are p-<base36> and never reused within a session", () =>
 });
 
 test("panel.js gates the writable form on the bridge's provider id", () => {
-  assert.match(js, /const FUSION_PROVIDER = "fusion";/);
-  assert.match(js, /provider\.id !== FUSION_PROVIDER/);
+  assert.match(js, /const WEAVE_PROVIDER = "weave";/);
+  assert.match(js, /provider\.id !== WEAVE_PROVIDER/);
   assert.match(js, /state\.foreign/);
   assert.match(js, /if \(state\.foreign\)/);
-  assert.match(js, /此面板只管理 Fusion 供应商的 Lead\/Sidekick。/);
+  assert.match(js, /此面板只管理 Weave 供应商的 Lead\/Sidekick。/);
   // The 双缺 lock copy and the delete-residue note are part of the contract.
   assert.match(js, /文件侧组合未加载，保存已锁定以免遮蔽 pairs\.json/);
   assert.match(js, /已删组合的 id 可能仍留在 magpie 模型列表（已注册模型不 drop）；选它会自动落到当前第一个可用组合。/);
@@ -333,7 +333,7 @@ function runPanel({
   controlPage = false,
   fetchImpl,
   service,
-  locationHref = "http://127.0.0.1:3425/fusion",
+  locationHref = "http://127.0.0.1:3425/weave",
   ready = Promise.resolve(),
   optionsGet,
   optionsSet,
@@ -344,7 +344,7 @@ function runPanel({
   resizeObserver,
   requestAnimationFrame,
   controlToken = "a".repeat(64),
-  controlReturnUrl = "http://127.0.0.1:3425/fusion",
+  controlReturnUrl = "http://127.0.0.1:3425/weave",
   dateNow,
   crypto: sandboxCrypto,
   scriptLoader,
@@ -529,7 +529,7 @@ const WORKER = "workbuddy/hy4flash";
 
 // ---- the provider gate (behavioural: panel.js runs against the fake DOM) ----
 
-test("panel gate: a NON-Fusion editor gets only the note and can never write", async () => {
+test("panel gate: a NON-Weave editor gets only the note and can never write", async () => {
   const { nodes, calls } = runPanel({
     provider: { id: "dumate", name: "DuMate" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
@@ -537,7 +537,7 @@ test("panel gate: a NON-Fusion editor gets only the note and can never write", a
   });
   await settle();
   assert.equal(nodes.get("foreign").hidden, false);
-  assert.equal(nodes.get("foreign").textContent, "此面板只管理 Fusion 供应商的 Lead/Sidekick。");
+  assert.equal(nodes.get("foreign").textContent, "此面板只管理 Weave 供应商的 Lead/Sidekick。");
   // The explicit hidden set: the pair list, both buttons and the reset link.
   assert.equal(nodes.get("pairs-list").hidden, true);
   assert.equal(nodes.get("add-pair").hidden, true);
@@ -551,7 +551,7 @@ test("panel gate: a NON-Fusion editor gets only the note and can never write", a
   click(nodes.get("save"));
   await settle();
   assert.deepEqual(calls.set, [], "nothing may be written from another provider's editor");
-  assert.match(nodes.get("status").textContent, /只管理 Fusion/);
+  assert.match(nodes.get("status").textContent, /只管理 Weave/);
 });
 
 test("panel gate: a missing provider context is treated as foreign", async () => {
@@ -568,7 +568,7 @@ test("panel gate: a missing provider context is treated as foreign", async () =>
 test("render source: options.pairs wins; the pairs.js feed is not even consulted", async () => {
   const autoRow = { id: "auto", name: "手工名", lead: LEAD, worker: WORKER, contextLimit: 960_000 };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [autoRow, { id: "k3pro", name: "Fusion · 远航", lead: "dumate/kimi-k3", worker: WORKER }],
     },
@@ -600,7 +600,7 @@ test("render source: options.pairs absent -> the pairs.js feed renders (the file
   const feedAuto = { id: "auto", name: "Fusion · 文件auto", lead: LEAD, worker: WORKER, contextLimit: 960_000 };
   const feedRow = { id: "filerow", name: "Fusion · 文件行", lead: "dumate/kimi-k3", worker: WORKER };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: LEAD },
     models: CATALOG,
     feed: [feedAuto, feedRow],
@@ -624,7 +624,7 @@ test("render source: options.pairs absent -> the pairs.js feed renders (the file
 
 test("render source: an empty feed in legacy mode does not promise overwrite-on-save", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: LEAD, workerModel: WORKER },
     models: CATALOG,
     feed: [],
@@ -637,7 +637,7 @@ test("render source: an empty feed in legacy mode does not promise overwrite-on-
 
 test("render source: 双缺 (no options.pairs, feed never loads) -> empty table, save locked", async () => {
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: LEAD, workerModel: WORKER },
     models: CATALOG,
     // no feed global; every pairs.js load fails in the fake head
@@ -681,7 +681,7 @@ test("delete end-to-end: local delete, verbatim passthrough, one-row [auto] neve
   };
   const soloRow = { id: "solo", name: "Fusion · 单飞", lead: "dumate/kimi-k3", worker: WORKER };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow, soloRow] },
     models: CATALOG,
   });
@@ -712,7 +712,7 @@ test("delete end-to-end: local delete, verbatim passthrough, one-row [auto] neve
 test("new row: generated p- id, derived name, materialized sidekick, NO contextLimit", async () => {
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
   });
@@ -770,7 +770,7 @@ test("edited rows mirror applyOptionOverrides: a catalog-known lead change write
     maxLeadSteps: 24,
   };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
   });
@@ -786,7 +786,7 @@ test("edited rows mirror applyOptionOverrides: a catalog-known lead change write
   // The discriminating regression: the new lead (kimi-k3) IS in the catalog,
   // and the rebuilt row still carries NO contextLimit — an explicit value
   // would override the resolver's Lead-catalog-window declaration (the old
-  // panel wrote min = 960000 here, silently downgrading fusion/auto).
+  // panel wrote min = 960000 here, silently downgrading weave/auto).
   assert.equal("contextLimit" in saved, false, "a changed lead must not write an explicit contextLimit");
   assert.deepEqual(saved, {
     id: "auto",
@@ -804,7 +804,7 @@ test("edited rows mirror applyOptionOverrides: a catalog-known lead change write
 test("edited row keeps leadCooldownMs: 0 (the cooldown off switch survives a lead change)", async () => {
   const autoRow = { id: "auto", name: "手工名", lead: LEAD, worker: WORKER, leadCooldownMs: 0 };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
   });
@@ -826,7 +826,7 @@ test("edited row keeps leadCooldownMs: 0 (the cooldown off switch survives a lea
 test("edited row keeps leadContextBudgetBytes: 0 (the aging off switch survives a lead change)", async () => {
   const autoRow = { id: "auto", name: "手工名", lead: LEAD, worker: WORKER, leadContextBudgetBytes: 0 };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
   });
@@ -848,7 +848,7 @@ test("edited row keeps leadContextBudgetBytes: 0 (the aging off switch survives 
 test("a WORKER-only change keeps the loaded limits (they describe the lead)", async () => {
   const autoRow = { id: "auto", name: "手工名", lead: LEAD, worker: WORKER, contextLimit: 123_456, outputLimit: 32_000 };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
   });
@@ -875,7 +875,7 @@ test("a WORKER-only change keeps the loaded limits (they describe the lead)", as
 test("a lead change to an unknown model omits contextLimit (the 200000 default applies)", async () => {
   const autoRow = { id: "auto", name: "手工名", lead: LEAD, worker: WORKER, contextLimit: 123_456 };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG, // no mystery/* entry
   });
@@ -900,7 +900,7 @@ test("a lead change to an unknown model omits contextLimit (the 200000 default a
 test("a successful save updates the baseline: the second click is a no-op", async () => {
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
   });
@@ -921,7 +921,7 @@ test("a successful save updates the baseline: the second click is a no-op", asyn
 test("a hand-edited bad row shows an inline error and blocks save", async () => {
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [autoRow, { id: "bad", lead: "kimi-k31/", worker: "p/w" }, "not even an object"],
     },
@@ -947,7 +947,7 @@ test("a hand-edited bad row shows an inline error and blocks save", async () => 
 test("MAX_PAIRS: the add key refuses beyond 12", async () => {
   const many = Array.from({ length: 12 }, (_, index) => ({ id: `row${index}`, lead: LEAD, worker: WORKER }));
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: many },
     models: CATALOG,
   });
@@ -964,7 +964,7 @@ test("text fallback: per-row text inputs, one aggregated 手填 notice, save wor
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   // No models global: every models.js load fails -> text inputs everywhere.
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
   });
   await settle();
@@ -993,7 +993,7 @@ test("text fallback: per-row text inputs, one aggregated 手填 notice, save wor
 test("legacy save: an emptied table is refused so [] cannot silently revert to pairs.json", async () => {
   const onlyRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [onlyRow] },
     models: CATALOG,
   });
@@ -1010,7 +1010,7 @@ test("legacy save: an emptied table is refused so [] cannot silently revert to p
 test("the 回到 pairs.json link writes pairs: [] and nothing else ever does", async () => {
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: LEAD, workerModel: WORKER, pairs: [autoRow, { id: "extra", lead: LEAD, worker: WORKER }] },
     models: CATALOG,
   });
@@ -1071,26 +1071,26 @@ test("launcher: a foreign provider never reads control metadata or navigates", a
   });
   await settle();
   assert.equal(nodes.get("foreign").hidden, false);
-  assert.equal(sandbox.location.href, "http://127.0.0.1:3425/fusion");
+  assert.equal(sandbox.location.href, "http://127.0.0.1:3425/weave");
   assert.equal(calls.get, 0);
   assert.deepEqual(calls.set, []);
 });
 
 test("launcher: ready metadata navigates the iframe itself to the bootstrap URL", async () => {
   const { calls, sandbox } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     control: { ready: true, hot: false, port: 39427, bootstrapPath: "/ui/bootstrap" },
     models: CATALOG,
   });
   await settle();
-  assert.equal(sandbox.location.href, `http://127.0.0.1:39427/ui/bootstrap?return=${encodeURIComponent("http://127.0.0.1:3425/fusion")}`);
+  assert.equal(sandbox.location.href, `http://127.0.0.1:39427/ui/bootstrap?return=${encodeURIComponent("http://127.0.0.1:3425/weave")}`);
   assert.equal(calls.get, 0, "the launcher does not init the legacy editor after navigation");
   assert.deepEqual(calls.set, []);
 });
 
 test("launcher: web mode prefers magpie.service when present", async () => {
   const { sandbox } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     control: { ready: true, hot: true, port: 39427, bootstrapPath: "/ui/bootstrap" },
     service: "http://fusion.local",
     models: CATALOG,
@@ -1101,7 +1101,7 @@ test("launcher: web mode prefers magpie.service when present", async () => {
 
 test("launcher: known-hot outage disables save/reset and never calls options.set", async () => {
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     control: { ready: false, hot: true, port: null, bootstrapPath: "" },
     models: CATALOG,
   });
@@ -1202,7 +1202,7 @@ test("control page: 401 shows the return-to-Magpie link and never mints a token"
   });
   await settle();
   assert.equal(nodes.get("reopen").hidden, false);
-  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/fusion");
+  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/weave");
   assert.equal(nodes.get("reopen").target, "_self", "reopen navigates the sandboxed frame itself");
   assert.match(nodes.get("status").textContent, /令牌已失效/);
   assert.equal(calls.fetch.length, 1);
@@ -1328,7 +1328,7 @@ test("control page: a control page without a token is locked, not merely warned"
   await settle();
   assert.equal(calls.fetch.length, 0, "a tokenless control page never calls fetch");
   assert.equal(nodes.get("reopen").hidden, false, "the way back to Magpie is offered");
-  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/fusion");
+  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/weave");
   assert.equal(nodes.get("reopen").target, "_self");
   assert.match(nodes.get("status").textContent, /缺少令牌/);
   assert.equal(nodes.get("save").disabled, true);
@@ -1369,7 +1369,7 @@ test("control page: a 409 keeps the controls writable (only a 401 locks the page
 
 test("a11y: every delete key is named after its pair, not just 删除", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, { id: "solo", lead: "dumate/kimi-k3", worker: WORKER }] },
     models: CATALOG,
   });
@@ -1384,7 +1384,7 @@ test("a11y: every delete key is named after its pair, not just 删除", async ()
 
 test("a11y: the row error is announced, associated with its control and not color-only", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER },
@@ -1423,7 +1423,7 @@ test("a11y: the row error is announced, associated with its control and not colo
 
 test("a11y: a save-time lead error marks the LEAD control and clears once fixed", async () => {
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, { id: "fresh", lead: "", worker: "" }] },
     models: CATALOG,
   });
@@ -1461,7 +1461,7 @@ test("a11y: a save-time lead error marks the LEAD control and clears once fixed"
 
 test("a11y: a row-level problem (bad id) describes the whole group", async () => {
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER },
@@ -1490,7 +1490,7 @@ test("a11y: a row-level problem (bad id) describes the whole group", async () =>
 
 test("reconciliation: deleting one row keeps the OTHER rows' DOM (focus survives)", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER },
@@ -1530,7 +1530,7 @@ test("reconciliation: deleting one row keeps the OTHER rows' DOM (focus survives
 
 test("reconciliation: adding a row creates ONE row node and leaves the others alone", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
     models: CATALOG,
   });
@@ -1584,7 +1584,7 @@ test("reconciliation: an authoritative reload reuses the rows it still has", asy
 
 test("reconciliation: an untouched row's select is never re-populated (no dropped dropdown)", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER },
@@ -1896,7 +1896,7 @@ test("C2 static: panel.html starts with add/save/reset disabled (reset also hidd
 test("C2 handshake: controls stay disabled until api.ready resolves", async () => {
   const ready = deferred();
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
     models: CATALOG,
     ready: ready.promise,
@@ -1924,7 +1924,7 @@ test("C2 handshake: controls stay disabled until api.ready resolves", async () =
 test("C2 handshake failure: controls stay disabled and status reports the failure", async () => {
   const ready = deferred();
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
     models: CATALOG,
     ready: ready.promise,
@@ -1994,7 +1994,7 @@ test("C2 control page: a non-401 state fetch failure stays non-writable with ret
   assert.equal(nodes.get("retry").hidden, false, "a non-401 error offers retry");
   assert.equal(nodes.get("retry").disabled, false);
   assert.equal(nodes.get("reopen").hidden, false, "and the return-to-Magpie link");
-  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/fusion");
+  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/weave");
   click(nodes.get("save"));
   click(nodes.get("add-pair"));
   click(nodes.get("reset-pairs"));
@@ -2016,7 +2016,7 @@ test("C2 guards: a foreign editor ignores synthetic add/reset/save clicks", asyn
   click(nodes.get("add-pair"));
   await settle();
   assert.equal(rowNodes(nodes).length, 0);
-  assert.match(nodes.get("status").textContent, /只管理 Fusion/);
+  assert.match(nodes.get("status").textContent, /只管理 Weave/);
   click(nodes.get("reset-pairs"));
   click(nodes.get("save"));
   await settle();
@@ -2026,7 +2026,7 @@ test("C2 guards: a foreign editor ignores synthetic add/reset/save clicks", asyn
 
 test("C2 guards: hot outage ignores add/delete/reset clicks (no rows, no writes)", async () => {
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     control: { ready: false, hot: true, port: null, bootstrapPath: "" },
     models: CATALOG,
   });
@@ -2106,7 +2106,7 @@ test("C2 guards: a missing bridge fails closed with disabled controls", async ()
 test("C2 launcher: controls stay disabled until options hydration finishes", async () => {
   const optionsPending = deferred();
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     models: CATALOG,
     optionsGet: () => optionsPending.promise,
   });
@@ -2131,7 +2131,7 @@ test("C2 launcher: controls stay disabled until options hydration finishes", asy
 
 test("C2 launcher: 双缺 hydrates ready with add enabled and save locked", async () => {
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: LEAD, workerModel: WORKER },
     models: CATALOG,
   });
@@ -2148,7 +2148,7 @@ test("C2 launcher: 双缺 hydrates ready with add enabled and save locked", asyn
 
 test("workflow UI: each row renders its selector, role labels and conditional fields", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", name: "Fusion · a", lead: LEAD, worker: WORKER },
@@ -2256,7 +2256,7 @@ test("workflow UI: each row renders its selector, role labels and conditional fi
   assert.equal(optionControlOf(updated, "mode").value, "on_demand");
   assert.equal(optionControlOf(updated, "reviewEverySteps").value, "10");
   assert.equal(modeBadgeOf(updated).textContent, "Advisor");
-  assert.match(callIdOf(updated).textContent, /^调用 id: fusion\/auto$/);
+  assert.match(callIdOf(updated).textContent, /^调用 id: weave\/auto$/);
 
   // Switching from advisor to swarm hides advisor fields and shows swarm ones.
   const swarmRadio = chooseWorkflow(nodes, updated, "swarm");
@@ -2275,7 +2275,7 @@ test("workflow UI: each row renders its selector, role labels and conditional fi
 test("workflow save: swarm/advisor rows emit workflow + options, fusion omits them, names carry the prefix", async () => {
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
   });
@@ -2390,7 +2390,7 @@ test("workflow options: fusion keeps maxVerifierSteps; unknown and irrelevant fi
     workflowOptions: { maxWorkers: 9, verifierModel: "dumate/kimi-k3", junk: 1, mode: "proactive" },
   };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, fusionRow, swarmRow] },
     models: CATALOG,
   });
@@ -2430,7 +2430,7 @@ test("workflow options: fusion keeps maxVerifierSteps; unknown and irrelevant fi
 
 test("workflow load validation: invalid workflow enum and non-object workflowOptions block save", async () => {
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER },
@@ -2465,11 +2465,11 @@ test("workflow load validation: invalid workflow enum and non-object workflowOpt
 
 test("swarm verifierModel validation: model ref required, fusion refused, empty allowed", async () => {
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "bare/" } },
-        { id: "self", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "fusion/auto" } },
+        { id: "self", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "weave/auto" } },
       ],
     },
     models: CATALOG,
@@ -2479,7 +2479,7 @@ test("swarm verifierModel validation: model ref required, fusion refused, empty 
   assert.equal(rows.length, 2);
   assert.match(rowErrorOf(rows[0]).textContent, /验证者模型：请用 provider\/model 或路由组名形式/);
   assert.equal(optionControlOf(rows[0], "verifierModel").getAttribute("aria-invalid"), "true");
-  assert.match(rowErrorOf(rows[1]).textContent, /验证者模型：不能选 fusion 自身/);
+  assert.match(rowErrorOf(rows[1]).textContent, /验证者模型：不能选 weave 自身/);
   assert.equal(optionControlOf(rows[1], "verifierModel").getAttribute("aria-invalid"), "true");
 
   click(nodes.get("save"));
@@ -2512,7 +2512,7 @@ test("routing groups render first and bare group refs validate and save", async 
     { id: "dumate/kimi-k31", name: "Kimi K3.1", context: 1_000_000, provider: "dumate", model: "kimi-k31" },
   ];
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: "Opus anywhere", worker: "group/team-pool" }] },
     models: routingCatalog,
   });
@@ -2540,21 +2540,21 @@ test("routing groups render first and bare group refs validate and save", async 
   assert.equal(saved.worker, "auto/glm-5.3");
 });
 
-test("panel self-loop validation rejects qualified fusion and bare fusion with suffixes", async () => {
+test("panel self-loop validation rejects qualified weave and bare weave with suffixes", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
-        { id: "auto", lead: "Fusion:high[1m]", worker: WORKER },
-        { id: "qualified", lead: "Fusion/auto", worker: WORKER },
+        { id: "auto", lead: "Weave:high[1m]", worker: WORKER },
+        { id: "qualified", lead: "Weave/auto", worker: WORKER },
       ],
     },
     models: CATALOG,
   });
   await settle();
   const rows = rowNodes(nodes);
-  assert.match(rowErrorOf(rows[0]).textContent, /Lead：不能选 fusion 自身/);
-  assert.match(rowErrorOf(rows[1]).textContent, /Lead：不能选 fusion 自身/);
+  assert.match(rowErrorOf(rows[0]).textContent, /Lead：不能选 weave 自身/);
+  assert.match(rowErrorOf(rows[1]).textContent, /Lead：不能选 weave 自身/);
 });
 
 test("workflow switch is dirty and survives the P0 hot-save snapshot path", async () => {
@@ -2631,7 +2631,7 @@ test("workflow edit preserves pair-level leadTools, workerTools and clientLabel"
     clientLabel: "Codex",
   };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, loadedRow] },
     models: CATALOG,
   });
@@ -2670,7 +2670,7 @@ test("panel size: ResizeObserver observes documentElement/body and coalesces cal
   let height = 120;
   const body = fakeNode("body");
   const { messages, documentElement } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
     models: CATALOG,
     resizeObserver: FakeResizeObserver,
@@ -2716,7 +2716,7 @@ test("panel size: ResizeObserver callbacks schedule one requestAnimationFrame wh
   }
   const frames = [];
   const { messages } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
     models: CATALOG,
     resizeObserver: FakeResizeObserver,
@@ -2741,7 +2741,7 @@ test("panel size: ResizeObserver callbacks schedule one requestAnimationFrame wh
 test("panel size: a missing ResizeObserver is harmless; window resize still posts directly", async () => {
   let height = 180;
   const { messages, windowHandlers } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
     models: CATALOG,
     height: () => height,
@@ -2793,7 +2793,7 @@ test("F1 static: three compact mode cards, radio CSS/notes, CSP scripts and heig
 test("F1 mode cards: an explicit auto row is an ordinary Fusion row and rendering never writes", async () => {
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   const { nodes, calls, windowHandlers } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
   });
@@ -2819,7 +2819,7 @@ test("F1 mode cards: an explicit auto row is an ordinary Fusion row and renderin
 test("F1 mode cards: configured mode links show name + call id and focus the matching row", async () => {
   const swarmRow = { id: "sw1", name: "Swarm · 快跑", lead: LEAD, worker: WORKER, workflow: "swarm" };
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, swarmRow] },
     models: CATALOG,
   });
@@ -2836,21 +2836,21 @@ test("F1 mode cards: configured mode links show name + call id and focus the mat
   const links = modeLinksOf(nodes, "swarm");
   assert.equal(links.length, 1);
   assert.equal(walk(links[0], (n) => n.className === "mode-name")[0].textContent, "Swarm · 快跑");
-  assert.equal(walk(links[0], (n) => n.tagName === "CODE")[0].textContent, "调用 id: fusion/sw1");
+  assert.equal(walk(links[0], (n) => n.tagName === "CODE")[0].textContent, "调用 id: weave/sw1");
   assert.equal(walk(links[0], (n) => n.className === "mode-link-go")[0].textContent, "定位编辑");
-  assert.equal(links[0].getAttribute("aria-label"), "定位到组合 Swarm · 快跑，调用 id: fusion/sw1");
+  assert.equal(links[0].getAttribute("aria-label"), "定位到组合 Swarm · 快跑，调用 id: weave/sw1");
 
   const target = rowNodes(nodes)[1];
   click(links[0]);
   assert.equal(target.focusCount, 1, "clicking a mode link focuses the row");
   assert.ok(target.scrollCount >= 1, "and scrolls it into view");
   assert.equal(modeBadgeOf(target).textContent, "Swarm");
-  assert.equal(callIdOf(target).textContent, "调用 id: fusion/sw1");
+  assert.equal(callIdOf(target).textContent, "调用 id: weave/sw1");
 });
 
 test("F1 one-click create: a blank base row still uses the legacy worker fallback", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: LEAD, workerModel: WORKER, pairs: [{ id: "blank", lead: "", worker: "" }] },
     models: CATALOG,
   });
@@ -2872,7 +2872,7 @@ test("F1 one-click create: Swarm/Advisor/Fusion are local drafts with preferred 
     leadFallbacks: ["dumate/kimi-k3"],
   };
   const { nodes, calls, windowHandlers } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: LEAD, workerModel: WORKER, pairs: [autoRow] },
     models: CATALOG,
   });
@@ -2886,7 +2886,7 @@ test("F1 one-click create: Swarm/Advisor/Fusion are local drafts with preferred 
   let rows = rowNodes(nodes);
   assert.equal(rows.length, 1);
   assert.equal(badgeOf(rows[0]).textContent, "swarm");
-  assert.equal(callIdOf(rows[0]).textContent, "调用 id: fusion/swarm");
+  assert.equal(callIdOf(rows[0]).textContent, "调用 id: weave/swarm");
   assert.equal(modeBadgeOf(rows[0]).textContent, "Swarm");
   assert.equal(checkedWorkflowOf(rows[0]), "swarm");
   assert.equal(labelForOf(rows[0], pickerOf(rows[0], "lead")).textContent, "协调者");
@@ -2912,7 +2912,7 @@ test("F1 one-click create: Swarm/Advisor/Fusion are local drafts with preferred 
   rows = rowNodes(nodes);
   assert.equal(rows.length, 2);
   assert.equal(badgeOf(rows[1]).textContent, "advisor");
-  assert.equal(callIdOf(rows[1]).textContent, "调用 id: fusion/advisor");
+  assert.equal(callIdOf(rows[1]).textContent, "调用 id: weave/advisor");
   assert.equal(checkedWorkflowOf(rows[1]), "advisor");
   assert.equal(labelForOf(rows[1], pickerOf(rows[1], "lead")).textContent, "主模型");
   assert.equal(labelForOf(rows[1], pickerOf(rows[1], "worker")).textContent, "顾问");
@@ -2926,7 +2926,7 @@ test("F1 one-click create: Swarm/Advisor/Fusion are local drafts with preferred 
   rows = rowNodes(nodes);
   assert.equal(rows.length, 3);
   assert.equal(badgeOf(rows[2]).textContent, "fusion");
-  assert.equal(callIdOf(rows[2]).textContent, "调用 id: fusion/fusion");
+  assert.equal(callIdOf(rows[2]).textContent, "调用 id: weave/fusion");
   assert.equal(checkedWorkflowOf(rows[2]), "fusion");
   assert.equal(labelForOf(rows[2], pickerOf(rows[2], "lead")).textContent, "Lead");
   assert.equal(labelForOf(rows[2], pickerOf(rows[2], "worker")).textContent, "Sidekick");
@@ -2979,7 +2979,7 @@ test("F1 one-click prefill: falls back to the first row with a Lead and never in
     leadFallbacks: ["glm/glm-5.3"],
   };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: "", workerModel: "", pairs: [{ id: "auto", lead: "", worker: "" }, first] },
     models: CATALOG,
   });
@@ -3004,7 +3004,7 @@ test("F1 one-click prefill: falls back to the first row with a Lead and never in
 test("F1 mode ids: conflicts and deleted/used ids use -2/-3, and MAX_PAIRS disables card creation", async () => {
   const fusion = (id) => ({ id, name: `Fusion · ${id}`, lead: LEAD, worker: WORKER });
   const firstRun = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, fusion("swarm")] },
     models: CATALOG,
   });
@@ -3024,7 +3024,7 @@ test("F1 mode ids: conflicts and deleted/used ids use -2/-3, and MAX_PAIRS disab
   assert.deepEqual(firstRun.calls.set, []);
 
   const thirdRun = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER },
@@ -3041,7 +3041,7 @@ test("F1 mode ids: conflicts and deleted/used ids use -2/-3, and MAX_PAIRS disab
 
   const many = Array.from({ length: 12 }, (_, index) => ({ id: `row${index}`, lead: LEAD, worker: WORKER }));
   const full = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: many },
     models: CATALOG,
   });
@@ -3073,7 +3073,7 @@ test("F1 radio switch updates labels/cards/name/draft, preserves the radio DOM/f
     clientLabel: "Codex",
   };
   const { nodes, calls, windowHandlers } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, custom] },
     models: CATALOG,
   });
@@ -3165,17 +3165,17 @@ test("F1 radio validation: switching workflow clears verifier errors and drops i
     lead: LEAD,
     worker: WORKER,
     workflow: "swarm",
-    workflowOptions: { verifierModel: "fusion/auto", maxWorkers: 2 },
+    workflowOptions: { verifierModel: "weave/auto", maxWorkers: 2 },
   };
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }, badSwarm] },
     models: CATALOG,
   });
   await settle();
   let rows = rowNodes(nodes);
   let row = rows[1];
-  assert.match(rowErrorOf(row).textContent, /验证者模型：不能选 fusion 自身/);
+  assert.match(rowErrorOf(row).textContent, /验证者模型：不能选 weave 自身/);
   assert.equal(optionControlOf(row, "verifierModel").getAttribute("aria-invalid"), "true");
   assert.equal(optionControlOf(row, "verifierModel").getAttribute("aria-describedby"), rowErrorOf(row).id);
   assert.equal(nodes.get("state-swarm").textContent, "草稿");
@@ -3206,7 +3206,7 @@ test("F1 radio validation: switching workflow clears verifier errors and drops i
 
 test("F1 duplicate id: both rows render, the duplicate carries alert/ARIA wiring and blocks save", async () => {
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER },
@@ -3240,7 +3240,7 @@ test("F1 duplicate id: both rows render, the duplicate carries alert/ARIA wiring
 
 test("F1 add/delete focus: new row focuses Lead, delete moves focus to the neighbor's Lead, nodes are reused", async () => {
   const { nodes } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER },
@@ -3293,7 +3293,7 @@ test("F1 dirty + reset confirm: beforeunload protects drafts; cancel keeps them;
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   const soloRow = { id: "solo", name: "Fusion · solo", lead: "dumate/kimi-k3", worker: WORKER };
   const { nodes, calls, windowHandlers } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: LEAD, workerModel: WORKER, pairs: [autoRow, soloRow] },
     models: CATALOG,
   });
@@ -3367,7 +3367,7 @@ test("F1 reset failure keeps drafts dirty and guarded; retry reopens the confirm
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   let failures = 1;
   const { nodes, calls, windowHandlers } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
     optionsSet: async () => {
@@ -3410,7 +3410,7 @@ test("F1 legacy delayed save: deletes/adds/edits during options.set keep ids/bas
   const pending = deferred();
   let setIndex = 0;
   const { nodes, calls, windowHandlers } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { leadModel: LEAD, workerModel: WORKER, pairs: [autoRow, soloRow] },
     models: CATALOG,
     optionsSet: async () => {
@@ -3479,7 +3479,7 @@ test("F1 legacy delayed save: editing a row during options.set keeps the later e
   const pending = deferred();
   let setCount = 0;
   const { nodes, calls, windowHandlers } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [autoRow] },
     models: CATALOG,
     optionsSet: async () => {
@@ -3525,7 +3525,7 @@ test("F1 stale legacy recheck never overwrites a later dirty state", async () =>
   const autoRow = { id: "auto", name: "面板 auto", lead: LEAD, worker: WORKER };
   let timers = [];
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     control: { hot: false },
     options: { pairs: [autoRow] },
     models: CATALOG,
@@ -3621,7 +3621,7 @@ test("F1 control loading: cards show 加载中, status is explicit, and the firs
 test("F1 legacy catalog retries: every attempt — including the first — carries a cache-busting query", async () => {
   const scripts = [];
   const { nodes, calls } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     control: { hot: false },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
     scriptLoader: (child) => {
@@ -3665,7 +3665,7 @@ test("F1 control non-401 save failure: drafts stay visible/read-only, retry pres
   assert.equal(nodes.get("retry").hidden, false);
   assert.equal(nodes.get("retry").disabled, false);
   assert.equal(nodes.get("reopen").hidden, false);
-  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/fusion");
+  assert.equal(nodes.get("reopen").href, "http://127.0.0.1:3425/weave");
   assert.equal(nodes.get("save").disabled, true);
   assert.equal(nodes.get("add-pair").disabled, true);
   assert.equal(nodes.get("reset-pairs").disabled, true);
@@ -4026,7 +4026,7 @@ test("F1 foreign provider hides the mode cards, dirty marker, retry and reset co
 test("F1 postSize ignores zero/NaN/negative heights and clamps to the 2400px frame cap", async () => {
   let height = 0;
   const { messages, windowHandlers } = runPanel({
-    provider: { id: "fusion", name: "Fusion" },
+    provider: { id: "weave", name: "Weave" },
     options: { pairs: [{ id: "auto", lead: LEAD, worker: WORKER }] },
     models: CATALOG,
     height: () => height,

@@ -44,33 +44,35 @@ function payload(models) {
 
 const sample = payload([
   { id: "workbuddy/hy4flash", display_name: "Hy4 flash", context_length: 960_000 },
-  { id: "fusion/auto", display_name: "Fusion", context_window: 200_000 },
+  { id: "weave/auto", display_name: "Weave", context_window: 200_000 },
   { id: "dumate/kimi-k31", display_name: "Kimi K3.1", context_length: 1_000_000 },
   { id: "dumate/kimi-k31", display_name: "duplicate", context_length: 5 },
   { id: "no-slash-model" },
   { id: "dumate/", context_length: 1 },
   { id: "opencode-zen-free/big/path", magpie_label: "Big · Zen", max_input_tokens: 128_000 },
-  { id: "fusion/auto" },
+  { id: "weave/auto" },
   { id: "", display_name: "empty" },
   { id: "workbuddy/kimi-k3.1-pro", display_name: "Kimi-K3.1-Pro", context_length: 1_048_576 },
+  { id: "fusion/auto", display_name: "Legacy Fusion", context_length: 100_000 },
 ]);
 
 test("splitModelId: first slash only, both sides required", () => {
   assert.deepEqual(splitModelId("dumate/kimi-k31"), { provider: "dumate", model: "kimi-k31", id: "dumate/kimi-k31" });
   assert.deepEqual(splitModelId("a/b/c"), { provider: "a", model: "b/c", id: "a/b/c" });
+  assert.equal(splitModelId("weave"), null);
   assert.equal(splitModelId("fusion"), null);
   assert.equal(splitModelId("dumate/"), null);
   assert.equal(splitModelId("/x"), null);
   assert.equal(splitModelId(undefined), null);
 });
 
-test("catalogFromModelsPayload: drops fusion/* and shapeless ids, dedupes, sorts by provider then model", () => {
+test("catalogFromModelsPayload: drops weave/*, legacy fusion/* and shapeless ids, dedupes, sorts by provider then model", () => {
   const catalog = catalogFromModelsPayload(sample);
   assert.deepEqual(
     catalog.map((entry) => entry.id),
     ["dumate/kimi-k31", "opencode-zen-free/big/path", "workbuddy/hy4flash", "workbuddy/kimi-k3.1-pro"],
   );
-  assert.equal(catalog.some((entry) => entry.provider === "fusion"), false);
+  assert.equal(catalog.some((entry) => entry.provider === "weave" || entry.provider === "fusion"), false);
   // First entry wins on a duplicate id.
   assert.equal(catalog[0].name, "Kimi K3.1");
   assert.equal(catalog[0].context, 1_000_000);
@@ -257,6 +259,7 @@ test("renderModelsJs: stable bytes for the same catalog, and the panel's global"
   assert.equal(renderModelsJs(catalogFromModelsPayload(sample)), first);
   assert.match(first, new RegExp(`window\\.${MODELS_GLOBAL} = \\[`));
   assert.match(first, /"id":"dumate\/kimi-k31"/);
+  assert.doesNotMatch(first, /weave\//);
   assert.doesNotMatch(first, /fusion\//);
   assert.equal(renderModelsJs([]).includes("window.MAGPIE_FUSION_MODELS = [];"), true);
 });
@@ -400,7 +403,7 @@ test("pathsStamp view: the TTL refresh and the pairs feed write leave no stamp-v
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   assert.equal(calls, 1, "the catalog refresh ran");
-  await plugin.provider.models(config.provider.fusion);
+  await plugin.provider.models(config.provider.weave);
   assert.ok(fs.existsSync(path.join(dir, ".generated", "pairs.js")), "the feed was written");
 
   // Force a second TTL refresh with CHANGED content (a new model arrives):
@@ -700,7 +703,7 @@ test("plugin wiring: config() touches the catalog, provider.models() does NOT fe
   assert.equal(calls, 1, "the scheduled refresh runs after config() returned");
   for (let i = 0; i < 50 && !fs.existsSync(file); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.match(fs.readFileSync(file, "utf8"), /window\.MAGPIE_FUSION_MODELS = \[/);
-  assert.equal(config.provider.fusion.name, "Weave");
+  assert.equal(config.provider.weave.name, "Weave");
 });
 
 test("plugin wiring: modelsCatalog:false disables the refresher entirely", async (t) => {
@@ -750,7 +753,7 @@ describe("config() model declarations", () => {
     );
     const config = {};
     await plugin.config(config);
-    const models = config.provider.fusion.models;
+    const models = config.provider.weave.models;
     assert.deepEqual(Object.keys(models), ["solo"]);
     const solo = models.solo;
     assert.equal(solo.reasoning, true);

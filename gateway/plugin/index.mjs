@@ -17,8 +17,8 @@
 //   pairs        legacy panel table. A non-empty array shadows legacy
 //                pairs.json, but schema-v2 `hot:true` outranks it (see pairs.mjs).
 //   servicePort  loopback control-service port (default 39427; 0 in tests).
-// lead/worker must belong to a Magpie provider; "fusion/..." is refused
-// (self-loop). The panel (panel.js) saves the pair table and clears the
+// lead/worker must belong to a Magpie provider; "weave/..." (and legacy
+// "fusion/...") is refused (self-loop). The panel (panel.js) saves the pair table and clears the
 // legacy leadModel/workerModel options.
 //
 // Magpie's plugin settings edit options as a raw JSON textarea (assets/
@@ -130,7 +130,7 @@ function providerWebsite() {
   return "https://github.com/lwj19959632901-alt/magpie-fusion";
 }
 
-export const PROVIDER_ID = "fusion";
+export const PROVIDER_ID = "weave";
 export const PROVIDER_NAME = "Weave";
 export const PROVIDER_WEBSITE = providerWebsite();
 /** Mirrors root package.json magpie.maxConcurrency; the load percentage is relative to it. */
@@ -139,7 +139,7 @@ export const PROVIDER_MAX_CONCURRENCY = (() => {
   return Number.isInteger(value) && value > 0 ? value : 2;
 })();
 /** Never connected to: loader.fetch produces every response in-process. */
-export const SENTINEL_BASE_URL = "http://127.0.0.1:1/fusion";
+export const SENTINEL_BASE_URL = "http://127.0.0.1:1/weave";
 /**
  * Minimum gap between unknown-model forced pairs reloads (ms). A real file
  * change is still picked up immediately by the stat-gated revision check in
@@ -215,7 +215,7 @@ function sanitizeLogText(value) {
  */
 export const FusionPlugin = async (input = {}, options = {}) => {
   const magpie = input?.magpie ?? input ?? {};
-  const log = typeof magpie?.log === "function" ? (message) => magpie.log(`[fusion] ${message}`) : (message) => console.log(`[fusion-plugin] ${message}`);
+  const log = typeof magpie?.log === "function" ? (message) => magpie.log(`[weave] ${message}`) : (message) => console.log(`[weave-plugin] ${message}`);
   const now = typeof input?.now === "function" ? input.now : () => Date.now();
 
   // Per-model concurrency reported to Magpie's magpie.load: 100% means
@@ -570,7 +570,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     const leadModel = pair?.lead ?? "";
     if (!leadModel) {
       throw new Error(
-        "Fusion 插件未配置 leadModel：请在 magpie 插件设置里填全限定模型 id（如 dumate/kimi-k31），或在 ~/.magpie-fusion/pairs.json 里定义配对",
+        "Weave 插件未配置 leadModel：请在 magpie 插件设置里填全限定模型 id（如 dumate/kimi-k31），或在 ~/.magpie-fusion/pairs.json 里定义配对",
       );
     }
     const id = pair?.id || DEFAULT_PAIR_ID;
@@ -672,7 +672,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   };
   const acquireEngine = (pair) => {
     if (disposed) {
-      const err = new Error("Fusion 插件正在关闭，已拒绝新请求");
+      const err = new Error("Weave 插件正在关闭，已拒绝新请求");
       err.code = "plugin_disposed";
       throw err;
     }
@@ -757,7 +757,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     const signal = init?.signal ?? (isRequest ? requestInput.signal : undefined);
     // Header/path dialect for errors that fire before the body is readable.
     const dialectForErrors = detectDialect({ headers, path: requestUrl });
-    if (disposed) return dialectError(503, "Fusion 插件正在关闭，已拒绝新请求", dialectForErrors);
+    if (disposed) return dialectError(503, "Weave 插件正在关闭，已拒绝新请求", dialectForErrors);
     touchCatalog();
     try {
       signal?.throwIfAborted?.();
@@ -773,16 +773,16 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       else raw = await new Request(requestInput, init).text();
     } catch (err) {
       if (signal?.aborted) return dialectError(499, "请求已中止", dialectForErrors);
-      return dialectError(400, `Fusion 插件无法读取请求体：${err?.message ?? err}`, dialectForErrors);
+      return dialectError(400, `Weave 插件无法读取请求体：${err?.message ?? err}`, dialectForErrors);
     }
     let parsed;
     try {
       parsed = JSON.parse(raw);
     } catch (err) {
-      return dialectError(400, `Fusion 插件只接受 JSON 请求体：${err?.message ?? err}`, dialectForErrors);
+      return dialectError(400, `Weave 插件只接受 JSON 请求体：${err?.message ?? err}`, dialectForErrors);
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return dialectError(400, "Fusion 插件只接受 JSON 对象请求体", dialectForErrors);
+      return dialectError(400, "Weave 插件只接受 JSON 对象请求体", dialectForErrors);
     }
     // The codec decides how this client speaks: anthropic (default,
     // byte-identical), openai (Chat Completions) or responses (OpenAI
@@ -797,16 +797,16 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     let lease;
     let pair;
     try {
-      // Exact pair id ("fusion/" stripped); unknown ids fall back to the first pair.
+      // Exact pair id ("weave/" stripped; legacy "fusion/" accepted too); unknown ids fall back to the first pair.
       pair = pairForRequest(parsed.model);
       lease = acquireEngine(pair);
     } catch (err) {
-      if (err?.code === "plugin_disposed") return dialectError(503, "Fusion 插件正在关闭，已拒绝新请求", dialect);
+      if (err?.code === "plugin_disposed") return dialectError(503, "Weave 插件正在关闭，已拒绝新请求", dialect);
       return dialectError(400, String(err?.message ?? err), dialect);
     }
     if (disposed) {
       lease.release();
-      return dialectError(503, "Fusion 插件正在关闭，已拒绝新请求", dialect);
+      return dialectError(503, "Weave 插件正在关闭，已拒绝新请求", dialect);
     }
     try {
       const clientLabel = resolveClientLabel({ headers, pair, dialect });
@@ -828,7 +828,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     } catch (err) {
       lease.release();
       log(`respond failed: ${err?.message ?? err}`);
-      return dialectError(500, "Fusion 插件内部错误", dialect);
+      return dialectError(500, "Weave 插件内部错误", dialect);
     }
   };
 
@@ -1049,11 +1049,11 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         {
           type: "api",
           keyless: true,
-          label: "本机 Fusion（无需密钥）",
+          label: "本机 Weave（无需密钥）",
           labels: {
-            zh: "本机 Fusion（无需密钥）",
-            "zh-TW": "本機 Fusion（無需金鑰）",
-            en: "Local Fusion (no API key)",
+            zh: "本机 Weave（无需密钥）",
+            "zh-TW": "本機 Weave（無需金鑰）",
+            en: "Local Weave (no API key)",
           },
           authorize() {
             return { type: "success", key: "local" };
