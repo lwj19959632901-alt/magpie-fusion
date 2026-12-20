@@ -6,7 +6,7 @@
 看板、独立验收、顾问审阅——借用客户端原生工具执行读写与 shell，最后自己产出
 Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `client-codec`）。
 
-- 版本：`0.16.0`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
+- 版本：`0.17.0`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
   `fusion`、模型前缀 `fusion/*`、数据目录 `~/.magpie-fusion` 与 SQLite 结构保持
   兼容，旧用户零迁移。）
 - 运行时：Node.js ≥ 22.5（使用内置 `node:sqlite`，零第三方依赖）
@@ -19,6 +19,13 @@ Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `cli
 - 懒加载面板尺寸监听：可选 `ResizeObserver` 观察 `documentElement`/`body` 并按帧合并回调；无 `ResizeObserver` 时不报错、保持原行为。
 - **路由与网关地址**：出站内部调用与模型目录刷新都按宿主注入的 `MAGPIE_ADDR` 定位网关（默认 `http://127.0.0.1:3425`；`0.0.0.0`/`[::]` 归一回环，非法值回落默认）。Magpie 路由组 id（`group/<id>`）可直接用作 lead/worker/verifier 模型。
 - **会话与负载**：请求头 `x-magpie-session` 透传到内部 Lead/Worker/verifier 调用，Magpie 的路由视图、会话亲和与 `stays=session` 路由组都能追踪实际执行模型；按 pair 模型 id 用 `input.magpie.load` 上报并发占用（`magpie.maxConcurrency = 2` 记 100%，空闲 0%），供「Busy models last」路由读取，宿主无该钩子或上报失败不影响请求。0.1.6854 / 0.1.6855 为宿主侧过时配置与路由视图修复，无新增插件契约字段。
+
+## Magpie 路由组适配（0.17.0）
+
+- **模型引用**：`leadModel` / `workerModel` / pair 的 `lead` / `worker` / `leadFallbacks` / Swarm `verifierModel` 接受全限定 `provider/model`、路由组引用 `group/<id>` / `auto/<model>`（支持 Magpie 的 `:<effort>` 与尾部 `[1m]` 后缀），以及 Magpie `GroupFor` 接受的裸组名/id（如 `Opus anywhere`、`opus-anywhere`）或裸模型 id（如 `glm-5.3`）。畸形斜杠形式（`dumate/`、`/x`）仍拒绝。
+- **目录元数据**：`/v1/models` 解析新增 `max_context_window` 回退（顺序 `maxContext` → `max_context` → `max_context_window`）；路由组条目按去后缀的精确 id、裸 id/名、slug、`auto-<slug>` 与显示名/slug 匹配主 Lead 的上下文、输出、`maxContext` 与输入模态，歧义时不猜测、回落默认。
+- **面板**：`/v1/models` 中的 `group/*`、`auto/*` 条目在模型下拉里集中到最前的「路由组」`optgroup`，其余仍按 provider 分组；手填与保存接受裸组名，校验/占位提示同步。
+- **自环边界**：`fusion/...`、裸 `fusion`（含 `:<effort>`/`[1m]` 后缀）仍按自环拒绝。⚠ Magpie `/v1/models` 不暴露路由组成员，插件无法在运行时判断某个路由组是否包含 `fusion/*`；若把含 Weave 模型的路由组再配成 Lead/Worker/verifier，请求会回连本插件并递归，配置时请让路由组排除 `fusion` 自身。
 
 ## 三种工作流
 
@@ -107,8 +114,9 @@ magpie plugin login fusion
 
 ## 配置（options）
 
-前两个选项都是**全限定 Magpie 模型 id**（`provider/model`），并按当前工作流复用为
-上表的两个模型槽：
+前两个选项都是 **Magpie 模型引用**：全限定 `provider/model`、路由组引用
+`group/<id>` / `auto/<model>`（可带 `:<effort>` / `[1m]` 后缀），或 Magpie 路由组
+裸名/id（如 `opus-anywhere` / `Opus anywhere`），并按当前工作流复用为上表的两个模型槽：
 
 | option | 含义 | 默认 |
 | --- | --- | --- |
@@ -152,7 +160,8 @@ magpie plugin login fusion
   旧文件在宽松路径回落 `fusion` 并打日志。只有非 `fusion` 行才写出 `workflow`
   字段，旧 `pairs.json`/`options.pairs` 保持字节兼容。
 - `workflowOptions` 按工作流取已知字段并钳制，未知字段忽略并打日志；`swarm` 的
-  `verifierModel` 若非空必须是 `provider/model` 且不能指向 `fusion` 自身。
+  `verifierModel` 若非空必须是可路由模型引用（`provider/model`、路由组引用或裸组名），
+  且不能指向 `fusion` 自身。
 - 工作流、归一化后的选项与解析后的 verifier 路由都进入引擎缓存签名：改动下一条
   请求即按新工作流重建 engine，在途请求继续用旧 engine 直到响应结束。
 - 模型显示名带工作流前缀：`Fusion · ...` / `Swarm · ...` / `Advisor · ...`；
@@ -184,10 +193,10 @@ magpie plugin login fusion
 Coordinator + 能独立执行切片的工人（验证者可指定更强模型）；Advisor = 快 Main
 干活交付 + 强 Advisor 无工具审阅（两者价格/能力互换也可，取决于想让谁动手、谁把关）。
 
-**自环拒绝**：`lead`/`worker`/`workflowOptions.verifierModel` 及按 worker 覆盖的
-`workerModel` 中 `fusion/...` 一律拒绝，构造时与每次出站 HTTP 前都会断言；出站调用
-按宿主 `MAGPIE_ADDR` 走本机 Magpie 网关（默认 `http://127.0.0.1:3425`），用
-`node:http` 直连。
+**自环拒绝**：`lead`/`worker`/`workflowOptions.verifierModel`、`leadFallbacks` 及按
+worker 覆盖的 `workerModel` 中 `fusion/...` 或裸 `fusion`（含后缀）一律拒绝，构造时
+与每次出站 HTTP 前都会断言；出站调用按宿主 `MAGPIE_ADDR` 走本机 Magpie 网关
+（默认 `http://127.0.0.1:3425`），用 `node:http` 直连。
 
 ## 仓库布局
 
@@ -222,7 +231,7 @@ node --test test/*.test.mjs                         # 引擎/工作流层
 cd gateway/plugin && node --test test/*.test.mjs    # 插件层
 ```
 
-0.16.0 实测（2026-12-20）：引擎/工作流层 `336/336` 通过，插件层 `264/264` 通过，
+0.17.0 实测（2026-12-20）：引擎/工作流层 `336/336` 通过，插件层 `269/269` 通过，
 `git diff --check` 干净。
 
 ## 状态

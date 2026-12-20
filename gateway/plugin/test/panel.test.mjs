@@ -156,6 +156,7 @@ test("panel.js writes pairs: [] ONLY from the explicit 回到 pairs.json link", 
 test("panel.js renders the rows dynamically with container-level delegation", () => {
   assert.match(js, /createElement\("optgroup"\)/);
   assert.match(js, /group\.label = model\.provider/);
+  assert.match(js, /routingGroup\.label = "路由组"/);
   assert.match(js, /formatContext/);
   assert.match(js, /els\.pairsList\.addEventListener\("click"/);
   assert.match(js, /els\.pairsList\.addEventListener\("change", onRowInput\)/);
@@ -821,17 +822,17 @@ test("a hand-edited bad row shows an inline error and blocks save", async () => 
   const { nodes, calls } = runPanel({
     provider: { id: "fusion", name: "Fusion" },
     options: {
-      pairs: [autoRow, { id: "bad", lead: "kimi-k31", worker: "p/w" }, "not even an object"],
+      pairs: [autoRow, { id: "bad", lead: "kimi-k31/", worker: "p/w" }, "not even an object"],
     },
     models: CATALOG,
   });
   await settle();
   const rows = rowNodes(nodes);
   assert.equal(rows.length, 3, "bad rows render — they never vanish silently");
-  // The unqualified lead is visible at render time.
+  // The malformed lead is visible at render time.
   const badError = rowErrorOf(rows[1]);
   assert.equal(badError.hidden, false);
-  assert.match(badError.textContent, /Lead：请用 provider\/model 形式/);
+  assert.match(badError.textContent, /Lead：请用 provider\/model 或路由组名形式/);
   // The non-object entry has its own row with its own error.
   assert.match(rowErrorOf(rows[2]).textContent, /条目不是对象/);
 
@@ -1265,7 +1266,7 @@ test("a11y: the row error is announced, associated with its control and not colo
     options: {
       pairs: [
         { id: "auto", lead: LEAD, worker: WORKER },
-        { id: "bad", lead: "kimi-k31", worker: "p/w" },
+        { id: "bad", lead: "kimi-k31/", worker: "p/w" },
       ],
     },
     models: CATALOG,
@@ -1279,7 +1280,7 @@ test("a11y: the row error is announced, associated with its control and not colo
   assert.equal(error.getAttribute("role"), "alert");
   // Not color-only: the message carries its own marker.
   assert.match(error.textContent, /^⚠ /);
-  assert.match(error.textContent, /Lead：请用 provider\/model 形式/);
+  assert.match(error.textContent, /Lead：请用 provider\/model 或路由组名形式/);
   // Associated with the offending control, which is also marked invalid.
   assert.equal(lead.getAttribute("aria-describedby"), error.id);
   assert.equal(lead.getAttribute("aria-invalid"), "true");
@@ -2307,7 +2308,7 @@ test("workflow load validation: invalid workflow enum and non-object workflowOpt
   assert.equal(rowErrorOf(rows[1]).hidden, false);
   assert.match(rowErrorOf(rows[1]).textContent, /workflow 必须是 fusion\/swarm\/advisor/);
   assert.match(rowErrorOf(rows[2]).textContent, /workflowOptions 必须是对象/);
-  assert.match(rowErrorOf(rows[3]).textContent, /验证者模型：必须是 provider\/model 字符串/);
+  assert.match(rowErrorOf(rows[3]).textContent, /验证者模型：必须是 provider\/model 或路由组名字符串/);
   // The invalid workflow renders the fusion fallback in the selector, but the
   // row stays errored and keeps its raw value.
   assert.equal(workflowSelectOf(rows[1]).value, "fusion");
@@ -2318,17 +2319,17 @@ test("workflow load validation: invalid workflow enum and non-object workflowOpt
   rows = rowNodes(nodes);
   assert.match(rowErrorOf(rows[1]).textContent, /workflow 必须是 fusion\/swarm\/advisor/);
   assert.match(rowErrorOf(rows[2]).textContent, /workflowOptions 必须是对象/);
-  assert.match(rowErrorOf(rows[3]).textContent, /验证者模型：必须是 provider\/model 字符串/);
+  assert.match(rowErrorOf(rows[3]).textContent, /验证者模型：必须是 provider\/model 或路由组名字符串/);
   assert.match(nodes.get("status").textContent, /badwf：workflow 必须是/);
   assert.match(nodes.get("status").textContent, /badopt：workflowOptions 必须是对象/);
 });
 
-test("swarm verifierModel validation: provider/model required, fusion refused, empty allowed", async () => {
+test("swarm verifierModel validation: model ref required, fusion refused, empty allowed", async () => {
   const { nodes, calls } = runPanel({
     provider: { id: "fusion", name: "Fusion" },
     options: {
       pairs: [
-        { id: "auto", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "bare" } },
+        { id: "auto", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "bare/" } },
         { id: "self", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "fusion/auto" } },
       ],
     },
@@ -2337,7 +2338,7 @@ test("swarm verifierModel validation: provider/model required, fusion refused, e
   await settle();
   let rows = rowNodes(nodes);
   assert.equal(rows.length, 2);
-  assert.match(rowErrorOf(rows[0]).textContent, /验证者模型：请用 provider\/model 形式/);
+  assert.match(rowErrorOf(rows[0]).textContent, /验证者模型：请用 provider\/model 或路由组名形式/);
   assert.equal(optionControlOf(rows[0], "verifierModel").getAttribute("aria-invalid"), "true");
   assert.match(rowErrorOf(rows[1]).textContent, /验证者模型：不能选 fusion 自身/);
   assert.equal(optionControlOf(rows[1], "verifierModel").getAttribute("aria-invalid"), "true");
@@ -2363,6 +2364,58 @@ test("swarm verifierModel validation: provider/model required, fusion refused, e
   assert.deepEqual(pairs[0].workflowOptions, { verifierModel: "dumate/kimi-k3" });
   assert.equal(pairs[1].workflow, "swarm");
   assert.equal("workflowOptions" in pairs[1], false, "empty verifierModel omits workflowOptions");
+});
+
+test("routing groups render first and bare group refs validate and save", async () => {
+  const routingCatalog = [
+    { id: "group/opus-anywhere", name: "Opus Anywhere", context: 1_000_000, provider: "group", model: "opus-anywhere" },
+    { id: "auto/glm-5.3", name: "GLM 5.3", context: 131_072, provider: "auto", model: "glm-5.3" },
+    { id: "dumate/kimi-k31", name: "Kimi K3.1", context: 1_000_000, provider: "dumate", model: "kimi-k31" },
+  ];
+  const { nodes, calls } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: { pairs: [{ id: "auto", lead: "Opus anywhere", worker: "group/team-pool" }] },
+    models: routingCatalog,
+  });
+  await settle();
+  const row = rowNodes(nodes)[0];
+  assert.equal(rowErrorOf(row).hidden, true, "bare and group refs are valid at render time");
+  const lead = pickerOf(row, "lead");
+  const groups = lead.children.filter((child) => Array.isArray(child.children) && child.children.length > 0);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].label, "路由组", "routing groups get a dedicated first optgroup");
+  assert.deepEqual(groups[0].children.map((option) => option.value), ["group/opus-anywhere", "auto/glm-5.3"]);
+  assert.equal(groups[1].label, "dumate");
+  assert.deepEqual(groups[1].children.map((option) => option.value), ["dumate/kimi-k31"]);
+  assert.equal(lead.value, "Opus anywhere");
+
+  const worker = pickerOf(row, "worker");
+  worker.value = "auto/glm-5.3";
+  fire(nodes, "change", worker);
+  await settle();
+  click(nodes.get("save"));
+  await settle();
+  assert.equal(calls.set.length, 1);
+  const saved = plainClone(calls.set[0]).pairs[0];
+  assert.equal(saved.lead, "Opus anywhere");
+  assert.equal(saved.worker, "auto/glm-5.3");
+});
+
+test("panel self-loop validation rejects qualified fusion and bare fusion with suffixes", async () => {
+  const { nodes } = runPanel({
+    provider: { id: "fusion", name: "Fusion" },
+    options: {
+      pairs: [
+        { id: "auto", lead: "Fusion:high[1m]", worker: WORKER },
+        { id: "qualified", lead: "Fusion/auto", worker: WORKER },
+      ],
+    },
+    models: CATALOG,
+  });
+  await settle();
+  const rows = rowNodes(nodes);
+  assert.match(rowErrorOf(rows[0]).textContent, /Lead：不能选 fusion 自身/);
+  assert.match(rowErrorOf(rows[1]).textContent, /Lead：不能选 fusion 自身/);
 });
 
 test("workflow switch is dirty and survives the P0 hot-save snapshot path", async () => {

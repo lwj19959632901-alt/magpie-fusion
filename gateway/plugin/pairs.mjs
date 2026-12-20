@@ -54,7 +54,8 @@
 // contextLimit/outputLimit (which describe the lead) are kept when the lead is
 // unchanged and dropped when the lead changes, because a limit derived from
 // another model would make the client send more than the new model can take;
-// the shadowing is logged. An option value that is not provider/model shaped is
+// the shadowing is logged. An option value that is not a routable model ref
+// (provider/model, group/*, auto/*, or a bare routing-group name/id) is
 // ignored with a log line — a hand-edited plugins.json must not 400 every
 // request.
 //
@@ -71,7 +72,7 @@
 // from, so a missing file means no fallbacks. Sanitizing and derivation share
 // one rule set (sanitizeLeadFallbacks): dedupe, drop the pair's own lead,
 // refuse the fusion provider segment (self-loop), skip ids that are not
-// provider/model shaped, cap at MAX_LEAD_FALLBACKS.
+// routable model refs, cap at MAX_LEAD_FALLBACKS.
 //
 // Per-pair context/output limits (2026-11-18, catalog-aware 2026-11-25):
 // contextLimit/outputLimit are optional integer overrides for the model entry
@@ -134,11 +135,14 @@
 // coordinator.mjs), and a wrong import between the two would resolve to null
 // in silence — a dead ceiling.
 //
-// Qualified ids: a lead/worker/fallback must be `provider/model` shaped (a
-// non-empty segment on both sides of the first "/"). Anything else is refused
-// at load so one bad entry can only cost itself: a provider-less sibling lead
-// used to survive sanitizing and then poison the derived fallback list of
-// every other pair at engine construction.
+// Model refs: a lead/worker/fallback may be a fully-qualified
+// `provider/model` id, a routing-group ref (`group/<id>` / `auto/<model>`), or
+// a bare name/id Magpie's GroupFor accepts (e.g. "Opus anywhere",
+// "opus-anywhere"). A slash form must have a non-empty segment on both sides
+// of the first "/"; bare refs are kept whole. Anything else is refused at
+// load so one bad entry can only cost itself: a malformed sibling lead used to
+// survive sanitizing and then poison the derived fallback list of every other
+// pair at engine construction.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -160,6 +164,8 @@ export const DEFAULT_PAIR_ID = "auto";
 export const MAX_PAIRS = 12;
 export const PAIR_ID_PATTERN = /^[A-Za-z0-9._-]{1,40}$/;
 export const FUSION_PROVIDER_SEGMENT = "fusion";
+/** Catalog provider prefixes Magpie gives routing-group entries. */
+export const ROUTING_GROUP_PROVIDERS = Object.freeze(["group", "auto"]);
 /** At most this many fallback leads after the pair's own lead. */
 export const MAX_LEAD_FALLBACKS = 4;
 /** The lead-call fuse defaults to 180 s: 120 s would cut healthy slow reasoners mid-turn. */
@@ -615,6 +621,66 @@ export function isQualifiedModelId(modelId) {
 }
 
 /**
+ * True for every model reference Magpie can route: a qualified
+ * `provider/model` id or a bare routing-group name/id (no "/"). Malformed
+ * slash forms ("dumate/", "/x") still fail.
+ */
+export function isRoutableModelId(modelId) {
+  if (typeof modelId !== "string") return false;
+  const raw = modelId.trim();
+  if (!raw) return false;
+  if (!raw.includes("/")) return true;
+  return isQualifiedModelId(raw);
+}
+
+/** True for `group/<id>` and `auto/<model>` catalog refs (effort suffix allowed). */
+export function isRoutingGroupRef(modelId) {
+  if (typeof modelId !== "string") return false;
+  const raw = modelId.trim();
+  const cut = raw.indexOf("/");
+  if (cut <= 0 || cut === raw.length - 1) return false;
+  return ROUTING_GROUP_PROVIDERS.includes(raw.slice(0, cut).trim().toLowerCase());
+}
+
+// Magpie's askedAt() strips a trailing Claude [1m] mark, then a known
+// :<effort> level before it. "off" is accepted there as a spelling of "none".
+const EFFORT_SUFFIX_PATTERN = /:(none|minimal|low|medium|high|xhigh|max|off)$/i;
+
+/**
+ * The catalog lookup key for a routing-group ref or bare alias: a trailing
+ * "[1m]" mark and an effort level before it are removed, matching Magpie's
+ * request parser. Plain strings without a suffix are returned trimmed.
+ */
+export function stripRoutingGroupRefSuffix(ref) {
+  let value = typeof ref === "string" ? ref.trim() : "";
+  if (!value) return "";
+  if (value.endsWith("[1m]")) value = value.slice(0, -4).trim();
+  return value.replace(EFFORT_SUFFIX_PATTERN, "").trim();
+}
+
+/** Lowercase ASCII slug: non-alphanumerics collapse to "-", edges trimmed. */
+function groupSlug(value) {
+  return String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * True when a ref routes back to this plugin's provider: a "fusion/..."
+ * provider segment, or the bare name "fusion" (including a bare ref carrying
+ * the :<effort>/[1m] suffix Magpie strips before provider lookup).
+ */
+export function isFusionSelfRef(modelId) {
+  if (typeof modelId !== "string") return false;
+  const raw = modelId.trim();
+  if (!raw) return false;
+  if (raw.includes("/")) return providerSegment(raw).toLowerCase() === FUSION_PROVIDER_SEGMENT;
+  return stripRoutingGroupRefSuffix(raw).toLowerCase() === FUSION_PROVIDER_SEGMENT;
+}
+
+/**
  * A requested model id as the pair-list key: trimmed, with one leading
  * "fusion/" provider prefix stripped. Empty input means "auto".
  */
@@ -627,8 +693,8 @@ export function normalizePairId(modelId) {
 /**
  * One rule set for every fallback list, explicit or derived: trim, drop empty
  * and non-string entries, dedupe (first wins), drop the pair's own lead, refuse
- * the fusion provider segment (self-loop), skip ids that are not
- * provider/model shaped, cap at MAX_LEAD_FALLBACKS.
+ * the fusion provider segment (self-loop), skip ids that are not routable
+ * model refs, cap at MAX_LEAD_FALLBACKS.
  * Returns the sanitized list; an empty result means "derive the default".
  */
 export function sanitizeLeadFallbacks(rawList, ownLead, { log } = {}) {
@@ -646,12 +712,12 @@ export function sanitizeLeadFallbacks(rawList, ownLead, { log } = {}) {
       emit(`pairs: fallback ${id} 是本组合自己的 lead，已跳过`);
       continue;
     }
-    if (providerSegment(id).toLowerCase() === FUSION_PROVIDER_SEGMENT) {
+    if (isFusionSelfRef(id)) {
       emit(`pairs: fallback ${id} 指向 fusion 自身，已跳过`);
       continue;
     }
-    if (!isQualifiedModelId(id)) {
-      emit(`pairs: fallback ${id} 不是 provider/model 形式，已跳过`);
+    if (!isRoutableModelId(id)) {
+      emit(`pairs: fallback ${id} 不是 provider/model 或路由组名形式，已跳过`);
       continue;
     }
     if (out.length >= MAX_LEAD_FALLBACKS) {
@@ -737,11 +803,6 @@ export function normalizeOutputLimit(value) {
 }
 
 /**
- * The catalog entry for one model id: an exact `id` match (ids are the
- * provider/model keys catalogFromModelsPayload writes). undefined when the
- * catalog is not an array, has no such entry or the id is not a string.
- */
-/**
  * Normalize a workflow name. Missing/empty resolves to fusion; anything else
  * that is not an enum member also falls back to fusion with a log line (used
  * by lenient paths like resolveWorkflow on hand-built pairs).
@@ -806,11 +867,11 @@ export function normalizeWorkflowOptions(workflow, raw, { log } = {}) {
     } else if (field.kind === "model") {
       const candidate = typeof value === "string" ? value.trim() : "";
       if (!candidate) continue;
-      if (!isQualifiedModelId(candidate)) {
-        emit(`pairs: ${wf} workflowOptions.${key} ${candidate} 不是 provider/model 形式，已忽略`);
+      if (!isRoutableModelId(candidate)) {
+        emit(`pairs: ${wf} workflowOptions.${key} ${candidate} 不是 provider/model 或路由组名形式，已忽略`);
         continue;
       }
-      if (providerSegment(candidate).toLowerCase() === FUSION_PROVIDER_SEGMENT) {
+      if (isFusionSelfRef(candidate)) {
         emit(`pairs: ${wf} workflowOptions.${key} 不能指向 fusion 自身，已忽略`);
         continue;
       }
@@ -832,8 +893,8 @@ export function resolveWorkflowOptions(pair) {
 }
 
 /**
- * The optional Swarm verifier model override ("provider/model"), trimmed, or
- * "" (fall back to the pair's worker route). Non-swarm pairs have no such
+ * The optional Swarm verifier model override (a routable model ref), trimmed,
+ * or "" (fall back to the pair's worker route). Non-swarm pairs have no such
  * option (normalizeWorkflowOptions drops it).
  */
 export function resolveVerifierModel(pair) {
@@ -842,11 +903,51 @@ export function resolveVerifierModel(pair) {
   return typeof options.verifierModel === "string" ? options.verifierModel : "";
 }
 
+function routingGroupEntryForBareId(catalog, modelId) {
+  const lower = modelId.toLowerCase();
+  const slug = groupSlug(modelId);
+  const groups = catalog.filter((entry) => entry && isRoutingGroupRef(entry.id));
+  if (!groups.length) return undefined;
+  const tiers = [
+    (entry) => String(entry.model ?? "").trim().toLowerCase() === lower,
+    (entry) => {
+      const modelSlug = groupSlug(entry.model);
+      return Boolean(modelSlug) && (slug === modelSlug || lower === `auto-${modelSlug}`);
+    },
+    (entry) => String(entry.name ?? "").trim().toLowerCase() === lower,
+    (entry) => {
+      const nameSlug = groupSlug(entry.name);
+      return Boolean(nameSlug) && slug === nameSlug;
+    },
+  ];
+  for (const matches of tiers) {
+    const hits = groups.filter(matches);
+    if (hits.length === 1) return hits[0];
+    if (hits.length > 1) return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * The catalog entry for one model reference. Exact catalog id first;
+ * routing-group refs also match after stripping :<effort>/[1m]; bare names
+ * match routing-group entries by id/model, slug/auto-slug, display name, then
+ * name slug (an ambiguous tier yields undefined, like Magpie's GroupFor).
+ */
 export function catalogEntryFor(catalog, modelId) {
   if (!Array.isArray(catalog)) return undefined;
   const id = typeof modelId === "string" ? modelId.trim() : "";
   if (!id) return undefined;
-  return catalog.find((entry) => entry && entry.id === id);
+  const exact = catalog.find((entry) => entry && entry.id === id);
+  if (exact) return exact;
+  if (isRoutingGroupRef(id)) {
+    const base = stripRoutingGroupRefSuffix(id);
+    if (!base) return undefined;
+    return catalog.find((entry) => entry && entry.id === base);
+  }
+  if (id.includes("/")) return undefined;
+  const base = stripRoutingGroupRefSuffix(id);
+  return base ? routingGroupEntryForBareId(catalog, base) : undefined;
 }
 
 /**
@@ -930,11 +1031,12 @@ export function resolveInputModalities(pair, { catalog } = {}) {
  * Validate one raw pair entry.
  * options.log receives the skip notices for invalid leadFallbacks entries,
  * leadTimeoutMs clamping, contextLimit/outputLimit clamping and skipped
- * provider-less ids; validatePair itself never rejects on those (the pair
+ * malformed model ids; validatePair itself never rejects on those (the pair
  * stays usable with the sane subset / the default timeout / the defaults).
- * lead and worker must be provider/model shaped (a provider-less id would
- * crash engine construction and, worse, poison every sibling's derived
- * fallback list).
+ * lead and worker must be routable model refs: provider/model, a routing-group
+ * ref, or a bare group name/id (an empty or malformed slash id would crash
+ * engine construction and, worse, poison every sibling's derived fallback
+ * list).
  * Returns { pair } on success or { error } with a human-readable reason.
  * An invalid leadTools or workerTools (non-array, or a non-string entry) is the
  * one kind of field that refuses the whole entry: dropping it would silently
@@ -951,12 +1053,9 @@ export function validatePair(raw, { log } = {}) {
   const worker = typeof raw.worker === "string" ? raw.worker.trim() : "";
   if (!lead) return { error: `${id}: lead 必须是非空模型 id` };
   if (!worker) return { error: `${id}: worker 必须是非空模型 id` };
-  if (!isQualifiedModelId(lead)) return { error: `${id}: lead ${lead} 不是 provider/model 形式（如 dumate/kimi-k31）` };
-  if (!isQualifiedModelId(worker)) return { error: `${id}: worker ${worker} 不是 provider/model 形式（如 workbuddy/hy4flash）` };
-  if (
-    providerSegment(lead).toLowerCase() === FUSION_PROVIDER_SEGMENT ||
-    providerSegment(worker).toLowerCase() === FUSION_PROVIDER_SEGMENT
-  ) {
+  if (!isRoutableModelId(lead)) return { error: `${id}: lead ${lead} 不是 provider/model 或路由组名形式（如 dumate/kimi-k31、opus-anywhere）` };
+  if (!isRoutableModelId(worker)) return { error: `${id}: worker ${worker} 不是 provider/model 或路由组名形式（如 workbuddy/hy4flash、opus-anywhere）` };
+  if (isFusionSelfRef(lead) || isFusionSelfRef(worker)) {
     return { error: `${id}: lead/worker 不能指向 fusion 自身` };
   }
   let workflow = DEFAULT_WORKFLOW;
@@ -977,13 +1076,13 @@ export function validatePair(raw, { log } = {}) {
     if (workflow === "swarm" && raw.workflowOptions.verifierModel !== undefined && raw.workflowOptions.verifierModel !== null) {
       const rawVerifier = raw.workflowOptions.verifierModel;
       if (typeof rawVerifier !== "string") {
-        return { error: `${id}: workflowOptions.verifierModel 必须是 provider/model 字符串` };
+        return { error: `${id}: workflowOptions.verifierModel 必须是 provider/model 或路由组名字符串` };
       }
       const verifier = rawVerifier.trim();
-      if (verifier && !isQualifiedModelId(verifier)) {
-        return { error: `${id}: workflowOptions.verifierModel ${verifier} 不是 provider/model 形式` };
+      if (verifier && !isRoutableModelId(verifier)) {
+        return { error: `${id}: workflowOptions.verifierModel ${verifier} 不是 provider/model 或路由组名形式` };
       }
-      if (verifier && providerSegment(verifier).toLowerCase() === FUSION_PROVIDER_SEGMENT) {
+      if (verifier && isFusionSelfRef(verifier)) {
         return { error: `${id}: workflowOptions.verifierModel 不能指向 fusion 自身` };
       }
     }
@@ -1133,21 +1232,22 @@ export function validatePairsStrict(rawList, { log } = {}) {
 }
 
 /**
- * One plugin option as a usable model id: trimmed when it is provider/model
- * shaped, "" (with a log line) otherwise. A hand-edited plugins.json must not
- * turn every request into a 400 for a value the rest of the file cannot use.
+ * One plugin option as a usable model ref: trimmed when it is provider/model
+ * or routing-group shaped, "" (with a log line) otherwise. A hand-edited
+ * plugins.json must not turn every request into a 400 for a value the rest of
+ * the file cannot use.
  *
- * A fusion/... value is NOT dropped here: it is provider/model shaped, and
- * routes.mjs refuses it (with the exact self-loop message) before every
- * outbound write. Silently ignoring it would leave the pair using some other
- * lead — a dead configuration nobody notices.
+ * A fusion/... (or bare "fusion") value is NOT dropped here: it is routable
+ * shaped, and routes.mjs refuses it (with the exact self-loop message) before
+ * every outbound write. Silently ignoring it would leave the pair using some
+ * other lead — a dead configuration nobody notices.
  */
 export function readOptionModel(name, value, { log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   const raw = typeof value === "string" ? value.trim() : "";
   if (!raw) return "";
-  if (!isQualifiedModelId(raw)) {
-    emit(`pairs: 插件选项 ${name} ${raw} 不是 provider/model 形式，已忽略`);
+  if (!isRoutableModelId(raw)) {
+    emit(`pairs: 插件选项 ${name} ${raw} 不是 provider/model 或路由组名形式，已忽略`);
     return "";
   }
   return raw;

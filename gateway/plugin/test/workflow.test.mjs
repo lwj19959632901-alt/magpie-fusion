@@ -194,11 +194,32 @@ test("validatePair: workflowOptions validation, verifierModel rules, and emissio
     /workflowOptions 必须是对象/,
   );
 
-  // Swarm verifierModel must be qualified and must not point at fusion itself.
+  // Swarm verifierModel accepts qualified or bare routing-group refs, but not
+  // malformed slash forms or fusion itself.
+  const bareVerifier = validatePair({
+    id: "bare-verifier",
+    lead: LEAD,
+    worker: WORKER,
+    workflow: "swarm",
+    workflowOptions: { verifierModel: "Opus anywhere" },
+  });
+  assert.equal(bareVerifier.error, undefined);
+  assert.deepEqual(bareVerifier.pair.workflowOptions, { verifierModel: "Opus anywhere" });
+  const groupVerifier = validatePair({
+    id: "group-verifier",
+    lead: LEAD,
+    worker: WORKER,
+    workflow: "swarm",
+    workflowOptions: { verifierModel: "auto/glm-5.3:high[1m]" },
+  });
+  assert.equal(groupVerifier.error, undefined);
+  assert.deepEqual(groupVerifier.pair.workflowOptions, { verifierModel: "auto/glm-5.3:high[1m]" });
+  assert.equal(normalizeWorkflowOptions("swarm", { verifierModel: "Opus anywhere" }).verifierModel, "Opus anywhere");
+  assert.equal("verifierModel" in normalizeWorkflowOptions("swarm", { verifierModel: "bare/" }), false);
   assert.match(
-    validatePair({ id: "bad", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "bare" } })
+    validatePair({ id: "bad", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: "bare/" } })
       .error,
-    /verifierModel bare 不是 provider\/model 形式/,
+    /verifierModel bare\/ 不是 provider\/model 或路由组名形式/,
   );
   assert.match(
     validatePair({
@@ -213,7 +234,7 @@ test("validatePair: workflowOptions validation, verifierModel rules, and emissio
   assert.match(
     validatePair({ id: "bad", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: 5 } })
       .error,
-    /verifierModel 必须是 provider\/model 字符串/,
+    /verifierModel 必须是 provider\/model 或路由组名字符串/,
   );
   // Non-swarm workflows never carry a verifierModel field.
   const advisor = validatePair({
@@ -233,6 +254,14 @@ test("self-loop sentinel is case-insensitive for pair lead/worker, verifierModel
     /lead\/worker 不能指向 fusion 自身/,
   );
   assert.match(
+    validatePair({ id: "l", lead: "fusion", worker: WORKER }).error,
+    /lead\/worker 不能指向 fusion 自身/,
+  );
+  assert.match(
+    validatePair({ id: "l", lead: "Fusion:high[1m]", worker: WORKER }).error,
+    /lead\/worker 不能指向 fusion 自身/,
+  );
+  assert.match(
     validatePair({ id: "w", lead: LEAD, worker: "FUSION/auto" }).error,
     /lead\/worker 不能指向 fusion 自身/,
   );
@@ -246,6 +275,16 @@ test("self-loop sentinel is case-insensitive for pair lead/worker, verifierModel
     }).error,
     /verifierModel 不能指向 fusion 自身/,
   );
+  assert.match(
+    validatePair({
+      id: "v-suffix",
+      lead: LEAD,
+      worker: WORKER,
+      workflow: "swarm",
+      workflowOptions: { verifierModel: "fusion:high[1m]" },
+    }).error,
+    /verifierModel 不能指向 fusion 自身/,
+  );
   const lines = [];
   const fallback = validatePair(
     { id: "f", lead: LEAD, worker: WORKER, leadFallbacks: ["Fusion/auto", "Dumate/Kimi-K31"] },
@@ -254,10 +293,13 @@ test("self-loop sentinel is case-insensitive for pair lead/worker, verifierModel
   assert.equal(fallback.error, undefined);
   assert.deepEqual(fallback.pair.leadFallbacks, ["Dumate/Kimi-K31"]);
   assert.ok(lines.some((line) => /fallback Fusion\/auto 指向 fusion 自身，已跳过/.test(line)));
-  // normalizeWorkflowOptions drops a mixed-case verifierModel on loose paths too.
+  // normalizeWorkflowOptions drops a mixed-case or suffixed bare self-ref on loose paths too.
   const loose = normalizeWorkflowOptions("swarm", { verifierModel: "FUSION/auto" }, { log: (line) => lines.push(line) });
   assert.equal("verifierModel" in loose, false);
   assert.ok(lines.some((line) => /cannot|不能指向 fusion 自身/.test(line)));
+  const looseBare = normalizeWorkflowOptions("swarm", { verifierModel: "Fusion:high[1m]" }, { log: (line) => lines.push(line) });
+  assert.equal("verifierModel" in looseBare, false);
+  assert.equal(normalizeWorkflowOptions("swarm", { verifierModel: "Opus anywhere" }).verifierModel, "Opus anywhere");
 });
 
 test("resolveWorkflowOptions / resolveVerifierModel tolerate hand-built pairs", () => {
@@ -461,6 +503,16 @@ test("engine dispatch: fusion is the default and hands the Fusion coordinator th
   assert.equal(typeof options.resolveRoute, "function");
   assert.equal(options.resolveRoute("dumate/sub", "swarm-worker").role, "swarm-worker");
   assert.equal(options.resolveRoute("dumate/sub", "swarm-worker").modelId, "dumate/sub");
+  assert.equal(options.resolveRoute("Opus anywhere", "swarm-worker").provider, "");
+  assert.equal(options.resolveRoute("Opus anywhere", "swarm-worker").model, "Opus anywhere");
+  assert.equal(
+    options.resolveRoute("auto/glm-5.3:high[1m]", "swarm-worker").modelId,
+    "auto/glm-5.3:high[1m]",
+  );
+  assert.throws(
+    () => options.resolveRoute("Fusion:high[1m]", "swarm-worker"),
+    (err) => err.code === "fusion_self_route" && /fusion 自身/.test(err.message),
+  );
   assert.throws(
     () => options.resolveRoute("fusion/auto", "swarm-worker"),
     (err) => err.code === "fusion_self_route" && /fusion 自身/.test(err.message),

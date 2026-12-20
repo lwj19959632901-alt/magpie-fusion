@@ -4,16 +4,19 @@
 //
 // The standalone gateway (gateway/server.mjs, deprecated) resolves lead/worker
 // routes from provider_config.json. Inside the Magpie plugin there is no
-// provider_config.json: a route is one fully-qualified Magpie model id such as
-// "dumate/kimi-k31", and every outbound call goes back into the local Magpie
-// gateway (MAGPIE_ADDR, default 127.0.0.1:3425), which fans it out to the
-// owning provider, account and routing group.
+// provider_config.json: a route is one Magpie model reference — a
+// fully-qualified model id such as "dumate/kimi-k31", a routing-group ref
+// ("group/<id>" / "auto/<model>"), or the bare name/id Magpie's GroupFor
+// accepts (e.g. "Opus anywhere" or "opus-anywhere"). Every outbound call goes
+// back into the local Magpie gateway (MAGPIE_ADDR, default 127.0.0.1:3425),
+// which fans it out to the owning provider, account and routing group.
 //
 // Two hard rules live here:
 //   1. 🔴 self-loop sentinel — the provider segment of an outbound model id
-//      must never be "fusion". "fusion/auto" would route the request straight
-//      back into this plugin (infinite recursion), for the Lead and the Worker
-//      alike. assertOutboundRoute() re-checks right before every HTTP write.
+//      (or a bare "fusion") must never mean this plugin. "fusion/auto" would
+//      route the request straight back into this plugin (infinite recursion),
+//      for the Lead and the Worker alike. assertOutboundRoute() re-checks
+//      right before every HTTP write.
 //   2. outbound HTTP uses node:http, never globalThis.fetch: the Magpie host
 //      patches global fetch to strip x-magpie-* headers and to proxy per
 //      account, so the plugin's internal calls must bypass that layer.
@@ -121,38 +124,55 @@ function nonEmpty(value) {
 }
 
 /**
- * Split a fully-qualified Magpie model id at the FIRST "/": provider ids never
- * contain one, model ids may ("dm-auto-model/text.L0").
+ * Split a Magpie model reference: a qualified id splits at the FIRST "/"
+ * (provider ids never contain one, model ids may: "dm-auto-model/text.L0"),
+ * while a bare reference has no provider segment. Magpie accepts a routing
+ * group by its bare name/id ("Opus anywhere", "opus-anywhere") and a bare
+ * model id, so those stay whole as `{ provider: "", model: raw, fullId: raw }`.
+ * Slash forms with an empty side ("dumate/", "/x") are still invalid.
  */
 export function splitMagpieModelId(modelId) {
   const raw = nonEmpty(modelId) ? modelId.trim() : "";
   if (!raw) {
     throw fusionError(
       "magpie_model_id_required",
-      "leadModel/workerModel 必须是全限定 magpie 模型 id（如 dumate/kimi-k31）",
+      "leadModel/workerModel 必须是 Magpie 模型 id（provider/model 或路由组名，如 dumate/kimi-k31）",
       { got: modelId === null ? "null" : typeof modelId },
     );
   }
   const cut = raw.indexOf("/");
-  const provider = cut > 0 ? raw.slice(0, cut).trim() : "";
-  const model = cut > 0 ? raw.slice(cut + 1).trim() : "";
+  if (cut < 0) return { provider: "", model: raw, fullId: raw };
+  const provider = raw.slice(0, cut).trim();
+  const model = raw.slice(cut + 1).trim();
   if (!provider || !model) {
     throw fusionError(
       "magpie_model_id_invalid",
-      `leadModel/workerModel 必须是 provider/model 形式（如 dumate/kimi-k31），收到 "${raw}"`,
+      `leadModel/workerModel 必须是 provider/model 或路由组名（如 dumate/kimi-k31、opus-anywhere），收到 "${raw}"`,
       { got: raw },
     );
   }
   return { provider, model, fullId: `${provider}/${model}` };
 }
 
+const EFFORT_SUFFIX_PATTERN = /:(none|minimal|low|medium|high|xhigh|max|off)$/i;
+
+/** Strip the suffix Magpie's askedAt() removes before provider lookup. */
+function stripBareRouteSuffix(raw) {
+  let value = raw.trim();
+  if (value.endsWith("[1m]")) value = value.slice(0, -4).trim();
+  return value.replace(EFFORT_SUFFIX_PATTERN, "").trim();
+}
+
 /**
- * 🔴 The self-loop sentinel. Throws when an outbound model id's provider
- * segment is "fusion"; role is only used to say which route was refused.
+ * 🔴 The self-loop sentinel. Throws when an outbound model reference names
+ * this plugin: provider segment "fusion" or the bare reference "fusion"
+ * itself (with any :<effort>/[1m] suffix Magpie strips). role is only used to
+ * say which route was refused.
  */
 export function assertNotFusionRoute(modelId, { role = "lead" } = {}) {
-  const { provider } = splitMagpieModelId(modelId);
-  if (provider.toLowerCase() === FUSION_PROVIDER_SEGMENT) {
+  const { provider, fullId } = splitMagpieModelId(modelId);
+  const segment = provider || stripBareRouteSuffix(fullId);
+  if (segment.toLowerCase() === FUSION_PROVIDER_SEGMENT) {
     throw fusionError("fusion_self_route", `${SELF_ROUTE_MESSAGE}（${role} 路由 ${modelId} 会以 fusion/auto 回到本插件）`, {
       role,
       modelId,
@@ -162,10 +182,11 @@ export function assertNotFusionRoute(modelId, { role = "lead" } = {}) {
 }
 
 /**
- * Resolve a fully-qualified Magpie model id into a coordinator route.
+ * Resolve a Magpie model reference into a coordinator route.
  *
- * `modelId` stays fully qualified because that is what Magpie's /v1/messages
- * expects on the wire; `providerId` is only the receipt label.
+ * `modelId` stays as Magpie's /v1/messages expects it on the wire —
+ * "provider/model", "group/<id>", "auto/<model>", a routing group's bare
+ * name/id, or a bare model id; `providerId` is only the receipt label.
  */
 export function resolveMagpieRoute(modelId, { role = "lead", env = process.env } = {}) {
   assertNotFusionRoute(modelId, { role });

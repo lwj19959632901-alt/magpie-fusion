@@ -78,6 +78,7 @@
   const RETRY_DELAYS_MS = [250, 750, 1500, 2500];
   const RECHECK_MS = 2000;
   const FUSION_PROVIDER = "fusion";
+  const ROUTING_GROUP_PROVIDERS = ["group", "auto"];
   const DEFAULT_PAIR_ID = "auto";
   // Mirrors pairs.mjs MAX_PAIRS: the saved table counts the auto row.
   const MAX_PAIRS = 12;
@@ -265,10 +266,42 @@
     return provider && model ? { provider, model, id: `${provider}/${model}` } : null;
   }
 
-  /** "dumate/kimi-k31" -> "kimi-k31"; used for derived display names. */
+  /** A routable model ref: provider/model or a bare routing-group name/id. */
+  function isModelRef(value) {
+    const raw = typeof value === "string" ? value.trim() : "";
+    if (!raw) return false;
+    return Boolean(splitId(raw)) || !raw.includes("/");
+  }
+
+  /** The provider segment of a ref; a bare ref is its own segment. */
+  function providerSegmentOf(value) {
+    const raw = typeof value === "string" ? value.trim() : "";
+    const cut = raw.indexOf("/");
+    return cut > 0 ? raw.slice(0, cut).trim() : raw;
+  }
+
+  /** True when a ref routes back to this plugin (fusion/... or bare fusion). */
+  function isSelfModelRef(value) {
+    const raw = typeof value === "string" ? value.trim() : "";
+    if (!raw) return false;
+    if (raw.includes("/")) return providerSegmentOf(raw).toLowerCase() === FUSION_PROVIDER;
+    let bare = raw;
+    if (bare.endsWith("[1m]")) bare = bare.slice(0, -4).trim();
+    bare = bare.replace(/:(none|minimal|low|medium|high|xhigh|max|off)$/i, "").trim();
+    return bare.toLowerCase() === FUSION_PROVIDER;
+  }
+
+  function isRoutingGroupModel(model) {
+    const provider = String(model && model.provider ? model.provider : "").toLowerCase();
+    return ROUTING_GROUP_PROVIDERS.includes(provider);
+  }
+
+  /** "dumate/kimi-k31" -> "kimi-k31", bare group name -> itself. */
   function shortNameOf(id) {
-    const split = splitId(id);
-    return split ? split.model : "";
+    const raw = typeof id === "string" ? id.trim() : "";
+    const split = splitId(raw);
+    if (split) return split.model;
+    return raw && !raw.includes("/") ? raw : "";
   }
 
   /** "Fusion · k3+hy4flash"; collapses to one name when both roles match. */
@@ -287,7 +320,7 @@
     const out = [];
     for (const entry of raw) {
       const split = splitId(entry && entry.id);
-      if (!split || split.provider === FUSION_PROVIDER || seen.has(split.id)) continue;
+      if (!split || split.provider.toLowerCase() === FUSION_PROVIDER || seen.has(split.id)) continue;
       seen.add(split.id);
       out.push({
         id: split.id,
@@ -396,7 +429,10 @@
     return key;
   }
 
-  /** optgroup per provider; option text is the id (+ its context when known). */
+  /**
+   * optgroup per provider, routing groups in their own first "路由组" group;
+   * option text is the id (+ its context when known).
+   */
   function populate(select, catalog, current, { placeholder, keepValue } = {}) {
     const value = typeof current === "string" ? current.trim() : "";
     const key = catalogKey(catalog);
@@ -417,8 +453,24 @@
       blank.textContent = placeholder;
       select.appendChild(blank);
     }
+    const appendOption = (group, model) => {
+      const option = document.createElement("option");
+      option.value = model.id;
+      const context = formatContext(model.context);
+      option.textContent = context ? `${model.id} · ${context}` : model.id;
+      if (model.name && model.name !== model.model) option.title = model.name;
+      group.appendChild(option);
+    };
+    const routingModels = catalog.filter(isRoutingGroupModel);
+    if (routingModels.length) {
+      const routingGroup = document.createElement("optgroup");
+      routingGroup.label = "路由组";
+      select.appendChild(routingGroup);
+      for (const model of routingModels) appendOption(routingGroup, model);
+    }
     const groups = new Map();
     for (const model of catalog) {
+      if (isRoutingGroupModel(model)) continue;
       let group = groups.get(model.provider);
       if (!group) {
         group = document.createElement("optgroup");
@@ -426,12 +478,7 @@
         groups.set(model.provider, group);
         select.appendChild(group);
       }
-      const option = document.createElement("option");
-      option.value = model.id;
-      const context = formatContext(model.context);
-      option.textContent = context ? `${model.id} · ${context}` : model.id;
-      if (model.name && model.name !== model.model) option.title = model.name;
-      group.appendChild(option);
+      appendOption(group, model);
     }
     if (value && !key.ids.has(value)) {
       const own = document.createElement("option");
@@ -444,10 +491,9 @@
 
   /** What is wrong with one side, or "" when it is usable. */
   function validateChoice(value, { required }) {
-    if (!value) return required ? "请选择一个模型（provider/model）" : "";
-    const split = splitId(value);
-    if (!split) return "请用 provider/model 形式，例如 dumate/kimi-k31";
-    if (split.provider === FUSION_PROVIDER) return "不能选 fusion 自身（会递归回本插件）";
+    if (!value) return required ? "请选择一个模型（provider/model 或路由组名）" : "";
+    if (!isModelRef(value)) return "请用 provider/model 或路由组名形式，例如 dumate/kimi-k31 或 opus-anywhere";
+    if (isSelfModelRef(value)) return "不能选 fusion 自身（会递归回本插件）";
     return "";
   }
 
@@ -506,24 +552,21 @@
         out[key] = candidate;
       } else if (field.kind === "model") {
         const candidate = typeof value === "string" ? value.trim() : "";
-        if (!candidate) continue;
-        const split = splitId(candidate);
-        if (!split || split.provider === FUSION_PROVIDER) continue;
+        if (!candidate || !isModelRef(candidate) || isSelfModelRef(candidate)) continue;
         out[key] = candidate;
       }
     }
     return out;
   }
 
-  /** Swarm verifierModel: empty = same as worker; else provider/model, not fusion. */
+  /** Swarm verifierModel: empty = same as worker; else a routable ref, not fusion. */
   function validateVerifierModel(value) {
     if (value === undefined || value === null) return "";
-    if (typeof value !== "string") return "必须是 provider/model 字符串";
+    if (typeof value !== "string") return "必须是 provider/model 或路由组名字符串";
     const raw = value.trim();
     if (!raw) return "";
-    const split = splitId(raw);
-    if (!split) return "请用 provider/model 形式，例如 dumate/kimi-k31";
-    if (split.provider === FUSION_PROVIDER) return "不能选 fusion 自身（会递归回本插件）";
+    if (!isModelRef(raw)) return "请用 provider/model 或路由组名形式，例如 dumate/kimi-k31 或 opus-anywhere";
+    if (isSelfModelRef(raw)) return "不能选 fusion 自身（会递归回本插件）";
     return "";
   }
 
@@ -684,7 +727,7 @@
       input.type = "text";
       input.spellcheck = false;
       input.autocomplete = "off";
-      input.placeholder = "provider/model";
+      input.placeholder = "provider/model 或路由组名";
       input.id = `pair-${role}-${row.key}`;
       input.value = value;
       input.dataset.rowKey = row.key;
@@ -834,7 +877,7 @@
     verifierInput.dataset.option = "verifierModel";
     verifierInput.spellcheck = false;
     verifierInput.autocomplete = "off";
-    verifierInput.placeholder = "provider/model（留空 = 同工人）";
+    verifierInput.placeholder = "provider/model 或路由组名（留空 = 同工人）";
     swarmGroup.appendChild(makeOptionLabel("最大并发", maxWorkersInput));
     swarmGroup.appendChild(maxWorkersInput);
     swarmGroup.appendChild(makeOptionLabel("验证者模型", verifierInput));
@@ -1440,7 +1483,7 @@
     state.usingTextInputs = !state.catalog;
     applyControlState(authoritative);
     setPhase("ready");
-    if (state.usingTextInputs && !authoritative.error) setStatus("模型清单尚未就绪，已改为手填 provider/model。", "");
+    if (state.usingTextInputs && !authoritative.error) setStatus("模型清单尚未就绪，已改为手填 provider/model 或路由组名。", "");
   }
 
   async function resetControl() {
@@ -1947,8 +1990,8 @@
     const notes = [];
     if (state.usingTextInputs) {
       // The aggregated 手填 notice: once per panel, never per row.
-      const why = catalog ? "模型清单为空（网关里没有可选的 provider/model）" : "模型清单尚未生成（models.js 未就绪）";
-      notes.push(`${why}，已改为手填：请填 provider/model，例如 dumate/kimi-k31。`);
+      const why = catalog ? "模型清单为空（网关里没有可选的 provider/model 或路由组）" : "模型清单尚未生成（models.js 未就绪）";
+      notes.push(`${why}，已改为手填：请填 provider/model 或路由组名，例如 dumate/kimi-k31、opus-anywhere。`);
     }
     if (state.source === "feed") {
       notes.push(`已从 pairs.json 载入 ${rows.length} 组；「保存组合」后由面板组合接管（options.pairs 遮蔽文件）。`);

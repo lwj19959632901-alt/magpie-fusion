@@ -20,6 +20,12 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 - **路由与网关地址**：内部出站调用与模型目录刷新都按 `input`/宿主注入的 `MAGPIE_ADDR` 解析网关（默认 `http://127.0.0.1:3425`；`0.0.0.0`/`[::]`/`:port` 归一回环，非 http 或畸形值回落默认）。`group/<id>` 路由组 id 可直接用作 lead/worker/verifier 模型。
 - **会话与负载**：客户端 `x-magpie-session` 透传到内部 Lead/Worker/verifier 回连调用，Magpie 路由追踪、会话亲和与 `stays=session` 路由组能看到真实执行模型；每个 pair 模型请求进入/释放时用 `input.magpie.load("fusion", {<pair id>: 0–100+})` 上报并发占用（`magpie.maxConcurrency = 2` 在途 2 个记 100%，空闲 0%），供「Busy models last」路由读取；宿主没有 `magpie.load` 时静默跳过，上报抛错不影响请求。0.1.6854 / 0.1.6855 是宿主侧过时配置与路由视图修复，无新增插件契约字段。
 
+## Magpie 路由组适配（0.17.0）
+
+- **模型引用**：`leadModel` / `workerModel`、pair 的 `lead`/`worker`/`leadFallbacks` 与 Swarm `verifierModel` 接受 `provider/model`、`group/<id>` / `auto/<model>`（可带 `:<effort>` / 尾部 `[1m]`），以及 `GroupFor` 可解析的裸组名/id（`Opus anywhere`、`opus-anywhere`）或裸模型 id（`glm-5.3`）；`dumate/`、`/x` 等畸形斜杠仍拒绝。
+- **目录与面板**：`maxContext` 多一级 `max_context_window` 回退；路由组条目按精确/裸别名/slug/`auto-<slug>`/显示名匹配主 Lead 元数据，歧义时不猜测；面板把这些 `group/*`、`auto/*` 条目放进最前的「路由组」分组，其余按 provider 分组，手填裸组名可校验并保存。
+- **自环与递归边界**：`fusion/...` 与裸 `fusion`（含 `:<effort>`/`[1m]`）继续拒绝。⚠ `/v1/models` 不含路由组成员列表，插件无法检测包含 `fusion/*` 的路由组；若把它用作模型槽会回连本插件递归，请让路由组排除 `fusion` 自身。
+
 ## 安装
 
 仓库根目录的 `package.json` 就是 Magpie 插件包（`main` 指向
@@ -51,8 +57,10 @@ Weave 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 
 ## 配置（options）
 
-前两个选项都是**全限定 Magpie 模型 id**（`provider/model`，provider 段必须是
-Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切分），并按每条对的
+前两个选项都是 **Magpie 模型引用**：全限定 `provider/model`（provider 段需是
+Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切分）、路由组引用
+`group/<id>` / `auto/<model>`（可带 `:<effort>` / `[1m]` 后缀），或 `GroupFor`
+接受的裸组名/id（如 `opus-anywhere`、`Opus anywhere`）、裸模型 id；并按每条对的
 `workflow` 复用为不同角色：
 
 | option | 含义 | 默认 |
@@ -83,8 +91,7 @@ Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切
   加载时回落 `fusion` 并打一行日志。
 - `workflowOptions` 必须是对象；只保留该工作流的已知字段（未知字段忽略并 log），
   数字字段按表中范围 clamp，数字字符串也接受（面板/CLI 表单值）。
-- Swarm 的 `workflowOptions.verifierModel` 非空时必须是 `provider/model` 形式，且
-  provider 段不能是 `fusion`（自环）；非 Swarm 工作流里的 `verifierModel` 被忽略。
+- Swarm 的 `workflowOptions.verifierModel` 非空时必须是可路由模型引用（`provider/model`、路由组引用或裸组名），且不能指向 `fusion` 自身（含裸 `fusion` 与后缀形式）；非 Swarm 工作流里的 `verifierModel` 被忽略。
 - **只有非 `fusion` 行写出 `workflow` 字段**；`workflowOptions` 只在归一化后有键时
   写出。默认 `fusion` 行的 JSON 形状与 0.13 完全一致，旧文件零迁移。
 - 工作流、归一化选项与解析出的 verifier 路由都进入 `engineCacheKey`；改动后面板/
@@ -93,18 +100,21 @@ Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切
   `Advisor · ...`；未自定义名字的 pair 默认 `Fusion|Swarm|Advisor · <lead 短名>`。
   内置 `fusion/auto` 无名字时仍叫 `Fusion (Lead+Worker)` 以兼容旧客户端。
 
-🔴 **自环拒绝**：`fusion/...` 一律拒绝（Lead 与 Worker 两路，构造时与每次
-出站 HTTP 前各断言一次），错误文案「lead/worker 不能指向 fusion 自身」。
-把 `leadModel` 配成 `fusion/auto` 等于让插件递归调用自己。选项值若不是
-`provider/model` 形式（例如手改 `plugins.json` 写成 `kimi-k31`），加载时会
-**忽略该值并打一行 log**，不会让每个请求都 400。
+🔴 **自环拒绝**：`fusion/...` 与裸 `fusion`（含 `:<effort>` / `[1m]` 后缀）一律拒绝
+（Lead 与 Worker 两路、Swarm verifier、leadFallbacks，构造时与每次出站 HTTP 前各
+断言一次），错误文案「lead/worker 不能指向 fusion 自身」。
+把 `leadModel` 配成 `fusion/auto` 等于让插件递归调用自己。选项值若不是合法模型引用
+（例如手改 `plugins.json` 写成 `kimi-k31/` 或 `/kimi-k31`），加载时会 **忽略该值并打
+一行 log**，不会让每个请求都 400；裸组名/裸模型 id（如 `kimi-k31`、`opus-anywhere`）
+是合法引用，会保留。
 
 出站调用按宿主注入的 `MAGPIE_ADDR` 定位本机 Magpie 网关（默认
 `http://127.0.0.1:3425`；通配地址归一回环，非法值回落默认），用 `node:http`
 直连，不复用被 Magpie 打补丁的全局 `fetch`（那会剥掉 `x-magpie-*` 头并按
 账号代理由宿主处理）。loopback 免密钥，`x-api-key` 固定为 `magpie`；若宿主开启
-「本机也要求密钥」，宿主 preload 会替换成本机密钥。模型槽位支持 Magpie 路由组
-`group/<id>`；内部调用透传 `x-magpie-session`，并按 pair 模型 id 用
+「本机也要求密钥」，宿主 preload 会替换成本机密钥。模型槽位支持 `provider/model`、
+路由组引用 `group/<id>` / `auto/<model>` 与裸组名/id（可带 `:<effort>` / `[1m]`）；
+内部调用透传 `x-magpie-session`，并按 pair 模型 id 用
 `input.magpie.load` 上报并发占用（`maxConcurrency = 2` 为 100%）。
 
 ## 热保存（无需重启 Magpie）
@@ -644,13 +654,13 @@ usage）。旧的 3426 `/admin` 页面属于已弃用的独立网关，插件里
   转发给 Worker——与没有本特性时一致。另外转发只在 Lead **确实委派**时才
   把图交给 Worker：纯文本直答的回合里，Lead 只拿到那段文字桩。
 
-## 测试（0.16.0）
+## 测试（0.17.0）
 
 ```bash
 # 仓库根：引擎/工作流层
 node --test test/*.test.mjs                        # 336/336 pass
 # 本目录：插件层
-node --test test/*.test.mjs                        # 264/264 pass
+node --test test/*.test.mjs                        # 269/269 pass
 ```
 
 2026-12-20 实测，两项全绿，`git diff --check` 干净。

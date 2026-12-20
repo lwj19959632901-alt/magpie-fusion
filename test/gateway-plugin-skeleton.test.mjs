@@ -65,8 +65,8 @@ after(() => {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.16.0");
-  assert.equal(rootManifest.version, "0.16.0");
+  assert.equal(manifest.version, "0.17.0");
+  assert.equal(rootManifest.version, "0.17.0");
   assert.equal(manifest.name, "magpie-fusion");
   assert.equal(manifest.type, "module");
   assert.equal(manifest.main, "./index.mjs");
@@ -209,7 +209,7 @@ test("plugin data dir is independent from the retired standalone-gateway directo
 
 // ---- routes ---------------------------------------------------------------
 
-test("routes: fully-qualified magpie ids split at the first slash and target 3425", () => {
+test("routes: qualified ids, routing-group refs and bare names split for the local gateway", () => {
   assert.deepEqual(splitMagpieModelId("dumate/kimi-k31"), {
     provider: "dumate",
     model: "kimi-k31",
@@ -220,8 +220,15 @@ test("routes: fully-qualified magpie ids split at the first slash and target 342
     model: "dm-auto-model/text.L0",
     fullId: "dumate/dm-auto-model/text.L0",
   });
-  assert.throws(() => splitMagpieModelId("no-slash"), /provider\/model/);
-  assert.throws(() => splitMagpieModelId(""), /全限定 magpie 模型 id/);
+  assert.deepEqual(splitMagpieModelId("no-slash"), { provider: "", model: "no-slash", fullId: "no-slash" });
+  assert.deepEqual(splitMagpieModelId("Opus anywhere"), {
+    provider: "",
+    model: "Opus anywhere",
+    fullId: "Opus anywhere",
+  });
+  assert.throws(() => splitMagpieModelId("dumate/"), /provider\/model 或路由组名/);
+  assert.throws(() => splitMagpieModelId("/x"), /provider\/model 或路由组名/);
+  assert.throws(() => splitMagpieModelId(""), /Magpie 模型 id/);
 
   const route = resolveMagpieRoute("dumate/kimi-k31", { env: {} });
   assert.equal(route.providerId, "magpie");
@@ -261,12 +268,27 @@ test("routes: MAGPIE_ADDR selects the gateway base URL with loopback normalizati
   assert.equal(resolveModelsUrl({ env: {} }), `${MAGPIE_BASE_URL}/v1/models`);
   assert.equal(resolveModelsUrl({ env: { MAGPIE_ADDR: "127.0.0.1:3499" } }), "http://127.0.0.1:3499/v1/models");
 
-  // A Magpie routing group is a valid fully-qualified outbound model id.
+  // Magpie routing groups and bare model/group names are valid outbound refs.
   const group = resolveMagpieRoute("group/opus-anywhere", { env: {} });
   assert.equal(group.provider, "group");
   assert.equal(group.model, "opus-anywhere");
   assert.equal(group.modelId, "group/opus-anywhere");
   assert.equal(group.baseUrl, MAGPIE_BASE_URL);
+  const bare = resolveMagpieRoute("Opus anywhere", { env: {} });
+  assert.equal(bare.providerId, "magpie");
+  assert.equal(bare.provider, "");
+  assert.equal(bare.model, "Opus anywhere");
+  assert.equal(bare.modelId, "Opus anywhere");
+  assert.equal(bare.apiKey, MAGPIE_API_KEY);
+  assert.equal(bare.role, "lead");
+  const auto = resolveMagpieRoute("auto/glm-5.3:high[1m]", { env: {}, role: "worker" });
+  assert.equal(auto.modelId, "auto/glm-5.3:high[1m]");
+  assert.equal(auto.provider, "auto");
+  assert.equal(auto.model, "glm-5.3:high[1m]");
+  assert.equal(auto.role, "worker");
+  assert.throws(() => resolveMagpieRoute("fusion", { env: {} }), /不能指向 fusion 自身/);
+  assert.throws(() => resolveMagpieRoute("Fusion:high[1m]", { env: {} }), /不能指向 fusion 自身/);
+  assert.throws(() => resolveMagpieRoute("Fusion/auto", { env: {} }), /不能指向 fusion 自身/);
 });
 
 test("routes: internal calls forward the incoming x-magpie-session when one is set", async () => {

@@ -150,10 +150,11 @@ export function outputOf(entry) {
 
 /**
  * A positive finite max context length from the entry (maxContext, then the
- * max_context payload spelling), else 0 (unknown). Rounded like outputOf.
+ * max_context payload spelling, then the gateway's max_context_window), else
+ * 0 (unknown). Rounded like outputOf.
  */
 export function maxContextOf(entry) {
-  for (const key of ["maxContext", "max_context"]) {
+  for (const key of ["maxContext", "max_context", "max_context_window"]) {
     const value = Number(entry?.[key]);
     if (Number.isFinite(value) && value > 0) return Math.round(value);
   }

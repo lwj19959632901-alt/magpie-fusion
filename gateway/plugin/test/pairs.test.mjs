@@ -48,7 +48,11 @@ import {
   defaultPairsFile,
   defaultPairsFeedFile,
   engineCacheKey,
+  isFusionSelfRef,
   isQualifiedModelId,
+  isRoutableModelId,
+  isRoutingGroupRef,
+  stripRoutingGroupRefSuffix,
   loadPairs,
   normalizeContextLimit,
   pairsLockFile,
@@ -323,27 +327,35 @@ test("a lead-only change drops the file limits; the same-model name stays short"
   assert.equal(same.pairs[0].name, "Fusion · lead");
 });
 
-test("option values that are not provider/model shaped are ignored with a notice (P1-4)", (t) => {
+test("option values that are not routable model refs are ignored with a notice (P1-4)", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [{ id: "auto", lead: "file/lead", worker: "file/worker" }],
   });
   const lines = [];
-  const loaded = loadPairs({ file, leadModel: "kimi-k31", workerModel: "hy4flash", log: (line) => lines.push(line) });
+  const loaded = loadPairs({ file, leadModel: "kimi-k31/", workerModel: "/hy4flash", log: (line) => lines.push(line) });
   // Both options are unusable: the file entry is used as written.
   assert.deepEqual(loaded.pairs[0], { id: "auto", name: "Fusion · lead", lead: "file/lead", worker: "file/worker" });
-  assert.ok(lines.some((line) => /leadModel kimi-k31 不是 provider\/model 形式，已忽略/.test(line)));
-  assert.ok(lines.some((line) => /workerModel hy4flash 不是 provider\/model 形式，已忽略/.test(line)));
+  assert.ok(lines.some((line) => /leadModel kimi-k31\/ 不是 provider\/model 或路由组名形式，已忽略/.test(line)));
+  assert.ok(lines.some((line) => /workerModel \/hy4flash 不是 provider\/model 或路由组名形式，已忽略/.test(line)));
 
   // One valid, one invalid: only the valid half overrides.
-  const mixed = loadPairs({ file, leadModel: "other/pilot", workerModel: "crew" });
+  const mixed = loadPairs({ file, leadModel: "other/pilot", workerModel: "crew/" });
   assert.equal(mixed.pairs[0].lead, "other/pilot");
   assert.equal(mixed.pairs[0].worker, "file/worker");
 
-  // A fusion/... value IS shaped, so load keeps it: routes.mjs refuses it
-  // with the exact self-loop message on every outbound call (P1-4's note).
+  // Bare routing-group names/ids and group/* / auto/* refs are routable.
+  const grouped = loadPairs({ file, leadModel: "Opus anywhere", workerModel: "group/team-pool" });
+  assert.equal(grouped.pairs[0].lead, "Opus anywhere");
+  assert.equal(grouped.pairs[0].worker, "group/team-pool");
+  assert.equal(grouped.pairs[0].name, "Fusion · Opus anywhere+team-pool");
+
+  // A fusion/... or bare fusion value IS routable shaped, so load keeps it:
+  // routes.mjs refuses it with the exact self-loop message (P1-4's note).
   const loop = loadPairs({ file, leadModel: "fusion/auto" });
   assert.equal(loop.pairs[0].lead, "fusion/auto");
   assert.equal(loop.pairs[0].worker, "file/worker");
+  const bareLoop = loadPairs({ file, leadModel: "fusion" });
+  assert.equal(bareLoop.pairs[0].lead, "fusion");
 });
 
 // ---- validation -----------------------------------------------------------
@@ -391,7 +403,7 @@ test("invalid entries are skipped: bad id, empty lead/worker, non-object", () =>
   assert.deepEqual(valid, { pair: { id: "ok", name: "Fusion · kimi-k31", lead: LEAD, worker: WORKER } });
 });
 
-test("provider-less lead/worker ids are rejected (provider/model form required)", () => {
+test("bare routing-group refs are accepted; malformed slash forms and fusion self-loops are refused", () => {
   assert.equal(isQualifiedModelId("dumate/kimi-k31"), true);
   assert.equal(isQualifiedModelId("p/a/b"), true, "only the FIRST slash splits provider/model");
   assert.equal(isQualifiedModelId("kimi-k31"), false);
@@ -400,13 +412,39 @@ test("provider-less lead/worker ids are rejected (provider/model form required)"
   assert.equal(isQualifiedModelId("  "), false);
   assert.equal(isQualifiedModelId(undefined), false);
 
-  assert.match(validatePair({ id: "x", lead: "kimi-k31", worker: WORKER }).error, /lead kimi-k31 不是 provider\/model 形式/);
-  assert.match(validatePair({ id: "x", lead: LEAD, worker: "hy4flash" }).error, /worker hy4flash 不是 provider\/model 形式/);
-  assert.match(validatePair({ id: "x", lead: "dumate/", worker: WORKER }).error, /provider\/model/);
-  // A fusion segment without the slash is a shape error, with the slash the
-  // self-loop rule.
-  assert.match(validatePair({ id: "x", lead: "fusion", worker: WORKER }).error, /provider\/model/);
-  assert.match(validatePair({ id: "x", lead: "fusion/auto", worker: WORKER }).error, /fusion 自身/);
+  assert.equal(isRoutableModelId("kimi-k31"), true, "bare model/group name is routable");
+  assert.equal(isRoutableModelId("Opus anywhere"), true);
+  assert.equal(isRoutableModelId("group/opus-anywhere"), true);
+  assert.equal(isRoutableModelId("auto/glm-5.3:high[1m]"), true);
+  assert.equal(isFusionSelfRef("fusion"), true);
+  assert.equal(isFusionSelfRef("Fusion:high[1m]"), true);
+  assert.equal(isFusionSelfRef("fusion/auto"), true);
+  assert.equal(isFusionSelfRef("group/fusion"), false);
+  assert.equal(isFusionSelfRef("fusion-pro"), false);
+  assert.equal(isRoutableModelId("dumate/"), false);
+  assert.equal(isRoutableModelId("/kimi-k31"), false);
+  assert.equal(isRoutableModelId("  "), false);
+  assert.equal(isRoutableModelId(undefined), false);
+
+  assert.equal(isRoutingGroupRef("group/opus-anywhere"), true);
+  assert.equal(isRoutingGroupRef("auto/glm-5.3:high[1m]"), true);
+  assert.equal(isRoutingGroupRef("AUTO/x"), true);
+  assert.equal(isRoutingGroupRef("dumate/kimi-k31"), false);
+  assert.equal(isRoutingGroupRef("group/"), false);
+  assert.equal(isRoutingGroupRef("group"), false);
+  assert.equal(stripRoutingGroupRefSuffix("auto/glm-5.3:high[1m]"), "auto/glm-5.3");
+  assert.equal(stripRoutingGroupRefSuffix("group/team:max"), "group/team");
+  assert.equal(stripRoutingGroupRefSuffix("group/team:none[1m]"), "group/team");
+  assert.equal(stripRoutingGroupRefSuffix("group/team:off"), "group/team");
+
+  assert.equal(validatePair({ id: "x", lead: "kimi-k31", worker: WORKER }).error, undefined);
+  assert.equal(validatePair({ id: "x", lead: LEAD, worker: "hy4flash" }).error, undefined);
+  assert.equal(validatePair({ id: "x", lead: "Opus anywhere", worker: "group/team-pool" }).error, undefined);
+  assert.match(validatePair({ id: "x", lead: "dumate/", worker: WORKER }).error, /不是 provider\/model 或路由组名形式/);
+  assert.match(validatePair({ id: "x", lead: LEAD, worker: "/kimi-k31" }).error, /不是 provider\/model 或路由组名形式/);
+  assert.match(validatePair({ id: "x", lead: "fusion", worker: WORKER }).error, /不能指向 fusion 自身/);
+  assert.match(validatePair({ id: "x", lead: "Fusion:high[1m]", worker: WORKER }).error, /不能指向 fusion 自身/);
+  assert.match(validatePair({ id: "x", lead: "fusion/auto", worker: WORKER }).error, /不能指向 fusion 自身/);
 });
 
 test("the list is capped at MAX_PAIRS", (t) => {
@@ -686,18 +724,18 @@ test("provider fetch routes a model id to its pair; unknown ids fall back to aut
   const file = writePairsFile(dir, {
     pairs: [
       { id: "other", lead: "p/other-lead", worker: "p/other-worker" },
-      { id: "broken", lead: "broken-lead", worker: "p/broken-worker" },
+      { id: "broken", lead: "broken-lead/", worker: "p/broken-worker" },
     ],
   });
   usePairsFile(t, file);
-  // P1-4: provider-less option values are IGNORED at load (with a notice), so
+  // P1-4: malformed option values are IGNORED at load (with a notice), so
   // the injected auto pair stays unconfigured and the fallback 400 names the
   // missing lead before any SQLite open or outbound HTTP write.
   const lines = [];
   const log = (line) => lines.push(line);
   const plugin = await FusionPlugin(
     { magpie: { log }, modelsCatalogFile: absentCatalog(dir), createEngine: servingEngine() },
-    { leadModel: "auto-lead", workerModel: "auto-worker" },
+    { leadModel: "auto-lead/", workerModel: "auto-worker/" },
   );
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
 
@@ -718,13 +756,13 @@ test("provider fetch routes a model id to its pair; unknown ids fall back to aut
   assert.deepEqual(other.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
 
   // P1-4's notice reaches the plugin's log on the first pair load.
-  assert.ok(lines.some((line) => /leadModel auto-lead 不是 provider\/model 形式，已忽略/.test(line)));
+  assert.ok(lines.some((line) => /leadModel auto-lead\/ 不是 provider\/model 或路由组名形式，已忽略/.test(line)));
 
   const prefixed = await ask("fusion/other", bogusToolResult);
   assert.equal(prefixed.status, 200);
   assert.deepEqual(prefixed.body.content, [{ type: "text", text: "fusion-pairs-marker" }]);
 
-  // "broken" carries a provider-less lead, so the pair is skipped at load and
+  // "broken" carries a malformed lead, so the pair is skipped at load and
   // the request is simply unknown: it must fall back to auto, not blow up.
   const broken = await ask("broken");
   assert.equal(broken.status, 400);
@@ -738,8 +776,8 @@ test("provider fetch routes a model id to its pair; unknown ids fall back to aut
   assert.equal(missing.status, 400);
   assert.match(missing.body.error.message, /未配置 leadModel/);
 
-  // The provider-less entry is gone from the loaded list, the sibling stays.
-  const loaded = loadPairs({ file, leadModel: "auto-lead", workerModel: "auto-worker" });
+  // The malformed entry is gone from the loaded list, the sibling stays.
+  const loaded = loadPairs({ file, leadModel: "auto-lead/", workerModel: "auto-worker/" });
   assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["auto", "other"]);
   assert.equal(loaded.pairs[0].lead, "");
 });
@@ -1206,6 +1244,8 @@ test("resolveContextLimit/resolveOutputLimit: explicit -> Lead's catalog window 
     { id: "p/tiny", context: 500, output: 100 },
     { id: "p/huge", context: 9_000_000, output: 999_999 },
     { id: "p/unknown", context: 0, output: 0 },
+    { id: "group/team-pool", provider: "group", model: "team-pool", name: "Team Pool", context: 2_000_000, output: 32_000, input: ["text", "image"] },
+    { id: "auto/glm-5.3", provider: "auto", model: "glm-5.3", name: "GLM 5.3", context: 1_000_000, output: 16_000, input: ["text"] },
   ];
   // Without a catalog the historical defaults still apply.
   assert.equal(resolveContextLimit({}), 200_000);
@@ -1233,11 +1273,38 @@ test("resolveContextLimit/resolveOutputLimit: explicit -> Lead's catalog window 
   assert.equal(resolveOutputLimit({ lead: "p/lead-1m" }, { catalog: undefined }), 8_192);
   // Only the PRIMARY Lead counts: a fallback's window is not reflected.
   assert.equal(resolveContextLimit({ lead: "p/missing", leadFallbacks: ["p/lead-1m"] }, { catalog }), 200_000);
-  // catalogEntryFor: exact id match only, undefined for a non-array catalog.
+  // catalogEntryFor: exact id first, then routing-group suffixes and bare aliases.
   assert.equal(catalogEntryFor(catalog, "p/lead-1m").context, 1_000_000);
   assert.equal(catalogEntryFor(catalog, "p/lead"), undefined);
+  assert.equal(catalogEntryFor(catalog, "p/lead-1m:high"), undefined, "non-group ids are not suffix-stripped");
+  assert.equal(catalogEntryFor(catalog, "group/team-pool:high[1m]").context, 2_000_000);
+  assert.equal(catalogEntryFor(catalog, "auto/glm-5.3:off[1m]").output, 16_000);
+  assert.equal(catalogEntryFor(catalog, "team-pool").id, "group/team-pool");
+  assert.equal(catalogEntryFor(catalog, "Team Pool").id, "group/team-pool");
+  assert.equal(catalogEntryFor(catalog, "team-pool:max[1m]").id, "group/team-pool");
+  assert.equal(catalogEntryFor(catalog, "glm-5.3").id, "auto/glm-5.3");
+  assert.equal(catalogEntryFor(catalog, "glm-5-3").id, "auto/glm-5.3");
+  assert.equal(catalogEntryFor(catalog, "auto-glm-5-3").id, "auto/glm-5.3");
   assert.equal(catalogEntryFor(catalog, undefined), undefined);
   assert.equal(catalogEntryFor(null, "p/lead-1m"), undefined);
+  // The limit and modality resolvers read routing-group metadata too.
+  assert.equal(resolveContextLimit({ lead: "group/team-pool:high" }, { catalog }), 2_000_000);
+  assert.equal(resolveOutputLimit({ lead: "team-pool" }, { catalog }), 32_000);
+  assert.deepEqual(resolveInputModalities({ lead: "Team Pool", worker: "glm-5.3" }, { catalog }), ["text", "image"]);
+});
+
+test("catalogEntryFor: ambiguous bare routing-group aliases yield undefined; explicit ref still resolves", () => {
+  const catalog = [
+    { id: "group/one", provider: "group", model: "one", name: "Shared", context: 100_000 },
+    { id: "group/two", provider: "group", model: "two", name: "Shared", context: 200_000 },
+    { id: "auto/opus", provider: "auto", model: "opus", name: "Opus", context: 300_000 },
+  ];
+  assert.equal(catalogEntryFor(catalog, "Shared"), undefined);
+  assert.equal(catalogEntryFor(catalog, "shared"), undefined);
+  assert.equal(catalogEntryFor(catalog, "group/one"), catalog[0]);
+  assert.equal(catalogEntryFor(catalog, "unrelated"), undefined);
+  // A unique model-id hit is not widened by a display-name match.
+  assert.equal(catalogEntryFor(catalog, "opus").id, "auto/opus");
 });
 
 test("resolveMaxContext: primary Lead catalog maxContext must exceed the context limit and is clamped", () => {
@@ -1506,7 +1573,7 @@ test("file-load path: validatePair notices reach the loadPairs log", (t) => {
         lead: "p/l",
         worker: "p/w",
         leadTimeoutMs: 100,
-        leadFallbacks: ["p/l", "fusion/x", "noprop", "p/f1", "p/f2", "p/f3", "p/f4", "p/f5"],
+        leadFallbacks: ["p/l", "fusion/x", "noprop/", "p/f1", "p/f2", "p/f3", "p/f4", "p/f5"],
         contextLimit: 100,
         outputLimit: 1,
       },
@@ -1519,27 +1586,44 @@ test("file-load path: validatePair notices reach the loadPairs log", (t) => {
   assert.ok(lines.some((line) => /leadTimeoutMs 100 已钳制到 5000/.test(line)), "timeout clamp reaches the log");
   assert.ok(lines.some((line) => /自己的 lead/.test(line)), "own-lead fallback drop reaches the log");
   assert.ok(lines.some((line) => /fusion 自身/.test(line)), "fusion fallback drop reaches the log");
-  assert.ok(lines.some((line) => /noprop 不是 provider\/model 形式/.test(line)), "provider-less fallback drop reaches the log");
+  assert.ok(lines.some((line) => /noprop\/ 不是 provider\/model 或路由组名形式/.test(line)), "malformed fallback drop reaches the log");
   assert.ok(lines.some((line) => /超过 4 条/.test(line)), "fallback cap reaches the log");
   assert.ok(lines.some((line) => /contextLimit 100 已钳制到 8000/.test(line)), "context clamp reaches the log");
   assert.ok(lines.some((line) => /outputLimit 1 已钳制到 256/.test(line)), "output clamp reaches the log");
 });
 
-test("contagion: a provider-less sibling lead is skipped and other pairs stay clean", (t) => {
+test("contagion: a malformed sibling lead is skipped and other pairs stay clean", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [
       { id: "alpha", lead: "p/a", worker: "p/w" },
-      { id: "bad", lead: "kimi-k31", worker: "p/w" },
+      { id: "bad", lead: "kimi-k31/", worker: "p/w" },
       { id: "gamma", lead: "p/g", worker: "p/w" },
     ],
   });
   const lines = [];
   const loaded = loadPairs({ file, log: (line) => lines.push(line) });
   assert.deepEqual(loaded.pairs.map((pair) => pair.id), ["auto", "alpha", "gamma"]);
-  assert.ok(lines.some((line) => /lead kimi-k31 不是 provider\/model 形式/.test(line)));
+  assert.ok(lines.some((line) => /lead kimi-k31\/ 不是 provider\/model 或路由组名形式/.test(line)));
   // The skipped sibling's raw lead never enters anyone's derived fallbacks.
   assert.deepEqual(resolveLeadRoutes(loaded.pairs.find((pair) => pair.id === "alpha"), loaded.pairs), ["p/a", "p/g"]);
   assert.deepEqual(resolveLeadRoutes(loaded.pairs.find((pair) => pair.id === "gamma"), loaded.pairs), ["p/g", "p/a"]);
+});
+
+test("bare routing-group leads survive file load and derive fallbacks", (t) => {
+  const file = writePairsFile(tempDir(t), {
+    pairs: [
+      { id: "alpha", lead: "Opus anywhere", worker: "p/w" },
+      { id: "beta", lead: "group/team-pool:high[1m]", worker: "p/w" },
+    ],
+  });
+  const lines = [];
+  const loaded = loadPairs({ file, log: (line) => lines.push(line) });
+  const alpha = loaded.pairs.find((pair) => pair.id === "alpha");
+  const beta = loaded.pairs.find((pair) => pair.id === "beta");
+  assert.equal(alpha.lead, "Opus anywhere");
+  assert.equal(beta.lead, "group/team-pool:high[1m]");
+  assert.deepEqual(resolveLeadRoutes(alpha, loaded.pairs), ["Opus anywhere", "group/team-pool:high[1m]"]);
+  assert.deepEqual(resolveLeadRoutes(beta, loaded.pairs), ["group/team-pool:high[1m]", "Opus anywhere"]);
 });
 
 // ---- lead failover: the engine cache signature ---------------------------------
@@ -1728,27 +1812,27 @@ test("pairs-cli set --context/--output round-trip; list marks defaults with *", 
 
 // ---- lead failover: explicit fallbacks reach engine construction ---------------
 
-test("explicit fallbacks reach the effective route list; a provider-less one is skipped", (t) => {
+test("explicit fallbacks reach the effective route list; a malformed one is skipped", (t) => {
   const file = writePairsFile(tempDir(t), {
     pairs: [
       {
         id: "wired",
         lead: "wired/lead",
         worker: "wired/worker",
-        leadFallbacks: ["no-slash-fallback", "other/b", "wired/lead"],
+        leadFallbacks: ["no-slash-fallback/", "other/b", "wired/lead"],
       },
     ],
   });
   const lines = [];
   const loaded = loadPairs({ file, log: (line) => lines.push(line) });
   const wired = loaded.pairs.find((pair) => pair.id === "wired");
-  // The provider-less fallback is dropped at load (it would crash engine
+  // The malformed fallback is dropped at load (it would crash engine
   // construction), the own-lead duplicate is dropped, the rest survives in
   // order. createFusionEngine turns this list into leadRoutes — see
   // lead-failover.test.mjs for the engine-level proof.
   assert.deepEqual(wired.leadFallbacks, ["other/b"]);
   assert.deepEqual(resolveLeadRoutes(wired, loaded.pairs), ["wired/lead", "other/b"]);
-  assert.ok(lines.some((line) => /no-slash-fallback 不是 provider\/model 形式/.test(line)));
+  assert.ok(lines.some((line) => /no-slash-fallback\/ 不是 provider\/model 或路由组名形式/.test(line)));
 });
 
 // ---- options.pairs: the panel's saved table (runtime source of truth) -------

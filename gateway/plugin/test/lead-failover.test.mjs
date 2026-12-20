@@ -195,7 +195,7 @@ test("createFusionEngine without any lead model keeps the configuration error", 
 // it can no longer make an engine rebuild fail. This test pins that contagion
 // fix end to end.
 
-test("engine cache: a provider-less sibling is skipped instead of poisoning this pair", async (t) => {
+test("engine cache: a malformed sibling lead is skipped instead of poisoning this pair", async (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "pairs.json");
   const write = (pairs) =>
@@ -247,13 +247,13 @@ test("engine cache: a provider-less sibling is skipped instead of poisoning this
     "the degrade must log the orphaned ids",
   );
 
-  // 2) beta's lead loses its provider segment. Beta is SKIPPED at load (with a
-  //    notice), so alpha's derived route list stays clean and alpha keeps
-  //    serving. Before the fix this single bad entry made every derived pair
-  //    fail to serve.
+  // 2) beta's lead becomes a malformed slash ref. Beta is SKIPPED at load
+  //    (with a notice), so alpha's derived route list stays clean and alpha
+  //    keeps serving. Before the fix this single bad entry made every derived
+  //    pair fail to serve.
   write([
     { id: "alpha", lead: "x/a", worker: "x/w" },
-    { id: "beta", lead: "no-slash-b", worker: "x/w" },
+    { id: "beta", lead: "no-slash-b/", worker: "x/w" },
   ]);
   const provider = { models: {} };
   await plugin.provider.models(provider);
@@ -262,7 +262,7 @@ test("engine cache: a provider-less sibling is skipped instead of poisoning this
   assert.equal(responseText(second.body), "fusion-lead-marker", "the good pair must keep serving");
   assert.doesNotMatch(responseText(second.body), /no-slash-b/);
   assert.ok(
-    logLines.some((line) => /no-slash-b 不是 provider\/model 形式/.test(line)),
+    logLines.some((line) => /no-slash-b\/ 不是 provider\/model 或路由组名形式/.test(line)),
     "the skip must be logged",
   );
 

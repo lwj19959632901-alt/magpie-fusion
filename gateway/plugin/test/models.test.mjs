@@ -99,18 +99,63 @@ test("outputOf: max_output_tokens wins, max_completion_tokens fallback, absent -
   assert.equal(outputOf(null), 0);
 });
 
-test("maxContextOf: maxContext wins, max_context fallback, positive finite only, rounded", () => {
+test("maxContextOf: maxContext, max_context then max_context_window; positive finite only, rounded", () => {
   assert.equal(maxContextOf({ maxContext: 2_000_000, max_context: 1_000_000 }), 2_000_000);
   assert.equal(maxContextOf({ max_context: 1_500_000 }), 1_500_000);
+  assert.equal(maxContextOf({ max_context_window: 2_000_000 }), 2_000_000);
+  assert.equal(maxContextOf({ max_context: 1_500_000, max_context_window: 2_000_000 }), 1_500_000);
   assert.equal(maxContextOf({ maxContext: "16000" }), 16_000);
   assert.equal(maxContextOf({ maxContext: 1234.6 }), 1235);
-  // A non-positive/invalid maxContext falls through to max_context, like outputOf.
+  // A non-positive/invalid earlier spelling falls through to the next one.
   assert.equal(maxContextOf({ maxContext: 0, max_context: 1_000_000 }), 1_000_000);
+  assert.equal(maxContextOf({ max_context: -1, max_context_window: 2_000_000 }), 2_000_000);
+  assert.equal(maxContextOf({ max_context_window: "16000.4" }), 16_000);
   assert.equal(maxContextOf({ maxContext: -5 }), 0);
   assert.equal(maxContextOf({ maxContext: "abc" }), 0);
   assert.equal(maxContextOf({ max_context: -1 }), 0);
+  assert.equal(maxContextOf({ max_context_window: 0 }), 0);
+  assert.equal(maxContextOf({ max_context_window: "nope" }), 0);
   assert.equal(maxContextOf({}), 0);
   assert.equal(maxContextOf(null), 0);
+});
+
+test("catalogFromModelsPayload: routing-group rows keep max_context_window and metadata", () => {
+  const catalog = catalogFromModelsPayload(
+    payload([
+      {
+        id: "group/opus-anywhere",
+        display_name: "Opus Anywhere",
+        magpie_label: "Opus Anywhere · routing group",
+        context_length: 1_000_000,
+        max_output_tokens: 128_000,
+        max_context_window: 2_000_000,
+        modalities: { input: ["text", "image"] },
+      },
+      { id: "auto/glm-5.3", display_name: "GLM 5.3", context_length: 131_072, max_context_window: 262_144 },
+    ]),
+  );
+  assert.deepEqual(catalog, [
+    {
+      id: "auto/glm-5.3",
+      provider: "auto",
+      model: "glm-5.3",
+      name: "GLM 5.3",
+      context: 131_072,
+      output: 0,
+      maxContext: 262_144,
+      input: [],
+    },
+    {
+      id: "group/opus-anywhere",
+      provider: "group",
+      model: "opus-anywhere",
+      name: "Opus Anywhere",
+      context: 1_000_000,
+      output: 128_000,
+      maxContext: 2_000_000,
+      input: ["text", "image"],
+    },
+  ]);
 });
 
 test("catalogFromModelsPayload carries maxContext only when positive; absent/<=0 stays omitted", () => {

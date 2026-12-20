@@ -8,7 +8,7 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.16.0` (user-facing name **Weave**; repo/package name
+- Version: `0.17.0` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `fusion`, model prefix `fusion/*`, data dir
   `~/.magpie-fusion` and SQLite schema stay compatible — no migration for 0.13
   users.)
@@ -22,6 +22,13 @@ response itself.
 - Lazy-loaded panel sizing adds an optional `ResizeObserver` observing `documentElement`/`body` with per-frame coalescing; environments without it keep the previous behavior and do not throw.
 - **Routing and gateway address**: internal outbound calls and the catalog refresh locate the gateway through the host-injected `MAGPIE_ADDR` (default `http://127.0.0.1:3425`; `0.0.0.0`/`[::]` normalize to loopback, unusable values keep the default). A Magpie routing-group id (`group/<id>`) works directly as a lead/worker/verifier model.
 - **Session and load**: the request's `x-magpie-session` is forwarded to internal Lead/Worker/verifier calls so Magpie's route view, conversation affinity and `stays=session` routing groups follow the actual execution model; concurrency is reported per pair model id via `input.magpie.load` (`magpie.maxConcurrency = 2` is 100%, idle 0%) for "Busy models last" routing, and a host without the hook or a failing report never breaks requests. 0.1.6854 / 0.1.6855 are host-side stale-config and routing-view fixes with no new plugin contract fields.
+
+## Magpie routing-group adaptation (0.17.0)
+
+- **Model references**: `leadModel` / `workerModel` / pair `lead` / `worker` / `leadFallbacks` / Swarm `verifierModel` accept qualified `provider/model` ids, routing-group refs `group/<id>` / `auto/<model>` (with Magpie's `:<effort>` and trailing `[1m]` suffixes), and bare group names/ids or bare model ids accepted by Magpie's `GroupFor` (e.g. `Opus anywhere`, `opus-anywhere`, `glm-5.3`). Malformed slash forms (`dumate/`, `/x`) stay rejected.
+- **Catalog metadata**: `/v1/models` parsing adds a `max_context_window` fallback (`maxContext` → `max_context` → `max_context_window`). Routing-group rows supply primary-Lead context, output, `maxContext` and input modalities through suffix-stripped exact refs, bare id/name, slug, `auto-<slug>`, and display-name/slug matching; ambiguous aliases yield no entry and fall back to defaults.
+- **Panel**: `group/*` and `auto/*` catalog rows are collected into a first dedicated `路由组` optgroup, while other models remain grouped by provider; hand-entered bare group names validate and save, and hints/errors match.
+- **Self-loop boundary**: `fusion/...` and bare `fusion` (including `:<effort>`/`[1m]` suffixes) remain refused. ⚠ Magpie's `/v1/models` does not expose routing-group membership, so the plugin cannot detect a group containing `fusion/*` at runtime; using such a group as Lead/Worker/verifier routes back into Weave and recurses — keep `fusion` itself out of groups used as routes.
 
 ## Workflows
 
@@ -82,6 +89,10 @@ list `"id":"fusion/auto"`. Full documentation (Chinese) lives in
 
 ## Configuration (options)
 
+All model references accept qualified `provider/model` ids, routing-group refs
+(`group/<id>` / `auto/<model>`, optional `:<effort>` / `[1m]`), or bare group
+names/ids accepted by Magpie's `GroupFor` (e.g. `opus-anywhere`).
+
 | option | meaning | default |
 | --- | --- | --- |
 | `leadModel` | Lead / Coordinator / Main model, e.g. `dumate/kimi-k31` | empty (required; requests 400 until set) |
@@ -91,8 +102,9 @@ list `"id":"fusion/auto"`. Full documentation (Chinese) lives in
 
 Each pair may also carry `workflow` (`fusion`/`swarm`/`advisor`, default
 `fusion`) and `workflowOptions`. Unknown option keys are dropped and logged;
-numbers are clamped; a non-empty Swarm `verifierModel` must be
-`provider/model` shaped and must not use the `fusion` provider segment. The
+numbers are clamped; a non-empty Swarm `verifierModel` must be a routable model
+ref (qualified, routing-group, or bare group name) and must not point at
+`fusion` itself. The
 workflow, normalized options and resolved verifier route are part of the engine
 cache key, so a change takes effect on the next request while in-flight requests
 drain on the old engine. Model display names use the workflow prefix
@@ -111,7 +123,8 @@ node gateway/plugin/pairs-cli.mjs set advisor --lead workbuddy/hy4flash --worker
   --workflow advisor --workflow-options '{"mode":"proactive","reviewEverySteps":8}'
 ```
 
-The self-loop sentinel refuses `fusion/...` for `leadModel`, `workerModel`, a
+The self-loop sentinel refuses `fusion/...` and bare `fusion` (including
+`:<effort>`/`[1m]` suffixes) for `leadModel`, `workerModel`, `leadFallbacks`, a
 Swarm `verifierModel` and per-worker model overrides, both at construction and
 before every outbound HTTP write. Outbound calls follow the host's
 `MAGPIE_ADDR` (default `http://127.0.0.1:3425`) over `node:http`.
@@ -123,5 +136,5 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
-Measured for 0.16.0 (2026-12-20): engine/workflow layer `336/336` pass, plugin
-layer `264/264` pass, `git diff --check` clean.
+Measured for 0.17.0 (2026-12-20): engine/workflow layer `336/336` pass, plugin
+layer `269/269` pass, `git diff --check` clean.
