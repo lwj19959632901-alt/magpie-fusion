@@ -31,11 +31,20 @@ import { callMessages, gatewayErrorResponse } from "./llm.mjs";
 import { loadPrompts } from "./prompts.mjs";
 import { isGatewayInternalTool } from "./coordinator.mjs";
 import {
+  STEP_LIMIT_TEXT,
+  cloneTool,
+  createRecordUsageBestEffort,
+  createRunTurn,
+  createSessionAccessor,
+  createSessionTurnQueue,
+  createTouchSession,
+  usageIdentity,
+} from "./shared.mjs";
+import {
   buildToolResultBlocks,
   composeSystem,
   contentBlocks,
   createSessionBridge,
-  deriveSessionKey,
   isCancellationResult,
   lastToolResults,
   sanitizeClientMessages,
@@ -140,15 +149,6 @@ export function isNoConcerns(text) {
   const withinLine = bare.slice(/^NO_CONCERNS\b/i.exec(bare)[0].length).trim();
   const tail = `${withinLine} ${rest}`.trim();
   return tail.length <= NO_CONCERNS_TAIL_LIMIT;
-}
-
-/** Cloned tool definition kept to the three fields the gateway needs. */
-function cloneTool(tool) {
-  return {
-    name: tool.name,
-    ...(tool.description === undefined ? {} : { description: tool.description }),
-    ...(tool.input_schema === undefined ? {} : { input_schema: tool.input_schema }),
-  };
 }
 
 /** Gateway-internal names: fusion internals, consult tool and MCP aliases of both. */
@@ -381,10 +381,8 @@ export function createAdvisorCoordinator(options = {}) {
 
   // ---- session map --------------------------------------------------------
 
-  function touchSession(session, nowValue = nowMs()) {
-    session.lastTurnAt = new Date(nowValue).toISOString();
-    session.lastTurnAtMs = nowValue;
-  }
+  /** Promote one session to "most recently used" (LRU key + idle TTL anchor). */
+  const touchSession = createTouchSession(nowMs);
 
   function newSession(key) {
     return {
@@ -485,22 +483,8 @@ export function createAdvisorCoordinator(options = {}) {
 
   // ---- telemetry ----------------------------------------------------------
 
-  function usageIdentity(route) {
-    const modelId = typeof route?.modelId === "string" && route.modelId.trim() ? route.modelId.trim() : null;
-    const providerId = typeof route?.providerId === "string" && route.providerId.trim() ? route.providerId.trim() : null;
-    if (!modelId) return { provider: providerId, model: null };
-    const cut = modelId.indexOf("/");
-    return { provider: cut > 0 ? modelId.slice(0, cut) : providerId, model: modelId };
-  }
-
-  function recordUsageBestEffort(entry) {
-    try {
-      const recorded = store.recordUsage(entry);
-      if (recorded === false) log(`usage record failed: ${entry?.role ?? "unknown"} step ${entry?.step ?? "-"} not stored`);
-    } catch (err) {
-      log(`usage record failed: ${err?.message ?? err}`);
-    }
-  }
+  /** Best-effort telemetry write: a failure is logged, never rethrown. */
+  const recordUsageBestEffort = createRecordUsageBestEffort({ store, log });
 
   function recordReceipt(session, kind, payload) {
     if (!session?.taskId) return;
@@ -1048,7 +1032,6 @@ export function createAdvisorCoordinator(options = {}) {
       role: "user",
       content: [{ type: "text", text: `[提示] 本轮主循环达到 ${opts.maxMainSteps} 步上限，已暂停；请继续对话以恢复。` }],
     });
-    const stepLimitText = "本轮处理在内部步骤达到上限后暂停，进度已保留；请继续对话以恢复。";
     if (session.taskId) {
       try {
         store.append(session.taskId, "task/paused", { reason: "advisor_main_step_limit" });
@@ -1060,7 +1043,7 @@ export function createAdvisorCoordinator(options = {}) {
       session,
       parsed,
       sink,
-      texts: [stepLimitText],
+      texts: [STEP_LIMIT_TEXT],
       toolUses: [],
       usage: emitUsage,
     });
@@ -1068,43 +1051,8 @@ export function createAdvisorCoordinator(options = {}) {
 
   // ---- turn entry ---------------------------------------------------------
 
-  const sessionTurnTail = new Map();
-
-  async function handleTurn(args = {}) {
-    const { parsed, signal } = args;
-    const sessionKey =
-      typeof args.sessionKey === "string" && args.sessionKey.trim() ? args.sessionKey.trim() : deriveSessionKey(parsed);
-    if (signal?.aborted) return abortedResult();
-    const prior = sessionTurnTail.get(sessionKey) ?? Promise.resolve();
-    let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    const tail = prior.then(() => gate, () => gate);
-    sessionTurnTail.set(sessionKey, tail);
-    await prior.catch(() => {});
-    try {
-      if (signal?.aborted) return abortedResult();
-      return await runTurn({ ...args, parsed, sessionKey });
-    } finally {
-      release();
-      if (sessionTurnTail.get(sessionKey) === tail) sessionTurnTail.delete(sessionKey);
-    }
-  }
-
-  async function runTurn(args) {
-    const session = ensureSession(args.sessionKey);
-    session.activeTurns = (session.activeTurns ?? 0) + 1;
-    try {
-      return await runTurnInner(args, session);
-    } finally {
-      session.activeTurns = Math.max(0, (session.activeTurns ?? 1) - 1);
-      if (session.activeTurns === 0) {
-        touchSession(session);
-        sweepSessions();
-      }
-    }
-  }
+  const runTurn = createRunTurn({ ensureSession, touchSession, sweepSessions, runTurnInner });
+  const handleTurn = createSessionTurnQueue({ runTurn, abortResult: abortedResult });
 
   async function runTurnInner(args, session) {
     const sink = args.sink ?? args.res;
@@ -1323,6 +1271,8 @@ export function createAdvisorCoordinator(options = {}) {
     };
   }
 
+  const sessionAccessor = createSessionAccessor({ sessions, sweepSessions, touchSession });
+
   const coordinator = {
     workflow: ADVISOR_WORKFLOW,
     mode: opts.mode,
@@ -1337,12 +1287,7 @@ export function createAdvisorCoordinator(options = {}) {
     abortSession,
     stateInfo,
     adminSnapshot,
-    session: (sessionKey) => {
-      sweepSessions();
-      const session = sessions.get(sessionKey) ?? null;
-      if (session) touchSession(session);
-      return session;
-    },
+    session: sessionAccessor,
     sessions,
     close: () => {
       for (const session of sessions.values()) {

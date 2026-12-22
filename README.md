@@ -6,7 +6,7 @@
 看板、独立验收、顾问审阅——借用客户端原生工具执行读写与 shell，最后自己产出
 Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `client-codec`）。
 
-- 版本：`0.23.3`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
+- 版本：`0.23.4`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
   `weave`、模型前缀 `weave/*`；0.23.0 起配置只保存在 Magpie 的 Weave 插件选项里，
   旧 `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下。）
 - 运行时：Node.js ≥ 22.5（使用内置 `node:sqlite`，零第三方依赖）
@@ -355,6 +355,7 @@ magpie-fusion/
 │   ├── coordinator.mjs    # Fusion 编排核心（Lead/Worker、验证车道、委派环熔断）
 │   ├── advisor.mjs        # Advisor 工作流（Main + 无工具顾问，on_demand/proactive）
 │   ├── swarm.mjs          # Swarm 工作流（Coordinator/命名工人/board/批次 verifier）
+│   ├── shared.mjs         # 三协调器逐字同构的共享机器（cloneTool/session/遥测/回合队列）
 │   ├── worker.mjs         # Worker 工具循环（支持自定义提交工具与内部工具处理器）
 │   ├── path-gate.mjs      # allowedPaths 归一化/重叠检查/写路径提取
 │   ├── session-bridge.mjs # 客户端 tool_use/tool_result 续请求协议（多 owner）

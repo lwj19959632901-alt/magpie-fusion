@@ -1141,7 +1141,7 @@ test("takeover fusion_submit_result does not trigger verification and resets to 
       "takeover never auto-verifies (documented v1 limitation)",
     );
     const submitResult = JSON.parse(toolResultById(llm.calls[5], "toolu_lead_submit_1").content);
-    assert.deepEqual(submitResult, { status: "review-ready", actor: "lead", verification: "unverified" });
+    assert.deepEqual(submitResult, { status: "review-ready", actor: "lead" });
     assert.equal(
       store.listWorkerCalls(task.taskId, 50).some((call) => call.role === "verifier"),
       false,

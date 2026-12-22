@@ -9,7 +9,7 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.23.3` (user-facing name **Weave**; repo/package name
+- Version: `0.23.4` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `weave`, model prefix `weave/*`; since 0.23.0
   configuration lives only in Magpie's Weave plugin options — the legacy
   `~/.magpie-fusion/pairs.json` and the legacy option keys are never read, see

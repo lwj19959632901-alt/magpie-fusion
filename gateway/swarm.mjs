@@ -51,6 +51,7 @@ import {
   FUSION_TOOL_NAMES,
   FUSION_TOOL_READ_STATE,
   assertRequirementQuotes,
+  isShellTool,
   isWriteTool,
   leadToolsFor,
   normalizeChecks,
@@ -68,7 +69,6 @@ import {
   buildToolResultBlocks,
   composeSystem,
   createSessionBridge,
-  deriveSessionKey,
   isCancellationResult,
   lastToolResults,
   sanitizeClientMessages,
@@ -81,6 +81,16 @@ import {
   createWorkerLoop,
   normalizeWorkerReport,
 } from "./worker.mjs";
+import {
+  STEP_LIMIT_TEXT,
+  cloneTool,
+  createRecordUsageBestEffort,
+  createRunTurn,
+  createSessionAccessor,
+  createSessionTurnQueue,
+  createTouchSession,
+  usageIdentity,
+} from "./shared.mjs";
 
 // ---------------------------------------------------------------------------
 // constants / options
@@ -331,11 +341,6 @@ const WORKER_INTERNAL_NAMES = new Set(["swarm_post", "swarm_read", FUSION_TOOL_R
 
 const ALL_INTERNAL_NAMES = new Set([...FUSION_TOOL_NAMES, ...SWARM_TOOL_NAMES, SWARM_VERIFY_SUBMIT_TOOL]);
 
-const SHELL_TOOL_PATTERNS = Object.freeze([
-  /^(bash|shell|sh|zsh|fish|pwsh|powershell|cmd|terminal|local_shell|run_command|run_shell|execute|exec|code_execution)$/i,
-  /(^|_)(bash|shell|exec)(_|$)/i,
-]);
-
 const SWITCHABLE_ERROR_CODES = new Set([
   "llm_upstream_status",
   "llm_upstream_unreachable",
@@ -385,20 +390,10 @@ export function isSwarmWorkerTerminal(state) {
   return TERMINAL_WORKER_STATES.has(state);
 }
 
-/** Shell-tool classifier for the verifier face (write tools never match). */
-export function isShellTool(name) {
-  const text = String(name ?? "").trim();
-  if (!text) return false;
-  return SHELL_TOOL_PATTERNS.some((pattern) => pattern.test(text));
-}
-
-function cloneTool(tool) {
-  return {
-    name: tool.name,
-    ...(tool.description === undefined ? {} : { description: tool.description }),
-    ...(tool.input_schema === undefined ? {} : { input_schema: tool.input_schema }),
-  };
-}
+// The shell classifier used to live here as a byte-identical copy of
+// coordinator.mjs's; the 0.23.3 engine merge single-sources it there and this
+// re-export keeps swarm.mjs importers on the same function object.
+export { isShellTool };
 
 /**
  * Verifier client tool face: only shell tools from the request (intersected
@@ -667,10 +662,8 @@ export function createSwarmCoordinator(options = {}) {
 
   // ---- session helpers ----------------------------------------------------
 
-  function touchSession(session, nowValue = nowMs()) {
-    session.lastTurnAt = new Date(nowValue).toISOString();
-    session.lastTurnAtMs = nowValue;
-  }
+  /** Promote one session to "most recently used" (LRU key + idle TTL anchor). */
+  const touchSession = createTouchSession(nowMs);
 
   function hasNonTerminalWorkers(session) {
     if (!session?.workers) return false;
@@ -805,22 +798,8 @@ export function createSwarmCoordinator(options = {}) {
     }
   }
 
-  function recordUsageBestEffort(entry) {
-    try {
-      const recorded = store.recordUsage(entry);
-      if (recorded === false) log(`usage record failed: ${entry?.role ?? "unknown"} step ${entry?.step ?? "-"} not stored`);
-    } catch (err) {
-      log(`usage record failed: ${err?.message ?? err}`);
-    }
-  }
-
-  function usageIdentity(route) {
-    const modelId = typeof route?.modelId === "string" && route.modelId.trim() ? route.modelId.trim() : null;
-    const providerId = typeof route?.providerId === "string" && route.providerId.trim() ? route.providerId.trim() : null;
-    if (!modelId) return { provider: providerId, model: null };
-    const cut = modelId.indexOf("/");
-    return { provider: cut > 0 ? modelId.slice(0, cut) : providerId, model: modelId };
-  }
+  /** Best-effort telemetry write: a failure is logged, never rethrown. */
+  const recordUsageBestEffort = createRecordUsageBestEffort({ store, log });
 
   function usageSummary(session) {
     try {
@@ -2598,8 +2577,7 @@ export function createSwarmCoordinator(options = {}) {
         },
       ],
     });
-    const stepLimitText = "本轮处理在内部步骤达到上限后暂停，进度已保留；请继续对话以恢复。";
-    emit.texts.push(stepLimitText);
+    emit.texts.push(STEP_LIMIT_TEXT);
     if (session.taskId) {
       try {
         store.append(session.taskId, "task/paused", { reason: "coordinator_step_limit" });
@@ -2645,43 +2623,8 @@ export function createSwarmCoordinator(options = {}) {
     return { dropped: dropped.length, reason };
   }
 
-  const sessionTurnTail = new Map();
-
-  async function handleTurn(args = {}) {
-    const { parsed, signal } = args;
-    const sessionKey =
-      typeof args.sessionKey === "string" && args.sessionKey.trim() ? args.sessionKey.trim() : deriveSessionKey(parsed);
-    if (signal?.aborted) return abortTurnResult();
-    const prior = sessionTurnTail.get(sessionKey) ?? Promise.resolve();
-    let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    const tail = prior.then(() => gate, () => gate);
-    sessionTurnTail.set(sessionKey, tail);
-    await prior.catch(() => {});
-    try {
-      if (signal?.aborted) return abortTurnResult();
-      return await runTurn({ ...args, sessionKey });
-    } finally {
-      release();
-      if (sessionTurnTail.get(sessionKey) === tail) sessionTurnTail.delete(sessionKey);
-    }
-  }
-
-  async function runTurn(args) {
-    const session = ensureSession(args.sessionKey);
-    session.activeTurns = (session.activeTurns ?? 0) + 1;
-    try {
-      return await runTurnInner(args, session);
-    } finally {
-      session.activeTurns = Math.max(0, (session.activeTurns ?? 1) - 1);
-      if (session.activeTurns === 0) {
-        touchSession(session);
-        sweepSessions();
-      }
-    }
-  }
+  const runTurn = createRunTurn({ ensureSession, touchSession, sweepSessions, runTurnInner });
+  const handleTurn = createSessionTurnQueue({ runTurn, abortResult: abortTurnResult });
 
   async function runTurnInner(args, session) {
     const { parsed, signal, dialect, clientLabel } = args;
@@ -2954,6 +2897,8 @@ export function createSwarmCoordinator(options = {}) {
     };
   }
 
+  const sessionAccessor = createSessionAccessor({ sessions, sweepSessions, touchSession });
+
   const coordinator = {
     workflow: "swarm",
     bridge,
@@ -2970,12 +2915,7 @@ export function createSwarmCoordinator(options = {}) {
     abortSession,
     stateInfo: (target) => stateInfo(target),
     adminSnapshot,
-    session: (sessionKey) => {
-      sweepSessions();
-      const session = sessions.get(sessionKey) ?? null;
-      if (session) touchSession(session);
-      return session;
-    },
+    session: sessionAccessor,
     sessions,
     close: () => {
       for (const session of sessions.values()) {

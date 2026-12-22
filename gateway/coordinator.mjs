@@ -80,10 +80,19 @@ import { callMessages, gatewayErrorResponse } from "./llm.mjs";
 import { extractWritePaths, isPathAllowed } from "./path-gate.mjs";
 import { loadPrompts } from "./prompts.mjs";
 import {
+  STEP_LIMIT_TEXT,
+  cloneTool,
+  createRecordUsageBestEffort,
+  createRunTurn,
+  createSessionAccessor,
+  createSessionTurnQueue,
+  createTouchSession,
+  usageIdentity,
+} from "./shared.mjs";
+import {
   createSessionBridge,
   buildToolResultBlocks,
   composeSystem,
-  deriveSessionKey,
   elideOldToolResults,
   isCancellationResult,
   lastToolResults,
@@ -316,14 +325,6 @@ export function isWriteTool(name) {
   const text = String(name ?? "").trim();
   if (!text) return false;
   return FILE_WRITE_TOOL_PATTERNS.some((pattern) => pattern.test(text)) || isShellTool(text);
-}
-
-function cloneTool(tool) {
-  return {
-    name: tool.name,
-    ...(tool.description === undefined ? {} : { description: tool.description }),
-    ...(tool.input_schema === undefined ? {} : { input_schema: tool.input_schema }),
-  };
 }
 
 /**
@@ -994,10 +995,7 @@ export function createCoordinator(options = {}) {
     `- Worker 路由：${workerRoute.providerId}/${workerRoute.modelId}。状态见 magpie 网关的 Weave 插件（任务记录与运行日志在 magpie 日志里）。\n`;
 
   /** Promote one session to "most recently used" (LRU key + idle TTL anchor). */
-  function touchSession(session, nowValue = nowMs()) {
-    session.lastTurnAt = new Date(nowValue).toISOString();
-    session.lastTurnAtMs = nowValue;
-  }
+  const touchSession = createTouchSession(nowMs);
 
   /**
    * Would evicting this session drop something live? An in-flight (or queued)
@@ -1263,30 +1261,8 @@ export function createCoordinator(options = {}) {
     }
   }
 
-  /**
-   * The real provider behind a resolved route, for the usage table. A Magpie
-   * route's providerId is the constant "magpie" and its modelId is the
-   * fully-qualified "provider/model", so the first model segment is the actual
-   * vendor; a plain route (providerId/modelId separate) falls back to its
-   * providerId.
-   */
-  function usageIdentity(route) {
-    const modelId = typeof route?.modelId === "string" && route.modelId.trim() ? route.modelId.trim() : null;
-    const providerId = typeof route?.providerId === "string" && route.providerId.trim() ? route.providerId.trim() : null;
-    if (!modelId) return { provider: providerId, model: null };
-    const cut = modelId.indexOf("/");
-    return { provider: cut > 0 ? modelId.slice(0, cut) : providerId, model: modelId };
-  }
-
   /** Best-effort telemetry write: a failure is logged, never rethrown. */
-  function recordUsageBestEffort(entry) {
-    try {
-      const recorded = store.recordUsage(entry);
-      if (recorded === false) log(`usage record failed: ${entry?.role ?? "unknown"} step ${entry?.step ?? "-"} not stored`);
-    } catch (err) {
-      log(`usage record failed: ${err?.message ?? err}`);
-    }
-  }
+  const recordUsageBestEffort = createRecordUsageBestEffort({ store, log });
 
   /** Best-effort receipt write: a failure is logged once, never rethrown. */
   function recordReceiptBestEffort(receipt) {
@@ -1838,9 +1814,8 @@ export function createCoordinator(options = {}) {
         },
       ],
     });
-    const stepLimitText = "本轮处理在内部步骤达到上限后暂停，进度已保留；请继续对话以恢复。";
-    emit.texts.push(stepLimitText);
-    if (writer) writeSealedText(writer, stepLimitText);
+    emit.texts.push(STEP_LIMIT_TEXT);
+    if (writer) writeSealedText(writer, STEP_LIMIT_TEXT);
     if (session.taskId) {
       try {
         store.append(session.taskId, "task/paused", { reason: "lead_step_limit" });
@@ -2630,7 +2605,7 @@ export function createCoordinator(options = {}) {
               questions: [],
             },
           });
-          return { kind: "result", content: JSON.stringify({ status: "review-ready", actor: "lead", verification: "unverified" }) };
+          return { kind: "result", content: JSON.stringify({ status: "review-ready", actor: "lead" }) };
         } catch (err) {
           return { kind: "result", isError: true, content: String(err?.message ?? err) };
         }
@@ -3011,59 +2986,9 @@ export function createCoordinator(options = {}) {
     return true;
   }
 
-  // Per-session serialization: a request waiting here holds one slot in its
-  // session's promise chain and starts only after the previous turn of the
-  // SAME sessionKey has fully settled. Different sessions never wait for each
-  // other. The chain entry is deleted once its last queued turn settles, so
-  // the map stays bounded by the number of concurrently active sessions.
-  const sessionTurnTail = new Map();
   const abortedTurnResult = () => ({ status: 499, events: [], bytes: 0, aborted: true });
-
-  async function handleTurn(args = {}) {
-    const { parsed, signal } = args;
-    const sessionKey =
-      typeof args.sessionKey === "string" && args.sessionKey.trim() ? args.sessionKey.trim() : deriveSessionKey(parsed);
-    // Already stopped before the turn even reaches the queue: run nothing.
-    if (signal?.aborted) return abortedTurnResult();
-    const prior = sessionTurnTail.get(sessionKey) ?? Promise.resolve();
-    let release;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    // Never let a failed predecessor poison the chain: the tail settles when
-    // BOTH the predecessor settled (either way) and this turn released.
-    const tail = prior.then(() => gate, () => gate);
-    sessionTurnTail.set(sessionKey, tail);
-    await prior.catch(() => {});
-    try {
-      // A turn aborted while it was queued never touches session state.
-      if (signal?.aborted) return abortedTurnResult();
-      return await runTurn({ ...args, sessionKey });
-    } finally {
-      release();
-      if (sessionTurnTail.get(sessionKey) === tail) sessionTurnTail.delete(sessionKey);
-    }
-  }
-
-  /**
-   * Turn lifecycle wrapper: pins activeTurns for the whole turn (so eviction
-   * never drops a session mid-turn), promotes the session on turn start and
-   * sweeps again on turn end (idle TTL / LRU). A thrown turn still releases
-   * the pin in finally.
-   */
-  async function runTurn(args) {
-    const session = ensureSession(args.sessionKey);
-    session.activeTurns = (session.activeTurns ?? 0) + 1;
-    try {
-      return await runTurnInner(args, session);
-    } finally {
-      session.activeTurns = Math.max(0, (session.activeTurns ?? 1) - 1);
-      if (session.activeTurns === 0) {
-        touchSession(session);
-        sweepSessions();
-      }
-    }
-  }
+  const runTurn = createRunTurn({ ensureSession, touchSession, sweepSessions, runTurnInner });
+  const handleTurn = createSessionTurnQueue({ runTurn, abortResult: abortedTurnResult });
 
   async function runTurnInner({ parsed, sink: providedSink, res, sessionKey, signal, dialect, clientLabel, streamDeltas = false }, session) {
     // `res` is the legacy name from the standalone gateway/tests; both are the
@@ -3358,6 +3283,8 @@ export function createCoordinator(options = {}) {
     };
   }
 
+  const sessionAccessor = createSessionAccessor({ sessions, sweepSessions, touchSession });
+
   const coordinator = {
     bridge,
     leadRoute,
@@ -3373,17 +3300,7 @@ export function createCoordinator(options = {}) {
     stateInfo,
     adminSnapshot,
     review: (sessionKey, decision, reason, verdicts, extra) => recordReview(ensureSession(sessionKey), decision, reason, verdicts, extra),
-    /**
-     * Test/diagnostic accessor: the in-memory session for a key. Sweeps idle
-     * sessions first (an idle-expired key returns null) and promotes the
-     * returned session (LRU/access).
-     */
-    session: (sessionKey) => {
-      sweepSessions();
-      const session = sessions.get(sessionKey) ?? null;
-      if (session) touchSession(session);
-      return session;
-    },
+    session: sessionAccessor,
     sessions,
     close: () => {
       for (const session of sessions.values()) {
