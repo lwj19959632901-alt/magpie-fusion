@@ -18,21 +18,13 @@ function tempDir(t) {
 
 async function makePlugin(t, respond) {
   const dir = tempDir(t);
-  const pairsFile = path.join(dir, "pairs.json");
-  fs.writeFileSync(
-    pairsFile,
-    JSON.stringify({ pairs: [{ id: "fusion", lead: "x/a", worker: "x/w" }] }),
-    "utf8",
-  );
   const calls = [];
   const closed = [];
   const plugin = await FusionPlugin(
     {
       magpie: { log() {} },
-      pairsFile,
-      pairsFeed: false,
+      modelsCatalogFile: path.join(dir, "models.js"),
       modelsCatalog: false,
-      controlService: false,
       createEngine: () => ({
         respond: async (args) => {
           calls.push(args);
@@ -43,7 +35,7 @@ async function makePlugin(t, respond) {
         },
       }),
     },
-    {},
+    { pairs: [{ id: "fusion", lead: "x/a", worker: "x/w" }] },
   );
   t.after(() => plugin.dispose());
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));

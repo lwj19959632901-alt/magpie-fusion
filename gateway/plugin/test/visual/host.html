@@ -45,8 +45,8 @@ html.gray, html.gray body { filter: grayscale(1); }
     frame.contentWindow.postMessage({ magpie: 1, event: "theme", data }, "*");
   };
 
-  function reply(id, result) {
-    frame.contentWindow.postMessage({ magpie: 1, id, result }, "*");
+  function reply(id, result, error) {
+    frame.contentWindow.postMessage({ magpie: 1, id, result, error }, "*");
   }
 
   window.addEventListener("message", (event) => {
@@ -58,10 +58,19 @@ html.gray, html.gray body { filter: grayscale(1); }
       return;
     }
     if (data.method === "options.get") {
-      reply(data.id, JSON.parse(JSON.stringify(options)));
+      // fixture.optionsGetDelayMs: the loading-state fixture holds the reply.
+      const delayMs = Number(fixture.optionsGetDelayMs) || 0;
+      if (delayMs > 0) setTimeout(() => reply(data.id, JSON.parse(JSON.stringify(options))), delayMs);
+      else reply(data.id, JSON.parse(JSON.stringify(options)));
       return;
     }
     if (data.method === "options.set") {
+      // fixture.setError: the draft-preservation fixture fails the write the
+      // way the host's rate limiter would (the panel keeps the draft).
+      if (fixture.setError) {
+        reply(data.id, undefined, { message: String(fixture.setError.message || "set failed") });
+        return;
+      }
       options = JSON.parse(JSON.stringify(data.params ?? {}));
       reply(data.id, null);
       return;

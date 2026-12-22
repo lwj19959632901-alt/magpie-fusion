@@ -33,15 +33,6 @@ function tempDir(t) {
   return dir;
 }
 
-function usePairsFile(t, file) {
-  const previous = process.env.FUSION_PAIRS_FILE;
-  process.env.FUSION_PAIRS_FILE = file;
-  t.after(() => {
-    if (previous === undefined) delete process.env.FUSION_PAIRS_FILE;
-    else process.env.FUSION_PAIRS_FILE = previous;
-  });
-}
-
 function memoryStore() {
   return createGatewayStore({ file: ":memory:" });
 }
@@ -742,18 +733,14 @@ test("engine level: session-key headers feed resolveSessionKey; source is logged
 
 test("plugin surface: an openai request round-trips chat.completion through providerFetch", async (t) => {
   const dir = tempDir(t);
-  const file = path.join(dir, "pairs.json");
-  fs.writeFileSync(file, JSON.stringify({ pairs: [{ id: "fusion", lead: "x/a", worker: "x/w", clientLabel: "acme-ide" }] }), "utf8");
-  usePairsFile(t, file);
   const llm = textLlm("openai surface answer");
   const plugin = await FusionPlugin(
     {
       magpie: { log() {} },
-      pairsFeedFile: path.join(dir, "pairs-feed.js"),
       modelsCatalogFile: path.join(dir, "models.js"),
       createEngine: (options) => createFusionEngine({ ...options, store: memoryStore(), callLlm: llm }),
     },
-    {},
+    { pairs: [{ id: "fusion", lead: "x/a", worker: "x/w" }] },
   );
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {

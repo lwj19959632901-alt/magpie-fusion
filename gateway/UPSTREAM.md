@@ -348,6 +348,47 @@ upstreams:
 
 No Magpie core files were modified.
 
+## 0.23.0 provenance (2026-12-22)
+
+0.23.0 ("native options and severance") moves the whole configuration chain onto
+Magpie's native plugin options bridge: the three mode combos live only in
+`options.pairs`, saved by the panel through `options.set`; the host then reloads
+the plugin and refreshes the model list on its own. No upstream source files
+were copied; the code is original to this repository.
+
+1. **Native plugin options as the config store** — saving plugin configuration
+   through the host's own `options.get`/`options.set` bridge (web equivalent:
+   `POST /api/plugin-pages/options`), persisted by the host in its own
+   plugins.json, with the host reloading the plugin and re-running
+   `provider.models()` after a set: idea studied from `yetone/magpie` @
+   `d6f224b` (Apache-2.0). Idea only, no code.
+2. **The 0.22 control plane is deleted, not wrapped** — control-service.mjs,
+   pairs-cli.mjs, the hot `~/.magpie-fusion/pairs.json` writes, the
+   cross-process lock, the revision/409 protocol, the per-process token and the
+   control-page navigation, the `servicePort` option, the legacy
+   `leadModel`/`workerModel` option keys, the `.generated/pairs.js` feed and
+   `.generated/control.js` metadata, plus their tests. Rationale: native
+   `options.set` already covers everything that stack existed for — atomic
+   hot writes, automatic plugin reload, automatic model-list refresh — so the
+   self-built service was pure duplication with a wider attack surface (a
+   loopback HTTP server with a bearer token) and a second source of truth.
+   Measured on an isolated Magpie 0.1.7042 sandbox (evidence script
+   `native-save-probe.mjs`, GATE native-save PASS): save 27 ms, model list
+   updated automatically after 372 ms with no manual refresh click, a stream
+   already in flight finished on the old config, the next request used the new
+   lead, and the options were persisted in the host's own plugins.json.
+3. **Hard severance, no migration, no backup** — 0.23 reads none of the deleted
+   artifacts (it was verified there was no user configuration worth preserving:
+   the live plugins.json had no options for this plugin and the pairs.json was
+   an empty table). The unconfigured-mode 400 text and the loadPairs log line
+   both point at the severance ("config lives in the Weave plugin options; the
+   old pairs.json and option keys are no longer read") instead of pretending
+   the mode was never configured. Sandbox proof (smoke 18/18): a garbage
+   pairs.json planted at the old path stays byte-identical and no backup, lock,
+   or feed artifacts appear.
+
+No Magpie core files were modified.
+
 ## Reference headers
 
 Files carrying adapted material carry a provenance comment in their header

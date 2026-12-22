@@ -30,7 +30,7 @@ import {
   splitModelId,
   writeModelsFile,
 } from "../models.mjs";
-import { defaultPairsFeedFile, resolveInputModalities, writePairsJs } from "../pairs.mjs";
+import { resolveInputModalities } from "../pairs.mjs";
 
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -313,11 +313,9 @@ test("writeModelsFile: writes once, skips identical content, rewrites on change,
 
 // ---- the .generated/ move (pathsStamp restart-loop fix, yetone/magpie#7198) --
 
-test("defaultModelsFile/defaultPairsFeedFile live under the plugin's .generated/ directory", () => {
+test("defaultModelsFile lives under the plugin's .generated/ directory", () => {
   assert.equal(path.basename(defaultModelsFile()), "models.js");
   assert.equal(path.dirname(defaultModelsFile()), path.join(PLUGIN_DIR, ".generated"));
-  assert.equal(path.basename(defaultPairsFeedFile()), "pairs.js");
-  assert.equal(path.dirname(defaultPairsFeedFile()), path.join(PLUGIN_DIR, ".generated"));
   // The directory must be dot-prefixed: that is the whole point (the stamp
   // walk skips dot-prefixed directories).
   assert.ok(path.basename(path.dirname(defaultModelsFile())).startsWith("."));
@@ -328,7 +326,6 @@ test(".generated is NOT in package.json files: runtime artifacts are never packe
   const files = Array.isArray(pkg.files) ? pkg.files : [];
   assert.equal(files.some((entry) => String(entry).includes(".generated")), false, "files must not list .generated");
   assert.equal(files.includes("models.js"), false, "models.js is a runtime artifact, never packed");
-  assert.equal(files.includes("pairs.js"), false, "pairs.js is a runtime artifact, never packed");
 });
 
 test("deleteLegacyGeneratedFiles deletes exactly the two legacy names and never throws", (t) => {
@@ -395,22 +392,14 @@ function stampView(root) {
   return out;
 }
 
-test("pathsStamp view: the TTL refresh and the pairs feed write leave no stamp-visible trace", async (t) => {
-  // A synthetic plugin root: config()/provider.models() write their artifacts
-  // under dir/.generated/, which the walk above skips. The stamp-visible view
-  // must be byte-identical before and after the full refresh cycle.
+test("pathsStamp view: the TTL refresh leaves no stamp-visible trace", async (t) => {
+  // A synthetic plugin root: config() writes its catalog artifact under
+  // dir/.generated/, which the walk above skips. The stamp-visible view must
+  // be byte-identical before and after the full refresh cycle.
   const dir = tempDir(t);
   fs.writeFileSync(path.join(dir, "panel.html"), "<html></html>");
   fs.writeFileSync(path.join(dir, "index.mjs"), "// plugin");
   const before = stampView(dir);
-
-  const pairsFile = path.join(dir, "pairs.json");
-  const previous = process.env.FUSION_PAIRS_FILE;
-  process.env.FUSION_PAIRS_FILE = pairsFile;
-  t.after(() => {
-    if (previous === undefined) delete process.env.FUSION_PAIRS_FILE;
-    else process.env.FUSION_PAIRS_FILE = previous;
-  });
 
   let calls = 0;
   const plugin = await FusionPlugin(
@@ -421,7 +410,6 @@ test("pathsStamp view: the TTL refresh and the pairs feed write leave no stamp-v
         return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
       },
       modelsCatalogFile: path.join(dir, ".generated", "models.js"),
-      pairsFeedFile: path.join(dir, ".generated", "pairs.js"),
     },
     {},
   );
@@ -433,8 +421,6 @@ test("pathsStamp view: the TTL refresh and the pairs feed write leave no stamp-v
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   assert.equal(calls, 1, "the catalog refresh ran");
-  await plugin.provider.models(config.provider.weave);
-  assert.ok(fs.existsSync(path.join(dir, ".generated", "pairs.js")), "the feed was written");
 
   // Force a second TTL refresh with CHANGED content (a new model arrives):
   // even a real write must stay inside .generated/.
@@ -900,20 +886,13 @@ process.stdout.write("main-done\\n");
 test("plugin wiring: config() touches the catalog, provider.models() does NOT fetch (P1-3)", async (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "models.js");
-  const pairsFile = path.join(dir, "pairs.json");
-  const previous = process.env.FUSION_PAIRS_FILE;
-  process.env.FUSION_PAIRS_FILE = pairsFile;
-  t.after(() => {
-    if (previous === undefined) delete process.env.FUSION_PAIRS_FILE;
-    else process.env.FUSION_PAIRS_FILE = previous;
-  });
 
   let calls = 0;
   const fetchImpl = async () => {
     calls += 1;
     return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
   };
-  const plugin = await FusionPlugin({ magpie: {}, modelsCatalogFetch: fetchImpl, modelsCatalogFile: file, pairsFeed: false }, {});
+  const plugin = await FusionPlugin({ magpie: {}, modelsCatalogFetch: fetchImpl, modelsCatalogFile: file }, {});
 
   // The provider-listing hook runs inside magpie's own provider path; fetching
   // the gateway from there is the wait loop P1-3 forbids.
@@ -941,7 +920,6 @@ test("plugin wiring: modelsCatalog:false disables the refresher entirely", async
     {
       magpie: {},
       modelsCatalog: false,
-      pairsFeed: false,
       modelsCatalogFetch: async () => {
         calls += 1;
         return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
@@ -960,29 +938,19 @@ test("plugin wiring: modelsCatalog:false disables the refresher entirely", async
 describe("config() model declarations", () => {
   it("declares each configured pair model with reasoning and a single max variant", async (t) => {
     const dir = tempDir(t);
-    // An explicit pairs table: the user's real ~/.magpie-fusion/pairs.json
-    // must not change the outcome.
-    const previous = process.env.FUSION_PAIRS_FILE;
-    process.env.FUSION_PAIRS_FILE = path.join(dir, "pairs.json");
-    t.after(() => {
-      if (previous === undefined) delete process.env.FUSION_PAIRS_FILE;
-      else process.env.FUSION_PAIRS_FILE = previous;
-    });
-
-    // modelsCatalog:false / pairsFeed:false keep config() free of side effects.
+    // modelsCatalog:false keeps config() free of side effects.
     const plugin = await FusionPlugin(
       {
         magpie: {},
         modelsCatalog: false,
-        pairsFeed: false,
         modelsCatalogFile: path.join(dir, "models.js"),
       },
-      { pairs: [{ id: "solo", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
+      { pairs: [{ id: "fusion", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
     );
     const config = {};
     await plugin.config(config);
     const models = config.provider.weave.models;
-    assert.deepEqual(Object.keys(models), ["fusion"], "the legacy solo row folds into the fusion mode");
+    assert.deepEqual(Object.keys(models), ["fusion"], "the configured fusion mode registers");
     const fusion = models.fusion;
     assert.equal(fusion.reasoning, true);
     assert.deepEqual(fusion.variants, { max: {} });

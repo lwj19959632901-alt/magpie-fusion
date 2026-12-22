@@ -1,571 +1,392 @@
-// Behavioural matrix for the Weave mode panel's three fixed cards: visibility
-// per state, the derived chip states and transitions, validation and field
-// errors, the hot-file error path, the migration banner, churn isolation and
-// the focus rules. Runs panel.js against the fake DOM (fake-dom.mjs).
+// Behavioural matrix for the 0.23 ledger: the two-step 清空, worker/verifier
+// 〃 follow normalization, the remark分级 (must/pre/should), the no-catalog
+// typer and the empty-Lead guards. Runs panel.js against the fake DOM.
 //
 // Run with: node --test test/*.test.mjs (from gateway/plugin).
 import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  runPanel,
-  settle,
-  walk,
-  plainClone,
-  deferred,
-  click,
-  fire,
-  chipStateOf,
-  chipTextOf,
   CATALOG,
   LEAD,
   WORKER,
+  applyButtonOf,
+  applyTo,
+  armCell,
+  cellOf,
+  choose,
+  click,
+  fireChange,
+  fireKey,
+  noteTextOf,
+  plainClone,
+  pointerOver,
+  roamOf,
+  runPanel,
+  settle,
+  walk,
 } from "./fake-dom.mjs";
 
-const MODES = ["fusion", "swarm", "advisor"];
-const REV = "a".repeat(64);
-const jsonResponse = (status, data) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
-const controlState = (pairs, extra = {}) => ({ ok: true, mode: "hot", hot: true, revision: REV, pairs, ...extra });
-const FUSION_PAIR = { id: "fusion", name: "手工名", lead: LEAD, worker: WORKER };
-const ADVISOR_OFF = { id: "advisor", workflow: "advisor", name: "Advisor · kimi-k3", lead: "dumate/kimi-k3", worker: "dumate/kimi-k3", enabled: false };
+const fusionOnly = () => ({ pairs: [{ id: "fusion", lead: LEAD, worker: WORKER }] });
 
-/** A control page whose POSTs are captured and echoed back as the new state. */
-function controlRun(pairs, { fetchImpl, ...rest } = {}) {
-  const posted = [];
-  const run = runPanel({
-    controlPage: true,
+// ---- 清空: the two-step confirmation ----------------------------------------
+
+test("清空 is a same-spot second pick: arm, confirm text, then a staged clear; picking another word cancels", async () => {
+  const env = runPanel({ models: CATALOG, options: fusionOnly() });
+  await settle();
+  armCell(env, "fusion", "st");
+  const roam = roamOf(env);
+  const items = roam.children.map((o) => [o.value, o.textContent]);
+  assert.deepEqual(items, [
+    ["在线", "在线"],
+    ["停用", "停用（保留配置）"],
+    ["清空", "清空（移除这个模式）"],
+  ]);
+
+  choose(env, "清空");
+  const st = cellOf(env, "fusion", "st");
+  assert.match(st.textContent, /清空/, "the pending word shows");
+  assert.match(st.textContent, /再选一次「确认清空（移除这个模式）」暂存；选其它词取消。/, "the pending explanation shows");
+  assert.equal(st.classList.contains("dirty"), false, "nothing is staged yet");
+  assert.equal(applyButtonOf(env, "fusion"), null, "no 应用 while only armed");
+  // The same list's third item now reads 确认清空…
+  assert.equal(roam.children[2].textContent, "确认清空（移除这个模式）");
+
+  choose(env, "清空"); // the second pick of the same item stages it
+  assert.equal(cellOf(env, "fusion", "st").classList.contains("dirty"), true, "the state cell carries the dot");
+  assert.equal(cellOf(env, "fusion", "lead").classList.contains("off"), true, "the whole column is struck");
+  assert.ok(applyButtonOf(env, "fusion"), "应用 appears once staged");
+  assert.equal(cellOf(env, "fusion", "lead").classList.contains("ed"), false, "a struck column is not editable…");
+
+  // …but the status cell stays clickable: picking 在线 cancels the staged clear.
+  armCell(env, "fusion", "st");
+  choose(env, "在线");
+  assert.equal(cellOf(env, "fusion", "st").classList.contains("dirty"), false);
+  assert.equal(cellOf(env, "fusion", "lead").classList.contains("off"), false, "the column is restored");
+  assert.equal(applyButtonOf(env, "fusion"), null);
+
+  // Arming and then picking 停用 cancels the arm and applies the new word.
+  armCell(env, "fusion", "st");
+  choose(env, "清空");
+  assert.match(cellOf(env, "fusion", "st").textContent, /再选一次/, "armed again");
+  armCell(env, "fusion", "st");
+  choose(env, "停用");
+  assert.match(cellOf(env, "fusion", "st").textContent, /停用/);
+  assert.equal(cellOf(env, "fusion", "st").classList.contains("dirty"), true, "停用 vs 在线 is a real change");
+});
+
+test("清空 on an unsaved column is a no-op (there is nothing to remove)", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [] } });
+  await settle();
+  // Give swarm a lead so the status cell becomes clickable, then pick 清空.
+  armCell(env, "swarm", "lead");
+  choose(env, "glm/glm-5.3");
+  armCell(env, "swarm", "st");
+  choose(env, "清空");
+  assert.ok(!/再选一次/.test(cellOf(env, "swarm", "st").textContent), "no confirmation for an unsaved column");
+  assert.match(cellOf(env, "swarm", "st").textContent, /在线/, "the draft is untouched");
+});
+
+// ---- 〃 follow ---------------------------------------------------------------
+
+test("worker 〃: same-as-Lead normalizes at once, follows Lead edits (with a flash), and survives the save round-trip", async () => {
+  const clock = { value: 100_000 };
+  const env = runPanel({
     models: CATALOG,
-    ...rest,
-    fetchImpl: fetchImpl ?? (async (path, init) => {
-      if (path === "./state") return jsonResponse(200, controlState(plainClone(pairs)));
-      if (path === "./pairs") {
-        posted.push(JSON.parse(init.body));
-        return jsonResponse(200, { revision: "b".repeat(64), pairs: posted.at(-1).pairs, requiresModelRefresh: true });
-      }
-      throw new Error(`unexpected ${path}`);
-    }),
-  });
-  return { ...run, posted };
-}
-
-const pick = async (nodes, mode, role, value) => {
-  const control = nodes.get(`${role}-${mode}`);
-  control.value = value;
-  fire(nodes, mode, "change", control);
-  await settle();
-};
-
-// ---- visibility per state ---------------------------------------------------------
-
-test("cards: visible in loading, ready, dead-token and hot-error; hidden only for foreign", async () => {
-  // loading (state held pending)
-  const gate = deferred();
-  const loading = runPanel({
-    controlPage: true,
-    fetchImpl: async () => {
-      await gate.promise;
-      return jsonResponse(200, controlState([]));
-    },
-  });
-  await settle(4);
-  for (const mode of MODES) {
-    assert.equal(loading.nodes.get(`mode-${mode}`).hidden, false);
-    assert.equal(loading.nodes.get("modes").hidden, false);
-  }
-  gate.resolve();
-
-  // ready
-  const ready = controlRun([plainClone(FUSION_PAIR)]);
-  await settle();
-  for (const mode of MODES) assert.equal(ready.nodes.get(`mode-${mode}`).hidden, false);
-
-  // dead token
-  const dead = runPanel({
-    controlPage: true,
-    fetchImpl: async () => jsonResponse(401, { ok: false, error: "invalid or missing Fusion token" }),
+    clock,
+    options: { pairs: [{ id: "fusion", lead: LEAD, worker: "glm/glm-5.3" }] },
   });
   await settle();
-  for (const mode of MODES) assert.equal(dead.nodes.get(`mode-${mode}`).hidden, false, "dead token: sections stay visible");
+  assert.match(cellOf(env, "fusion", "worker").textContent, /glm-5\.3/, "the explicit worker shows");
 
-  // hot-file error
-  const hot = runPanel({
-    controlPage: true,
-    fetchImpl: async (path) => {
-      if (path === "./state") return jsonResponse(200, controlState([], { error: "hot pairs 读取失败" }));
-      throw new Error(`unexpected ${path}`);
-    },
-  });
-  await settle();
-  for (const mode of MODES) assert.equal(hot.nodes.get(`mode-${mode}`).hidden, false, "hot error: sections stay visible");
+  // Pick the Lead's own model in the worker list: normalized to 〃 at once.
+  armCell(env, "fusion", "worker");
+  choose(env, LEAD);
+  assert.match(cellOf(env, "fusion", "worker").textContent, /〃/, "same as Lead reads back as 〃");
+  assert.match(cellOf(env, "fusion", "worker").textContent, /同 Lead/);
 
-  // foreign: the only state that hides the sections
-  const foreign = runPanel({ provider: { id: "dumate", name: "DuMate" }, models: CATALOG });
+  // Edit the Lead: the 〃 follows, and the cell flashes.
+  armCell(env, "fusion", "lead");
+  choose(env, "glm/glm-5.3");
+  const workerV = walk(cellOf(env, "fusion", "worker"), (n) => n.getAttribute && n.getAttribute("aria-label"))[0];
+  assert.match(workerV.getAttribute("aria-label"), /现在是 glm\/glm-5\.3/, "the 〃 moved to the new Lead");
+  assert.equal(cellOf(env, "fusion", "worker").classList.contains("fl"), true, "the follow flash fired");
+
+  // The save writes worker explicitly (worker === lead)…
+  applyTo(env, "fusion");
   await settle();
-  assert.equal(foreign.nodes.get("modes").hidden, true);
-  assert.equal(foreign.nodes.get("foot").hidden, true);
+  const payload = plainClone(env.calls.set[0]);
+  assert.equal(payload.pairs[0].worker, "glm/glm-5.3", "follow is stored explicitly");
+
+  // …and a reopen reads worker === lead back as 〃 (follow is not frozen).
+  const reopened = runPanel({ models: CATALOG, options: { pairs: payload.pairs } });
+  await settle();
+  assert.match(cellOf(reopened, "fusion", "worker").textContent, /〃/);
+  assert.match(cellOf(reopened, "fusion", "worker").textContent, /同 Lead/);
 });
 
-test("the call id is weave/<mode> in every state, never editable, and pair ids never render", async () => {
-  const { nodes, root } = controlRun([{ id: "auto", name: "旧组合", lead: LEAD, worker: WORKER }]);
-  await settle();
-  for (const mode of MODES) {
-    const callid = nodes.get(`callid-${mode}`);
-    assert.equal(callid.textContent, `weave/${mode}`);
-    assert.equal(callid.tagName, "CODE");
-    const row = callid.parentNode;
-    assert.equal(walk(row, (n) => n.tagName === "INPUT" || n.tagName === "SELECT").length, 0, "the call id row has no editable control besides 复制");
-  }
-  // A pairs.json with legacy ids maps to no slot: nothing renders "auto".
-  assert.equal(walk(root, (n) => n.textContent === "auto" || n.textContent === "旧组合").length, 0);
-  for (const mode of MODES) assert.equal(chipStateOf(nodes, mode), "unconfigured");
-});
-
-test("the 未注册 tag follows the SAVED state, not the draft", async () => {
-  const { nodes } = controlRun([plainClone(FUSION_PAIR)]);
-  await settle();
-  assert.equal(nodes.get("tag-fusion").hidden, true, "registered: no tag");
-
-  // Draft 保存后停用: the saved state is still registered — no tag yet.
-  click(nodes.get("switch-fusion"));
-  await settle();
-  assert.equal(chipStateOf(nodes, "fusion"), "draft");
-  assert.equal(nodes.get("tag-fusion").hidden, true, "the tag still follows the saved state");
-
-  // A fresh draft on an unconfigured card: not registered either way — tag.
-  await pick(nodes, "swarm", "lead", "glm/glm-5.3");
-  assert.equal(chipStateOf(nodes, "swarm"), "draft");
-  assert.equal(nodes.get("tag-swarm").hidden, false, "未注册 follows the (absent) saved state");
-});
-
-// ---- state transitions --------------------------------------------------------------
-
-test("未配置 -> pick Lead -> 草稿(保存后启用) -> save -> 已保存 with rail and no tag", async () => {
-  const { nodes, posted } = controlRun([]);
-  await settle();
-  assert.equal(chipStateOf(nodes, "swarm"), "unconfigured");
-  assert.equal(nodes.get("switch-swarm").getAttribute("aria-checked"), "false");
-
-  await pick(nodes, "swarm", "lead", "glm/glm-5.3");
-  assert.equal(chipStateOf(nodes, "swarm"), "draft");
-  assert.equal(nodes.get("switch-swarm").getAttribute("aria-checked"), "true", "picking a Lead turns the switch on");
-  assert.equal(nodes.get("chip-note-swarm").textContent, "保存后启用");
-  assert.equal(nodes.get("chip-note-swarm").hidden, false);
-
-  click(nodes.get("save"));
-  await settle();
-  assert.equal(posted.length, 1);
-  assert.deepEqual(posted[0].pairs.map((pair) => pair.id), ["swarm"]);
-  assert.equal(chipStateOf(nodes, "swarm"), "saved");
-  assert.equal(nodes.get("mode-swarm").dataset.rail, "1", "the accent rail is on");
-  assert.equal(nodes.get("tag-swarm").hidden, true, "registered now: no 未注册");
-  assert.equal(nodes.get("chip-note-swarm").hidden, true);
-});
-
-test("已保存 -> switch off -> 草稿(保存后停用) -> save -> 停用 with tag and editable values", async () => {
-  const { nodes, posted } = controlRun([plainClone(FUSION_PAIR)]);
-  await settle();
-  click(nodes.get("switch-fusion"));
-  await settle();
-  assert.equal(chipStateOf(nodes, "fusion"), "draft");
-  assert.equal(nodes.get("chip-note-fusion").textContent, "保存后停用");
-  assert.equal(nodes.get("switch-fusion").getAttribute("aria-checked"), "false");
-
-  click(nodes.get("save"));
-  await settle();
-  assert.equal(posted[0].pairs[0].enabled, false, "enabled:false is sent for the disabled mode");
-  assert.equal(chipStateOf(nodes, "fusion"), "disabled");
-  assert.equal(nodes.get("tag-fusion").hidden, false, "停用 means unregistered: 未注册");
-  assert.equal(nodes.get("mode-fusion").dataset.rail, "0", "no rail on a disabled card");
-  assert.equal(nodes.get("lead-fusion").disabled, false, "a disabled card's values stay editable");
-  assert.equal(nodes.get("lead-fusion").value, LEAD);
-  assert.equal(nodes.get("worker-fusion").value, WORKER);
-});
-
-test("停用 -> 清空此模式 -> 草稿(保存后清空) -> save -> 未配置", async () => {
-  const { nodes, posted } = controlRun([plainClone(ADVISOR_OFF)]);
-  await settle();
-  assert.equal(chipStateOf(nodes, "advisor"), "disabled");
-  assert.equal(nodes.get("tag-advisor").hidden, false);
-
-  click(nodes.get("clear-advisor"));
-  await settle();
-  assert.equal(nodes.get("status").textContent, "已清空 Advisor（保存后生效）");
-  assert.equal(chipStateOf(nodes, "advisor"), "draft");
-  assert.equal(nodes.get("chip-note-advisor").textContent, "保存后清空");
-
-  click(nodes.get("save"));
-  await settle();
-  assert.deepEqual(posted[0].pairs, [], "the cleared mode drops out of the payload");
-  assert.equal(chipStateOf(nodes, "advisor"), "unconfigured");
-  assert.equal(nodes.get("lead-advisor").value, "", "the fields reset to the placeholder");
-});
-
-test("enabled without Lead -> save -> 错误 on that card only; picking a Lead clears it live", async () => {
-  const { nodes, posted, activeElement } = controlRun([plainClone(FUSION_PAIR)]);
-  await settle();
-  click(nodes.get("switch-swarm")); // enable swarm with no 协调者
-  await settle();
-  assert.equal(chipStateOf(nodes, "swarm"), "draft");
-
-  click(nodes.get("save"));
-  await settle();
-  assert.equal(posted.length, 0, "validation blocks the POST");
-  assert.equal(chipStateOf(nodes, "swarm"), "error");
-  assert.equal(nodes.get("chip-note-swarm").textContent, "1 处需修正");
-  assert.equal(chipStateOf(nodes, "fusion"), "saved", "only the offending card turns 错误");
-  assert.equal(chipStateOf(nodes, "advisor"), "unconfigured");
-  const err = nodes.get("err-lead-swarm");
-  assert.equal(err.hidden, false);
-  assert.equal(err.textContent, "× 请选择协调者");
-  assert.equal(err.getAttribute("role"), null, "no role=alert on field errors (one status summary at save)");
-  const lead = nodes.get("lead-swarm");
-  assert.equal(lead.getAttribute("aria-invalid"), "true");
-  assert.equal(lead.getAttribute("aria-describedby"), "err-lead-swarm");
-  assert.equal(nodes.get("status").textContent, "还有 1 处需要修正，已定位到第一处。");
-  assert.equal(activeElement(), lead, "failed validation focuses the first invalid control");
-
-  await pick(nodes, "swarm", "lead", "glm/glm-5.3");
-  assert.equal(chipStateOf(nodes, "swarm"), "draft", "fixing the field clears the error live");
-  assert.equal(err.hidden, true);
-  assert.equal(lead.getAttribute("aria-invalid"), null);
-  assert.equal(lead.getAttribute("aria-describedby"), null);
-
-  click(nodes.get("save"));
-  await settle();
-  assert.equal(posted.length, 1, "the save goes through once fixed");
-});
-
-test("loading: 加载中 chips, dead controls, live copy, aria-disabled save", async () => {
-  const gate = deferred();
-  const { nodes } = runPanel({
-    controlPage: true,
-    fetchImpl: async () => {
-      await gate.promise;
-      return jsonResponse(200, controlState([]));
-    },
-  });
-  await settle(4);
-  for (const mode of MODES) {
-    assert.equal(chipStateOf(nodes, mode), "loading");
-    assert.equal(chipTextOf(nodes, mode), "加载中");
-    assert.equal(nodes.get(`switch-${mode}`).disabled, true);
-    assert.equal(nodes.get(`lead-${mode}`).disabled, true);
-    assert.equal(nodes.get(`worker-${mode}`).disabled, true);
-    assert.equal(nodes.get(`clear-${mode}`).disabled, true);
-    assert.equal(nodes.get(`copy-${mode}`).disabled, false, "复制 works while loading");
-  }
-  assert.equal(nodes.get("save").getAttribute("aria-disabled"), "true");
-  assert.equal(nodes.get("status").textContent, "正在读取 Weave 模式与模型清单…");
-  gate.resolve();
-});
-
-test("the dirty line names the edited modes; only the edited card turns 草稿", async () => {
-  const { nodes } = controlRun([plainClone(FUSION_PAIR)]);
-  await settle();
-  assert.equal(nodes.get("dirty").className, "dirty");
-
-  await pick(nodes, "swarm", "lead", "glm/glm-5.3");
-  assert.equal(nodes.get("dirty").className, "dirty on");
-  assert.equal(nodes.get("dirty-modes").textContent, "Swarm");
-  assert.equal(chipStateOf(nodes, "fusion"), "saved", "an untouched card stays 已保存");
-  assert.equal(chipStateOf(nodes, "advisor"), "unconfigured");
-  assert.equal(nodes.get("discard").hidden, false);
-
-  await pick(nodes, "advisor", "lead", "dumate/kimi-k3");
-  assert.equal(nodes.get("dirty-modes").textContent, "Swarm、Advisor");
-  assert.equal(chipStateOf(nodes, "fusion"), "saved");
-
-  click(nodes.get("save"));
-  await settle();
-  assert.equal(nodes.get("dirty").className, "dirty", "a clean panel hides the line");
-  assert.equal(nodes.get("discard").hidden, true);
-});
-
-// ---- dead token / hot-file error --------------------------------------------------------
-
-test("dead token: a 401 on the discard refetch freezes everything with drafts visible", async () => {
-  let stateReads = 0;
-  const { nodes } = runPanel({
-    controlPage: true,
+test("swarm verifier 〃 follows the effective worker; picking the worker's model normalizes to 〃", async () => {
+  const env = runPanel({
     models: CATALOG,
-    fetchImpl: async (path) => {
-      if (path === "./state") {
-        stateReads += 1;
-        if (stateReads === 1) return jsonResponse(200, controlState([plainClone(FUSION_PAIR)]));
-        return jsonResponse(401, { ok: false, error: "invalid or missing Fusion token" });
-      }
-      throw new Error(`unexpected ${path}`);
+    options: { pairs: [{ id: "swarm", workflow: "swarm", lead: LEAD, worker: WORKER }] },
+  });
+  await settle();
+  assert.match(cellOf(env, "swarm", "a").textContent, /〃/);
+  assert.match(cellOf(env, "swarm", "a").textContent, /同工人/, "the verifier follows the worker");
+
+  armCell(env, "swarm", "a");
+  choose(env, WORKER); // the effective worker's own model: normalized to 〃
+  assert.match(cellOf(env, "swarm", "a").textContent, /〃/, "same as the worker reads back as 〃");
+
+  // An explicit verifier survives; a worker edit it matches flips it back to 〃.
+  armCell(env, "swarm", "a");
+  choose(env, "glm/glm-5.3");
+  assert.match(cellOf(env, "swarm", "a").textContent, /glm-5\.3/);
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3"); // now the verifier equals the new worker
+  assert.match(cellOf(env, "swarm", "a").textContent, /〃/, "matching the new worker re-normalizes to 〃");
+});
+
+// ---- remarks (must > pre > should) ------------------------------------------
+
+test("must remarks for 停用/上线/移除 fire on registration changes", async () => {
+  const clock = { value: 100_000 };
+  const env = runPanel({ models: CATALOG, clock, options: fusionOnly() });
+  await settle();
+
+  // 停用: park fusion (registered -> disabled).
+  armCell(env, "fusion", "st");
+  choose(env, "停用");
+  applyTo(env, "fusion");
+  await settle();
+  assert.match(noteTextOf(env, "fusion"), /调用 id 已停用/);
+  assert.match(noteTextOf(env, "fusion"), /weave\/fusion 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。/);
+  clock.value += 1200;
+
+  // 上线 again: enable it back (disabled -> registered).
+  armCell(env, "fusion", "st");
+  choose(env, "在线");
+  applyTo(env, "fusion");
+  await settle();
+  assert.match(noteTextOf(env, "fusion"), /调用 id 刚注册/);
+  assert.match(noteTextOf(env, "fusion"), /weave\/fusion 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。/);
+  clock.value += 1200;
+
+  // 移除: 清空 swarm (registered -> gone).
+  armCell(env, "swarm", "lead");
+  choose(env, "glm/glm-5.3");
+  applyTo(env, "swarm");
+  await settle();
+  clock.value += 1200;
+  armCell(env, "swarm", "st");
+  choose(env, "清空");
+  armCell(env, "swarm", "st");
+  choose(env, "清空");
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /调用 id 已移除/);
+  assert.match(noteTextOf(env, "swarm"), /weave\/swarm 的配置已删除。模型列表会自动更新；在那之前调用会收到明确的报错。/);
+});
+
+test("a model-only edit is a should listing the changed facets; an options-only edit leaves no remark", async () => {
+  const clock = { value: 100_000 };
+  const env = runPanel({
+    models: CATALOG,
+    clock,
+    options: {
+      pairs: [
+        { id: "fusion", lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+        { id: "advisor", workflow: "advisor", lead: LEAD, worker: WORKER, workflowOptions: { mode: "on_demand" } },
+      ],
     },
   });
   await settle();
-  await pick(nodes, "fusion", "worker", "glm/glm-5.3");
-  click(nodes.get("discard"));
+
+  // A model-only edit on the online fusion column (glm 131K -> kimi-k31 1M).
+  armCell(env, "fusion", "lead");
+  choose(env, LEAD);
+  applyTo(env, "fusion");
   await settle();
-  click(nodes.get("confirm-discard"));
+  assert.match(noteTextOf(env, "fusion"), /清单稍后更新/);
+  assert.match(noteTextOf(env, "fusion"), /显示名、上下文窗口（131K→1M）、输入模态会自动更新/, "the should lists every changed facet");
+  clock.value += 1200;
+
+  // An options-only edit (advisor 审阅方式 -> 定期审阅): nothing in the host's
+  // list moves, so no remark at all.
+  armCell(env, "advisor", "a");
+  choose(env, "proactive");
+  applyTo(env, "advisor");
   await settle();
-  assert.equal(nodes.get("banner-text").textContent, "控制令牌已失效，本页不能再保存；未保存的更改会丢失。");
-  assert.equal(nodes.get("actions").hidden, true, "Save and 放弃 hidden");
-  assert.equal(nodes.get("worker-fusion").value, "glm/glm-5.3", "the draft stays visible");
-  assert.equal(nodes.get("worker-fusion").disabled, true);
-  assert.equal(nodes.get("switch-fusion").disabled, true);
-  assert.equal(nodes.get("copy-fusion").disabled, false, "复制 still works");
+  assert.equal(noteTextOf(env, "advisor"), "", "an options-only change moves nothing in the host's list");
 });
 
-test("hot-file error: banner + 不可用 chips; 重新读取 refetches state AND models.js", async () => {
-  let broken = true;
-  const scriptLoads = [];
-  const { nodes, calls, scripts, activeElement } = runPanel({
-    controlPage: true,
-    models: CATALOG, // a cached catalog exists before 重新读取
+test("pre 待应用 shows while dirty, a pending must is never downgraded, and a copy never touches the remark cell", async () => {
+  const clock = { value: 100_000 };
+  const env = runPanel({ models: CATALOG, clock, options: fusionOnly() });
+  await settle();
+
+  // Dirty: the pre remark explains the per-column apply.
+  armCell(env, "fusion", "worker");
+  choose(env, LEAD);
+  assert.match(noteTextOf(env, "fusion"), /待应用/);
+  assert.match(noteTextOf(env, "fusion"), /保存会重载插件，正在运行的请求会完成；模型列表会自动更新，下一条请求生效。/);
+
+  // Copying the id does not disturb the remark cell.
+  click(walk(cellOf(env, "fusion", "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0]);
+  assert.match(noteTextOf(env, "fusion"), /待应用/);
+
+  // Register swarm (a pending must): an edit does not replace it with pre…
+  armCell(env, "swarm", "lead");
+  choose(env, "glm/glm-5.3");
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/);
+  clock.value += 1200;
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/, "must is never downgraded to pre");
+  // …and applying the edit (a model change -> a should) keeps the must too.
+  armCell(env, "swarm", "lead");
+  choose(env, LEAD);
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/, "must is never downgraded to should either");
+});
+
+// ---- no-catalog -------------------------------------------------------------
+
+test("no-catalog: after the retries the typer takes over; bad ids get the red bar; 重试 reloads the catalog", async () => {
+  let loads = 0;
+  const env = runPanel({
+    options: { pairs: [] },
     scriptLoader: (child, sandbox) => {
-      scriptLoads.push(child.src);
+      loads += 1;
+      if (loads < 3) {
+        child.onerror(new Error("404"));
+        return;
+      }
       sandbox.MAGPIE_FUSION_MODELS = CATALOG;
       child.onload();
     },
-    fetchImpl: async (path) => {
-      if (path === "./state") {
-        if (broken) return jsonResponse(200, controlState([], { error: "hot pairs 读取失败" }));
-        return jsonResponse(200, controlState([plainClone(FUSION_PAIR)]));
-      }
-      throw new Error(`unexpected ${path}`);
-    },
   });
   await settle();
-  assert.equal(nodes.get("banner").hidden, false);
-  assert.equal(nodes.get("banner-text").textContent, "无法读取 Weave 的 pairs.json（hot pairs 读取失败），本页暂不能保存。修好文件后点「重新读取」。");
-  assert.equal(nodes.get("banner-action").textContent, "重新读取");
-  assert.equal(nodes.get("reopen").hidden, false);
-  for (const mode of MODES) {
-    assert.equal(chipStateOf(nodes, mode), "unavailable");
-    assert.equal(nodes.get(`lead-${mode}`).disabled, true);
-    assert.equal(nodes.get(`lead-${mode}`).value, "", "empty while the file is broken");
-  }
-  assert.equal(nodes.get("foot").hidden, true, "the footer is hidden");
-  assert.equal(scripts.filter((s) => String(s.src).includes("models.js")).length, 0, "the cached catalog needed no script");
+  // Two of five attempts failed, then the catalog landed: no banner, normal cells.
+  assert.equal(env.nodes.get("banner").hidden, true);
 
-  broken = false;
-  const stateCalls = calls.fetch.filter((f) => f.path === "./state").length;
-  click(nodes.get("banner-action"));
+  // A permanent failure: typer mode.
+  const broken = runPanel({ options: { pairs: [] } });
   await settle();
-  assert.ok(scriptLoads.some((src) => String(src).includes("./ui/models.js")), "重新读取 refetches models.js even with a cached catalog");
-  assert.ok(calls.fetch.filter((f) => f.path === "./state").length > stateCalls, "重新读取 refetches ./state");
-  assert.equal(nodes.get("banner").hidden, true);
-  assert.equal(chipStateOf(nodes, "fusion"), "saved");
-  assert.equal(nodes.get("foot").hidden, false);
-  assert.equal(activeElement(), nodes.get("switch-fusion"));
+  const banner = broken.nodes.get("banner");
+  assert.equal(banner.hidden, false);
+  assert.equal(banner.getAttribute("role"), "status");
+  assert.match(banner.textContent, /模型清单还没生成。点格子直接手填 provider\/model 或路由组名，例如 dumate\/kimi-k31。/);
+  assert.match(banner.textContent, /重试/);
+
+  // Clicking a model cell opens the typer, not the select.
+  click(cellOf(broken, "fusion", "lead").querySelector(".v"));
+  const typer = walk(cellOf(broken, "fusion", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+  assert.ok(typer, "the roaming text field opened");
+  assert.equal(typer.placeholder, "provider/model");
+  assert.equal(typer.getAttribute("aria-label"), "Fusion Lead，写成 provider/model 或路由组名");
+
+  // A malformed slash id: red bar + disabled 应用 with the bad-id title.
+  typer.value = "dumate/";
+  fireKey(typer, "Enter");
+  assert.equal(cellOf(broken, "fusion", "lead").classList.contains("bad"), true, "the red bar is on");
+  assert.match(cellOf(broken, "fusion", "lead").textContent, /要写成 provider\/model 或路由组名/);
+  assert.equal(applyButtonOf(broken, "fusion").disabled, true);
+  assert.equal(applyButtonOf(broken, "fusion").title, "有格子的 id 不是 provider/model 或路由组名");
+
+  // A weave self-ref is rejected with its own wording.
+  click(cellOf(broken, "fusion", "lead").querySelector(".v"));
+  const again = walk(cellOf(broken, "fusion", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+  again.value = "weave/fusion";
+  fireKey(again, "Enter");
+  assert.match(cellOf(broken, "fusion", "lead").textContent, /不能指向 weave 自身/);
+  assert.equal(applyButtonOf(broken, "fusion").disabled, true);
+
+  // A bare routing-group name is fine.
+  click(cellOf(broken, "fusion", "lead").querySelector(".v"));
+  const bare = walk(cellOf(broken, "fusion", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+  bare.value = "opus-anywhere";
+  fireKey(bare, "Enter");
+  assert.equal(cellOf(broken, "fusion", "lead").classList.contains("bad"), false);
+  assert.equal(applyButtonOf(broken, "fusion").disabled, false, "a bare routing-group name can be applied");
+
+  // Escape abandons the edit.
+  click(cellOf(broken, "swarm", "lead").querySelector(".v"));
+  const esc = walk(cellOf(broken, "swarm", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+  esc.value = "glm/glm-5.3";
+  fireKey(esc, "Escape");
+  assert.match(cellOf(broken, "swarm", "lead").textContent, /选模型/, "Escape never commits");
 });
 
-// ---- focus rules ---------------------------------------------------------------------------
-
-test("focus: initial load never moves focus; a successful save keeps focus on 保存", async () => {
-  const { nodes, activeElement, body } = controlRun([plainClone(FUSION_PAIR)]);
-  await settle();
-  assert.equal(activeElement(), body, "nothing grabs focus on load");
-
-  await pick(nodes, "fusion", "worker", "glm/glm-5.3");
-  nodes.get("save").focus();
-  click(nodes.get("save"));
-  await settle();
-  assert.equal(activeElement(), nodes.get("save"), "focus stays on 保存 after a successful save");
-  assert.equal(nodes.get("save").disabled, false, "保存 is never disabled");
-});
-
-test("focus: the save button is never disabled mid-flight (aria-disabled/aria-busy only)", async () => {
-  const gate = deferred();
-  const { nodes } = runPanel({
-    controlPage: true,
-    models: CATALOG,
-    fetchImpl: async (path, init) => {
-      if (path === "./state") return jsonResponse(200, controlState([plainClone(FUSION_PAIR)]));
-      if (path === "./pairs") {
-        await gate.promise;
-        return jsonResponse(200, { revision: "b".repeat(64), pairs: JSON.parse(init.body).pairs, requiresModelRefresh: true });
-      }
-      throw new Error(`unexpected ${path}`);
+test("empty Lead: hand-clearing the Lead disables 应用 (never writes lead:\"\"), and the status cell stays the 清空 path", async () => {
+  const env = runPanel({
+    options: {
+      pairs: [
+        { id: "fusion", lead: LEAD, worker: WORKER },
+        { id: "swarm", workflow: "swarm", lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+      ],
     },
   });
+  await settle(); // no catalog on purpose: the typer is the way to clear a Lead
+
+  // The worker cell is not editable while there is no Lead.
+  click(cellOf(env, "fusion", "lead").querySelector(".v"));
+  const typer = walk(cellOf(env, "fusion", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+  typer.value = "";
+  fireKey(typer, "Enter");
+  assert.match(cellOf(env, "fusion", "lead").textContent, /选模型/, "the Lead cell is back to the placeholder");
+  assert.equal(applyButtonOf(env, "fusion").disabled, true);
+  assert.equal(applyButtonOf(env, "fusion").title, "应用前要先选 Lead");
+  assert.equal(cellOf(env, "fusion", "lead").classList.contains("bad"), false, "empty is not a bad id");
+  assert.equal(cellOf(env, "fusion", "worker").classList.contains("ed"), false, "no Lead: the worker cell is not editable");
+  assert.equal(cellOf(env, "fusion", "a").classList.contains("ed"), false);
+
+  // The status cell stays clickable: stage 清空 and apply — fusion is removed.
+  armCell(env, "fusion", "st");
+  choose(env, "清空");
+  armCell(env, "fusion", "st");
+  choose(env, "清空");
+  applyTo(env, "fusion");
   await settle();
-  await pick(nodes, "fusion", "worker", "glm/glm-5.3");
-  nodes.get("save").focus();
-  click(nodes.get("save"));
-  await settle(4);
-  assert.equal(nodes.get("save").disabled, false, "the button stays enabled-attribute during the POST");
-  assert.equal(nodes.get("save").getAttribute("aria-busy"), "true");
-  assert.equal(nodes.get("save").getAttribute("aria-disabled"), "true");
-  gate.resolve();
-  await settle();
-  assert.equal(nodes.get("save").getAttribute("aria-busy"), null);
-});
-
-// ---- a11y names --------------------------------------------------------------------------------
-
-test("a11y: switch names, copy names and section labelling", async () => {
-  const { nodes } = controlRun([plainClone(FUSION_PAIR)]);
-  await settle();
-  const names = { fusion: "Fusion", swarm: "Swarm", advisor: "Advisor" };
-  for (const mode of MODES) {
-    assert.equal(nodes.get(`switch-${mode}`).getAttribute("aria-label"), `启用 ${names[mode]}`);
-    assert.equal(nodes.get(`switch-${mode}`).getAttribute("role"), "switch");
-    assert.match(nodes.get(`copy-${mode}`).getAttribute("aria-label"), /复制调用 id weave\//);
-    assert.equal(nodes.get(`mode-${mode}`).getAttribute("aria-labelledby"), `mode-name-${mode}`);
-  }
-});
-
-// ---- churn isolation -----------------------------------------------------------------------------
-
-function sectionSignature(section) {
-  return walk(section, () => true)
-    .map((n) => [n.id, n.className, n.textContent, n.value, n.disabled, n.hidden].join("|"))
-    .join("\n");
-}
-
-test("churn: a keystroke in a text-fallback Lead touches only that card", async () => {
-  const { nodes } = runPanel({
-    controlPage: true,
-    fetchImpl: async (path, init) => {
-      if (path === "./state") return jsonResponse(200, controlState([plainClone(FUSION_PAIR)]));
-      if (path === "./pairs") return jsonResponse(200, { revision: "b".repeat(64), pairs: JSON.parse(init.body).pairs, requiresModelRefresh: true });
-      throw new Error(`unexpected ${path}`);
-    },
-    // no models: text fallback
-  });
-  await settle();
-  assert.equal(nodes.get("lead-swarm").tagName, "INPUT");
-  const fusionBefore = sectionSignature(nodes.get("mode-fusion"));
-  const advisorBefore = sectionSignature(nodes.get("mode-advisor"));
-  const fusionLead = nodes.get("lead-fusion");
-  const statusBefore = nodes.get("status").textContent;
-
-  const lead = nodes.get("lead-swarm");
-  lead.value = "glm/glm-5.3";
-  fire(nodes, "swarm", "input", lead);
-  await settle();
-
-  assert.equal(sectionSignature(nodes.get("mode-fusion")), fusionBefore, "fusion is untouched");
-  assert.equal(sectionSignature(nodes.get("mode-advisor")), advisorBefore, "advisor is untouched");
-  assert.equal(nodes.get("lead-fusion"), fusionLead, "no rebuild of another card's controls");
-  assert.equal(nodes.get("status").textContent, statusBefore, "the status line is not touched");
-  assert.equal(chipStateOf(nodes, "swarm"), "draft");
-});
-
-// ---- migration banner -----------------------------------------------------------------------------
-
-test("the one-time migration banner lists retired call ids", async () => {
-  const { nodes } = controlRun([], {
-    fetchImpl: async (path, init) => {
-      if (path === "./state") {
-        return jsonResponse(200, controlState([], {
-          migration: { pending: true, dropped: [{ id: "auto", workflow: "fusion", lead: LEAD }], renamed: [{ from: "k3pro", to: "swarm" }] },
-        }));
-      }
-      if (path === "./pairs") return jsonResponse(200, { revision: "b".repeat(64), pairs: JSON.parse(init.body).pairs, requiresModelRefresh: true });
-      throw new Error(`unexpected ${path}`);
-    },
-  });
-  await settle();
-  assert.equal(nodes.get("banner").hidden, false);
-  assert.equal(nodes.get("banner").dataset.kind, "info");
-  assert.equal(
-    nodes.get("banner-text").textContent,
-    "旧调用 id weave/auto、weave/k3pro 已不再可用，请在 Agent 里改用 weave/fusion、weave/swarm、weave/advisor。",
+  const payload = plainClone(env.calls.set[0]);
+  assert.deepEqual(
+    payload.pairs.map((p) => p.id),
+    ["swarm"],
+    "the 清空 path wrote fusion out — never a lead:\"\" pair"
   );
-  assert.equal(nodes.get("banner-action").hidden, true, "the info banner has no action");
-
-  // A later save does not retrigger or duplicate it.
-  await pick(nodes, "swarm", "lead", "glm/glm-5.3");
-  click(nodes.get("save"));
-  await settle();
-  assert.match(nodes.get("banner-text").textContent, /^旧调用 id weave\/auto、weave\/k3pro /);
 });
 
-// ---- workflow options ------------------------------------------------------------------------------
+// ---- keyboard arming ----------------------------------------------------------
 
-test("advisor: 每 N 步 stays visible but disabled unless 定期, and 按需 omits it from the payload", async () => {
-  const proactive = { ...plainClone(ADVISOR_OFF), enabled: true, workflowOptions: { mode: "proactive", reviewEverySteps: 10 } };
-  const { nodes, posted } = controlRun([proactive]);
+test("focusin arms the cell and hands focus to the select; the armed cell leaves the tab order", async () => {
+  const env = runPanel({ models: CATALOG, options: fusionOnly() });
   await settle();
-  assert.equal(nodes.get("opt-advisor-reviewEverySteps").disabled, false, "定期: the interval is editable");
-  assert.equal(nodes.get("opt-advisor-reviewEverySteps").value, "10");
+  const v = cellOf(env, "fusion", "lead").querySelector(".v");
+  v.focus(); // the browser would fire focusin; the harness dispatches it in focus()
+  const roam = roamOf(env);
+  assert.equal(env.activeElement(), roam, "focus moved onto the roaming select");
+  assert.equal(roam.parentNode, cellOf(env, "fusion", "lead"), "the select sits on the armed cell");
+  assert.equal(roam.getAttribute("aria-label"), "Fusion Lead");
+  const armedV = cellOf(env, "fusion", "lead").querySelector(".v");
+  assert.equal(armedV.tabIndex, -1, "Shift+Tab cannot land back on the armed cell");
 
-  const mode = nodes.get("opt-advisor-mode");
-  mode.value = "on_demand";
-  fire(nodes, "advisor", "change", mode);
-  await settle();
-  assert.equal(nodes.get("opt-advisor-reviewEverySteps").disabled, true, "按需: the interval is disabled");
-  assert.equal(nodes.get("opt-advisor-reviewEverySteps").hidden, false, "...but stays visible");
-  assert.equal(nodes.get("opts-values-advisor").textContent, "按需咨询");
-
-  click(nodes.get("save"));
-  await settle();
-  const advisor = posted[0].pairs.find((pair) => pair.id === "advisor");
-  assert.deepEqual(advisor.workflowOptions, { mode: "on_demand" }, "reviewEverySteps is 定期-only");
+  // A change keeps the focus on the select; arming the next cell restores the tab stop.
+  roam.value = "glm/glm-5.3";
+  fireChange(roam);
+  assert.equal(env.activeElement(), roam, "the change leaves focus on the select");
+  const next = cellOf(env, "fusion", "worker").querySelector(".v");
+  next.focus();
+  assert.equal(cellOf(env, "fusion", "lead").querySelector(".v").tabIndex, 0, "the previous cell re-enters the tab order");
+  assert.equal(cellOf(env, "fusion", "worker").querySelector(".v").tabIndex, -1);
 });
 
-test("swarm: 验证者模型 is a catalog select with （同工人）; the summary tracks the options", async () => {
-  const catalog = [...CATALOG, { id: "group/opus-anywhere", provider: "group", model: "opus-anywhere", name: "Opus Anywhere", context: 0 }];
-  const { nodes, posted } = controlRun([plainClone(FUSION_PAIR)], {
-    fetchImpl: async (path, init) => {
-      if (path === "./state") return jsonResponse(200, controlState([plainClone(FUSION_PAIR)]));
-      if (path === "./pairs") {
-        posted.push(JSON.parse(init.body));
-        return jsonResponse(200, { revision: "b".repeat(64), pairs: posted.at(-1).pairs, requiresModelRefresh: true });
-      }
-      throw new Error(`unexpected ${path}`);
-    },
-    models: catalog,
-  });
+test("pointer arming does not move the focus (the mouse clicks for itself)", async () => {
+  const env = runPanel({ models: CATALOG, options: fusionOnly() });
   await settle();
-  const verifier = nodes.get("opt-swarm-verifierModel");
-  assert.equal(verifier.tagName, "SELECT");
-  assert.equal(verifier.children[0].value, "");
-  assert.equal(verifier.children[0].textContent, "（同工人）");
-  const groups = walk(verifier, (n) => n.tagName === "OPTGROUP");
-  assert.equal(groups[0].label, "路由组", "routing groups render first");
-
-  assert.equal(nodes.get("opts-values-swarm").textContent, "并发 3 · 验证者同工人");
-  await pick(nodes, "swarm", "lead", "glm/glm-5.3");
-  verifier.value = "dumate/kimi-k3";
-  fire(nodes, "swarm", "change", verifier);
-  await settle();
-  assert.equal(nodes.get("opts-values-swarm").textContent, "并发 3 · 验证者 kimi-k3");
-
-  const workers = nodes.get("opt-swarm-maxWorkers");
-  workers.value = "4";
-  fire(nodes, "swarm", "change", workers);
-  await settle();
-  assert.equal(nodes.get("opts-values-swarm").textContent, "并发 4 · 验证者 kimi-k3");
-
-  click(nodes.get("save"));
-  await settle();
-  const swarm = posted[0].pairs.find((pair) => pair.id === "swarm");
-  assert.deepEqual(swarm.workflowOptions, { maxWorkers: 4, verifierModel: "dumate/kimi-k3" });
-});
-
-test("advisor summary values: 按需咨询 by default, 定期 · 每 N 步 when proactive", async () => {
-  const { nodes } = controlRun([plainClone(ADVISOR_OFF)]);
-  await settle();
-  assert.equal(nodes.get("opts-values-advisor").textContent, "按需咨询");
-  const run2 = controlRun([{ ...plainClone(ADVISOR_OFF), workflowOptions: { mode: "proactive", reviewEverySteps: 12 } }]);
-  await settle();
-  assert.equal(run2.nodes.get("opts-values-advisor").textContent, "定期 · 每 12 步");
-});
-
-// ---- payload shape ------------------------------------------------------------------------------------
-
-test("the save payload carries at most the three modes, fixed order, id === workflow", async () => {
-  const { nodes, posted } = controlRun([plainClone(FUSION_PAIR)]);
-  await settle();
-  await pick(nodes, "swarm", "lead", "glm/glm-5.3");
-  await pick(nodes, "advisor", "lead", "dumate/kimi-k3");
-  click(nodes.get("save"));
-  await settle();
-  assert.equal(posted.length, 1);
-  const ids = posted[0].pairs.map((pair) => pair.id);
-  assert.deepEqual(ids, ["fusion", "swarm", "advisor"]);
-  for (const pair of posted[0].pairs) {
-    assert.ok(MODES.includes(pair.id), `${pair.id} is a mode id`);
-    assert.equal("name" in pair, false, `${pair.id} carries no name (names are backend-computed)`);
-    if (pair.id !== "fusion") assert.equal(pair.workflow, pair.id, "id === workflow");
-  }
-  assert.equal("enabled" in posted[0].pairs[0], false, "enabled pairs omit the flag");
+  pointerOver(cellOf(env, "fusion", "lead").querySelector(".v"));
+  assert.equal(roamOf(env).parentNode, cellOf(env, "fusion", "lead"), "armed");
+  assert.notEqual(env.activeElement(), roamOf(env), "focus stayed put");
 });

@@ -1,6 +1,6 @@
 {
   "name": "magpie-fusion",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "description": "Weave (formerly magpie-fusion): Fusion, Swarm and Advisor workflows as a Magpie provider plugin — one model id per preset pair, all routed through the local Magpie gateway",
   "type": "module",
   "main": "./index.mjs",
@@ -10,8 +10,6 @@
     "engine.mjs",
     "routes.mjs",
     "pairs.mjs",
-    "pairs-cli.mjs",
-    "control-service.mjs",
     "models.mjs",
     "panel.html",
     "panel.js",
@@ -45,10 +43,7 @@
       }
     ],
     "options": {
-      "leadModel": "",
-      "workerModel": "",
-      "pairs": [],
-      "servicePort": 39427
+      "pairs": []
     }
   }
 }

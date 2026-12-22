@@ -1,7 +1,7 @@
 // Magpie plugin skeleton tests: the declared shape of package.json,
 // config/auth/provider hooks, the keyless loader contract, data-directory
 // independence and the route layer (including the fusion self-loop sentinel).
-import test, { after, before } from "node:test";
+import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -42,31 +42,13 @@ function assertValidIcon(icon) {
   assert.match(svg, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
 }
 
-// The plugin's preset pairs default to ~/.magpie-fusion/pairs.json. These
-// tests describe the *unconfigured* plugin, so point FUSION_PAIRS_FILE at an
-// absent path inside a throwaway directory: a real user pairs file must not
-// change the outcome (and must not be read at all).
-const PAIRS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-plugin-skeleton-"));
-const PAIRS_FILE = path.join(PAIRS_DIR, "pairs.json");
-const PREVIOUS_PAIRS_FILE = process.env.FUSION_PAIRS_FILE;
-
-before(() => {
-  process.env.FUSION_PAIRS_FILE = PAIRS_FILE;
-});
-
-after(() => {
-  if (PREVIOUS_PAIRS_FILE === undefined) delete process.env.FUSION_PAIRS_FILE;
-  else process.env.FUSION_PAIRS_FILE = PREVIOUS_PAIRS_FILE;
-  fs.rmSync(PAIRS_DIR, { recursive: true, force: true });
-});
-
 // ---- package.json ---------------------------------------------------------
 
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.22.0");
-  assert.equal(rootManifest.version, "0.22.0");
+  assert.equal(manifest.version, "0.23.0");
+  assert.equal(rootManifest.version, "0.23.0");
   assert.equal(manifest.name, "magpie-fusion");
   assert.equal(manifest.type, "module");
   assert.equal(manifest.main, "./index.mjs");
@@ -74,10 +56,11 @@ test("plugin package.json: magpie manifest, module entry and options", () => {
   assert.equal(manifest.license, "Apache-2.0");
   assert.ok(manifest.keywords.includes("magpie-plugin"));
   assert.ok(manifest.files.includes("index.mjs"));
-  // "pairs" is the panel's saved pair table (declared default []); see
-  // pairs.mjs for the options.pairs > pairs.json precedence. "servicePort" is
-  // the hot-save control service (introduced 2026-11-25).
-  assert.deepEqual(manifest.magpie.options, { leadModel: "", workerModel: "", pairs: [], servicePort: 39427 });
+  // "pairs" is the panel's saved pair table (declared default []), the
+  // ONLY option key since 0.23.0: the panel writes it through the host's
+  // native options.set; the legacy leadModel/workerModel/servicePort keys are
+  // gone (see pairs.mjs).
+  assert.deepEqual(manifest.magpie.options, { pairs: [] });
   assert.equal(manifest.magpie.maxConcurrency, 2);
   assert.equal(PROVIDER_MAX_CONCURRENCY, manifest.magpie.maxConcurrency);
   assert.equal(manifest.magpie.name, "Weave");
@@ -101,9 +84,7 @@ test("PROVIDER_WEBSITE matches the root package.json repository URL", () => {
 // ---- config / auth / provider hooks ---------------------------------------
 
 test("plugin config registers weave without injecting a default auto model", async () => {
-  // pairsFeed:false keeps this test off the pairs.js feed write (config()
-  // mirrors the resolved list beside panel.html at runtime).
-  const plugin = await FusionPlugin({ magpie: {}, pairsFeed: false }, {});
+  const plugin = await FusionPlugin({ magpie: {} }, {});
   const config = {};
   await plugin.config(config);
   const provider = config.provider[PROVIDER_ID];

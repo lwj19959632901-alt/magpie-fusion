@@ -139,7 +139,7 @@ export function splitMagpieModelId(modelId) {
   if (!raw) {
     throw fusionError(
       "magpie_model_id_required",
-      "leadModel/workerModel 必须是 Magpie 模型 id（provider/model 或路由组名，如 dumate/kimi-k31）",
+      "lead/worker 必须是 Magpie 模型 id（provider/model 或路由组名，如 dumate/kimi-k31）",
       { got: modelId === null ? "null" : typeof modelId },
     );
   }
@@ -150,7 +150,7 @@ export function splitMagpieModelId(modelId) {
   if (!provider || !model) {
     throw fusionError(
       "magpie_model_id_invalid",
-      `leadModel/workerModel 必须是 provider/model 或路由组名（如 dumate/kimi-k31、opus-anywhere），收到 "${raw}"`,
+      `lead/worker 必须是 provider/model 或路由组名（如 dumate/kimi-k31、opus-anywhere），收到 "${raw}"`,
       { got: raw },
     );
   }

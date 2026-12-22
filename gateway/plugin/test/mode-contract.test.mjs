@@ -1,9 +1,13 @@
-// The 0.22.0 refusal contract through providerFetch: an unconfigured, disabled
-// or unknown call id is an explicit 400 in the caller's dialect — never a
-// fallback to another combo — with x-should-retry: false and no Retry-After,
-// so Magpie passes it to the client without failover and without benching the
-// weave account (a 404 or a "model not found" wording would bench it:
-// yetone/magpie@5674a65 internal/gateway/fallback.go:2809,2826).
+// The refusal contract through providerFetch (0.23.0, native options): an
+// unconfigured, disabled or unknown call id is an explicit 400 in the caller's
+// dialect — never a fallback to another combo — with x-should-retry: false and
+// no Retry-After, so Magpie passes it to the client without failover and
+// without benching the weave account (a 404 or a "model not found" wording
+// would bench it: yetone/magpie@5674a65 internal/gateway/fallback.go:2809,2826).
+// The fixture seeds the plugin through the factory `options` argument — the
+// same object magpie.option() would return live (0.23: options.pairs is the
+// only source of truth; there is no file lane left to break, so the 0.22
+// "unavailable" refusal kind is gone with the hot file).
 //
 // The word-list guard at the bottom pins the reason the messages look the way
 // they do: none of the dialect body variants may match any of Magpie's
@@ -11,44 +15,27 @@
 // the file:line each is defined at).
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 
 import FusionPlugin from "../index.mjs";
-import { MODE_ERROR_CODE, writePairsDocumentAtomic } from "../pairs.mjs";
-
-function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-mode-contract-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
+import { MODE_ERROR_CODE } from "../pairs.mjs";
 
 async function makePlugin(t) {
-  const dir = tempDir(t);
-  const pairsFile = path.join(dir, "pairs.json");
-  writePairsDocumentAtomic(pairsFile, {
-    schemaVersion: 2,
-    hot: true,
-    pairs: [
-      { id: "fusion", lead: "x/a", worker: "x/w" },
-      { id: "swarm", workflow: "swarm", lead: "x/b", worker: "x/w", enabled: false },
-    ],
-  });
   const plugin = await FusionPlugin(
     {
       magpie: { log() {} },
-      pairsFile,
-      pairsFeed: false,
       modelsCatalog: false,
-      controlService: false,
       createEngine: () => ({ respond: async () => new Response("ok"), close() {} }),
     },
-    {},
+    {
+      pairs: [
+        { id: "fusion", lead: "x/a", worker: "x/w" },
+        { id: "swarm", workflow: "swarm", lead: "x/b", worker: "x/w", enabled: false },
+      ],
+    },
   );
   t.after(() => plugin.dispose());
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
-  return { fetch: installed.fetch, pairsFile };
+  return { fetch: installed.fetch };
 }
 
 /** One refusal in each dialect: { dialect -> { status, headers, body } }. */
@@ -111,6 +98,7 @@ test("contract: an unconfigured mode and a disabled mode refuse in every dialect
     const message = assertContract(refusal, dialect);
     assert.match(message, /advisor 模式还没有配置（调用 id weave\/advisor）/, dialect);
     assert.match(message, /已配置的调用 id：fusion/, dialect);
+    assert.match(message, /旧 pairs\.json 与旧选项键不再读取/, dialect);
   }
 
   const disabled = await refuseInAllDialects(fetch, "swarm");
@@ -118,17 +106,6 @@ test("contract: an unconfigured mode and a disabled mode refuse in every dialect
     const message = assertContract(refusal, dialect);
     assert.match(message, /swarm 模式已停用（调用 id weave\/swarm）/, dialect);
     assert.match(message, /已配置的调用 id：fusion/, dialect);
-  }
-});
-
-test("contract: a broken hot file refuses every id with the unavailable wording in every dialect", async (t) => {
-  const { fetch, pairsFile } = await makePlugin(t);
-  fs.writeFileSync(pairsFile, "{ broken", "utf8");
-  const refusals = await refuseInAllDialects(fetch, "fusion");
-  for (const [dialect, refusal] of Object.entries(refusals)) {
-    const message = assertContract(refusal, dialect);
-    assert.match(message, /pairs 配置当前不可用/, dialect);
-    assert.equal(message.includes(pairsFile), false, `${dialect}: no local path in the message`);
   }
 });
 
@@ -187,14 +164,12 @@ const MAGPIE_WORD_LISTS = [
 ];
 
 test("word-list guard: no refusal body variant matches Magpie's failover/bench word lists", async (t) => {
-  const { fetch, pairsFile } = await makePlugin(t);
+  const { fetch } = await makePlugin(t);
   const variants = {
     unknown: await refuseInAllDialects(fetch, "voyager-7"),
     unconfigured: await refuseInAllDialects(fetch, "advisor"),
     disabled: await refuseInAllDialects(fetch, "swarm"),
   };
-  fs.writeFileSync(pairsFile, "{ broken", "utf8");
-  variants.unavailable = await refuseInAllDialects(fetch, "fusion");
 
   const lists = MAGPIE_WORD_LISTS.map(([name, source, pattern]) => ({
     name,

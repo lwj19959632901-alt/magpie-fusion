@@ -1,14 +1,16 @@
 // Lead-failover plugin tests: the engine's effective route list and fuse
 // (createFusionEngine surface, the self-loop sentinel on fallbacks), the
-// per-pair engine cache keying on the RESOLVED route list (0.22.0: the list is
-// the pair's own lead plus its EXPLICIT leadFallbacks — no cross-mode
-// derivation), the engine-level REAL mapping —
+// per-pair engine cache keying on the RESOLVED route list (0.23.0: the list is
+// exactly the pair's own lead — the 0.22 per-pair strategy fields are gone,
+// the resolvers return constants), the engine-level REAL mapping —
 // real gateway/llm.mjs callMessages over an injected fetchImpl, proving that
 // an unreachable/aborted primary surfaces the right llm_* code end to end and
 // that llm_aborted never fails over — and the Lead step budget
-// (config.maxLeadSteps): the E17 deadlock was the hardcoded 8 the pair could
-// not lift, so the cap is pinned at the engine layer AND at the plugin
-// surface (a pair's maxLeadSteps must reach the coordinator config).
+// (config.maxLeadSteps): the E17 deadlock was the hardcoded 8, so the cap is
+// pinned at the engine layer AND at the plugin surface (the constant must
+// reach the coordinator config, and a 0.22 pair field is ignored).
+// 0.23.0 fixtures: the plugin is seeded through a LIVE options cell (the
+// object magpie.option() reads), edited the way the host's options.set would.
 import test, { after, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -49,15 +51,6 @@ function tempDir(t) {
   return dir;
 }
 
-function usePairsFile(t, file) {
-  const previous = process.env.FUSION_PAIRS_FILE;
-  process.env.FUSION_PAIRS_FILE = file;
-  t.after(() => {
-    if (previous === undefined) delete process.env.FUSION_PAIRS_FILE;
-    else process.env.FUSION_PAIRS_FILE = previous;
-  });
-}
-
 function memoryStore() {
   return createGatewayStore({ file: ":memory:" });
 }
@@ -87,12 +80,11 @@ function waitFor(predicate, timeoutMs = 2000) {
 
 // ---- createFusionEngine surface ---------------------------------------------
 
-test("createFusionEngine: the effective route list and the fuse reach the coordinator", () => {
+test("createFusionEngine: the effective route list and the constant fuse reach the coordinator", () => {
   const store = memoryStore();
   const engine = createFusionEngine({
     leadModels: ["dumate/kimi-k31", "glm/glm-4.7", "mini/max-m1"],
     workerModel: "workbuddy/hy4flash",
-    leadTimeoutMs: 240_000,
     store,
     callLlm: async () => ({ content: [] }),
     log: () => {},
@@ -103,15 +95,15 @@ test("createFusionEngine: the effective route list and the fuse reach the coordi
     assert.equal(engine.leadRoute.modelId, "dumate/kimi-k31", "leadRoute stays the primary");
     assert.deepEqual(engine.coordinator.leadRoutes.map((route) => route.modelId), expected);
     assert.equal(engine.coordinator.leadRoute.modelId, "dumate/kimi-k31");
-    assert.equal(engine.leadTimeoutMs, 240_000);
-    assert.equal(engine.coordinator.leadTimeoutMs, 240_000);
+    assert.equal(engine.leadTimeoutMs, 180_000, "the constant fuse (0.23.0: no engine option)");
+    assert.equal(engine.coordinator.leadTimeoutMs, 180_000);
   } finally {
     engine.close();
     store.close();
   }
 });
 
-test("createFusionEngine: one leadModel means one route; the fuse defaults to 180 s and clamps low values up to 5000 ms", () => {
+test("createFusionEngine: one leadModel means one route; the fuse is the 180 s constant", () => {
   const store = memoryStore();
   const single = createFusionEngine({
     leadModel: "dumate/kimi-k31",
@@ -123,21 +115,11 @@ test("createFusionEngine: one leadModel means one route; the fuse defaults to 18
   try {
     assert.equal(single.leadRoutes.length, 1);
     assert.equal(single.leadRoute.modelId, "dumate/kimi-k31");
-    assert.equal(single.leadTimeoutMs, 180_000, "the pair-level default fuse");
+    assert.equal(single.leadTimeoutMs, 180_000, "the constant fuse");
   } finally {
     single.close();
     store.close();
   }
-  const clamped = createFusionEngine({
-    leadModels: ["dumate/kimi-k31"],
-    workerModel: "workbuddy/hy4flash",
-    leadTimeoutMs: 100,
-    store: memoryStore(),
-    callLlm: async () => ({ content: [] }),
-    log: () => {},
-  });
-  assert.equal(clamped.leadTimeoutMs, 5_000);
-  clamped.close();
 });
 
 test("createFusionEngine: a fusion fallback is refused at construction (self-loop sentinel)", () => {
@@ -190,31 +172,29 @@ test("createFusionEngine without any lead model keeps the configuration error", 
 // ---- the engine cache keys on the RESOLVED route list ------------------------
 //
 // The key composition itself (the pair's OWN resolved routes + worker + image
-// flag; another mode's lead change does NOT invalidate it — 0.22.0 removed the
-// cross-mode derivation) is asserted directly in pairs.test.mjs. At the plugin
-// surface the fix from the same batch changed what is observable: a malformed
-// sibling lead is now SKIPPED at load, so it can no longer make an engine
-// rebuild fail. This test pins that contagion fix end to end.
+// flag; another mode's lead change does NOT invalidate it) is asserted
+// directly in pairs.test.mjs. At the plugin surface the fix from the same
+// batch changed what is observable: a malformed sibling lead is now SKIPPED at
+// load, so it can no longer make an engine rebuild fail. This test pins that
+// contagion fix end to end.
 
 test("engine cache: a malformed sibling lead is skipped instead of poisoning this pair", async (t) => {
   const dir = tempDir(t);
-  const file = path.join(dir, "pairs.json");
-  const write = (pairs) =>
-    fs.writeFileSync(file, JSON.stringify({ pairs }), "utf8");
-  write([
-    { id: "fusion", lead: "x/a", worker: "x/w" },
-    { id: "swarm", workflow: "swarm", lead: "x/b", worker: "x/w" },
-  ]);
-  usePairsFile(t, file);
+  // The live options cell: edits below land the way the host's options.set
+  // would, and provider.models() (refreshPairsState(true)) picks them up.
+  const live = {
+    pairs: [
+      { id: "fusion", lead: "x/a", worker: "x/w" },
+      { id: "swarm", workflow: "swarm", lead: "x/b", worker: "x/w" },
+    ],
+  };
   const logLines = [];
-  // pairsFeedFile redirects the pairs.js feed that provider.models() writes
-  // beside panel.html at runtime; the plugin dir must stay untouched.
-  // modelsCatalogFile does the same for the catalog snapshot: never read the
-  // real .generated/models.js, whose windows drift with the live gateway.
+  // modelsCatalogFile points the catalog snapshot at an absent temp path:
+  // never read the real .generated/models.js, whose windows drift with the
+  // live gateway.
   const plugin = await FusionPlugin(
     {
-      magpie: { log: (line) => logLines.push(line) },
-      pairsFeedFile: path.join(dir, "pairs-feed.js"),
+      magpie: { log: (line) => logLines.push(line), option: (_provider, name) => live[name] },
       modelsCatalogFile: path.join(dir, "models.js"),
       createEngine: (options) =>
         createFusionEngine({ ...options, store: memoryStore(), callLlm: markerLlm() }),
@@ -249,13 +229,13 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
   );
 
   // 2) swarm's lead becomes a malformed slash ref. Swarm is SKIPPED at load
-  //    (with a notice); fusion's route list is its own lead only (0.22.0: no
-  //    cross-mode derivation), so fusion keeps serving. Before the fix this
-  //    single bad entry made every derived pair fail to serve.
-  write([
+  //    (with a notice); fusion's route list is its own lead only, so fusion
+  //    keeps serving. Before the fix this single bad entry made every derived
+  //    pair fail to serve.
+  live.pairs = [
     { id: "fusion", lead: "x/a", worker: "x/w" },
     { id: "swarm", workflow: "swarm", lead: "no-slash-b/", worker: "x/w" },
-  ]);
+  ];
   const provider = { models: {} };
   await plugin.provider.models(provider);
   const second = await ask("cache-2");
@@ -268,15 +248,15 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
   );
 
   // 3) Repairing swarm's lead brings it back, and fusion still serves.
-  write([
+  live.pairs = [
     { id: "fusion", lead: "x/a", worker: "x/w" },
     { id: "swarm", workflow: "swarm", lead: "x/b2", worker: "x/w" },
-  ]);
+  ];
   await plugin.provider.models(provider);
   const third = await ask("cache-3");
   assert.equal(third.status, 200);
   assert.equal(responseText(third.body), "fusion-lead-marker");
-  const reloaded = loadPairs({ file });
+  const reloaded = loadPairs({ pairs: live.pairs });
   assert.deepEqual(reloaded.pairs.map((pair) => pair.id), ["fusion", "swarm"]);
 });
 
@@ -285,20 +265,19 @@ test("engine cache: a malformed sibling lead is skipped instead of poisoning thi
 /**
  * A plugin whose engines are built by the REAL createFusionEngine, each build
  * recorded. `input.createEngine` is the test seam, so the build count is the
- * observable for "was this engine rebuilt?".
+ * observable for "was this engine rebuilt?". `live` is the options cell
+ * magpie.option() reads; editPairs flips it and forces the refresh the host's
+ * reload-after-options.set would cause.
  */
 async function retinaPlugin(t, { pairs, catalog }) {
   const dir = tempDir(t);
-  const file = path.join(dir, "pairs.json");
-  fs.writeFileSync(file, JSON.stringify({ pairs }), "utf8");
-  usePairsFile(t, file);
+  const live = { pairs };
   const catalogFile = path.join(dir, "models.js");
   if (catalog) fs.writeFileSync(catalogFile, catalog, "utf8");
   const builds = [];
   const plugin = await FusionPlugin(
     {
-      magpie: { log() {} },
-      pairsFeedFile: path.join(dir, "pairs-feed.js"),
+      magpie: { log() {}, option: (_provider, name) => live[name] },
       modelsCatalogFile: catalogFile,
       createEngine(options) {
         builds.push(options.config ?? null);
@@ -324,7 +303,7 @@ async function retinaPlugin(t, { pairs, catalog }) {
     return { status: res.status, body: await res.json() };
   };
   const editPairs = async (next) => {
-    fs.writeFileSync(file, JSON.stringify({ pairs: next }), "utf8");
+    live.pairs = next;
     await plugin.provider.models({ models: {} });
   };
   return { plugin, builds, ask, editPairs, catalogFile };
@@ -356,16 +335,16 @@ test("(h) engineCacheKey: a pairs edit that does not change modality never retir
   );
 
   // A pairs edit that leaves fusion's lead/worker (hence its modality) alone:
-  // a duplicate fusion row (folds into the fusion slot and is dropped).
-  // refreshPairsState -> retireReplacedEngines runs here.
+  // an extra hand-edited row the admission rule drops. The options signature
+  // changes, refreshPairsState -> retireReplacedEngines runs here.
   await editPairs([...RETINA_PAIRS, { id: "extra", lead: "x/text-lead", worker: "x/text-lead" }]);
   assert.equal((await ask("retina-h-2", "fusion")).status, 200);
   assert.equal(builds.length, 1, "no rebuild: both call sites agreed the flag is still true");
 
-  // Changing the OTHER mode's fields (worker, maxLeadSteps, workerTools): same.
+  // Changing the OTHER mode's worker: same.
   await editPairs([
     { id: "fusion", lead: "x/text-lead", worker: "x/vision-worker" },
-    { id: "swarm", workflow: "swarm", lead: "x/vision-worker", worker: "x/text-lead", maxLeadSteps: 4, workerTools: ["Read"] },
+    { id: "swarm", workflow: "swarm", lead: "x/vision-worker", worker: "x/other-worker" },
   ]);
   assert.equal((await ask("retina-h-3", "fusion")).status, 200);
   assert.equal(builds.length, 1, "still no rebuild for fusion");
@@ -400,18 +379,35 @@ test("(h) engineCacheKey: a modality flip in the catalog rebuilds the engine wit
   await plugin.dispose();
 });
 
-test("(i) leadContextBudgetBytes: a configured 0 (off) reaches the coordinator config", async (t) => {
-  // 0 is the aging off switch: a truthiness bug in the plumbing would drop it
-  // and silently restore the 1 MB default. Unset pairs are covered by (h):
-  // their config object keeps the pre-aging shape (the coordinator's own
-  // default applies), so an explicit 0 is the case that must be forwarded.
+test("(i) the 0.22 strategy fields are ignored: the coordinator config carries the constants only", async (t) => {
+  // 0.23.0 removed the per-pair strategy fields (leadContextBudgetBytes and
+  // friends). A hand-edited row still carrying them is read exactly like one
+  // without: the config object keeps the constant-driven shape (the
+  // coordinator's own 1 MB default applies for the aging budget), and the
+  // engine cache key is the same as the clean pair's.
   const { plugin, builds, ask } = await retinaPlugin(t, {
-    pairs: [{ id: "fusion", lead: "x/text-lead", worker: "x/vision-worker", leadContextBudgetBytes: 0 }],
+    pairs: [
+      {
+        id: "fusion",
+        lead: "x/text-lead",
+        worker: "x/vision-worker",
+        leadContextBudgetBytes: 0,
+        leadTimeoutMs: 5_000,
+        leadCooldownMs: 0,
+        maxLeadSteps: 2,
+        leadTools: ["Read"],
+        workerTools: ["Write"],
+      },
+    ],
     catalog: null,
   });
   assert.equal((await ask("aging-config-1", "fusion")).status, 200);
   assert.equal(builds.length, 1);
-  assert.equal(builds[0].leadContextBudgetBytes, 0);
+  assert.deepEqual(
+    builds[0],
+    { maxLeadSteps: 8, leadTools: null, workerTools: null, imageForward: false, leadCooldownMs: 60_000 },
+    "the legacy fields never reach the coordinator config (no leadContextBudgetBytes key; the constants do)",
+  );
   await plugin.dispose();
 });
 
@@ -737,15 +733,11 @@ test("engine level: a non-numeric or out-of-range config.maxLeadSteps keeps the 
   }
 });
 
-test("plugin surface: a pair's maxLeadSteps reaches the engine config (ensureEngine wiring)", async (t) => {
+test("plugin surface: the constant step budget reaches the engine config; a 0.22 pair field is ignored", async (t) => {
   const dir = tempDir(t);
-  const file = path.join(dir, "pairs.json");
-  fs.writeFileSync(
-    file,
-    JSON.stringify({ pairs: [{ id: "fusion", lead: "x/a", worker: "x/w", maxLeadSteps: 2 }] }),
-    "utf8",
-  );
-  usePairsFile(t, file);
+  // The row still carries the 0.22 maxLeadSteps field: 0.23.0 ignores it, so
+  // the constant 8 (pairs.mjs DEFAULT_MAX_LEAD_STEPS, via ensureEngine's
+  // config) must cap the loop — not the field's 2.
   // input.engineOptions is the test seam for createFusionEngine options; the
   // pair-derived config must still flow when only store/callLlm are injected.
   const leadCalls = [];
@@ -763,13 +755,12 @@ test("plugin surface: a pair's maxLeadSteps reaches the engine config (ensureEng
   const plugin = await FusionPlugin(
     {
       magpie: { log: () => {} },
-      pairsFeedFile: path.join(dir, "pairs-feed.js"),
       // Isolated catalog snapshot: the real .generated/models.js must not leak
       // live gateway windows into this test.
       modelsCatalogFile: path.join(dir, "models.js"),
       engineOptions: { store, callLlm },
     },
-    {},
+    { pairs: [{ id: "fusion", lead: "x/a", worker: "x/w", maxLeadSteps: 2 }] },
   );
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const response = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
@@ -779,8 +770,8 @@ test("plugin surface: a pair's maxLeadSteps reaches the engine config (ensureEng
   });
   assert.equal(response.status, 200);
   const text = responseText(await response.json());
-  assert.match(text, /Lead 内部循环达到 2 步上限，本轮暂停/);
-  assert.equal(leadCalls.length, 2, "the PAIR's budget (not the 8 default) capped the loop");
+  assert.match(text, /Lead 内部循环达到 8 步上限，本轮暂停/);
+  assert.equal(leadCalls.length, 8, "the CONSTANT budget capped the loop — the 0.22 field's 2 was ignored");
   const task = store.listTasks(1)[0];
   assert.equal(task.phase, "PAUSED");
   const paused = store.listEvents(task.taskId, 50).find((event) => event.type === "task/paused");

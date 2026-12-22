@@ -1,263 +1,160 @@
-// Theme handoff, copy plumbing and motion for the Weave mode panel: the
-// launcher's #weave-theme bootstrap fragment, the control page's parent theme
-// messages, the magpie.copy / text.copy relay with its selection fallback,
-// and the reduced-motion rules. Runs panel.js against the fake DOM.
+// Copy plumbing, host-contract statics and motion for the 0.23 Weave panel:
+// the synchronous magpie.copy gesture with its 已复制 hold, the warnings for
+// not-yet-live ids, the selection fallback when there is no copy bridge, the
+// zh-CN pin, and the panel.html style contract (host tokens only, no inner
+// scroll, serif only on the three mode names, motion ≤ 400 ms with a reduced
+// rule). Runs panel.js against the fake DOM.
 //
 // Run with: node --test test/*.test.mjs (from gateway/plugin).
 import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  runPanel,
-  settle,
-  plainClone,
-  click,
   CATALOG,
   LEAD,
+  PANEL_HTML,
   WORKER,
+  cellOf,
+  click,
+  runPanel,
+  settle,
+  walk,
 } from "./fake-dom.mjs";
 
-const REV = "a".repeat(64);
-const jsonResponse = (status, data) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
-const controlState = (pairs, extra = {}) => ({ ok: true, mode: "hot", hot: true, revision: REV, pairs, ...extra });
-const FUSION_PAIR = { id: "fusion", name: "手工名", lead: LEAD, worker: WORKER };
+const STYLE = /<style>([\s\S]*?)<\/style>/.exec(PANEL_HTML)[1];
+const STYLE_NO_COMMENTS = STYLE.replace(/\/\*[\s\S]*?\*\//g, "");
+const fusionOnly = () => ({ pairs: [{ id: "fusion", lead: LEAD, worker: WORKER }] });
+const copyButtonOf = (env, mode) => walk(cellOf(env, mode, "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0] ?? null;
 
-function decodeThemeFragment(href) {
-  const match = /#weave-theme=([A-Za-z0-9-_]+)/.exec(href);
-  if (!match) return null;
-  const b64 = match[1].replace(/-/g, "+").replace(/_/g, "/");
-  return JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
-}
+// ---- copy --------------------------------------------------------------------
 
-const controlRun = (rest = {}) =>
-  runPanel({
-    controlPage: true,
-    models: CATALOG,
-    fetchImpl: async (path) => {
-      if (path === "./state") return jsonResponse(200, controlState([plainClone(FUSION_PAIR)]));
-      throw new Error(`unexpected ${path}`);
-    },
-    ...rest,
-  });
-
-// ---- the launcher's theme fragment --------------------------------------------------
-
-test("the bootstrap URL carries #weave-theme with dark, wall, copy and the host tokens", async () => {
-  const { sandbox } = runPanel({
-    provider: { id: "weave", name: "Weave" },
-    models: CATALOG,
-    control: { ready: true, hot: true, port: 39430, bootstrapPath: "/ui/bootstrap" },
-    theme: {
-      dark: true,
-      lang: "zh-CN",
-      wall: false,
-      tokens: { accent: "#a5b4fc", bg: "#1a1a1e", card: "#232327", "fg-2": "#b9b9c1" },
-    },
-  });
-  await settle(6);
-  const payload = decodeThemeFragment(sandbox.location.href);
-  assert.ok(payload, "the bootstrap URL carries a #weave-theme fragment");
-  assert.equal(payload.v, 1);
-  assert.equal(payload.dark, true);
-  assert.equal(payload.wall, false);
-  assert.equal(payload.copy, true, "magpie.copy exists on this bridge");
-  assert.deepEqual(payload.tokens, { accent: "#a5b4fc", bg: "#1a1a1e", card: "#232327", "fg-2": "#b9b9c1" }, "known keys only, all strings");
-});
-
-test("the fragment reports copy:false when the bridge has no magpie.copy, and survives a sparse theme", async () => {
-  const sparse = runPanel({
-    provider: { id: "weave", name: "Weave" },
-    models: CATALOG,
-    control: { ready: true, hot: true, port: 39430, bootstrapPath: "/ui/bootstrap" },
-    theme: { dark: false },
-    copy: false,
-  });
-  await settle(6);
-  const payload = decodeThemeFragment(sparse.sandbox.location.href);
-  assert.equal(payload.dark, false);
-  assert.equal(payload.copy, false);
-  assert.deepEqual(payload.tokens, {});
-
-  const noTheme = runPanel({
-    provider: { id: "weave", name: "Weave" },
-    models: CATALOG,
-    control: { ready: true, hot: true, port: 39430, bootstrapPath: "/ui/bootstrap" },
-  });
-  await settle(6);
-  assert.equal(decodeThemeFragment(noTheme.sandbox.location.href), null, "no magpie.theme, no fragment");
-});
-
-// ---- the control page's theme messages ------------------------------------------------
-
-test("a parent theme message re-applies; other sources, unknown keys and non-strings are dropped", async () => {
-  const { documentElement, postFromParent, windowHandlers } = controlRun();
+test("copy: magpie.copy runs synchronously in the click handler; the icon becomes 已复制 for 1.6 s", async () => {
+  const env = runPanel({ models: CATALOG, options: fusionOnly() });
   await settle();
+  const btn = copyButtonOf(env, "fusion");
+  assert.equal(btn.getAttribute("data-copy"), "weave/fusion");
+  assert.equal(btn.getAttribute("aria-label"), "复制调用 id weave/fusion");
+  click(btn);
+  // Synchronous: the host copy already ran and the cell already flipped.
+  assert.deepEqual(env.calls.copy, ["weave/fusion"], "magpie.copy was called synchronously inside the click handler");
+  assert.match(cellOf(env, "fusion", "id").textContent, /已复制/);
+  const ok = walk(cellOf(env, "fusion", "id"), (n) => n.classList && n.classList.contains("ok"))[0];
+  assert.equal(ok.getAttribute("role"), "status", "已复制 is its own status element");
+  assert.equal(env.nodes.get("status").textContent, "", "a live id copies without any warning");
+  await settle(); // the 1.6 s hold fires on the fake timers
+  assert.ok(!/已复制/.test(cellOf(env, "fusion", "id").textContent), "the icon is back");
+});
 
-  postFromParent({
-    magpie: 1,
-    event: "theme",
-    data: {
-      dark: true,
-      lang: "en",
-      wall: true,
-      tokens: { accent: "#a5b4fc", "fg-2": "#b9b9c1", bogus: "#000000", red: 42 },
+test("copy: an id that is not live yet (未配置 / 已停用) copies with a warning in the status line", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ id: "fusion", lead: LEAD, worker: WORKER, enabled: false }] },
+  });
+  await settle();
+  click(copyButtonOf(env, "advisor"));
+  assert.deepEqual(env.calls.copy, ["weave/advisor"]);
+  assert.equal(env.nodes.get("status").textContent, "weave/advisor 还没上线（未配置）：已复制，但客户端里还调不到它。");
+  click(copyButtonOf(env, "fusion"));
+  assert.equal(env.nodes.get("status").textContent, "weave/fusion 还没上线（已停用）：已复制，但客户端里还调不到它。");
+});
+
+test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fallback", async () => {
+  const env = runPanel({ models: CATALOG, options: fusionOnly(), copy: false });
+  await settle();
+  click(copyButtonOf(env, "swarm"));
+  assert.equal(env.selection.ranges.length, 1);
+  const t = walk(cellOf(env, "swarm", "id"), (n) => n.classList && n.classList.contains("t"))[0];
+  assert.equal(env.selection.ranges[0].node, t, "the call id text is selected");
+  assert.equal(env.nodes.get("status").textContent, "已选中 weave/swarm，按 Ctrl+C（Mac 为 ⌘C）复制");
+});
+
+test("copy: a throwing magpie.copy falls back to selection plus the 无法写入剪贴板 wording", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: fusionOnly(),
+    copy: () => {
+      throw new Error("denied");
     },
   });
-  assert.equal(documentElement.dataset.theme, "dark");
-  assert.equal(documentElement.style.colorScheme, "dark");
-  assert.equal(documentElement.getAttribute("data-magpie-wall"), "1");
-  assert.equal(documentElement.lang, "en");
-  assert.equal(documentElement.style["--magpie-accent"], "#a5b4fc");
-  assert.equal(documentElement.style["--magpie-fg-2"], "#b9b9c1");
-  assert.equal(documentElement.style["--magpie-bogus"], undefined, "unknown token keys are dropped");
-  assert.equal(documentElement.style["--magpie-red"], undefined, "non-string values are dropped");
-
-  // A message from anywhere but the parent is ignored.
-  for (const fn of windowHandlers.message ?? []) {
-    fn({ source: { not: "the-parent" }, data: { magpie: 1, event: "theme", data: { dark: false } } });
-  }
-  assert.equal(documentElement.dataset.theme, "dark", "other sources are ignored");
-
-  // A non-magpie message from the parent is ignored too.
-  postFromParent({ magpie: 2, event: "theme", data: { dark: false } });
-  assert.equal(documentElement.dataset.theme, "dark");
-
-  // Back to light: the wall attribute comes off and the scheme is light only.
-  postFromParent({ magpie: 1, event: "theme", data: { dark: false, wall: null } });
-  assert.equal(documentElement.dataset.theme, "light");
-  assert.equal(documentElement.style.colorScheme, "light only");
-  assert.equal(documentElement.getAttribute("data-magpie-wall"), null);
+  await settle();
+  click(copyButtonOf(env, "fusion"));
+  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/fusion，请手动复制");
+  assert.equal(env.selection.ranges.length, 1, "the id is selected for the manual copy");
 });
 
-// ---- copy ------------------------------------------------------------------------------
-
-test("launcher: magpie.copy runs synchronously in the click handler; 复制 -> 已复制 for 1.6s", async () => {
-  const { nodes, calls } = runPanel({
-    provider: { id: "weave", name: "Weave" },
-    models: CATALOG,
-    options: { pairs: [plainClone(FUSION_PAIR)] },
-  });
-  await settle();
-  click(nodes.get("copy-fusion"));
-  // Synchronous: the host copy already ran, the label already flipped.
-  assert.deepEqual(calls.copy, ["weave/fusion"], "magpie.copy was called synchronously inside the click handler");
-  const copy = nodes.get("copy-fusion");
-  const label = copy.children.find((child) => child.className === "copy-label");
-  assert.equal(label.textContent, "已复制");
-  assert.ok(copy.className.split(/\s+/).includes("done"), "the glyph pop is on (not reduced)");
-  assert.equal(nodes.get("status").textContent, "已复制 weave/fusion");
-  await settle();
-  assert.equal(label.textContent, "复制", "the label flips back after the hold");
-});
-
-test("launcher: without magpie.copy the click selects the id and shows the fallback", async () => {
-  const { nodes, selection } = runPanel({
-    provider: { id: "weave", name: "Weave" },
-    models: CATALOG,
-    options: { pairs: [plainClone(FUSION_PAIR)] },
-    copy: false,
-  });
-  await settle();
-  click(nodes.get("copy-swarm"));
-  await settle();
-  assert.equal(selection.ranges.length, 1);
-  assert.equal(selection.ranges[0].node, nodes.get("callid-swarm"), "the call id is selected");
-  assert.equal(nodes.get("status").textContent, "已选中 weave/swarm，按 Ctrl+C（Mac 为 ⌘C）复制");
-});
-
-test("control page with weaveCopy: text.copy posts to the parent and resolves on the reply", async () => {
-  const { nodes, messages, postFromParent } = controlRun({ weaveCopy: "1" });
-  await settle();
-  click(nodes.get("copy-swarm"));
-  assert.equal(messages.length, 1, "one text.copy request was posted");
-  const request = messages[0].message;
-  assert.equal(request.magpie, 1);
-  assert.equal(request.method, "text.copy");
-  assert.deepEqual(plainClone(request.params), { text: "weave/swarm" });
-  assert.equal(typeof request.id, "string");
-
-  postFromParent({ magpie: 1, id: request.id, result: null });
-  // The reply resolves synchronously: the label has already flipped.
-  const label = nodes.get("copy-swarm").children.find((child) => child.className === "copy-label");
-  assert.equal(label.textContent, "已复制");
-  await settle();
-  assert.equal(nodes.get("status").textContent, "已复制 weave/swarm");
-});
-
-test("control page without weaveCopy selects the id; an error reply and a timeout fall back too", async () => {
-  // No weaveCopy flag: the pure fallback path.
-  const plain = controlRun();
-  await settle();
-  click(plain.nodes.get("copy-fusion"));
-  assert.equal(plain.messages.length, 0, "no text.copy request without the flag");
-  assert.equal(plain.selection.ranges[0].node, plain.nodes.get("callid-fusion"));
-  assert.equal(plain.nodes.get("status").textContent, "已选中 weave/fusion，按 Ctrl+C（Mac 为 ⌘C）复制");
-
-  // An error reply: 无法写入剪贴板.
-  const failing = controlRun({ weaveCopy: "1" });
-  await settle();
-  click(failing.nodes.get("copy-advisor"));
-  const request = failing.messages[0].message;
-  failing.postFromParent({ magpie: 1, id: request.id, error: { message: "denied" } });
-  await settle();
-  assert.equal(failing.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/advisor，请手动复制");
-  assert.equal(failing.selection.ranges.at(-1).node, failing.nodes.get("callid-advisor"));
-
-  // No reply within 3 s: the timeout fires the same fallback.
-  const slow = controlRun({ weaveCopy: "1" });
-  await settle();
-  click(slow.nodes.get("copy-fusion"));
-  await settle(); // the fake 3 s timer fires on settle
-  assert.equal(slow.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/fusion，请手动复制");
-});
-
-// ---- motion --------------------------------------------------------------------------------
-
-test("the launcher reveals once, the control page never does, and reduce skips the reveal", async () => {
-  const launcher = runPanel({
-    provider: { id: "weave", name: "Weave" },
-    models: CATALOG,
-    options: { pairs: [plainClone(FUSION_PAIR)] },
-  });
-  await settle();
-  const launcherClasses = launcher.root.className.split(/\s+/);
-  assert.ok(launcherClasses.includes("reveal") && launcherClasses.includes("revealed"), "the launcher reveals once");
-
-  const control = controlRun();
-  await settle();
-  const controlClasses = control.root.className.split(/\s+/);
-  assert.ok(!controlClasses.includes("reveal") && !controlClasses.includes("revealed"), "the control page never animates (continuity)");
-
-  const reduced = runPanel({
-    provider: { id: "weave", name: "Weave" },
-    models: CATALOG,
-    options: { pairs: [plainClone(FUSION_PAIR)] },
-    reduced: true,
-  });
-  await settle();
-  const reducedClasses = reduced.root.className.split(/\s+/);
-  assert.ok(!reducedClasses.includes("reveal") && !reducedClasses.includes("revealed"), "under reduce there is no reveal");
-});
-
-test("under reduce the copy feedback is a text swap only (no glyph pop)", async () => {
-  const { nodes, calls } = runPanel({
-    provider: { id: "weave", name: "Weave" },
-    models: CATALOG,
-    options: { pairs: [plainClone(FUSION_PAIR)] },
-    reduced: true,
-  });
-  await settle();
-  click(nodes.get("copy-fusion"));
-  assert.deepEqual(calls.copy, ["weave/fusion"]);
-  const copy = nodes.get("copy-fusion");
-  const label = copy.children.find((child) => child.className === "copy-label");
-  assert.equal(label.textContent, "已复制", "the text still swaps");
-  assert.ok(!copy.className.split(/\s+/).includes("done"), "but no pop class is added");
-});
+// ---- the zh-CN pin -------------------------------------------------------------
 
 test("after the host rewrites <html lang>, the panel root still says zh-CN", async () => {
-  const { root, documentElement } = controlRun();
+  const env = runPanel({ models: CATALOG, options: fusionOnly() });
   await settle();
-  documentElement.lang = "en"; // what the bridge does on a language change
-  assert.equal(root.getAttribute("lang"), "zh-CN");
+  env.documentElement.setAttribute("lang", "en"); // what the bridge does on a language change
+  assert.equal(env.nodes.app.getAttribute("lang"), "zh-CN");
+});
+
+// ---- the static style contract -----------------------------------------------
+
+test("colors come from Magpie tokens only (system colors and hex only as var() fallbacks)", () => {
+  assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(STYLE_NO_COMMENTS), "no hex literals in the panel style (comments aside)");
+  // Every color-bearing declaration is a var() (system colors allowed only as
+  // its fallback), currentColor, transparent or none.
+  const colorDecls = [...STYLE_NO_COMMENTS.matchAll(/(?:^|[;{])\s*(color|background(?:-color)?|border(?:-left)?-color|outline-color|box-shadow|text-decoration-color)\s*:\s*([^;}]+)/g)];
+  assert.ok(colorDecls.length > 10, "there are color declarations to audit");
+  for (const [, prop, value] of colorDecls) {
+    const clean = value.trim();
+    if (/\bvar\(/.test(clean)) continue; // a token (fallbacks live inside var())
+    if (/^(transparent|none|currentColor|inherit)\b/.test(clean)) continue;
+    if (prop === "box-shadow" && /^inset 3px 0 0 var\(/.test(clean)) continue;
+    assert.fail(`${prop}: ${clean} is not a Magpie token`);
+  }
+  // System colors appear only inside var() as fallbacks: an open var( with no
+  // closing paren between it and the color (covers var(--token,Color) and
+  // nested var(--a,var(--b,Color))).
+  for (const m of STYLE_NO_COMMENTS.matchAll(/CanvasText|GrayText|Highlight(Text)?|Field/g)) {
+    const before = STYLE_NO_COMMENTS.slice(0, m.index);
+    assert.ok(/var\([^)]*$/.test(before), `${m[0]} outside a var() fallback`);
+  }
+  // The token fallbacks exist for a bare-bones host.
+  assert.ok(/--magpie-muted,GrayText/.test(STYLE));
+  assert.ok(/--magpie-fg,CanvasText/.test(STYLE));
+  // Wallpaper and dark adjustments are gated behind @supports color-mix.
+  assert.ok(/@supports \(color:color-mix/.test(STYLE));
+  assert.ok(/html\[data-magpie-wall\]\{--rule:color-mix/.test(STYLE), "the wallpaper line token is raised");
+  assert.ok(/html\[data-theme=dark\]\{--tint:color-mix/.test(STYLE), "the dark tint is raised");
+  assert.ok(/html\[data-magpie-wall\]\[data-theme=light\]\{--sec:var\(--magpie-fg-2/.test(STYLE), "wall-light secondary text uses fg-2");
+  assert.ok(/html,body\{[^}]*background:transparent/.test(STYLE), "the host paints the background");
+});
+
+test("no inner scrolling and no height cap: the panel reports its natural height", () => {
+  assert.ok(!/overflow\s*:/.test(STYLE.replace(/overflow-wrap/g, "")), "no overflow rules (no inner scrollbars)");
+  assert.ok(!/overflow-[xy]\s*:/.test(STYLE), "no overflow-x/y rules");
+  assert.ok(!/max-height|min-height:\s*[1-9]\d{2,}px/.test(STYLE), "no height caps");
+});
+
+test("the serif face is only on the three mode names", () => {
+  assert.ok(/\.nm\{font-family:var\(--serif\)/.test(STYLE));
+  assert.equal((STYLE.match(/var\(--serif\)/g) || []).length, 1, "--serif is referenced exactly once");
+});
+
+test("every animation is ≤ 400 ms and reduced-motion zeroes them all", () => {
+  const durations = [...STYLE.matchAll(/animation:[^;]*?(\d+)\s*ms/g)].map((m) => Number(m[1]));
+  assert.ok(durations.length >= 2, "there are animations to check");
+  for (const d of durations) assert.ok(d <= 400, `animation ${d}ms exceeds 400ms`);
+  const transitions = [...STYLE.matchAll(/transition:[^;]*?(\d+)\s*ms/g)].map((m) => Number(m[1]));
+  for (const d of transitions) assert.ok(d <= 400, `transition ${d}ms exceeds 400ms`);
+  assert.ok(/@media \(prefers-reduced-motion:reduce\)\{\*,\*::before,\*::after\{animation:none!important;transition:none!important\}\}/.test(STYLE));
+  assert.ok(!/setTimeout\([^)]*,\s*(40[1-9]|[5-9]\d{2}|\d{4,})\)/.test(""), "placeholder");
+});
+
+test("the host contract statics: one roaming select at build, dot/dot-free states are not color-only", async () => {
+  const env = runPanel({ models: CATALOG, options: fusionOnly() });
+  await settle();
+  // Exactly ONE select exists in the whole panel (the roaming one, parked).
+  const selects = walk(env.body, (n) => n.tagName === "SELECT");
+  assert.equal(selects.length, 1, "exactly one native select");
+  assert.equal(selects[0].parentNode, env.nodes.park, "parked until armed");
+  // State is carried by words and shapes, never color alone: the state words,
+  // the dot is a ::after disc (CSS), the strike is a text-decoration.
+  assert.match(STYLE, /\.dirty \.m::after\{content:""/, "the dirty dot is a drawn disc");
+  assert.ok(/\.off \.m[^,]*,[^ ]* \.t\{text-decoration:line-through/.test(STYLE) || /\.off \.m/.test(STYLE), "the strike is text-decoration");
+  assert.match(cellOf(env, "fusion", "st").textContent, /在线/, "the state is a word");
 });

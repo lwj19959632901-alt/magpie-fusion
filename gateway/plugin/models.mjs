@@ -56,7 +56,7 @@
 //     stable and an unchanged catalog is never rewritten (the panel is a live
 //     worktree file; needless writes churn git status and mtime),
 //   - failure of any kind is a log line, never a throw: the panel then falls
-//     back to two text inputs.
+//     back to a hand-typed input.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -275,7 +275,7 @@ export function writeModelsFile(file, content, { fsImpl = fs } = {}) {
 /** Per-fsImpl snapshot cache keyed by resolved path: { stamp, value }. */
 const snapshotCaches = new WeakMap();
 
-/** Same identity tuple as pairs.mjs revisionStamp (mtime/ctime/birthtime/size/ino/dev). */
+/** The stat identity tuple (mtime/ctime/birthtime/size/ino/dev): a same-size in-place write changes it. */
 function snapshotStamp(stat) {
   return `${stat.mtimeMs}\n${stat.ctimeMs}\n${stat.birthtimeMs}\n${stat.size}\n${stat.ino}\n${stat.dev}`;
 }

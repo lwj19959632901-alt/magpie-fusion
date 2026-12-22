@@ -1,6 +1,8 @@
 // Plugin lifecycle / leak tests: engine.close() must always close its store,
 // and plugin.dispose() must close every cached engine (including retired ones
 // still draining) exactly once without letting one failure skip the others.
+// 0.23.0: the fixtures seed the plugin through a LIVE options cell (the object
+// magpie.option() reads), the same shape the host's options.set persists.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -9,7 +11,6 @@ import path from "node:path";
 
 import FusionPlugin from "../index.mjs";
 import { createFusionEngine } from "../engine.mjs";
-import { writePairsDocumentAtomic } from "../pairs.mjs";
 import { currentMagpieSession } from "../routes.mjs";
 
 const LEAD = "dumate/kimi-k31";
@@ -21,29 +22,28 @@ function tempDir(t) {
   return dir;
 }
 
-function hotDoc(lead = LEAD, worker = WORKER, extra = []) {
-  return { schemaVersion: 2, hot: true, pairs: [{ id: "fusion", lead, worker }, ...extra] };
+function pairsDoc(lead = LEAD, worker = WORKER, extra = []) {
+  return [{ id: "fusion", lead, worker }, ...extra];
 }
 
-async function makePlugin(t, { createEngine, pairs = hotDoc(), input = {} } = {}) {
+async function makePlugin(t, { createEngine, pairs = pairsDoc(), input = {} } = {}) {
   const dir = tempDir(t);
-  const pairsFile = path.join(dir, "pairs.json");
-  writePairsDocumentAtomic(pairsFile, pairs);
+  // The live options cell: magpie.option() reads it, and tests flip it the way
+  // the host's options.set would.
+  const live = { pairs };
+  const magpie = { log() {}, option: (_provider, name) => live[name], ...(input.magpie ?? {}) };
   const plugin = await FusionPlugin(
     {
-      magpie: { log() {} },
-      pairsFile,
-      pairsFeedFile: path.join(dir, "pairs.js"),
+      ...input,
+      magpie,
       modelsCatalogFile: path.join(dir, "models.js"),
       modelsCatalog: false,
-      controlService: false,
       ...(createEngine ? { createEngine } : {}),
-      ...input,
     },
     {},
   );
   t.after(() => plugin.dispose());
-  return { dir, pairsFile, plugin };
+  return { dir, live, plugin };
 }
 
 async function installedFetch(plugin) {
@@ -132,7 +132,7 @@ test("engine.close(): healthy coordinator reaches store.close()", () => {
 test("dispose: closes every cached engine once, in parallel-safe order, and is idempotent", async (t) => {
   const closes = new Map();
   const { plugin } = await makePlugin(t, {
-    pairs: hotDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
+    pairs: pairsDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
     createEngine(options) {
       const id = options.leadModels[0];
       closes.set(id, 0);
@@ -160,7 +160,7 @@ test("dispose: closes every cached engine once, in parallel-safe order, and is i
 test("dispose: one engine.close() throwing does not prevent the others from closing", async (t) => {
   const closed = [];
   const { plugin } = await makePlugin(t, {
-    pairs: hotDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
+    pairs: pairsDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
     createEngine(options) {
       const id = options.leadModels[0];
       return {
@@ -184,7 +184,7 @@ test("dispose: one engine.close() throwing does not prevent the others from clos
 test("dispose: closes retired engines still draining even after a newer generation replaced the cache entry", async (t) => {
   const closes = new Map();
   let generation = 0;
-  const { plugin, pairsFile } = await makePlugin(t, {
+  const { plugin, live } = await makePlugin(t, {
     createEngine() {
       generation += 1;
       const gen = generation;
@@ -207,8 +207,10 @@ test("dispose: closes retired engines still draining even after a newer generati
   assert.equal(active.status, 200);
   assert.equal(generation, 1);
 
-  // New generation replaces the cache entry while gen 1 is still draining.
-  writePairsDocumentAtomic(pairsFile, hotDoc("p/new-lead", "p/new-worker"));
+  // New generation replaces the cache entry while gen 1 is still draining:
+  // the host's options.set lands in the live cell, and fusion is a KNOWN id,
+  // so the next request's signature check refreshes immediately.
+  live.pairs = pairsDoc("p/new-lead", "p/new-worker");
   const next = await ask(fetchImpl, "fusion");
   assert.equal(await next.text(), "new");
   assert.equal(generation, 2);
@@ -247,7 +249,7 @@ test("routing load: reports per-model concurrency percentage while responses are
   const reports = [];
   const streams = [];
   const { plugin } = await makePlugin(t, {
-    pairs: hotDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
+    pairs: pairsDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
     input: {
       magpie: {
         log() {},

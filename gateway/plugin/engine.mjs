@@ -331,8 +331,9 @@ function isPlainObject(value) {
  *   leadModels                the effective lead route list, [primary, ...fallbacks]
  *                             (pairs.mjs resolveLeadRoutes); leadModel alone
  *                             means a single-route list
- *   leadTimeoutMs             per-call fuse for lead calls (default: the
- *                             180 s pair default, clamped 5000-600000)
+ *   leadTimeoutMs             (gone in 0.23.0) the per-call lead fuse is the
+ *                             constant pairs.mjs resolveLeadTimeoutMs (180 s);
+ *                             no engine or pair option overrides it anymore
  *   dataDir / dbFile          explicit data locations (tests, overrides)
  *   telemetry                 opt in to local usage/worker_calls/receipts rows
  *                             (default false; task/session persistence stays on)
@@ -384,7 +385,7 @@ export function createFusionEngine(options = {}) {
   const leadRoutes = (leadModels.length ? leadModels : [primaryLeadModel]).map((modelId) =>
     resolveMagpieRoute(modelId, { role: "lead" }),
   );
-  const leadTimeoutMs = resolveLeadTimeoutMs({ leadTimeoutMs: options.leadTimeoutMs });
+  const leadTimeoutMs = resolveLeadTimeoutMs();
   const workerRole = workflow === "advisor" ? "advisor" : "worker";
   const workerRoute = resolveMagpieRoute(options.workerModel ?? primaryLeadModel, { role: workerRole });
   const verifierModelId =
