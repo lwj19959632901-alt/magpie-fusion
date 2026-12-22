@@ -18,6 +18,7 @@ import {
   leadToolsFor,
   normalizeQuote,
   normalizeRequirements,
+  renderLeadExploration,
   waitInfo,
   workerFace,
   workerToolsFor,
@@ -299,6 +300,91 @@ test("work order freezes user requirements as user-provenance constraints", () =
   assert.match(brief, /node --test/);
 });
 
+test("renderLeadExploration renders the Lead's read-only exploration, skips user texts and fusion traffic, keeps the newest", () => {
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "用户的原话不进探索轨迹" }] },
+    {
+      role: "assistant",
+      content: [
+        { type: "text", text: "我先看看 index.mjs 的现状。" },
+        { type: "tool_use", id: "toolu_lead_read_1", name: "Read", input: { path: "index.mjs" } },
+      ],
+    },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_lead_read_1", content: "export const hello = 1" }] },
+    {
+      role: "assistant",
+      content: [
+        { type: "text", text: "看过了，交给 Worker 改。" },
+        { type: "tool_use", id: "toolu_lead_delegate_1", name: "fusion_delegate", input: { goal: "g", brief: "b" } },
+      ],
+    },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_lead_delegate_1", content: "{\"status\":\"blocked\"}" }] },
+  ];
+  const trace = renderLeadExploration(messages);
+  assert.match(trace, /我先看看 index\.mjs 的现状。/);
+  assert.match(trace, /Lead tool Read/);
+  assert.match(trace, /index\.mjs/);
+  assert.match(trace, /export const hello = 1/);
+  assert.match(trace, /看过了，交给 Worker 改。/);
+  assert.equal(trace.includes("用户的原话不进探索轨迹"), false, "user texts belong to the original section");
+  assert.equal(trace.includes("fusion_delegate"), false, "gateway-internal tool calls are not exploration");
+  assert.equal(trace.includes("blocked"), false, "internal tool results never render");
+  assert.equal(renderLeadExploration([{ role: "user", content: [{ type: "text", text: "hi" }] }]), "");
+  assert.equal(renderLeadExploration([]), "");
+  // Budget: the newest exploration survives, the oldest is dropped with a marker.
+  const many = [];
+  for (let index = 0; index < 40; index += 1) {
+    many.push({
+      role: "assistant",
+      content: [{ type: "tool_use", id: `t${index}`, name: "Read", input: { path: `f${index}.mjs` } }],
+    });
+    many.push({
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: `t${index}`, content: `result-${index} ` + "x".repeat(500) }],
+    });
+  }
+  const capped = renderLeadExploration(many, { budgetBytes: 2000 });
+  assert.match(capped, /已省略/);
+  assert.match(capped, /result-39 /);
+  assert.equal(capped.includes("result-0 "), false, "the oldest exploration is cut first");
+});
+
+test("assembleBrief places the exploration trace between the original request and hard requirements; empty keeps the brief byte-identical", () => {
+  const order = buildWorkOrder({
+    taskId: "t",
+    revision: 1,
+    mode: "implement",
+    goal: "goal",
+    brief: "brief",
+    requirements: ["必须返回 hello"],
+    checks: [],
+  });
+  const withTrace = assembleBrief({
+    order,
+    brief: "做这个",
+    texts: ["用户原话"],
+    requirements: ["必须返回 hello"],
+    checks: [],
+    exploration: "Lead: 已读 index.mjs\n→ Read: export const hello = 1",
+  });
+  const iOriginal = withTrace.indexOf("Original user request");
+  const iTrace = withTrace.indexOf("Lead exploration trail");
+  const iHard = withTrace.indexOf("Hard requirements");
+  assert.ok(iOriginal >= 0 && iTrace > iOriginal && iHard > iTrace, "original -> exploration -> hard requirements");
+  assert.match(withTrace, /已读 index\.mjs/);
+  const plain = assembleBrief({ order, brief: "做这个", texts: ["用户原话"], requirements: ["必须返回 hello"], checks: [] });
+  const plainExplicit = assembleBrief({
+    order,
+    brief: "做这个",
+    texts: ["用户原话"],
+    requirements: ["必须返回 hello"],
+    checks: [],
+    exploration: "",
+  });
+  assert.equal(plain.includes("Lead exploration trail"), false, "no exploration means no section");
+  assert.equal(plainExplicit, plain, "an empty trace leaves the brief byte-identical");
+});
+
 // ---- full chain against a scripted provider --------------------------------
 
 test("chain: delegate -> worker tool -> submit_result -> verifier checks -> review -> completed", async () => {
@@ -473,6 +559,173 @@ test("chain: delegate -> worker tool -> submit_result -> verifier checks -> revi
     assert.equal(delegateContent.verification, "verified");
     assert.equal(delegateContent.verificationReport.outcome, "verified");
     assert.equal(delegateContent.verificationReport.checks[0].id, "check-1");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("delegation brief carries the Lead's exploration trace: a client Read done before delegating reaches the Worker", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const prompts = loadPrompts();
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [
+        { type: "text", text: "我先读一下 index.mjs 的现状。" },
+        toolUse("Read", { path: "index.mjs" }, "toolu_lead_read_1"),
+      ],
+    },
+    {
+      model: "lead-model",
+      content: [
+        { type: "text", text: "看过了，交给 Worker 改。" },
+        toolUse(
+          "fusion_delegate",
+          {
+            goal: "让 index.mjs 返回 hello",
+            brief: "改 index.mjs",
+            requirements: ["让 index.mjs 返回 hello"],
+            allowedPaths: ["index.mjs"],
+            checks: [],
+          },
+          "toolu_lead_delegate_1",
+        ),
+      ],
+    },
+    { model: "worker-model", content: [toolUse("fusion_submit_result", { summary: "完成", status: "completed", unresolved: [] }, "s1")] },
+    {
+      model: "lead-model",
+      content: [
+        toolUse(
+          "fusion_finish_direct",
+          { summary: "完成", reason: "已核对 index.mjs 导出", requirements: [{ index: 1, met: true, evidence: "index.mjs 返回 hello" }] },
+          "f1",
+        ),
+      ],
+    },
+    { model: "lead-model", content: [{ type: "text", text: "已完成。" }] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    prompts,
+    callLlm: llm,
+    config: { maxLeadSteps: 6, workerTools: ["Read", "Bash"] },
+  });
+  try {
+    const parsed1 = {
+      model: "auto",
+      stream: true,
+      messages: [{ role: "user", content: [{ type: "text", text: "让 index.mjs 返回 hello" }] }],
+      tools: CLIENT_TOOLS,
+    };
+    const res1 = fakeRes();
+    const turn1 = await coordinator.handleTurn({ parsed: parsed1, res: res1 });
+    assert.equal(turn1.status, 200);
+    const injected = streamedToolUse(res1, "Read");
+    assert.ok(injected, "the Lead's Read call must be injected as tool_use");
+    const parsed2 = {
+      ...parsed1,
+      messages: [
+        ...parsed1.messages,
+        { role: "assistant", content: [toolUse("Read", { path: "index.mjs" }, injected.id)] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: injected.id, content: "export const hello = 0" }] },
+      ],
+    };
+    const res2 = fakeRes();
+    const turn2 = await coordinator.handleTurn({ parsed: parsed2, res: res2 });
+    assert.equal(turn2.status, 200);
+    const workerCall = llm.calls.find((call) => call.model === "worker-model");
+    assert.ok(workerCall, "the Worker ran");
+    const opening = Array.isArray(workerCall.messages[0].content)
+      ? workerCall.messages[0].content[0]?.text ?? ""
+      : workerCall.messages[0].content ?? "";
+    assert.match(opening, /Lead exploration trail/);
+    assert.match(opening, /我先读一下 index\.mjs 的现状。/);
+    assert.match(opening, /Lead tool Read/);
+    assert.match(opening, /export const hello = 0/);
+    assert.match(opening, /看过了，交给 Worker 改。/);
+    assert.match(opening, /Original user request/);
+    assert.match(opening, /Frozen work order/);
+    const iOriginal = opening.indexOf("Original user request");
+    const iTrace = opening.indexOf("Lead exploration trail");
+    const iHard = opening.indexOf("Hard requirements");
+    assert.ok(iOriginal >= 0 && iTrace > iOriginal && iHard > iTrace, "original -> exploration -> hard requirements");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("rework rebuilds the Worker with the exploration trace too (the rebuilt context loses nothing the Lead saw)", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [
+        { type: "text", text: "先读 index.mjs。" },
+        toolUse("Read", { path: "index.mjs" }, "toolu_lead_read_1"),
+      ],
+    },
+    {
+      model: "lead-model",
+      content: [
+        { type: "text", text: "交给 Worker。" },
+        toolUse(
+          "fusion_delegate",
+          { goal: "让 index.mjs 返回 hello", brief: "改 index.mjs", requirements: ["让 index.mjs 返回 hello"], allowedPaths: ["index.mjs"] },
+          "d1",
+        ),
+      ],
+    },
+    { model: "worker-model", content: [toolUse("fusion_submit_result", { summary: "第一次", status: "completed", unresolved: [] }, "s1")] },
+    { model: "lead-model", content: [toolUse("fusion_delegate", { reworkFeedback: "把返回值改成 world" }, "d2")] },
+    { model: "worker-model", content: [toolUse("fusion_submit_result", { summary: "第二次", status: "completed", unresolved: [] }, "s2")] },
+    {
+      model: "lead-model",
+      content: [
+        toolUse(
+          "fusion_finish_direct",
+          { summary: "完成", reason: "已核对", requirements: [{ index: 1, met: true, evidence: "index.mjs 返回 world" }] },
+          "f1",
+        ),
+      ],
+    },
+    { model: "lead-model", content: [{ type: "text", text: "已完成。" }] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const parsed1 = {
+      model: "auto",
+      stream: true,
+      messages: [{ role: "user", content: [{ type: "text", text: "让 index.mjs 返回 hello" }] }],
+      tools: CLIENT_TOOLS,
+    };
+    const res1 = fakeRes();
+    await coordinator.handleTurn({ parsed: parsed1, res: res1 });
+    const injected = streamedToolUse(res1, "Read");
+    assert.ok(injected, "the Lead's Read call must be injected");
+    const parsed2 = {
+      ...parsed1,
+      messages: [
+        ...parsed1.messages,
+        { role: "assistant", content: [toolUse("Read", { path: "index.mjs" }, injected.id)] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: injected.id, content: "export const hello = 0" }] },
+      ],
+    };
+    const res2 = fakeRes();
+    await coordinator.handleTurn({ parsed: parsed2, res: res2 });
+    const workerOpens = llm.calls
+      .filter((call) => call.model === "worker-model")
+      .map((call) => (Array.isArray(call.messages[0]?.content) ? call.messages[0].content[0]?.text ?? "" : call.messages[0]?.content ?? ""));
+    assert.ok(workerOpens.length >= 2, "first run + rebuilt rework Worker");
+    const reworkOpen = workerOpens[1];
+    assert.match(reworkOpen, /把返回值改成 world/, "reworkFeedback is the stage brief");
+    assert.match(reworkOpen, /Lead exploration trail/, "the rebuilt Worker gets the Lead's exploration again");
+    assert.match(reworkOpen, /export const hello = 0/);
+    assert.match(reworkOpen, /Frozen work order/);
   } finally {
     coordinator.close();
     store.close();
