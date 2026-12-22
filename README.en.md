@@ -9,7 +9,7 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.23.1` (user-facing name **Weave**; repo/package name
+- Version: `0.23.2` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `weave`, model prefix `weave/*`; since 0.23.0
   configuration lives only in Magpie's Weave plugin options — the legacy
   `~/.magpie-fusion/pairs.json` and the legacy option keys are never read, see
@@ -22,8 +22,9 @@ response itself.
 - **One source of truth**: the three mode combos now live only in Magpie's
   Weave plugin option `options.pairs`, saved by the panel through Magpie's
   native `options.set` — the host then reloads the plugin and refreshes the
-  model list on its own (measured: save ~300ms, model list ~0.6s auto-update,
-  in-flight requests finish on the old config, the next request uses the new
+  model list on its own (measured on a real host: save ~300ms, model list ~0.6s
+  auto-update — 27/372ms in the isolated sandbox, see Tests — in-flight
+  requests finish on the old config, the next request uses the new
   one; evidence script native-save-probe). The whole 0.22 self-built save
   chain is deleted with it: the `~/.magpie-fusion/pairs.json` hot file, the
   cross-process write lock, the revision protocol, lazy migration and the
@@ -413,7 +414,8 @@ contract with no bench (the next valid request is 200); a full delegate chain
 answers 200; weave hop overhead p50 ≈ 11ms; an `options.set` through the
 host's web API (the panel's write path) succeeds, persists into Magpie's own
 plugins.json and the next request uses the new lead; the five 0.21.1 image
-checks still pass. native-save-probe: save 27ms, model list auto-update
+checks still pass. native-save-probe (isolated Magpie 0.1.7042 sandbox): save
+27ms, model list auto-update
 372ms, the in-flight stream finishes on the old config, the next request uses
 the new one (GATE native-save PASS).
 

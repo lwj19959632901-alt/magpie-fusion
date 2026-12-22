@@ -777,8 +777,8 @@ UI，headless Edge）：面板在 `.plugin-panel-body` 的就绪、三调用 id�
 未知 id 与已退役 `weave/demo` 得 400 契约且无冷却；完整委派链 200；weave 跳转
 开销 p50 ≈ 11ms；经宿主 web API 的 `options.set`（同面板写路径）持久化到
 plugins.json 且下一条请求用新 lead；0.21.1 的 5 项图片检查仍通过）。
-native-save-probe：保存 27ms、模型列表 372ms 自动更新、在途流按旧配置跑完、
-下一条请求用新配置（GATE native-save PASS）。
+native-save-probe（隔离沙箱 Magpie 0.1.7042）：保存 27ms、模型列表 372ms
+自动更新、在途流按旧配置跑完、下一条请求用新配置（GATE native-save PASS）。
 
 ## 冒烟（M3）
 

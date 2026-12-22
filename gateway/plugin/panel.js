@@ -284,7 +284,10 @@
     };
   }
   /** A newer apply replaces the column's remark, except that a pending
-   *  must-refresh is never downgraded or dropped (we cannot see the host). */
+   *  must-refresh is never downgraded or dropped, and a should-note also
+   *  survives an apply with nothing to say: the panel cannot observe the
+   *  host's model-list refresh, so "the list will update shortly" stays
+   *  until the next apply that has something to say replaces it. */
   function mergeNote(old, next) {
     if (old && old.kind === "must" && (!next || next.kind === "should")) return old;
     if (!next && old && old.kind === "should") return old;

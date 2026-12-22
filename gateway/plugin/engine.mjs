@@ -357,7 +357,7 @@ export function createFusionEngine(options = {}) {
   const leadModels = [...new Set(requestedLeads)];
   if (!options.leadModel && !leadModels.length) {
     throw new Error(
-      "Weave 插件未配置 leadModel：请在 magpie 插件设置里填全限定模型 id（如 dumate/kimi-k31）",
+      "Weave 插件未配置 Lead：请在 Magpie 的 Weave 面板为该组合选择 Lead 模型（provider/model 全限定 id）",
     );
   }
   const primaryLeadModel = leadModels[0] ?? options.leadModel;

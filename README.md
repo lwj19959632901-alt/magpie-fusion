@@ -6,7 +6,7 @@
 看板、独立验收、顾问审阅——借用客户端原生工具执行读写与 shell，最后自己产出
 Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `client-codec`）。
 
-- 版本：`0.23.1`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
+- 版本：`0.23.2`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
   `weave`、模型前缀 `weave/*`；0.23.0 起配置只保存在 Magpie 的 Weave 插件选项里，
   旧 `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下。）
 - 运行时：Node.js ≥ 22.5（使用内置 `node:sqlite`，零第三方依赖）
@@ -16,7 +16,8 @@ Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `cli
 
 - **配置只剩一条事实源**：三个模式的组合表现在只存在 Magpie 的 Weave 插件选项
   `options.pairs` 里，由面板经 Magpie 原生 `options.set` 保存——宿主随即自动重载插件
-  并刷新模型列表（实测保存约 300ms、模型列表约 0.6s 自动更新、在途请求按旧配置跑完、
+  并刷新模型列表（真实宿主实测：保存约 300ms、模型列表约 0.6s 自动更新——隔离沙箱
+  为 27/372ms，见「测试」一节——在途请求按旧配置跑完、
   下一条请求用新配置，证据脚本 native-save-probe）。0.22 的整套自建保存链路随之删除：
   `~/.magpie-fusion/pairs.json` 热文件、跨进程写锁、revision 协议、惰性迁移与
   `.legacy-*.bak` 备份、`servicePort` 控制服务、`pairs-cli`、`leadModel`/`workerModel`
@@ -386,7 +387,8 @@ id；**断代实证**——种入的垃圾 pairs.json 字节不动、无备份/�
 经各自配置的 lead 对话；未知 id 与已退役 `weave/demo` 得到 400 契约且无冷却（下一条
 合法请求 200）；完整委派链回答 200；weave 跳转开销 p50 ≈ 11ms；经宿主 web API 的
 `options.set`（同面板写路径）成功并持久化到 Magpie 的 plugins.json，下一条请求用新
-lead；0.21.1 的 5 项图片检查仍通过。native-save-probe：保存 27ms、模型列表 372ms
+lead；0.21.1 的 5 项图片检查仍通过。native-save-probe（隔离沙箱 Magpie 0.1.7042）：
+保存 27ms、模型列表 372ms
 自动更新、在途流按旧配置跑完、下一条请求用新配置（GATE native-save PASS）。
 
 0.22.0 实测（2026-12-21）：引擎/工作流层 `421/421` 通过，插件层 `327/327` 通过，

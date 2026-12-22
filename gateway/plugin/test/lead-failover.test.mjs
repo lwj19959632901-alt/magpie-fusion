@@ -165,7 +165,7 @@ test("createFusionEngine without any lead model keeps the configuration error", 
         callLlm: async () => ({ content: [] }),
         log: () => {},
       }),
-    /未配置 leadModel/,
+    /未配置 Lead/,
   );
 });
 
