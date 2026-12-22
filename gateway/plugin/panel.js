@@ -676,16 +676,17 @@
         label = view.label;
       }
     } else if (key === "maxWorkers") {
-      view = { cap: cap, main: String(d.options.maxWorkers), pv: null };
-      label += d.options.maxWorkers;
+      view = { cap: cap, main: String(d.options.maxWorkers), pv: "每个工人一路独立 token 开销" };
+      label += d.options.maxWorkers + "，每个工人一路独立 token 开销";
     } else if (key === "mode") {
       var mt = d.options.mode === "proactive" ? "定期审阅" : "按需咨询";
-      view = { cap: cap, main: mt, pv: null };
-      label += mt;
+      var mpv = d.options.mode === "proactive" ? "每 " + d.options.reviewEverySteps + " 步多一次顾问调用" : null;
+      view = { cap: cap, main: mt, pv: mpv };
+      label += mt + (mpv ? "，" + mpv : "");
     } else if (key === "reviewEverySteps") {
       if (d.options.mode === "proactive") {
-        view = { cap: cap, main: String(d.options.reviewEverySteps), pv: null };
-        label += "每 " + d.options.reviewEverySteps + " 步";
+        view = { cap: cap, main: String(d.options.reviewEverySteps), pv: "每 " + d.options.reviewEverySteps + " 步多一次顾问调用" };
+        label += "每 " + d.options.reviewEverySteps + " 步多一次顾问调用";
       } else {
         view = { cap: cap, main: "—", mainCls: "na", pv: "选「定期审阅」才用" };
         label += "选定期审阅才用";
@@ -826,7 +827,7 @@
       if (s.lead && s.lead !== d.lead) spec.marks[s.lead] = "（已保存）";
     } else if (k === "worker") {
       spec.value = d.worker;
-      spec.head.push({ v: "", t: "〃 跟随 " + leadCap + (d.lead ? "（" + short(d.lead) + "）" : "") });
+      spec.head.push({ v: "", t: "〃 跟随" + (/^[A-Za-z]/.test(leadCap) ? " " : "") + leadCap + (d.lead ? "（" + short(d.lead) + "）" : "") });
       if (d.lead) spec.marks[d.lead] = "（= " + leadCap + "，记为 〃，之后跟着它变）";
       if (s.worker && s.worker !== d.worker && s.worker !== d.lead) spec.marks[s.worker] = "（已保存）";
     } else if (key === "verifierModel") {
@@ -1123,12 +1124,10 @@
     } catch (err) {
       selected = false;
     }
-    if (api && typeof api.copy === "function") {
-      statusLine("无法写入剪贴板，已选中 weave/" + mode + "，请手动复制");
-    } else if (selected) {
-      statusLine("已选中 weave/" + mode + "，按 Ctrl+C（Mac 为 ⌘C）复制");
+    if (selected) {
+      statusLine("无法写入剪贴板，已选中 weave/" + mode + "，按 Ctrl+C（Mac 为 ⌘C）复制");
     } else {
-      statusLine("无法写入剪贴板，已选中 weave/" + mode + "，请手动复制");
+      statusLine("无法自动复制 weave/" + mode + "，请手动选中复制");
     }
   }
 

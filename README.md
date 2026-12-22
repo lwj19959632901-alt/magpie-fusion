@@ -6,7 +6,7 @@
 看板、独立验收、顾问审阅——借用客户端原生工具执行读写与 shell，最后自己产出
 Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `client-codec`）。
 
-- 版本：`0.23.0`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
+- 版本：`0.23.1`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
   `weave`、模型前缀 `weave/*`；0.23.0 起配置只保存在 Magpie 的 Weave 插件选项里，
   旧 `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下。）
 - 运行时：Node.js ≥ 22.5（使用内置 `node:sqlite`，零第三方依赖）
@@ -324,9 +324,13 @@ magpie plugin login weave
 移除该模式（清空最后一个已配置模式会被拒绝并说明原因）。空配置表 = 未配置，面板
 永不写出。
 
-**配对建议**：Fusion = 强 Lead + 便宜得多的 Worker；Swarm = 擅长拆解与仲裁的
-Coordinator + 能独立执行切片的工人（验证者可指定更强模型）；Advisor = 快 Main
-干活交付 + 强 Advisor 无工具审阅（两者价格/能力互换也可，取决于想让谁动手、谁把关）。
+**配对建议**（角色槽就是成本路由旋钮：工人与顾问槽配更快更便宜的模型最省钱）：
+Fusion = 强 Lead + 便宜得多的 Worker；Swarm = 擅长拆解与仲裁的 Coordinator +
+能独立执行切片的工人（验证者建议配与工人不同的模型以保持对抗——缺省同 Worker
+路由，同一个模型验收自己的产出容易放过自己的错，可指定更强模型）；Advisor =
+快 Main 干活交付 + 强 Advisor 无工具审阅（两者价格/能力互换也可，取决于想让
+谁动手、谁把关）。短任务与紧耦合编码不必硬开 Swarm：拆片、看板与仲裁的额外
+开销在这种任务上回不了本，Fusion 或 Advisor 就够。
 
 **自环拒绝**：`lead`/`worker`/`workflowOptions.verifierModel` 中 `weave/...` 或裸
 `weave`（以及旧 `fusion/...` / 裸 `fusion`，含后缀）一律拒绝，构造时与每次出站

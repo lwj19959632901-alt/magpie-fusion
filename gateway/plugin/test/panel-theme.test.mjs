@@ -65,7 +65,7 @@ test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fa
   assert.equal(env.selection.ranges.length, 1);
   const t = walk(cellOf(env, "swarm", "id"), (n) => n.classList && n.classList.contains("t"))[0];
   assert.equal(env.selection.ranges[0].node, t, "the call id text is selected");
-  assert.equal(env.nodes.get("status").textContent, "已选中 weave/swarm，按 Ctrl+C（Mac 为 ⌘C）复制");
+  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/swarm，按 Ctrl+C（Mac 为 ⌘C）复制");
 });
 
 test("copy: a throwing magpie.copy falls back to selection plus the 无法写入剪贴板 wording", async () => {
@@ -78,7 +78,7 @@ test("copy: a throwing magpie.copy falls back to selection plus the 无法写入
   });
   await settle();
   click(copyButtonOf(env, "fusion"));
-  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/fusion，请手动复制");
+  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/fusion，按 Ctrl+C（Mac 为 ⌘C）复制");
   assert.equal(env.selection.ranges.length, 1, "the id is selected for the manual copy");
 });
 
@@ -142,7 +142,6 @@ test("every animation is ≤ 400 ms and reduced-motion zeroes them all", () => {
   const transitions = [...STYLE.matchAll(/transition:[^;]*?(\d+)\s*ms/g)].map((m) => Number(m[1]));
   for (const d of transitions) assert.ok(d <= 400, `transition ${d}ms exceeds 400ms`);
   assert.ok(/@media \(prefers-reduced-motion:reduce\)\{\*,\*::before,\*::after\{animation:none!important;transition:none!important\}\}/.test(STYLE));
-  assert.ok(!/setTimeout\([^)]*,\s*(40[1-9]|[5-9]\d{2}|\d{4,})\)/.test(""), "placeholder");
 });
 
 test("the host contract statics: one roaming select at build, dot/dot-free states are not color-only", async () => {

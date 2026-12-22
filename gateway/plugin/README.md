@@ -256,6 +256,10 @@ Weave 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 | `workflowOptions` | 该工作流的小 schema（见下表）；只在归一化后有键时写出 | 无 |
 | `enabled` | 布尔；只在停用时写 `false`（已停用模式不注册、请求得到「已停用」400） | 启用 |
 
+选型说明一句：角色槽就是成本路由旋钮——Lead/Coordinator/Main 主槽用强模型，工人与
+顾问槽配更快更便宜的模型即可省钱；Swarm 验证者（`verifierModel`）建议配与工人不同
+的模型以保持对抗（缺省空 = 同 Worker 路由）；短任务与紧耦合编码不必硬开 Swarm。
+
 空 `pairs`（或未设置）= **未配置**：不注册任何模型，对模式 id 的请求按 400 契约
 拒绝；面板永不写出 `[]`（清空最后一个已配置模式会被拒绝并解释）。
 
@@ -359,6 +363,9 @@ fusion/swarm/advisor 顺序；`workflowOptions` 与 `enabled` 可选，`enabled`
 }
 ```
 
+上面示例就是这条旋钮的两种配法：fusion/swarm 行强 `lead` + 便宜 `worker`，
+advisor 行把两者对调（便宜 Main 动手、强 Advisor 把关）。
+
 `lead`/`worker` 必须是可路由模型引用形式的非空 id；provider 段是
 `weave` 或旧 `fusion` 的条目会被跳过（自环拒绝）。读取走严格三模式过滤：
 id 是三模式名且 `workflow` 缺省或等于 id 的行才被承认，`id: "auto"` 等任意
@@ -437,6 +444,12 @@ id、id/workflow 不符的行一律记日志丢弃（与面板同一条承认规
   `role: "advisor"`；`stateInfo/adminSnapshot` 暴露 workflow、模式、mainSteps、
   consultations、deliveryReviews、lastAdviceStatus 与分角色 usage。顾问不会以伪造
   工具调用出现在客户端，状态在数据库与日志查看。
+- **按需还是定期**：默认 `on_demand`（按需咨询）由 Main 自己决定何时问、顾问
+  只答不产出，最接近「子代理只回答问题、不写代码」的合规形态，短任务与不需要
+  强制把关的任务用它；`proactive`（定期审阅）是 critic-loop 风味——每
+  `reviewEverySteps` 步多一次顾问调用、关闭 token 级流式、最终答复有
+  `maxDeliveryReviews` 轮硬上限，适合想要强制把关的长任务，短任务不必为它白付
+  顾问调用与流式损失。
 
 ### 事实源与空表语义
 

@@ -9,7 +9,7 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.23.0` (user-facing name **Weave**; repo/package name
+- Version: `0.23.1` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `weave`, model prefix `weave/*`; since 0.23.0
   configuration lives only in Magpie's Weave plugin options — the legacy
   `~/.magpie-fusion/pairs.json` and the legacy option keys are never read, see
@@ -361,11 +361,18 @@ call id while keeping the combo, and "Clear" (a two-step confirm) removes the
 mode — clearing the last configured mode is refused with an explanation. An
 empty table means unconfigured and the panel never saves one.
 
-**Pairing advice**: Fusion = a strong Lead with a much cheaper Worker; Swarm
-= a Coordinator good at splitting and judging plus workers that execute
-slices independently (the verifier may be a stronger model); Advisor = a fast
+**Pairing advice** (the role slots are the cost-routing knobs: the worker and
+advisor slots save the most with a faster, cheaper model): Fusion = a strong
+Lead with a much cheaper Worker; Swarm = a Coordinator good at splitting and
+judging plus workers that execute slices independently (give the verifier a
+different model than the workers so it stays adversarial — it follows the
+Worker route by default, and a model verifying its own output tends to let
+its own mistakes pass; a stronger model is a good pick); Advisor = a fast
 Main doing the work plus a strong tool-less Advisor reviewing it (the two can
 swap price/capability, depending on who should act and who should judge).
+Short tasks and tightly coupled coding do not need a Swarm: the splitting,
+board and arbitration overhead does not pay for itself there — Fusion or
+Advisor is enough.
 
 The self-loop sentinel refuses `weave/...`, bare `weave`, legacy `fusion/...`
 and bare `fusion` (including `:<effort>`/`[1m]` suffixes) for `lead`/`worker`
