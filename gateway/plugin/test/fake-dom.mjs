@@ -315,6 +315,7 @@ export function runPanel({
   provider = { id: "weave", name: "Weave" },
   options = {},
   models,
+  receipts,
   ready = Promise.resolve(),
   optionsGet,
   optionsSet,
@@ -346,6 +347,7 @@ export function runPanel({
   };
   let storedOptions = JSON.parse(JSON.stringify(options));
   const calls = { get: 0, set: [], copy: [] };
+  const scripts = [];
   const timers = new Map();
   let timerSeq = 0;
   const fakeSetTimeout = (fn) => {
@@ -407,7 +409,21 @@ export function runPanel({
     }),
     head: {
       appendChild(child) {
-        if (typeof scriptLoader === "function") {
+        const src = String(child.src ?? "");
+        scripts.push(src);
+        const receiptMatch = /receipt-([a-z]+)\.js/.exec(src);
+        if (receiptMatch) {
+          const mode = receiptMatch[1];
+          const data = receipts && Object.prototype.hasOwnProperty.call(receipts, mode) ? receipts[mode] : undefined;
+          Promise.resolve().then(() => {
+            if (data !== undefined && data !== null) {
+              sandbox[`MAGPIE_FUSION_RECEIPT_${mode.toUpperCase()}`] = data;
+              if (typeof child.onload === "function") child.onload();
+            } else if (typeof child.onerror === "function") {
+              child.onerror(new Error("404"));
+            }
+          });
+        } else if (typeof scriptLoader === "function") {
           Promise.resolve().then(() => scriptLoader(child, sandbox));
         } else if (models !== undefined && models !== null) {
           Promise.resolve().then(() => {
@@ -488,6 +504,7 @@ export function runPanel({
     selection,
     storedOptions: () => storedOptions,
     activeElement: () => env.active() ?? body,
+    scripts,
   };
 }
 
@@ -549,6 +566,14 @@ export function applyTo(env, mode) {
 }
 export function noteTextOf(env, mode) {
   return cellOf(env, mode, "nt").textContent;
+}
+export function receiptsElOf(env) {
+  return env.nodes.get("receipts");
+}
+export function receiptRowOf(env, mode) {
+  const root = receiptsElOf(env);
+  if (!root) return null;
+  return walk(root, (n) => n.getAttribute && n.getAttribute("data-mode") === mode)[0] ?? null;
 }
 
 export const CATALOG = [

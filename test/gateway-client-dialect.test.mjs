@@ -625,7 +625,7 @@ test("leadSystemBase: the no-arg default bytes are unchanged; other labels subst
           `- 你的工具里没有 Edit / Write / Bash 一类写工具；工作区改动只能通过 fusion_delegate 交给 Worker。\n` +
           `- 你还有 fusion_submit_result（仅 takeover 后）、fusion_read_state、fusion_takeover、fusion_finish_direct。\n` +
           `- Worker 的工具调用会以本会话的 tool_use 出现，由 Anthropic 的原生权限面执行；用户拒绝时你会看到拒绝结果。\n` +
-          `- 工单冻结的验收命令（checks）在 Worker 提交 completed 报告后，由全新上下文的独立验收器通过客户端 shell 工具执行（Anthropic 的原生权限与拒绝仍然生效）；accept 会如实记录当前 verification（verified / failed / unverified）。验收失败（failed）时 accept 需传有实质理由的 verificationOverride，且仍记为 failed。这些是给你看的编排记录：最终答复里用用户的语言说明验证状态（如「已人工核对、未运行自动测试」），不要把工单、验收命令或 verification 字段名复述给用户。\n` +
+          `- 工单冻结的验收命令（checks）在 Worker 提交 completed 报告后，由全新上下文的独立验收器通过客户端 shell 工具执行（Anthropic 的原生权限与拒绝仍然生效）；accept 会如实记录当前 verification（verified / failed / unverified）。验收失败（failed）时 accept 需传有实质理由的 verificationOverride，且仍记为 failed。这些是给你看的内部记录：最终答复里用用户的语言说明验证做到哪一步（如「已人工核对、未运行自动测试」），不要复述内部记录的名称或字段。\n` +
           `- Worker 路由：magpie/workbuddy/hy4flash。状态见 magpie 网关的 Weave 插件（任务记录与运行日志在 magpie 日志里）。\n`,
       ),
       "leadSystemBase() reproduces the default string byte-for-byte",
@@ -811,4 +811,30 @@ test("openAiStreamFromAnthropic: a complete stream emits [DONE] exactly once at 
   const doneCount = out.split("data: [DONE]").length - 1;
   assert.equal(doneCount, 1, "a normal message_stop stream must not double-emit [DONE]");
   assert.ok(out.trimEnd().endsWith("data: [DONE]"), "[DONE] is the final frame");
+});
+
+test("adaptResponse: Anthropic stop_reason max_tokens maps to OpenAI finish_reason length and Responses incomplete", async () => {
+  const message = {
+    id: "msg_trunc",
+    type: "message",
+    role: "assistant",
+    model: "auto",
+    content: [{ type: "text", text: "cut" }],
+    stop_reason: "max_tokens",
+    stop_sequence: null,
+    usage: { input_tokens: 1, output_tokens: 2 },
+  };
+  const openai = await adaptResponse({
+    response: new Response(JSON.stringify(message), { status: 200, headers: { "content-type": "application/json" } }),
+    dialect: "openai",
+  });
+  const openaiBody = await openai.json();
+  assert.equal(openaiBody.choices[0].finish_reason, "length");
+  const responses = await adaptResponse({
+    response: new Response(JSON.stringify(message), { status: 200, headers: { "content-type": "application/json" } }),
+    dialect: "responses",
+  });
+  const responsesBody = await responses.json();
+  assert.equal(responsesBody.status, "incomplete");
+  assert.equal(responsesBody.incomplete_details.reason, "max_output_tokens");
 });

@@ -493,6 +493,26 @@ export function createAdvisorCoordinator(options = {}) {
     } catch (err) {
       log(`receipt ${kind} failed: ${err?.message ?? err}`);
     }
+    // Double-write: gateway_receipts only accepts rows when
+    // telemetry:true (the plugin runs telemetry:false by default), while
+    // gateway_events is always on. Append a metadata-only `receipt/recorded`
+    // event so consult/review outcomes leave a default-visible trace; the
+    // advice text itself is NEVER stored here. Best effort: a terminal task
+    // rejects further events, which is fine after delivery finalization.
+    const source = payload && typeof payload === "object" ? payload : {};
+    try {
+      store.append(session.taskId, "receipt/recorded", {
+        kind,
+        stage: typeof source.stage === "string" ? source.stage : null,
+        status: typeof source.status === "string" ? source.status : null,
+        chars: Number.isFinite(source.chars) ? Math.round(source.chars) : null,
+        truncated: source.truncated === true,
+        noConcerns: source.noConcerns === true,
+        durationMs: Number.isFinite(source.durationMs) ? Math.round(source.durationMs) : null,
+      });
+    } catch {
+      // Best effort only; never breaks the turn.
+    }
   }
 
   function recordMainUsage({ session, response, step, startedMs }) {
@@ -816,7 +836,7 @@ export function createAdvisorCoordinator(options = {}) {
     return raceWithAbort(callLlm(request), signal);
   }
 
-  function writeTurnResponse({ session, parsed, sink, texts, toolUses, usage }) {
+  function writeTurnResponse({ session, parsed, sink, texts, toolUses, usage, stopReason = null }) {
     let result;
     try {
       result = writeAssistantStream(sink, {
@@ -825,6 +845,7 @@ export function createAdvisorCoordinator(options = {}) {
         toolUses,
         usage,
         stream: parsed?.stream === true,
+        ...(stopReason ? { stopReason } : {}),
       });
     } catch (err) {
       log(`WARN response write failed: ${err?.message ?? err}`);
@@ -969,6 +990,16 @@ export function createAdvisorCoordinator(options = {}) {
           }
         }
         if (!deliver) continue;
+        // Truthful truncation signal on the delivered final answer: the
+        // default-visible log names it and the turn receipt marks truncated.
+        const truncated = response?.stopReason === "max_tokens";
+        if (truncated) log(`main reply truncated: upstream stopReason=max_tokens (step ${session.mainSteps})`);
+        recordReceipt(session, "turn", {
+          stream: parsed?.stream === true,
+          truncated,
+          texts: responseText ? [responseText.slice(0, 400)] : [],
+          toolUses: [],
+        });
         finalizeDelivery(session);
         return writeTurnResponse({
           session,
@@ -977,6 +1008,7 @@ export function createAdvisorCoordinator(options = {}) {
           texts: responseText ? [responseText] : [],
           toolUses: [],
           usage: emitUsage,
+          stopReason: truncated ? "max_tokens" : "end_turn",
         });
       }
 

@@ -641,3 +641,41 @@ test("streaming: step-limit path streams its synthetic notice and finishes throu
     store.close();
   }
 });
+
+test("streaming: a final Lead step cut by max_tokens finishes the writer with stopReason max_tokens and marks the turn receipt", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const log = [];
+  const writerFactory = makeWriterFactory(log);
+  const calls = [];
+  const truncated = { ...answer("写满上限的流式答复"), stopReason: "max_tokens" };
+  const llm = streamingLlm({ deltas: ["写满上限的"], calls, response: truncated });
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: ROUTE_A,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    streamWriter: writerFactory,
+    log: (line) => log.push({ event: "log", line }),
+  });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({
+      parsed: userParsed("写长一点"),
+      res,
+      sessionKey: "stream-max-tokens",
+      streamDeltas: true,
+    });
+    assert.equal(turn.status, 200);
+    const { state } = writerFactory.writers[0];
+    assert.equal(state.finishArgs.stopReason, "max_tokens");
+    assert.equal(turn.stopReason, "max_tokens");
+    assert.ok(log.some((entry) => entry.event === "log" && /lead reply truncated: upstream stopReason=max_tokens/.test(entry.line)));
+    const task = store.listTasks(1)[0];
+    const receipt = store.listReceipts(task.taskId, 20).find((item) => item.kind === "turn");
+    assert.equal(receipt.payload.truncated, true);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});

@@ -723,7 +723,14 @@ export function writeAssistantStream(sink, options = {}) {
   for (const call of toolUses) {
     blocks.push({ type: "tool_use", id: call.id, name: call.name, input: call.input ?? {} });
   }
-  const stopReason = toolUses.length ? "tool_use" : "end_turn";
+  // A response carrying tool_use blocks MUST stop with tool_use; without tool
+  // calls the caller's upstream stop reason wins (max_tokens passes through so
+  // OpenAI/Responses clients see length/incomplete instead of a fake end_turn).
+  const stopReason = toolUses.length
+    ? "tool_use"
+    : typeof options.stopReason === "string" && options.stopReason
+      ? options.stopReason
+      : "end_turn";
   const usage = {
     input_tokens: Number.isFinite(options.usage?.input_tokens) ? options.usage.input_tokens : approxTokens(JSON.stringify(options.messages ?? "")),
     output_tokens: Number.isFinite(options.usage?.output_tokens) ? options.usage.output_tokens : approxTokens(text),

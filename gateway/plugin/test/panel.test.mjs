@@ -23,6 +23,8 @@ import {
   headOf,
   noteTextOf,
   plainClone,
+  receiptRowOf,
+  receiptsElOf,
   runPanel,
   settle,
   walk,
@@ -355,4 +357,105 @@ test("options.pairs rows that fail the admission rule are invisible to the panel
     assert.equal(cellOf(env, mode, "st").textContent, "未配置", `${mode} shows unconfigured`);
   }
   assert.equal(env.nodes.get("hint").hidden, false);
+});
+
+// ---- the latest-run receipt strip ------------------------------------------
+
+test("receipts: three best-effort scripts load at startup; a snapshot renders one 最近一次 line per mode under the ledger", async () => {
+  const stamps = {
+    fusion: {
+      schemaVersion: 1,
+      mode: "fusion",
+      phase: "COMPLETED",
+      verification: "verified",
+      checks: { total: 2, passed: 2, failed: 0 },
+      review: "accept",
+      reworkRounds: 0,
+      updatedAt: "2026-12-23T00:15:00.000Z",
+    },
+    swarm: {
+      schemaVersion: 1,
+      mode: "swarm",
+      phase: "PAUSED",
+      verification: "unverified",
+      checks: { total: 0, passed: 0, failed: 0 },
+      review: "rework",
+      reworkRounds: 2,
+      updatedAt: "2026-12-22T08:05:00.000Z",
+    },
+  };
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ id: "fusion", lead: LEAD, worker: WORKER }] }, receipts: stamps });
+  await settle();
+  const strip = receiptsElOf(env);
+  assert.ok(strip, "#receipts exists");
+  assert.equal(strip.hidden, false);
+  assert.equal(strip.getAttribute("aria-label"), "最近一次运行");
+  const fusion = receiptRowOf(env, "fusion");
+  assert.ok(fusion, "fusion row");
+  assert.match(fusion.textContent, /^Fusion 最近一次：/);
+  assert.match(fusion.textContent, /已完成/);
+  assert.match(fusion.textContent, /自动检查全部通过/);
+  assert.match(fusion.textContent, /自动检查共 2 项，通过 2 项/);
+  assert.match(fusion.textContent, /审查已通过/);
+  assert.match(fusion.textContent, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
+  assert.doesNotMatch(fusion.textContent, /verification|COMPLETED|phase|verified|accept|checks|goal|summary|sessionKey/);
+  const swarm = receiptRowOf(env, "swarm");
+  assert.match(swarm.textContent, /已暂停/);
+  assert.match(swarm.textContent, /已要求返工/);
+  assert.match(swarm.textContent, /返工 2 轮/);
+  assert.equal(receiptRowOf(env, "advisor"), null, "a mode without a snapshot has no row");
+  for (const mode of MODES) {
+    assert.ok(env.scripts.some((src) => src.startsWith(`./.generated/receipt-${mode}.js?t=`)), `${mode} receipt script requested`);
+  }
+  assert.ok(env.scripts.some((src) => src.startsWith("./.generated/models.js?t=")), "models.js still loads");
+  assert.equal(env.documentElement.getAttribute("data-weave-ready"), "1");
+});
+
+test("receipts: no snapshots -> the strip stays hidden; a failed check snapshot summarizes the failure", async () => {
+  const none = runPanel({ models: CATALOG, options: {} });
+  await settle();
+  assert.equal(receiptsElOf(none).hidden, true);
+  assert.equal(walk(receiptsElOf(none), (n) => n.classList && n.classList.contains("rcpt-row")).length, 0);
+
+  const env = runPanel({
+    models: CATALOG,
+    options: {},
+    receipts: {
+      advisor: {
+        phase: "COMPLETED",
+        verification: "failed",
+        checks: { total: 3, passed: 2, failed: 1 },
+        review: null,
+        reworkRounds: 0,
+        updatedAt: "2026-12-23T00:15:00.000Z",
+      },
+    },
+  });
+  await settle();
+  const row = receiptRowOf(env, "advisor");
+  assert.match(row.textContent, /Advisor 最近一次：/);
+  assert.match(row.textContent, /自动检查有失败项/);
+  assert.match(row.textContent, /自动检查共 3 项，通过 2 项/);
+  assert.equal(receiptRowOf(env, "fusion"), null);
+  assert.equal(receiptRowOf(env, "swarm"), null);
+
+  const direct = runPanel({
+    models: CATALOG,
+    options: {},
+    receipts: { fusion: { phase: "DIRECT", verification: "unverified", checks: { total: 0, passed: 0, failed: 0 }, review: null, reworkRounds: 0, updatedAt: "2026-12-23T00:15:00.000Z" } },
+  });
+  await settle();
+  const directRow = receiptRowOf(direct, "fusion");
+  assert.match(directRow.textContent, /已答复/);
+  assert.doesNotMatch(directRow.textContent, /DIRECT|verification|unverified/);
+});
+
+test("receipts: a foreign provider hides the strip", async () => {
+  const foreign = runPanel({
+    provider: { id: "dumate", name: "DuMate" },
+    models: CATALOG,
+    receipts: { fusion: { phase: "COMPLETED", verification: "verified", checks: { total: 0, passed: 0, failed: 0 }, review: null, reworkRounds: 0, updatedAt: "2026-12-23T00:15:00.000Z" } },
+  });
+  await settle();
+  assert.equal(receiptsElOf(foreign).hidden, true, "the foreign gate hides the receipt strip");
 });

@@ -1,5 +1,7 @@
 # Weave（magpie-weave）
 
+> 第一次用？先看根目录 [README.md](../../README.md) 的「新手入门」：三种模式的区别、怎么调用、常见问题与术语。本文件是插件层技术说明。
+
 把 **Fusion / Swarm / Advisor 三种工作流**挂到 Magpie 上，只有
 `weave/fusion`、`weave/swarm`、`weave/advisor` 三个固定调用 id：每个模式一组
 Lead+Worker 组合，模式即身份（`id` 恒等于 `workflow`，用户不能改 id）。请求进入
@@ -409,8 +411,11 @@ id、id/workflow 不符的行一律记日志丢弃（与面板同一条承认规
   类文字不作为指令。
 - **并发与路径门**：每波最多 `maxWorkers` 个 worker 并行 `Promise.allSettled` 推进，
   单个失败不拖死其它；implement 模式的写工具调用先经 `extractWritePaths` 与
-  `allowedPaths` 检查，越界整步拒发并记错重试；多个 worker 的外部 tool_use 在同一
-  客户端回合里由多 owner bridge 归属回各自 owner。
+  `allowedPaths` 检查，越界整步拒发并记错重试；shell 命令与 diff 型写工具
+  （`apply_patch`/`patch` 等，参数里提不出路径）不拦但记
+  `out_of_scope_shell_warning` / `unguarded_write_warning` 警告回执与日志
+  （参数只留截断预览）；多个 worker 的外部 tool_use 在同一客户端回合里由多 owner
+  bridge 归属回各自 owner。
 - **独立批次 verifier**：`verifierMode: auto`（默认）在 completed implement worker
   有冻结 checks 且未验证时启动（shell-only 工具面 + 批量提交）；对每个 worker 判
   `pass` / `fix` / `needs_human`。`fix` 自动把 findings 作为返工反馈重开同一 worker，
@@ -418,9 +423,13 @@ id、id/workflow 不符的行一律记日志丢弃（与面板同一条承认规
   `unverified(verifier_disabled)`，无 shell 工具标 `unverified(no_shell_tool)`。
 - **`swarm_finish` 门禁**：summary 必填；有活跃 worker 或运行中 verifier 时拒绝；
   任一 `failed` 且没有实质 `verificationOverride`（去空白后 ≥12 字符且非占位词）
-  时拒绝并列出失败项；`unverified` 允许但如实记录；可选 `requirements` 提供时
-  逐条校验 `{index, met, evidence}`，`met=true` 必须带非空证据。完成后写
-  `task/completed {snapshot:"swarm", verification}`，之后拒绝再 spawn。
+  时拒绝并列出失败项；`unverified` 允许但如实记录。各 worker 的 `requirements`
+  在 `swarm_spawn` 时按首次出现顺序去重冻结为任务级清单（spawn 结果与
+  `swarm_wait` 摘要回显）；清单非空时 `swarm_finish` 必须为每个 index 给出
+  `{index, met, evidence}`：`met=true` 的 evidence 至少 12 字符，`met=false`
+  需非空说明；缺失、越界或重复会被拒绝并回显冻结清单；没有任何 worker 冻结要求时
+  `requirements` 仍为可选。完成后写 `task/completed {snapshot:"swarm", verification}`，
+  之后拒绝再 spawn。
 
 **Advisor**：
 
@@ -443,7 +452,10 @@ id、id/workflow 不符的行一律记日志丢弃（与面板同一条承认规
 - **用量与状态**：Main 调用记 `role: "lead"`，Advisor 调用记
   `role: "advisor"`；`stateInfo/adminSnapshot` 暴露 workflow、模式、mainSteps、
   consultations、deliveryReviews、lastAdviceStatus 与分角色 usage。顾问不会以伪造
-  工具调用出现在客户端，状态在数据库与日志查看。
+  工具调用出现在客户端，状态在数据库与日志查看；每次回执记录（咨询/审阅，以及
+  回合结束时 kind=`turn` 与 `advisor_error` 等）还会以 `receipt/recorded` 元数据
+  事件（kind/stage/status/chars/truncated/noConcerns/durationMs，绝不含建议正文）
+  追加到 `gateway_events`，telemetry 默认关闭时也能看到各 kind 的次数与结果类型。
 - **按需还是定期**：默认 `on_demand`（按需咨询）由 Main 自己决定何时问、顾问
   只答不产出，最接近「子代理只回答问题、不写代码」的合规形态，短任务与不需要
   强制把关的任务用它；`proactive`（定期审阅）是 critic-loop 风味——每
@@ -637,8 +649,16 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   路由模型引用且不能指向 `weave`/旧 `fusion`。坏值给**行内可见错误**，修正
   前「应用」被拒，绝不静默改名或丢行。
 - **渲染源只有 options**：面板经 `window.magpie.options.get` 读组合；没有
-  feed、没有文件、没有控制服务。`options.get` 失败或拿不到 Weave provider
-  上下文时进入显式错误态并说明原因，写控件不可用，绝不盲写。
+  feed、没有文件、没有控制服务（模型清单与只读回执是插件目录 `.generated/` 下的
+  同源脚本，只用于展示，不参与配置写回）。`options.get` 失败或拿不到 Weave
+  provider 上下文时进入显式错误态并说明原因，写控件不可用，绝不盲写。
+- **最近一次运行回执条（只读）**：每回合收尾时，引擎按**本引擎本回合的
+  session→task** 关系取任务状态元数据（phase、验证状态与检查通过/失败计数、
+  审查结论、reworkRounds、updatedAt；绝不含 goal / summary / sessionKey /
+  report 正文），原子写入插件目录 `.generated/receipt-<mode>.js`（内容不变不重写，
+  写失败静默降级、不影响回合）。面板启动时尽力加载三份脚本，在台账下方按模式显示
+  一行「最近一次」用户语言摘要；没有快照的模式不显示，也不新增任何 HTTP/控制服务/
+  协议。
 - **主题与动效**：只用 Magpie 主题令牌（`--magpie-*`，浅色/深色/壁纸都
   跟随，壁纸下字段落在半透明 pane 上）；背景透明、无内部滚动条；衬线字体
   只用在三个模式名上；强调色只在小面积（焦点环、主按钮、状态点）；所有
@@ -655,8 +675,9 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   点开头的 `.generated/` 子目录里，是因为 Magpie 的 pathsStamp 热重载
   巡检会跳过点开头目录（yetone/magpie#7198），避免 TTL 写盘触发宿主
   重启循环；`.generated/` 已在仓库 `.gitignore` 里，也不进 package.json
-  的 `files` 打包清单。0.23 起 `.generated/` 下只有 `models.js` 一个生成物
-  （旧 `pairs.js`/`control.js` 随控制服务一并删除）。
+  的 `files` 打包清单。`.generated/` 下的生成物只有 `models.js` 与只读回执
+  `receipt-fusion.js` / `receipt-swarm.js` / `receipt-advisor.js`（旧
+  `pairs.js`/`control.js` 随控制服务一并删除）。
 - **清单没生成时**：面板重试（带 cache-bust），仍失败就退化成每个模式两个
   可编辑文本框（提示填 `provider/model`），不会留死下拉；坏字段给**行内可见
   错误**，修正前应用被拒。
@@ -679,16 +700,24 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   不写入、读模型返回空/全零，历史行保留；可用 `FUSION_MAGPIE_DATA_DIR` 覆盖目录）
 - `gateway-samples/`（保留位，插件不写样本）
 
-除此之外插件不读写任何其他数据目录。Fusion / Swarm /
+除此之外插件不读写任何其他数据目录（插件目录 `.generated/` 下的 `models.js` 与
+只读回执 `receipt-<mode>.js` 是面板资源，不属于用户数据目录）。Fusion / Swarm /
 Advisor 共用同一个库与 schema，未新增迁移版本。
 
 ## 状态在哪看
 
 Weave 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/事件、Swarm 看板消息与
 verdict 在数据库 `~/.magpie-fusion/gateway-fusion.db`，运行日志（含
-`[weave-plugin]` 前缀行）写入 Magpie 自己的日志。0.23 起控制服务已删除，
-不再有 `GET /state` 端点（各工作流状态看数据库与日志：Fusion 的验证状态与
-委派计数、Swarm 的 workers/verifier/board、Advisor 的
+`[weave-plugin]` 前缀行）写入 Magpie 自己的日志。面板台账下方有一行只读的
+「最近一次」运行回执条，来自插件目录 `.generated/receipt-<mode>.js` 的元数据快照
+（无快照则隐藏；只含 phase、验证状态、检查通过/失败计数、审查结论、返工轮数与
+updatedAt，不含 goal/summary/sessionKey）。Advisor 的每次回执记录（咨询/审阅、
+kind=`turn`、`advisor_error` 等）除在 telemetry 开启时写 `gateway_receipts` 外，
+还会向 `gateway_events` 追加一条 `receipt/recorded` 元数据事件
+（kind/stage/status/chars/truncated/noConcerns/durationMs；建议正文不入库），
+默认配置下也能查到审阅次数与结果类型。0.23 起
+控制服务已删除，不再有 `GET /state` 端点（各工作流状态看数据库与日志：Fusion 的
+验证状态与委派计数、Swarm 的 workers/verifier/board、Advisor 的
 mode/mainSteps/consultations/deliveryReviews/lastAdviceStatus；分角色 usage
 在默认关闭的本地统计下为全零/空）。旧的 3426
 `/admin` 页面属于已弃用的独立网关，插件里不存在。
@@ -739,7 +768,9 @@ mode/mainSteps/consultations/deliveryReviews/lastAdviceStatus；分角色 usage
   返回建议，不会伪造工具调用或独立 UI 行；咨询次数/最近状态看数据库与日志。
 - **Swarm 的并发是 LLM 波次并发，不是并发写工具**：多个 worker 的读写仍由客户端
   在同一回合逐个执行；path gate 只检查工具输入里的写路径（`extractWritePaths`），
-  无法阻止 shell 命令内部改写范围外文件，边界仍依赖客户端原生权限与工单约束。
+  无法阻止 shell 命令内部改写范围外文件，也无法静态检查 diff 型补丁
+  （`apply_patch`/`patch`）；这些调用只留 `out_of_scope_shell_warning` /
+  `unguarded_write_warning` 警告回执与日志，边界仍依赖客户端原生权限与工单约束。
 - **Swarm 批次 verifier 需客户端 shell 工具**：无 shell 工具时 worker 标
   `unverified(no_shell_tool)`，不会假装验收通过；verifier 必须先通过客户端 shell
   实际调用工具后才允许调用 `fusion_submit_verification`（零工具调用提交会被拒绝）。

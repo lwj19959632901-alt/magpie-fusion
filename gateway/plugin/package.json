@@ -1,6 +1,6 @@
 {
   "name": "magpie-weave",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "Weave: Fusion, Swarm and Advisor workflows as a Magpie provider plugin — one model id per preset pair, all routed through the local Magpie gateway",
   "type": "module",
   "main": "./index.mjs",
@@ -11,6 +11,7 @@
     "routes.mjs",
     "pairs.mjs",
     "models.mjs",
+    "receipts.mjs",
     "panel.html",
     "panel.js",
     "README.md"

@@ -24,6 +24,22 @@ export function cloneTool(tool) {
 }
 
 /**
+ * Bounded string form of a tool call's input, for warning receipts/logs only.
+ * Keeps audit lines readable and prevents a large patch body from flooding
+ * the task receipt.
+ */
+export function toolInputPreview(input, maxChars = 200) {
+  let text = "";
+  try {
+    text = typeof input === "string" ? input : JSON.stringify(input ?? {});
+  } catch {
+    return "";
+  }
+  if (typeof text !== "string") return "";
+  return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
+}
+
+/**
  * The real provider behind a resolved route, for the usage table. A Magpie
  * route's providerId is the constant "magpie" and its modelId is the
  * fully-qualified "provider/model", so the first model segment is the actual

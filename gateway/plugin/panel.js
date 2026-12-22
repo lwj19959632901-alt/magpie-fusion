@@ -226,6 +226,8 @@
   var readyDone = false;
   var cooldownUntil = 0;
   var copyTimers = {};
+  var RECEIPTS = {};
+  var receiptsEl = null;
   var PRE_NOTE = {
     kind: "pre",
     head: "待应用",
@@ -404,6 +406,13 @@
     });
     table.appendChild(tbody);
     app.insertBefore(table, hintEl);
+    // The latest-run receipt strip sits under the ledger; hidden until one of
+    // the three best-effort `.generated/receipt-<mode>.js` snapshots loads.
+    receiptsEl = el("div", "rcpt");
+    receiptsEl.id = "receipts";
+    receiptsEl.setAttribute("aria-label", "最近一次运行");
+    receiptsEl.hidden = true;
+    app.insertBefore(receiptsEl, hintEl);
     table.addEventListener("pointerover", onPointerOver);
     table.addEventListener("focusin", onFocusIn);
     app.addEventListener("click", onClick);
@@ -466,6 +475,7 @@
       paintNote(m.id, n);
     });
     ntRow.hidden = !anyNote;
+    paintReceipts();
     var none = !lock && MODES.every(function (m) {
       return !draft[m.id].lead && !saved[m.id].lead;
     });
@@ -479,6 +489,74 @@
       if (!editable(armed)) disarm();
       else if (!isOpen()) fill(armed);
     }
+  }
+
+  function fmtWhen(iso) {
+    var d = new Date(String(iso || ""));
+    if (isNaN(d.getTime())) return "";
+    function p(n) {
+      return (n < 10 ? "0" : "") + n;
+    }
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+  /** One user-language line for a receipt snapshot: no internal field names. */
+  function receiptSummary(r) {
+    var phase = String((r && r.phase) || "");
+    var phaseWord =
+      phase === "COMPLETED"
+        ? "已完成"
+        : phase === "DIRECT"
+          ? "已答复"
+          : phase === "PAUSED"
+            ? "已暂停"
+            : phase === "CANCELLED"
+              ? "已取消"
+              : phase === "NEEDS_DECISION"
+                ? "等待人工决定"
+                : phase === "STOPPING"
+                  ? "正在停止"
+                  : "进行中";
+    var parts = [phaseWord];
+    var verification = String((r && r.verification) || "");
+    if (verification === "verified") parts.push("自动检查全部通过");
+    else if (verification === "failed") parts.push("自动检查有失败项");
+    else if (phase === "COMPLETED") parts.push("未运行或未完成自动检查");
+    var checks = r && r.checks && typeof r.checks === "object" ? r.checks : null;
+    var total = checks ? Number(checks.total) || 0 : 0;
+    if (total > 0 && (verification === "verified" || verification === "failed")) {
+      parts.push("自动检查共 " + total + " 项，通过 " + (Number(checks.passed) || 0) + " 项");
+    }
+    var review = String((r && r.review) || "");
+    if (review === "accept") parts.push("审查已通过");
+    else if (review === "rework") parts.push("已要求返工");
+    else if (review === "needs-decision") parts.push("审查需人工决定");
+    var rounds = Number(r && r.reworkRounds) || 0;
+    if (rounds > 0) parts.push("返工 " + rounds + " 轮");
+    var when = fmtWhen(r && r.updatedAt);
+    if (when) parts.push(when);
+    return parts.join(" · ");
+  }
+  function paintReceipts() {
+    if (!receiptsEl) return;
+    var sig = "";
+    MODES.forEach(function (m) {
+      if (RECEIPTS[m.id]) sig += m.id + ":" + JSON.stringify(RECEIPTS[m.id]) + "|";
+    });
+    if (receiptsEl._sig === sig) return;
+    receiptsEl.textContent = "";
+    var any = false;
+    MODES.forEach(function (m) {
+      var r = RECEIPTS[m.id];
+      if (!r || typeof r !== "object") return;
+      any = true;
+      var row = el("div", "rcpt-row");
+      row.setAttribute("data-mode", m.id);
+      row.appendChild(el("span", "rcpt-k", m.name + " 最近一次："));
+      row.appendChild(el("span", "rcpt-v", receiptSummary(r)));
+      receiptsEl.appendChild(row);
+    });
+    receiptsEl.hidden = !any;
+    receiptsEl._sig = sig;
   }
 
   function paintBanner() {
@@ -1230,7 +1308,7 @@
 
   // ---- the model catalog (.generated/models.js; the only source — Magpie
   // gives a panel no native way to read the model list) ----
-  function loadScript(src) {
+  function loadScript(src, label) {
     return new Promise(function (resolve, reject) {
       var s = document.createElement("script");
       s.src = src;
@@ -1238,7 +1316,7 @@
         resolve();
       };
       s.onerror = function () {
-        reject(new Error("models.js 加载失败"));
+        reject(new Error((label || "脚本") + " 加载失败"));
       };
       document.head.appendChild(s);
     });
@@ -1280,7 +1358,7 @@
     // path, so a fresh install may need a moment before the first snapshot.
     var delays = [250, 750, 1500, 2500];
     var attempt = function (left) {
-      return loadScript("./.generated/models.js?t=" + Date.now())
+      return loadScript("./.generated/models.js?t=" + Date.now(), "models.js")
         .then(function () {
           var rows = window.MAGPIE_FUSION_MODELS;
           if (!Array.isArray(rows)) throw new Error("models.js 没有清单");
@@ -1299,6 +1377,21 @@
         });
     };
     return attempt(delays);
+  }
+  function loadReceipts() {
+    return Promise.all(
+      MODES.map(function (m) {
+        return loadScript("./.generated/receipt-" + m.id + ".js?t=" + Date.now(), "receipt-" + m.id)
+          .then(function () {
+            var data = window["MAGPIE_FUSION_RECEIPT_" + m.id.toUpperCase()];
+            if (data && typeof data === "object") RECEIPTS[m.id] = data;
+          })
+          .catch(function () {
+            // No snapshot for this mode (first run, or not finished yet): its
+            // row stays hidden.
+          });
+      })
+    );
   }
   function retryCatalog() {
     loadCatalog().then(
@@ -1324,6 +1417,7 @@
         NO_CAT = true;
       }),
       api.options.get(),
+      loadReceipts(),
     ]).then(
       function (results) {
         var options = results[1] || {};
@@ -1364,6 +1458,7 @@
           lock = "foreign";
           bannerEl.hidden = true;
           table.hidden = true;
+          if (receiptsEl) receiptsEl.hidden = true;
           hintEl.hidden = true;
           var f = el("div", "foreign");
           f.appendChild(el("p", null, "此面板只管理 Weave 供应商的模式。"));

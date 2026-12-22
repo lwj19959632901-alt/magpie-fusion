@@ -950,3 +950,38 @@ test("classify: large pending batches compute missing via Set membership, not Ar
   assert.deepEqual(partial.missing, [ids[ids.length - 1]]);
   assert.equal(includesCalls, 0, "waiting missing calculation must not call Array.includes either");
 });
+
+test("writeAssistantStream: upstream stopReason passes through without tool_use, tool_use still wins", () => {
+  const res = fakeRes();
+  const out = writeAssistantStream(res, {
+    model: "auto",
+    stream: false,
+    texts: ["截断的答复"],
+    toolUses: [],
+    stopReason: "max_tokens",
+  });
+  assert.equal(out.stopReason, "max_tokens");
+  assert.equal(JSON.parse(res.body).stop_reason, "max_tokens");
+
+  const sse = fakeRes();
+  const sseOut = writeAssistantStream(sse, {
+    model: "auto",
+    stream: true,
+    texts: ["截断的答复"],
+    toolUses: [],
+    stopReason: "max_tokens",
+  });
+  assert.equal(sseOut.stopReason, "max_tokens");
+  const delta = parseSse(sse.body).find((event) => event.event === "message_delta");
+  assert.equal(delta.data.delta.stop_reason, "max_tokens");
+
+  // A turn that forwards tool calls MUST keep stop_reason tool_use.
+  const forced = writeAssistantStream(fakeRes(), {
+    model: "auto",
+    stream: false,
+    texts: [],
+    toolUses: [{ id: "toolu_1", name: "Read", input: {} }],
+    stopReason: "max_tokens",
+  });
+  assert.equal(forced.stopReason, "tool_use");
+});

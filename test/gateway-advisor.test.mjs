@@ -1143,3 +1143,75 @@ test("advisor fresh turn shallow-copies mainMessages so appends never modify par
     coordinator.close();
   }
 });
+
+test("advisor consult/review outcomes append metadata-only receipt/recorded events even with telemetry off", async () => {
+  const store = createGatewayStore({ file: ":memory:", telemetry: false });
+  const callLlm = makeScriptedLlm([
+    { kind: "main", calls: [{ name: CONSULT_TOOL_NAME, input: {}, id: "c1" }], text: "先咨询。" },
+    { kind: "advisor", text: "建议：先读取配置并运行测试。" },
+    { kind: "main", text: "已按建议完成。" },
+  ]);
+  const coordinator = createAdvisorCoordinator({
+    store,
+    leadRoute: MAIN_ROUTE,
+    workerRoute: ADVISOR_ROUTE,
+    prompts: loadPrompts(),
+    callLlm,
+    workflowOptions: { mode: "on_demand" },
+  });
+  try {
+    const res = fakeRes();
+    const result = await coordinator.handleTurn({ parsed: userParsed("帮我实现功能 X"), sink: res, sessionKey: "event-s1" });
+    assert.equal(result.status, 200);
+    const task = store.listTasks(1)[0];
+    assert.equal(store.telemetryEnabled, false, "telemetry really is off for this store");
+    assert.deepEqual(store.listReceipts(task.taskId, 20), [], "the telemetry receipts table stays empty");
+    const events = store
+      .listEvents(task.taskId, 100)
+      .filter((event) => event.type === "receipt/recorded" && event.payload?.kind === "advisor_consult");
+    assert.equal(events.length, 1, "one metadata receipt event was appended for the consult");
+    const payload = events[0].payload;
+    assert.deepEqual(Object.keys(payload).sort(), ["chars", "durationMs", "kind", "noConcerns", "stage", "status", "truncated"]);
+    assert.equal(payload.kind, "advisor_consult");
+    assert.equal(payload.stage, "consult");
+    assert.equal(payload.status, "ok");
+    assert.equal(payload.chars, "建议：先读取配置并运行测试。".length);
+    assert.equal(payload.truncated, false);
+    assert.equal(payload.noConcerns, false);
+    assert.equal(payload.durationMs, 2);
+    assert.equal(JSON.stringify(payload).includes("先读取配置"), false, "advice body never enters the event log");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("advisor main reply cut by max_tokens reports stop_reason max_tokens, logs it and marks the turn receipt", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const logs = [];
+  const callLlm = makeScriptedLlm([{ kind: "main", raw: { ...textResponse("写满上限的答复"), stopReason: "max_tokens" } }]);
+  const coordinator = createAdvisorCoordinator({
+    store,
+    leadRoute: MAIN_ROUTE,
+    workerRoute: ADVISOR_ROUTE,
+    prompts: loadPrompts(),
+    callLlm,
+    workflowOptions: { mode: "on_demand" },
+    log: (line) => logs.push(line),
+  });
+  try {
+    const res = fakeRes();
+    const result = await coordinator.handleTurn({ parsed: userParsed("写长一点"), sink: res, sessionKey: "truncated-main" });
+    assert.equal(result.status, 200);
+    const body = JSON.parse(res.body);
+    assert.equal(body.stop_reason, "max_tokens");
+    assert.deepEqual(body.content, [{ type: "text", text: "写满上限的答复" }]);
+    assert.ok(logs.some((line) => /main reply truncated: upstream stopReason=max_tokens/.test(line)));
+    const task = store.listTasks(1)[0];
+    const receipt = store.listReceipts(task.taskId, 20).find((item) => item.kind === "turn");
+    assert.equal(receipt.payload.truncated, true);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});

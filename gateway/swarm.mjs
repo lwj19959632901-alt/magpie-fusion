@@ -89,6 +89,7 @@ import {
   createSessionAccessor,
   createSessionTurnQueue,
   createTouchSession,
+  toolInputPreview,
   usageIdentity,
 } from "./shared.mjs";
 
@@ -165,7 +166,7 @@ const WORKER_SPAWN_PROPERTIES = {
   goal: { type: "string", description: "这个 worker 要达成的目标。" },
   brief: { type: "string", description: "公开简报：范围、不能碰什么、什么算完成。" },
   constraints: { ...stringList, description: "持久约束。" },
-  requirements: { ...stringList, description: "用户硬性要求的逐字引用（1-20 条，4-600 字符）；宿主核对用户原话。" },
+  requirements: { ...stringList, description: "用户硬性要求的逐字引用（1-20 条，4-600 字符）；宿主核对用户原话，并按首次出现顺序去重冻结为任务级清单，供 swarm_finish 逐条交账。" },
   allowedPaths: { ...stringList, description: "implement 必填且非空；并行 implement worker 之间必须互不重叠。" },
   checks: CHECKS_SCHEMA,
   dependsOn: { ...stringList, description: "依赖的 worker 名称（须已存在或同批，不可成环）。" },
@@ -243,14 +244,14 @@ const SWARM_VERIFY_TOOL_DEF = {
 const SWARM_FINISH_TOOL_DEF = {
   name: "swarm_finish",
   description:
-    "结束交付。要求没有活跃 worker 或验证器；failed 验证必须给出实质性 verificationOverride（≥12 字符且非占位符，记录仍保持 failed）；可选逐条 requirements 结论 {index, met, evidence}（met=true 需非空 evidence）。成功后可直接输出最终纯文本答复。",
+    "结束交付。要求没有活跃 worker 或验证器；failed 验证必须给出实质性 verificationOverride（≥12 字符且非占位符，记录仍保持 failed）。worker 的 requirements 会按首次出现顺序去重冻结为任务级清单；清单非空时必须逐条给出 requirements 结论 {index, met, evidence} 覆盖每个 index（met=true 需 ≥12 字符的具体证据；met=false 需非空说明），缺失或越界会被拒绝并返回冻结清单。成功后可直接输出最终纯文本答复。",
   input_schema: {
     type: "object",
     properties: {
       summary: { type: "string", description: "给用户的完成说明（非空）。" },
       requirements: {
         type: "array",
-        description: "用户硬性要求逐条结论。",
+        description: "任务级冻结清单逐条结论（清单非空时必填并覆盖每个 index）；met=true 需 ≥12 字符证据，met=false 需非空说明。",
         items: {
           type: "object",
           additionalProperties: false,
@@ -738,6 +739,7 @@ export function createSwarmCoordinator(options = {}) {
         pendingLeadUnknownResults: [],
         finished: false,
         aborted: null,
+        requirements: [],
         lastTurnAt: null,
         lastTurnAtMs: nowMs(),
         activeTurns: 0,
@@ -1153,6 +1155,8 @@ export function createSwarmCoordinator(options = {}) {
       needsHuman: false,
       reason: null,
       error: null,
+      lastText: null,
+      truncated: false,
       steps: 0,
       toolCalls: 0,
       pathRejections: 0,
@@ -1444,6 +1448,18 @@ export function createSwarmCoordinator(options = {}) {
 
     if (errors.length) return { isError: true, content: `swarm_spawn 被拒绝：${errors.join("；")}` };
 
+    // Freeze each new worker's requirements into the task-level list (first
+    // appearance order, deduplicated); reworks carry the worker's existing
+    // requirements already frozen.
+    if (!Array.isArray(session.requirements)) session.requirements = [];
+    for (const plan of plans) {
+      if (plan.kind !== "new") continue;
+      for (const text of plan.spec.requirements) {
+        if (!session.requirements.includes(text)) session.requirements.push(text);
+      }
+    }
+    const requirementsView = session.requirements.map((text, index) => ({ index: index + 1, text }));
+
     const spawned = [];
     for (const plan of plans) {
       if (plan.kind === "rework") {
@@ -1459,6 +1475,8 @@ export function createSwarmCoordinator(options = {}) {
         worker.needsHuman = false;
         worker.reason = null;
         worker.error = null;
+        worker.lastText = null;
+        worker.truncated = false;
         worker.pathRejections = 0;
         worker.advanceTick = 0;
         postBriefBoard(session, worker, plan.feedback);
@@ -1476,7 +1494,13 @@ export function createSwarmCoordinator(options = {}) {
       }
     }
     recordReceiptBestEffort(session, "swarm_spawn", { workers: spawned, batch: spawned.map((entry) => entry.name) });
-    return { content: JSON.stringify({ status: "spawned", workers: spawned }) };
+    return {
+      content: JSON.stringify({
+        status: "spawned",
+        workers: spawned,
+        ...(requirementsView.length ? { requirements: requirementsView } : {}),
+      }),
+    };
   }
 
   // ---- wave scheduling ----------------------------------------------------
@@ -1597,6 +1621,25 @@ export function createSwarmCoordinator(options = {}) {
           });
           log(
             `swarm worker ${worker.name}: shell tool ${call.name} cannot be reliably path-checked against allowedPaths (${worker.allowedPaths.join(", ") || "none"}); relying on client permissions`,
+          );
+        }
+        // Diff-style write tools (apply_patch/patch/…) carry their targets
+        // inside free text: extractWritePaths is empty, so the parameter gate
+        // cannot guard them. Leave an unguarded warning (receipt + log) with a
+        // bounded input preview instead of passing silently; never reject.
+        for (const call of calls) {
+          if (!isWriteTool(call.name) || isShellTool(call.name)) continue;
+          const paths = extractWritePaths(call.name, call.input ?? {});
+          if (paths.length) continue;
+          const inputPreview = toolInputPreview(call.input);
+          recordReceiptBestEffort(session, "unguarded_write_warning", {
+            name: worker.name,
+            tool: call.name,
+            input: inputPreview,
+            allowedPaths: worker.allowedPaths,
+          });
+          log(
+            `swarm worker ${worker.name}: unguarded write tool ${call.name} has no statically extractable path; allowedPaths (${worker.allowedPaths.join(", ") || "none"}) cannot guard it, relying on client permissions (input: ${inputPreview})`,
           );
         }
         let violation = null;
@@ -1726,10 +1769,22 @@ export function createSwarmCoordinator(options = {}) {
     }
 
     if (outcome.kind === "incomplete") {
+      // The worker ended without a report, but its last words may be real
+      // work (and max_tokens means they were cut mid-sentence). Keep the
+      // tail (same 4000-char cap as Fusion), the truncation flag and one log
+      // line; waitSummary exposes both to the coordinator.
+      const lastWords = typeof outcome.text === "string" && outcome.text.trim() ? outcome.text.trim().slice(0, 4000) : null;
+      const truncated = outcome.truncated === true;
+      worker.lastText = lastWords;
+      worker.truncated = truncated;
       worker.state = "needs_human";
       worker.needsHuman = true;
       worker.reason = "worker_ended_without_report";
       worker.error = "worker ended without submitting a report";
+      log(
+        `swarm worker ${worker.name}: ended without submitting a report (${truncated ? "truncated by max_tokens" : "not truncated"})` +
+          (lastWords ? `; last output (unsubmitted, ${lastWords.length} chars): ${lastWords.slice(0, 300)}` : ""),
+      );
     } else if (outcome.kind === "limit") {
       worker.state = "failed";
       worker.needsHuman = false;
@@ -1747,6 +1802,7 @@ export function createSwarmCoordinator(options = {}) {
       state: worker.state,
       reason: worker.reason,
       error: worker.error,
+      truncated: outcome.kind === "incomplete" && outcome.truncated === true,
     });
   }
 
@@ -1778,6 +1834,12 @@ export function createSwarmCoordinator(options = {}) {
         verification: worker.verification ?? null,
         needsHuman: worker.needsHuman === true,
         reason: worker.reason ?? null,
+        lastText: typeof worker.lastText === "string" ? worker.lastText : null,
+        truncated: worker.truncated === true,
+      })),
+      requirements: (Array.isArray(session.requirements) ? session.requirements : []).map((text, index) => ({
+        index: index + 1,
+        text,
       })),
       latestBoardSeq: session.boardLatestSeq ?? 0,
     };
@@ -1862,7 +1924,7 @@ export function createSwarmCoordinator(options = {}) {
       verdicts[name] = "unverified";
     }
     postVerdictBoard(session, {
-      summary: `verification unavailable (${reason}${extra.error ? `: ${extra.error}` : ""})`,
+      summary: `verification unavailable (${reason}${extra.summary ? `: ${extra.summary}` : extra.error ? `: ${extra.error}` : ""})`,
       verdicts,
       workers: owner.batch ?? [],
     });
@@ -1973,7 +2035,23 @@ export function createSwarmCoordinator(options = {}) {
     if (outcome.kind === "incomplete") reason = "verifier_incomplete";
     else if (outcome.kind === "limit") reason = "verifier_step_limit";
     else reason = "verifier_error";
-    const extra = outcome.kind === "error" ? { error: String(outcome.message ?? outcome.error?.message ?? "verifier error") } : {};
+    let extra = {};
+    if (outcome.kind === "error") {
+      extra = { error: String(outcome.message ?? outcome.error?.message ?? "verifier error") };
+    } else if (outcome.kind === "incomplete") {
+      // The verifier's last words never become a verdict, but the summary
+      // must not silently swallow a partial check output either: carry it
+      // explicitly marked unsubmitted and possibly truncated.
+      const lastWords = typeof outcome.text === "string" && outcome.text.trim() ? outcome.text.trim().slice(0, 4000) : null;
+      const truncated = outcome.truncated === true;
+      extra = {
+        summary: lastWords
+          ? `验收器结束但未提交结构化验收报告；末段输出（未提交，可能被截断${truncated ? "：max_tokens" : ""}）：${lastWords}`
+          : "验收器结束但未提交结构化验收报告",
+        lastText: lastWords,
+        truncated,
+      };
+    }
     failVerifierBatch(session, owner, reason, extra);
   }
 
@@ -2184,6 +2262,11 @@ export function createSwarmCoordinator(options = {}) {
       }
       verificationOverride = rawOverride;
     }
+    // Task-level frozen requirement list: every worker's requirements, in
+    // first-appearance order, deduplicated. swarm_finish must cover
+    // every index once the list is non-empty.
+    const frozen = Array.isArray(session.requirements) ? session.requirements : [];
+    const frozenView = frozen.map((text, index) => ({ index: index + 1, text }));
     let requirements = null;
     if (input.requirements !== undefined) {
       if (!Array.isArray(input.requirements)) return { isError: true, content: "requirements 必须是数组" };
@@ -2195,6 +2278,12 @@ export function createSwarmCoordinator(options = {}) {
         if (!Number.isInteger(requirementIndex) || requirementIndex < 1) {
           return { isError: true, content: `requirements[${index}].index 必须是正整数` };
         }
+        if (frozen.length && requirementIndex > frozen.length) {
+          return {
+            isError: true,
+            content: `requirements index ${requirementIndex} 越界：冻结清单共 ${frozen.length} 条（${JSON.stringify(frozenView)}）`,
+          };
+        }
         if (seen.has(requirementIndex)) {
           return { isError: true, content: `requirements index ${requirementIndex} 重复` };
         }
@@ -2205,15 +2294,47 @@ export function createSwarmCoordinator(options = {}) {
         if (typeof verdict.evidence !== "string") {
           return { isError: true, content: `requirements[${index}].evidence 必须是字符串` };
         }
-        if (verdict.met && !verdict.evidence.trim()) {
+        const evidence = verdict.evidence.trim();
+        // The strict thresholds belong to the frozen task-level list; a
+        // caller that passes free-standing requirements without any frozen
+        // list keeps the older contract (met=true needs non-empty evidence).
+        if (frozen.length) {
+          if (verdict.met && evidence.length < 12) {
+            return {
+              isError: true,
+              content: `requirements index ${requirementIndex} 标为 met=true 时需要至少 12 字符的具体 evidence（点名文件/行、命令或测试证据）；证据不足时请标 met=false 并在 evidence 里说明。`,
+            };
+          }
+          if (!verdict.met && !evidence) {
+            return {
+              isError: true,
+              content: `requirements index ${requirementIndex} 标为 met=false 时需要在 evidence 里给出非空说明。`,
+            };
+          }
+        } else if (verdict.met && !evidence) {
           return {
             isError: true,
             content: `requirements index ${requirementIndex} 标为 met=true 时需要非空 evidence（点名文件/行、命令或测试证据）；证据不足时请标 met=false 并说明。`,
           };
         }
-        normalized.push({ index: requirementIndex, met: verdict.met, evidence: verdict.evidence.trim() });
+        normalized.push({ index: requirementIndex, met: verdict.met, evidence });
+      }
+      if (frozen.length) {
+        const missing = [];
+        for (let i = 1; i <= frozen.length; i += 1) if (!seen.has(i)) missing.push(i);
+        if (missing.length) {
+          return {
+            isError: true,
+            content: `requirements 未覆盖冻结清单的全部条目（缺少 index：${missing.join(", ")}）。冻结清单：${JSON.stringify(frozenView)}。请为每个 index 给出 {index, met, evidence}（met=true 需至少 12 字符的具体证据；met=false 需非空说明）。`,
+          };
+        }
       }
       requirements = normalized;
+    } else if (frozen.length) {
+      return {
+        isError: true,
+        content: `swarm_finish 需要 requirements：冻结清单共 ${frozen.length} 条，请为每个 index 给出 {index, met, evidence}（met=true 需至少 12 字符的具体证据；met=false 需非空说明）。冻结清单：${JSON.stringify(frozenView)}`,
+      };
     }
     let unresolved = [];
     if (input.unresolved !== undefined) {
@@ -2297,6 +2418,7 @@ export function createSwarmCoordinator(options = {}) {
       `- 你的客户端工具是只读的（没有 Edit / Write / Bash 等写工具）；工作区改动只能通过 swarm_spawn 交给 implement worker。\n` +
       `- 你的内部工具：${SWARM_TOOL_NAMES.join("、")}。\n` +
       `- 还有活跃 worker / 验收器时，只有 swarm_wait 可以结束或挂起当前步骤；交付前必须调用 swarm_finish。\n` +
+      `- 最终答复用用户自己的语言如实说明验证做到哪一步（如「自动测试已全部通过」「已人工核对、未运行自动测试」「自动检查有失败项」）以及仍未解决的阻塞、需要人工决定的问题或未满足项；不要声称没有证据的测试通过，也不要把内部记录的名称或字段复述给用户。\n` +
       `- 路由：coordinator ${routeLabel(leadRoute)}；worker ${routeLabel(workerRoute)}；verifier ${routeLabel(verifierRoute)}。\n`
     );
   }
@@ -2385,7 +2507,7 @@ export function createSwarmCoordinator(options = {}) {
     session.coordinatorMessages.push(message);
   }
 
-  function writeResponse({ session, parsed, sink, emit }) {
+  function writeResponse({ session, parsed, sink, emit, stopReason = null }) {
     let result;
     try {
       result = writeAssistantStream(sink, {
@@ -2394,6 +2516,7 @@ export function createSwarmCoordinator(options = {}) {
         toolUses: emit.toolUses,
         usage: emit.usage,
         stream: parsed.stream === true,
+        ...(stopReason ? { stopReason } : {}),
       });
     } catch (err) {
       log(`WARN swarm response write failed: ${err?.message ?? err}`);
@@ -2409,6 +2532,7 @@ export function createSwarmCoordinator(options = {}) {
             texts: emit.texts.map((text) => String(text).slice(0, 400)),
             toolUses: emit.toolUses.map((call) => ({ name: call.name, id: call.id })),
             stream: parsed.stream === true,
+            truncated: emit.truncated === true,
           },
         });
       } catch (err) {
@@ -2518,7 +2642,15 @@ export function createSwarmCoordinator(options = {}) {
           content: content.length ? content : [{ type: "text", text: typeof response.text === "string" ? response.text : "" }],
         });
         if (typeof response.text === "string" && response.text) emit.texts.push(response.text);
-        return writeResponse({ session, parsed, sink, emit });
+        // Truthful truncation signal on the final pure-text step: the client
+        // gets stop_reason max_tokens (length/incomplete in other dialects), a
+        // default-visible log line is written, and the turn receipt marks it.
+        const truncated = response.stopReason === "max_tokens";
+        if (truncated) {
+          emit.truncated = true;
+          log(`coordinator reply truncated: upstream stopReason=max_tokens (step ${step + 1})`);
+        }
+        return writeResponse({ session, parsed, sink, emit, stopReason: truncated ? "max_tokens" : "end_turn" });
       }
 
       appendCoordinatorMessage(session, { role: "assistant", content });
@@ -2787,6 +2919,7 @@ export function createSwarmCoordinator(options = {}) {
     session.pendingLeadUnknownResults = [];
     session.finished = false;
     session.aborted = null;
+    session.requirements = [];
     session.boardLatestSeq = 0;
     session.coordinatorSteps = 0;
     session.leadStickyRoute = null;

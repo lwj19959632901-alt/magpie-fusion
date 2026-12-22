@@ -47,6 +47,7 @@ import {
   resolveLeadTimeoutMs,
 } from "./pairs.mjs";
 import { createMagpieCallLlm, resolveMagpieRoute } from "./routes.mjs";
+import { defaultReceiptFile, receiptFilename, writeReceiptForTask } from "./receipts.mjs";
 
 /** The plugin's own data dir; M4 asserts it never equals the legacy one. */
 export const PLUGIN_DATA_DIRNAME = ".magpie-fusion";
@@ -411,6 +412,25 @@ export function createFusionEngine(options = {}) {
     options.callLlm ?? createMagpieCallLlm({ callMessages: options.callMessages, fetchImpl: options.fetchImpl });
   const log = typeof options.log === "function" ? options.log : () => {};
 
+  /**
+   * Where this engine's latest-run receipt lands: `.generated/receipt-<mode>.js`
+   * beside the panel by default; optional overrides for tests/deployments
+   * (options.receiptFile string or function(mode), options.receiptsDir).
+   * options.receipts === false turns the snapshot off entirely.
+   */
+  const receiptFileFor = (mode) => {
+    if (typeof options.receiptFile === "function") {
+      const resolved = options.receiptFile(mode);
+      if (typeof resolved === "string" && resolved) return resolved;
+    } else if (typeof options.receiptFile === "string" && options.receiptFile) {
+      return options.receiptFile;
+    }
+    if (typeof options.receiptsDir === "string" && options.receiptsDir) {
+      return path.join(path.resolve(options.receiptsDir), receiptFilename(mode));
+    }
+    return defaultReceiptFile(mode);
+  };
+
   // Factory seams are internal test hooks; production dispatches on workflow
   // to the real coordinator (fusion -> createCoordinator, advisor ->
   // createAdvisorCoordinator, swarm -> createSwarmCoordinator). All three
@@ -497,6 +517,40 @@ export function createFusionEngine(options = {}) {
       JSON.stringify({ type: "error", error: { type, message } });
     const genericErrorMessage = "Weave 插件内部错误";
     const abortMessage = "请求已中止";
+    /**
+     * Latest-run receipt (best effort, after the turn settles): resolve THIS
+     * turn's task through this engine's own session -> taskId relation (never
+     * a global "newest task" guess, which would cross modes on a shared
+     * sessionKey), project metadata only and atomically write the panel's
+     * `.generated/receipt-<mode>.js`. Every failure is logged and swallowed:
+     * a receipt must never affect the turn or its response.
+     */
+    const writeTurnReceipt = () => {
+      if (options.receipts === false) return;
+      let task = null;
+      try {
+        let taskId = null;
+        try {
+          const session = coordinator.session?.(effectiveKey);
+          if (session && typeof session.taskId === "string" && session.taskId) taskId = session.taskId;
+        } catch {
+          // A coordinator without a session accessor: fall back below.
+        }
+        if (!taskId) {
+          try {
+            taskId = store.taskForSession?.(effectiveKey) ?? null;
+          } catch {
+            taskId = null;
+          }
+        }
+        if (taskId && typeof store.getTask === "function") task = store.getTask(taskId);
+      } catch (err) {
+        log(`receipt ${workflow} task lookup failed: ${err?.message ?? err}`);
+        return;
+      }
+      if (!task) return;
+      writeReceiptForTask({ mode: workflow, task, file: receiptFileFor(workflow), fsImpl: options.receiptFs, log });
+    };
 
     // A pre-aborted signal must never start a normal turn or produce a 200
     // empty body: answer with an explicit 499 JSON error.
@@ -622,6 +676,7 @@ export function createFusionEngine(options = {}) {
         } catch {
           // A non-EventTarget signal is the caller's business.
         }
+        writeTurnReceipt();
         notifySettled();
       }
     })();

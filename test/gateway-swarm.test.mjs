@@ -3252,3 +3252,456 @@ test("swarm orphan recovery on a clean transcript leaves parsed.messages untouch
     h.store.close();
   }
 });
+
+test("incomplete worker: last text, truncated flag and a default-visible log survive into waitSummary and the receipt", async () => {
+  const logs = [];
+  const state = { lead: 0, waitSummary: null };
+  const h = makeHarness({
+    extra: { log: (line) => logs.push(line) },
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) return reply(tu("swarm_spawn", { workers: [{ name: "a", goal: "写长文", brief: "只写文本", mode: "text" }] }, "sp-1"));
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "w-1"));
+        if (state.lead === 3) {
+          state.waitSummary = JSON.parse(toolResultBlocksOf(entry).find((block) => block.tool_use_id === "w-1").content);
+          return reply("最终答复：未完成。");
+        }
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") return { ...reply("写到一半的答案"), stopReason: "max_tokens" };
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写长文" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.equal(state.waitSummary.workers[0].state, "needs_human");
+    assert.equal(state.waitSummary.workers[0].needsHuman, true);
+    assert.equal(state.waitSummary.workers[0].reason, "worker_ended_without_report");
+    assert.equal(state.waitSummary.workers[0].lastText, "写到一半的答案");
+    assert.equal(state.waitSummary.workers[0].truncated, true);
+    assert.ok(
+      logs.some((line) => line.includes("swarm worker a") && line.includes("truncated by max_tokens") && line.includes("写到一半的答案")),
+      "the default-visible log names the worker, the truncation and an excerpt",
+    );
+    const task = h.store.listTasks(1)[0];
+    const receipt = h.store.listReceipts(task.taskId, 50).find((item) => item.kind === "swarm_worker_failed");
+    assert.ok(receipt, "swarm_worker_failed receipt recorded");
+    assert.equal(receipt.payload.truncated, true);
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("incomplete verifier: its unsubmitted last output, marked possibly truncated, lands in the unverified verdict summary", async () => {
+  const state = { lead: 0, worker: 0, verifier: 0, waitSummary: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu(
+              "swarm_spawn",
+              { workers: [{ name: "w", goal: "实现", brief: "只改 src", allowedPaths: ["src"], checks: [{ id: "check-1", command: "npm test" }] }] },
+              "sp",
+            ),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) {
+          state.waitSummary = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_finish", { summary: "验收器未完成" }, "fin"));
+        }
+        if (state.lead === 4) return reply("交付完成。");
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        return reply(tu("fusion_submit_result", { status: "completed", summary: "worker 完成" }, "w-sub"));
+      }
+      if (entry.role === "verifier") {
+        state.verifier += 1;
+        return { ...reply("第一条 check 通过了，第二条还没跑完"), stopReason: "max_tokens" };
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "实现功能" }] });
+    assert.equal(turn.sink.status, 200);
+    const verification = state.waitSummary.workers[0].verification;
+    assert.equal(verification.outcome, "unverified");
+    assert.equal(verification.reason, "verifier_incomplete");
+    assert.equal(verification.lastText, "第一条 check 通过了，第二条还没跑完");
+    assert.equal(verification.truncated, true);
+    assert.match(verification.summary, /未提交，可能被截断/);
+    assert.match(verification.summary, /第一条 check 通过了/);
+    const posts = h.store.listSwarmPosts(state.waitSummary.taskId || h.coordinator.stateInfo("sess-swarm").taskId, 50);
+    assert.ok(
+      posts.some((post) => post.kind === "verdict" && String(post.content).includes("第一条 check 通过了")),
+      "the board verdict post carries the verifier's last words",
+    );
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("a final coordinator reply cut by max_tokens reports stop_reason max_tokens, a default-visible log and the turn receipt flag", async () => {
+  const logs = [];
+  const h = makeHarness({
+    extra: { log: (line) => logs.push(line) },
+    handler: async (entry) => {
+      if (entry.role === "lead") return { ...reply("写满上限的答复"), stopReason: "max_tokens" };
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写长一点" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.equal(turn.json.stop_reason, "max_tokens");
+    assert.deepEqual(turn.json.content, [{ type: "text", text: "写满上限的答复" }]);
+    assert.ok(logs.some((line) => /coordinator reply truncated: upstream stopReason=max_tokens/.test(line)));
+    const task = h.store.listTasks(1)[0];
+    const receipt = h.store.listReceipts(task.taskId, 50).find((item) => item.kind === "turn");
+    assert.equal(receipt.payload.truncated, true);
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("final-answer contract: Swarm prompt and coordinator system ask for user-language verification status, not internal enum names", async () => {
+  const prompts = loadPrompts();
+  assert.doesNotMatch(prompts.swarmCoordinator, /最终给用户的答复必须如实说明验证状态（verified\/failed\/unverified）/);
+  assert.match(prompts.swarmCoordinator, /用用户自己的语言如实说明验证做到哪一步/);
+  assert.match(prompts.swarmCoordinator, /不要声称测试通过/);
+  assert.match(prompts.swarmCoordinator, /不要把内部记录的名称或字段复述给用户/);
+  const systems = [];
+  const h = makeHarness({
+    handler: async (entry) => {
+      systems.push(entry.system);
+      return reply("好");
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "你好" }] });
+    assert.equal(turn.sink.status, 200);
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+  assert.match(systems[0], /最终答复用用户自己的语言如实说明验证做到哪一步/);
+  assert.match(systems[0], /不要声称没有证据的测试通过/);
+});
+
+test("path gate warnings: an implement worker's shell and diff-write calls warn without blocking, with bounded previews", async () => {
+  const logs = [];
+  const tools = [
+    ...CLIENT_TOOLS,
+    { name: "apply_patch", description: "patch", input_schema: { type: "object", properties: { input: { type: "string" } } } },
+  ];
+  const state = { lead: 0 };
+  const longPatch = "*** Begin Patch\n" + "y".repeat(400);
+  const h = makeHarness({
+    extra: { log: (line) => logs.push(line) },
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu(
+              "swarm_spawn",
+              { workers: [{ name: "a", goal: "改 src", brief: "只改 src", allowedPaths: ["src"] }] },
+              "sp-1",
+            ),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "w-1"));
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        return reply(tu("Bash", { command: "npm test" }, "b-1"), tu("apply_patch", { input: longPatch }, "p-1"));
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "改 src" }], tools });
+    assert.equal(turn.sink.status, 200);
+    const blocks = toolUseBlocks(turn);
+    assert.deepEqual(blocks.map((block) => block.name), ["Bash", "apply_patch"]);
+    const task = h.store.listTasks(1)[0];
+    const receipts = h.store.listReceipts(task.taskId, 50);
+    const shell = receipts.find((receipt) => receipt.kind === "out_of_scope_shell_warning");
+    assert.ok(shell, "shell warning receipt recorded");
+    assert.equal(shell.payload.name, "a");
+    assert.equal(shell.payload.tool, "Bash");
+    assert.equal(shell.payload.command, "npm test");
+    assert.deepEqual(shell.payload.allowedPaths, ["src"]);
+    const unguarded = receipts.find((receipt) => receipt.kind === "unguarded_write_warning");
+    assert.ok(unguarded, "unguarded write warning receipt recorded");
+    assert.equal(unguarded.payload.name, "a");
+    assert.equal(unguarded.payload.tool, "apply_patch");
+    assert.deepEqual(unguarded.payload.allowedPaths, ["src"]);
+    assert.ok(unguarded.payload.input.length <= 201, "input preview is bounded");
+    assert.equal(unguarded.payload.input.startsWith('{"input":"*** Begin Patch'), true);
+    assert.ok(logs.some((line) => line.includes("swarm worker a: shell tool Bash") && line.includes("relying on client permissions")));
+    assert.ok(logs.some((line) => line.includes("swarm worker a: unguarded write tool apply_patch") && line.includes("relying on client permissions")));
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+test("swarm_finish frozen requirements: spawn dedupes in first-appearance order; finish must cover every index with user-language evidence thresholds", async () => {
+  const state = { lead: 0, spawned: null, waitSummary: null, attempts: [], finishResult: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu(
+              "swarm_spawn",
+              {
+                workers: [
+                  { name: "a", mode: "text", goal: "写文档", brief: "只写文本", requirements: ["必须保留 API 兼容", "不能改数据库结构"] },
+                  { name: "b", mode: "text", goal: "写日志", brief: "只写文本", requirements: ["必须保留 API 兼容", "日志要脱敏"] },
+                ],
+              },
+              "sp-1",
+            ),
+          );
+        }
+        if (state.lead === 2) {
+          state.spawned = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_wait", {}, "w-1"));
+        }
+        if (state.lead === 3) {
+          state.waitSummary = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_finish", { summary: "漏交要求" }, "fin-1"));
+        }
+        if (state.lead === 4) {
+          state.attempts.push(toolResultBlocksOf(entry)[0]);
+          return reply(
+            tu(
+              "swarm_finish",
+              { summary: "越界", requirements: [{ index: 4, met: false, evidence: "不属于冻结清单" }] },
+              "fin-2",
+            ),
+          );
+        }
+        if (state.lead === 5) {
+          state.attempts.push(toolResultBlocksOf(entry)[0]);
+          return reply(
+            tu(
+              "swarm_finish",
+              {
+                summary: "缺第三条",
+                requirements: [
+                  { index: 1, met: true, evidence: "src/a 与 src/b 都保留了原有 API 签名" },
+                  { index: 2, met: false, evidence: "未改数据库结构，但需要人工确认迁移脚本" },
+                ],
+              },
+              "fin-3",
+            ),
+          );
+        }
+        if (state.lead === 6) {
+          state.attempts.push(toolResultBlocksOf(entry)[0]);
+          return reply(
+            tu(
+              "swarm_finish",
+              {
+                summary: "证据太短",
+                requirements: [
+                  { index: 1, met: true, evidence: "ok" },
+                  { index: 2, met: false, evidence: "未改数据库结构，需要人工确认" },
+                  { index: 3, met: true, evidence: "日志输出已过滤 token 与邮箱字段" },
+                ],
+              },
+              "fin-4",
+            ),
+          );
+        }
+        if (state.lead === 7) {
+          state.attempts.push(toolResultBlocksOf(entry)[0]);
+          return reply(
+            tu(
+              "swarm_finish",
+              {
+                summary: "未满足缺说明",
+                requirements: [
+                  { index: 1, met: true, evidence: "src/a 与 src/b 都保留了原有 API 签名" },
+                  { index: 2, met: false, evidence: "   " },
+                  { index: 3, met: true, evidence: "日志输出已过滤 token 与邮箱字段" },
+                ],
+              },
+              "fin-5",
+            ),
+          );
+        }
+        if (state.lead === 8) {
+          state.attempts.push(toolResultBlocksOf(entry)[0]);
+          return reply(
+            tu(
+              "swarm_finish",
+              {
+                summary: "如实交付",
+                requirements: [
+                  { index: 1, met: true, evidence: "src/a 与 src/b 都保留了原有 API 签名" },
+                  { index: 2, met: false, evidence: "未改数据库结构，但需要人工确认迁移脚本" },
+                  { index: 3, met: true, evidence: "日志输出已过滤 token 与邮箱字段" },
+                ],
+              },
+              "fin-6",
+            ),
+          );
+        }
+        if (state.lead === 9) {
+          state.finishResult = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply("交付完成。");
+        }
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        const name = workerNameOf(entry);
+        return reply(tu("fusion_submit_result", { status: "completed", summary: `${name} 完成` }, `${name}-sub`));
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写文档和日志，必须保留 API 兼容，不能改数据库结构，日志要脱敏。" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.deepEqual(state.spawned.requirements, [
+      { index: 1, text: "必须保留 API 兼容" },
+      { index: 2, text: "不能改数据库结构" },
+      { index: 3, text: "日志要脱敏" },
+    ]);
+    assert.deepEqual(state.waitSummary.requirements, state.spawned.requirements, "swarm_wait repeats the frozen list");
+    assert.equal(state.attempts.length, 5);
+    for (const attempt of state.attempts) assert.equal(attempt.is_error, true, "each invalid verdict set is rejected");
+    assert.match(state.attempts[0].content, /冻结清单/);
+    assert.match(state.attempts[0].content, /必须保留 API 兼容/);
+    assert.match(state.attempts[0].content, /日志要脱敏/);
+    assert.match(state.attempts[1].content, /越界/);
+    assert.match(state.attempts[1].content, /冻结清单/);
+    assert.match(state.attempts[2].content, /缺少 index：3/);
+    assert.match(state.attempts[3].content, /至少 12 字符/);
+    assert.match(state.attempts[4].content, /非空说明/);
+    assert.deepEqual(state.finishResult, { status: "completed", verification: "unverified", summary: "如实交付" });
+    const info = h.coordinator.stateInfo("sess-swarm");
+    const receipt = h.store.listReceipts(info.taskId, 120).find((item) => item.kind === "swarm_finish");
+    assert.deepEqual(receipt.payload.requirements, [
+      { index: 1, met: true, evidence: "src/a 与 src/b 都保留了原有 API 签名" },
+      { index: 2, met: false, evidence: "未改数据库结构，但需要人工确认迁移脚本" },
+      { index: 3, met: true, evidence: "日志输出已过滤 token 与邮箱字段" },
+    ]);
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("swarm_finish requirements stay optional when no worker froze any requirement", async () => {
+  const state = { lead: 0, finishResult: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) return reply(tu("swarm_spawn", { workers: [{ name: "a", mode: "text", goal: "写", brief: "写" }] }, "sp-1"));
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "w-1"));
+        if (state.lead === 3) return reply(tu("swarm_finish", { summary: "没有冻结要求" }, "fin-1"));
+        if (state.lead === 4) {
+          state.finishResult = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply("完成。");
+        }
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") return reply(tu("fusion_submit_result", { status: "completed", summary: "好" }, "w-sub"));
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.deepEqual(state.finishResult, { status: "completed", verification: "unverified", summary: "没有冻结要求" });
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("swarm_finish free-standing requirements keep the pre-freeze contract (non-empty met=true evidence, no 12-char floor)", async () => {
+  const state = { lead: 0, finishResult: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) return reply(tu("swarm_spawn", { workers: [{ name: "a", mode: "text", goal: "写", brief: "写" }] }, "sp-1"));
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "w-1"));
+        if (state.lead === 3) {
+          return reply(
+            tu("swarm_finish", { summary: "自由结论", requirements: [{ index: 1, met: true, evidence: "ok" }] }, "fin-1"),
+          );
+        }
+        if (state.lead === 4) {
+          state.finishResult = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply("完成。");
+        }
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") return reply(tu("fusion_submit_result", { status: "completed", summary: "好" }, "w-sub"));
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.deepEqual(state.finishResult, { status: "completed", verification: "unverified", summary: "自由结论" });
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("swarm_finish free-standing requirements still reject met=true with empty evidence", async () => {
+  const state = { lead: 0, attempt: null, finishResult: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) return reply(tu("swarm_spawn", { workers: [{ name: "a", mode: "text", goal: "写", brief: "写" }] }, "sp-1"));
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "w-1"));
+        if (state.lead === 3) {
+          return reply(tu("swarm_finish", { summary: "空证据", requirements: [{ index: 1, met: true, evidence: "" }] }, "fin-1"));
+        }
+        if (state.lead === 4) {
+          state.attempt = toolResultBlocksOf(entry)[0];
+          return reply(tu("swarm_finish", { summary: "无结论" }, "fin-2"));
+        }
+        if (state.lead === 5) {
+          state.finishResult = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply("完成。");
+        }
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") return reply(tu("fusion_submit_result", { status: "completed", summary: "好" }, "w-sub"));
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.equal(state.attempt.is_error, true);
+    assert.match(state.attempt.content, /非空 evidence/);
+    assert.deepEqual(state.finishResult, { status: "completed", verification: "unverified", summary: "无结论" });
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});

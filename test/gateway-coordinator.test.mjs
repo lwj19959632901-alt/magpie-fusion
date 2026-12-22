@@ -99,7 +99,7 @@ function scriptedLlm(scripts) {
         .join(""),
       toolUses: content.filter((block) => block.type === "tool_use"),
       usage: { input_tokens: 10, output_tokens: 5 },
-      stopReason: content.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn",
+      stopReason: next.stopReason ?? (content.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn"),
       durationMs: 1,
     };
   };
@@ -2970,6 +2970,10 @@ test("advanceWorker: an incomplete Worker outcome carries its last text into the
     assert.equal(payload.status, "needs-decision");
     assert.equal(payload.reasonCode, "WORKFLOW_INCOMPLETE");
     assert.match(payload.reason, /我把方案的前半部分写完了/);
+    // end_turn (not max_tokens): the wording must not claim a truncation that
+    // the upstream never signalled.
+    assert.match(payload.reason, /上游未标记截断/);
+    assert.doesNotMatch(payload.reason, /可能被截断/);
   } finally {
     coordinator.close();
     store.close();
@@ -3146,8 +3150,10 @@ test("accept note for unverified verification speaks the user-facing wording, no
     const payload = JSON.parse(decision.content);
     assert.equal(payload.verification, "unverified", "the structured field stays for the Lead");
     assert.match(payload.note, /用户的语言/);
-    assert.match(payload.note, /不要复述编排词汇/);
-    assert.doesNotMatch(payload.note, /必须如实说明未验证/);
+    assert.match(payload.note, /不要复述内部记录/);
+    assert.doesNotMatch(payload.note, /编排词汇/);
+    assert.doesNotMatch(payload.note, /verification/);
+    assert.match(payload.note, /不要声称测试通过/);
   } finally {
     coordinator.close();
     store.close();
@@ -3264,6 +3270,225 @@ test("worker-provider-error: an implement order keeps the no-fallback contract",
     const payload = JSON.parse(decision.content);
     assert.doesNotMatch(payload.next, /由我直接完成/, "implement orders keep Worker-only delivery");
     assert.match(payload.next, /最终答复必须可见地说明哪里没完成与原因/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+function jsonSink() {
+  const res = fakeRes();
+  res.end = function end(chunk) {
+    if (chunk !== undefined && chunk !== null) this.chunks.push(String(chunk));
+    this.writableEnded = true;
+  };
+  return res;
+}
+
+test("non-streaming Fusion answers keep only the final text: a fusion_* step's narration is not glued into the answer", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [
+        { type: "text", text: "我先看一下当前任务状态，再决定怎么回答。" },
+        toolUse("fusion_read_state", {}, "s1"),
+      ],
+    },
+    { model: "lead-model", content: [{ type: "text", text: "最终答案：42。" }] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const res = jsonSink();
+    const turn = await coordinator.handleTurn({
+      parsed: { ...directParsed("答案是什么？"), stream: false },
+      res,
+      sessionKey: "non-stream-final-text",
+    });
+    assert.equal(turn.status, 200);
+    const payload = JSON.parse(res.body);
+    assert.deepEqual(payload.content, [{ type: "text", text: "最终答案：42。" }]);
+    assert.equal(res.body.includes("我先看一下当前任务状态"), false, "the orchestration step's narration stays out of the answer");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("non-streaming Fusion: a direct pure-text step is still the whole answer", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([{ model: "lead-model", content: [{ type: "text", text: "直接回答。" }] }]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const res = jsonSink();
+    const turn = await coordinator.handleTurn({
+      parsed: { ...directParsed("你好"), stream: false },
+      res,
+      sessionKey: "non-stream-direct-text",
+    });
+    assert.equal(turn.status, 200);
+    const payload = JSON.parse(res.body);
+    assert.deepEqual(payload.content, [{ type: "text", text: "直接回答。" }]);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("advanceWorker: a max_tokens incomplete Worker is labelled truncated exactly, logged, and its receipt carries truncated", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const logs = [];
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("fusion_delegate", { goal: "g", brief: "b", mode: "text" }, "d1")] },
+    { model: "worker-model", content: [{ type: "text", text: "写到一半被截断的正文" }], stopReason: "max_tokens" },
+    { model: "lead-model", content: [{ type: "text", text: "收尾回答" }] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    log: (line) => logs.push(line),
+  });
+  try {
+    const turn = await coordinator.handleTurn({ parsed: directParsed("写长文"), res: fakeRes(), sessionKey: "incomplete-max-tokens" });
+    assert.equal(turn.status, 200);
+    const task = store.listTasks(1)[0];
+    const nextLead = llm.calls.filter((call) => call.model === "lead-model")[1];
+    const results = nextLead.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+    const decision = results.find((block) => block.type === "tool_result" && block.tool_use_id === "d1");
+    const payload = JSON.parse(decision.content);
+    assert.match(payload.reason, /写到一半被截断的正文/);
+    assert.match(payload.reason, /因 max_tokens 被截断/);
+    assert.doesNotMatch(payload.reason, /上游未标记截断/);
+    assert.ok(logs.some((line) => /truncated=true/.test(line)), "default-visible log records the truncation flag");
+    const receipt = store.listReceipts(task.taskId, 50).find((item) => item.kind === "worker_failed");
+    assert.ok(receipt, "worker_failed receipt recorded");
+    assert.equal(receipt.payload.truncated, true);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("Fusion main reply truncated by max_tokens: client stop_reason, default-visible log and turn receipt agree", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const logs = [];
+  const llm = scriptedLlm([{ model: "lead-model", content: [{ type: "text", text: "写满上限的答复" }], stopReason: "max_tokens" }]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    log: (line) => logs.push(line),
+  });
+  try {
+    const res = jsonSink();
+    const turn = await coordinator.handleTurn({
+      parsed: { ...directParsed("写长一点"), stream: false },
+      res,
+      sessionKey: "truncated-direct",
+    });
+    assert.equal(turn.status, 200);
+    const payload = JSON.parse(res.body);
+    assert.equal(payload.stop_reason, "max_tokens");
+    assert.deepEqual(payload.content, [{ type: "text", text: "写满上限的答复" }]);
+    assert.ok(logs.some((line) => /lead reply truncated: upstream stopReason=max_tokens/.test(line)));
+    const task = store.listTasks(1)[0];
+    const turnReceipt = store.listReceipts(task.taskId, 20).find((item) => item.kind === "turn");
+    assert.equal(turnReceipt.payload.truncated, true);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("Fusion synthetic step-limit text never carries max_tokens: end_turn stays", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm(
+    Array.from({ length: 4 }, () => ({
+      model: "lead-model",
+      content: [toolUse("fusion_read_state", {}, "toolu_limit_s"), toolUse("Read", { path: "x" }, "toolu_limit_r")],
+      stopReason: "max_tokens",
+    })),
+  );
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    config: { maxLeadSteps: 2 },
+  });
+  try {
+    const res = jsonSink();
+    const turn = await coordinator.handleTurn({
+      parsed: { ...directParsed("循环"), stream: false },
+      res,
+      sessionKey: "truncated-step-limit",
+    });
+    assert.equal(turn.status, 200);
+    const payload = JSON.parse(res.body);
+    assert.equal(payload.stop_reason, "end_turn");
+    assert.match(payload.content[0].text, /本轮处理在内部步骤达到上限后暂停/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("path gate warnings: shell calls and path-less diff writes warn instead of passing silently, and still reach the client", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const logs = [];
+  const tools = [
+    ...CLIENT_TOOLS,
+    { name: "apply_patch", description: "patch", input_schema: { type: "object", properties: { input: { type: "string" } } } },
+  ];
+  const longPatch = "*** Begin Patch\n" + "x".repeat(400);
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["只改 src 里的文件"], allowedPaths: ["src"], mode: "implement" }, "d1")],
+    },
+    {
+      model: "worker-model",
+      content: [toolUse("Bash", { command: "npm test" }, "w1"), toolUse("apply_patch", { input: longPatch }, "w2")],
+    },
+    { model: "lead-model", content: [{ type: "text", text: "收尾。" }] },
+  ]);
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    log: (line) => logs.push(line),
+  });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({
+      parsed: { ...directParsed("只改 src 里的文件"), tools },
+      res,
+      sessionKey: "path-warnings",
+    });
+    assert.equal(turn.status, 200);
+    assert.ok(streamedToolUse(res, "Bash"), "shell call still forwarded (warning only)");
+    assert.ok(streamedToolUse(res, "apply_patch"), "diff write still forwarded (warning only)");
+    const task = store.listTasks(1)[0];
+    const receipts = store.listReceipts(task.taskId, 50);
+    const shell = receipts.find((receipt) => receipt.kind === "out_of_scope_shell_warning");
+    assert.ok(shell, "shell warning receipt recorded");
+    assert.deepEqual(shell.payload, { tool: "Bash", command: "npm test", allowedPaths: ["src"] });
+    const unguarded = receipts.find((receipt) => receipt.kind === "unguarded_write_warning");
+    assert.ok(unguarded, "unguarded write warning receipt recorded");
+    assert.equal(unguarded.payload.tool, "apply_patch");
+    assert.deepEqual(unguarded.payload.allowedPaths, ["src"]);
+    assert.ok(unguarded.payload.input.length <= 201, "input preview is bounded");
+    assert.equal(unguarded.payload.input.startsWith('{"input":"*** Begin Patch'), true);
+    assert.ok(logs.some((line) => line.includes("shell tool Bash") && line.includes("allowedPaths") && line.includes("relying on client permissions")));
+    assert.ok(logs.some((line) => line.includes("unguarded write tool apply_patch") && line.includes("relying on client permissions")));
   } finally {
     coordinator.close();
     store.close();

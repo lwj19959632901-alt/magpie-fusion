@@ -97,7 +97,7 @@ function scriptedLlm(scripts) {
         .join(""),
       toolUses: content.filter((block) => block.type === "tool_use"),
       usage: { input_tokens: 10, output_tokens: 5 },
-      stopReason: content.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn",
+      stopReason: next.stopReason ?? (content.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn"),
       durationMs: 1,
     };
   };
@@ -340,7 +340,7 @@ test("verification lane: completed report with checks runs a fresh shell-only ve
     assert.deepEqual(delegateContent.requirements, [{ index: 1, text: REQUIREMENT }]);
     assert.equal(
       delegateContent.next,
-      "验收命令已全部通过；用 fusion_finish_direct 记录 accept（verification 将记为 verified），或 rework。",
+      "自动检查已全部通过；用 fusion_finish_direct 记录 accept，或 rework。最终答复用用户的语言说明验证状态（如「自动测试已全部通过」）。",
     );
 
     // Finish accept result: honest verified note.
@@ -433,7 +433,7 @@ test("failed verification: result, stateInfo and recordReview gate refuse accept
     assert.equal(delegateContent.verificationReport.checks[0].status, "failed");
     assert.equal(
       delegateContent.next,
-      "验收命令有失败项：用 fusion_delegate + reworkFeedback 返工；确需 accept 请在 fusion_finish_direct 传 verificationOverride 说明理由（verification 仍记为 failed）。",
+      "自动检查有失败项：用 fusion_delegate + reworkFeedback 返工；确需 accept 请在 fusion_finish_direct 传 verificationOverride 说明理由（记录仍如实保持失败）。最终答复必须如实说明失败项，不要声称测试通过。",
     );
 
     const session = coordinator.session(sessionKey);
@@ -601,7 +601,7 @@ test("no shell tool: no verifier LLM call, unverified/no_shell_tool recorded and
     assert.equal(delegateContent.verificationReport.reason, "no_shell_tool");
     assert.equal(
       delegateContent.next,
-      "验收命令未能完成（见 verificationReport.reason）：如实说明未验证；可返工，或说明原因后 accept（verification 记为 unverified）。",
+      "自动检查未能完成（见 verificationReport.reason）：可返工，或说明原因后 accept；最终答复用用户的语言说明做到了哪一步（如「已人工核对、未运行自动测试」），不要声称测试通过。",
     );
     assert.equal(coordinator.session(sessionKey).verifier, null);
     assert.equal(coordinator.session(sessionKey).pendingVerification, null);
@@ -675,7 +675,7 @@ test("verifier step limit synthesizes unverified/verifier_step_limit and deliver
     assert.equal(delegateContent.verificationReport.reason, "verifier_step_limit");
     assert.equal(
       delegateContent.next,
-      "验收命令未能完成（见 verificationReport.reason）：如实说明未验证；可返工，或说明原因后 accept（verification 记为 unverified）。",
+      "自动检查未能完成（见 verificationReport.reason）：可返工，或说明原因后 accept；最终答复用用户的语言说明做到了哪一步（如「已人工核对、未运行自动测试」），不要声称测试通过。",
     );
   } finally {
     coordinator.close();
@@ -1220,5 +1220,30 @@ test("startTask profile digest includes the verifier prompt digest; finish schem
     }
   } finally {
     store2.close();
+  }
+});
+
+test("verification lane: an incomplete verifier carries its unsubmitted last output into the unverified summary", async () => {
+  const { store, coordinator } = makeCoordinator([
+    { model: "lead-model", content: [toolUse("fusion_delegate", delegateInput(), "toolu_lead_delegate_1")] },
+    { model: "worker-model", content: [toolUse("fusion_submit_result", { status: "completed", summary: "已改好 index.mjs", unresolved: [] }, "toolu_worker_submit_1")] },
+    { model: "worker-model", content: [{ type: "text", text: "第一条命令通过了，第二条还没跑完" }], stopReason: "max_tokens" },
+    { model: "lead-model", content: [{ type: "text", text: "收尾回答" }] },
+  ]);
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({ parsed: requestFor(initialMessages()), res, sessionKey: "verify-incomplete" });
+    assert.equal(turn.status, 200);
+    const task = store.listTasks(1)[0];
+    const state = store.loadState(task.taskId);
+    assert.equal(state.verification, "unverified");
+    assert.equal(state.verificationReport.outcome, "unverified");
+    assert.equal(state.verificationReport.reason, "verifier_ended_without_report");
+    assert.match(state.verificationReport.summary, /第一条命令通过了，第二条还没跑完/);
+    assert.match(state.verificationReport.summary, /未提交，可能被截断/);
+    assert.match(bodyText(res), /收尾回答/);
+  } finally {
+    coordinator.close();
+    store.close();
   }
 });

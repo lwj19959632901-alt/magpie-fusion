@@ -231,3 +231,46 @@ test("verifierFace: shell tools + fusion_submit_verification + read_state only (
   assert.deepEqual(schema.properties.checks.items.properties.status.enum, ["passed", "failed", "error", "skipped"]);
   assert.equal(face[2].name, "fusion_read_state");
 });
+
+test("MCP file-write aliases are write tools: excluded from the Lead face, kept for workers, caught by the path gate", () => {
+  // Clients expose MCP filesystem servers as mcp__<server>__<tool>; the tail
+  // name is the same write verb the bare classifier already knows.
+  for (const name of [
+    "mcp__filesystem__write_file",
+    "mcp__filesystem__edit_file",
+    "mcp__x__apply_patch",
+    "mcp__x__str_replace_editor",
+    "mcp__x__delete_file",
+    "mcp__x__create_file",
+  ]) {
+    assert.equal(isWriteTool(name), true, `${name} should be a write tool`);
+    assert.equal(isShellTool(name), false, `${name} should not be a shell tool`);
+  }
+  for (const name of ["mcp__x__run_command", "mcp__x__run_shell", "mcp__x__powershell"]) {
+    assert.equal(isShellTool(name), true, `${name} should classify as a shell tool`);
+    assert.equal(isWriteTool(name), true, `${name} should stay a write tool`);
+  }
+  const CLIENT = [
+    { name: "Read", description: "read", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__filesystem__write_file", description: "write via MCP", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__x__edit_file", description: "edit via MCP", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__x__apply_patch", description: "patch via MCP", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__x__other_tool", description: "unrelated MCP", input_schema: { type: "object", properties: {} } },
+  ];
+  // The Lead never sees an MCP file write; the Worker keeps it (its own face
+  // is the path gate's responsibility).
+  assert.deepEqual(leadToolsFor(CLIENT).map((tool) => tool.name), ["Read", "mcp__x__other_tool"]);
+  assert.deepEqual(workerToolsFor(CLIENT, null).map((tool) => tool.name), [
+    "Read",
+    "mcp__filesystem__write_file",
+    "mcp__x__edit_file",
+    "mcp__x__apply_patch",
+    "mcp__x__other_tool",
+  ]);
+  // The verifier face is shell-only: MCP file writes stay out, MCP shell stays in.
+  const VERIFIER_CLIENT = [
+    ...CLIENT,
+    { name: "mcp__x__bash", description: "shell via MCP", input_schema: { type: "object", properties: {} } },
+  ];
+  assert.deepEqual(verifierToolsFor(VERIFIER_CLIENT).map((tool) => tool.name), ["mcp__x__bash"]);
+});

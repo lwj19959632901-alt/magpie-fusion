@@ -87,6 +87,7 @@ import {
   createSessionAccessor,
   createSessionTurnQueue,
   createTouchSession,
+  toolInputPreview,
   usageIdentity,
 } from "./shared.mjs";
 import {
@@ -159,8 +160,13 @@ export function isGatewayInternalTool(name) {
   if (!text) return false;
   if (GATEWAY_INTERNAL_TOOL_NAMES.includes(text)) return true;
   if (!text.startsWith("mcp__")) return false;
-  const tail = text.slice(text.lastIndexOf("__") + 2);
-  return GATEWAY_INTERNAL_TOOL_NAMES.includes(tail);
+  return GATEWAY_INTERNAL_TOOL_NAMES.includes(mcpToolTail(text));
+}
+
+/** The bare tool name behind an MCP alias (mcp__<server>__<tool> -> <tool>). */
+function mcpToolTail(text) {
+  if (!text.startsWith("mcp__")) return text;
+  return text.slice(text.lastIndexOf("__") + 2);
 }
 
 const stringList = { type: "array", items: { type: "string" } };
@@ -317,13 +323,15 @@ const SHELL_TOOL_PATTERNS = Object.freeze([
 ]);
 
 export function isShellTool(name) {
-  const text = String(name ?? "").trim();
+  // MCP clients expose every server tool as mcp__<server>__<tool>; classify
+  // the bare tail so mcp__filesystem__write_file is not a blind spot.
+  const text = mcpToolTail(String(name ?? "").trim());
   if (!text) return false;
   return SHELL_TOOL_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 export function isWriteTool(name) {
-  const text = String(name ?? "").trim();
+  const text = mcpToolTail(String(name ?? "").trim());
   if (!text) return false;
   return FILE_WRITE_TOOL_PATTERNS.some((pattern) => pattern.test(text)) || isShellTool(text);
 }
@@ -1064,7 +1072,7 @@ export function createCoordinator(options = {}) {
     `- 你的工具里没有 Edit / Write / Bash 一类写工具；工作区改动只能通过 ${FUSION_TOOL_DELEGATE} 交给 Worker。\n` +
     `- 你还有 ${FUSION_TOOL_SUBMIT}（仅 takeover 后）、${FUSION_TOOL_READ_STATE}、${FUSION_TOOL_TAKEOVER}、${FUSION_TOOL_FINISH}。\n` +
     `- Worker 的工具调用会以本会话的 tool_use 出现，由 ${clientLabel} 的原生权限面执行；用户拒绝时你会看到拒绝结果。\n` +
-    `- 工单冻结的验收命令（checks）在 Worker 提交 completed 报告后，由全新上下文的独立验收器通过客户端 shell 工具执行（${clientLabel} 的原生权限与拒绝仍然生效）；accept 会如实记录当前 verification（verified / failed / unverified）。验收失败（failed）时 accept 需传有实质理由的 verificationOverride，且仍记为 failed。这些是给你看的编排记录：最终答复里用用户的语言说明验证状态（如「已人工核对、未运行自动测试」），不要把工单、验收命令或 verification 字段名复述给用户。\n` +
+    `- 工单冻结的验收命令（checks）在 Worker 提交 completed 报告后，由全新上下文的独立验收器通过客户端 shell 工具执行（${clientLabel} 的原生权限与拒绝仍然生效）；accept 会如实记录当前 verification（verified / failed / unverified）。验收失败（failed）时 accept 需传有实质理由的 verificationOverride，且仍记为 failed。这些是给你看的内部记录：最终答复里用用户的语言说明验证做到哪一步（如「已人工核对、未运行自动测试」），不要复述内部记录的名称或字段。\n` +
     `- Worker 路由：${workerRoute.providerId}/${workerRoute.modelId}。状态见 magpie 网关的 Weave 插件（任务记录与运行日志在 magpie 日志里）。\n`;
 
   /** Promote one session to "most recently used" (LRU key + idle TTL anchor). */
@@ -1451,7 +1459,7 @@ export function createCoordinator(options = {}) {
    * passed by driveLead): writer.finish() instead, with the same turn receipt,
    * abort check and task-turn counting.
    */
-  function writeResponse({ session, parsed, sink, emit, writer = null, messageId = undefined }) {
+  function writeResponse({ session, parsed, sink, emit, writer = null, messageId = undefined, stopReason = null }) {
     const toolUses = emit.toolUses;
     let result;
     try {
@@ -1462,7 +1470,7 @@ export function createCoordinator(options = {}) {
         result = writer.finish({
           usage: emit.usage,
           messageId: messageId ?? undefined,
-          stopReason: toolUses.length ? "tool_use" : "end_turn",
+          stopReason: toolUses.length ? "tool_use" : typeof stopReason === "string" && stopReason ? stopReason : "end_turn",
         });
       } else {
         result = writeAssistantStream(sink, {
@@ -1471,6 +1479,7 @@ export function createCoordinator(options = {}) {
           toolUses,
           usage: emit.usage,
           stream: parsed.stream === true,
+          ...(stopReason ? { stopReason } : {}),
         });
       }
     } catch (err) {
@@ -1490,6 +1499,7 @@ export function createCoordinator(options = {}) {
           texts: emit.texts.map((text) => text.slice(0, 400)),
           toolUses: toolUses.map((call) => ({ name: call.name, id: call.id })),
           stream: parsed.stream === true,
+          truncated: emit.truncated === true,
           leadRoute: { provider: usedRoute.providerId, model: usedRoute.modelId },
         },
       });
@@ -1768,7 +1778,14 @@ export function createCoordinator(options = {}) {
       const calls = content.filter((block) => block && block.type === "tool_use");
       const fusionCalls = calls.filter((call) => FUSION_TOOL_NAMES.includes(call.name));
       const externalCalls = calls.filter((call) => !FUSION_TOOL_NAMES.includes(call.name));
-      if (typeof response.text === "string" && response.text) emit.texts.push(response.text);
+      // Buffered (non-streaming) answers keep ONLY user-facing text: a step
+      // that carries fusion_* orchestration calls is internal process
+      // narration, not part of the reply (the streaming path already sent it
+      // as its own segment). The client-visible answer is the pure-text
+      // direct/delivery step(s) and nothing else.
+      if (typeof response.text === "string" && response.text && (writer || !fusionCalls.length)) {
+        emit.texts.push(response.text);
+      }
 
       if (!fusionCalls.length) {
         // A turn that answers directly (with or without the Lead's own read
@@ -1818,7 +1835,24 @@ export function createCoordinator(options = {}) {
           }
           session.pendingLeadIds = ids;
         }
-        return writeResponse({ session, parsed, sink, emit, writer, messageId: upstreamMessageId });
+        // The main reply was cut by max_tokens (no tool_use on this final
+        // step): pass the truthful stop_reason through to the client and leave
+        // a default-visible log line plus a truncated marker on the turn
+        // receipt. Synthetic step-limit/DIRECT texts never take this path.
+        const truncated = !externalCalls.length && response.stopReason === "max_tokens";
+        if (truncated) {
+          emit.truncated = true;
+          log(`lead reply truncated: upstream stopReason=max_tokens (step ${step + 1})`);
+        }
+        return writeResponse({
+          session,
+          parsed,
+          sink,
+          emit,
+          writer,
+          messageId: upstreamMessageId,
+          stopReason: truncated ? "max_tokens" : "end_turn",
+        });
       }
 
       appendLeadMessage(session, { role: "assistant", content });
@@ -2100,10 +2134,10 @@ export function createCoordinator(options = {}) {
     const automatedChecks = checks.filter((check) => ["passed", "failed", "error"].includes(check.status)).length;
     const next =
       outcome === "verified"
-        ? "验收命令已全部通过；用 fusion_finish_direct 记录 accept（verification 将记为 verified），或 rework。"
+        ? "自动检查已全部通过；用 fusion_finish_direct 记录 accept，或 rework。最终答复用用户的语言说明验证状态（如「自动测试已全部通过」）。"
         : outcome === "failed"
-          ? "验收命令有失败项：用 fusion_delegate + reworkFeedback 返工；确需 accept 请在 fusion_finish_direct 传 verificationOverride 说明理由（verification 仍记为 failed）。"
-          : "验收命令未能完成（见 verificationReport.reason）：如实说明未验证；可返工，或说明原因后 accept（verification 记为 unverified）。";
+          ? "自动检查有失败项：用 fusion_delegate + reworkFeedback 返工；确需 accept 请在 fusion_finish_direct 传 verificationOverride 说明理由（记录仍如实保持失败）。最终答复必须如实说明失败项，不要声称测试通过。"
+          : "自动检查未能完成（见 verificationReport.reason）：可返工，或说明原因后 accept；最终答复用用户的语言说明做到了哪一步（如「已人工核对、未运行自动测试」），不要声称测试通过。";
     return JSON.stringify({
       ...base,
       verification: outcome,
@@ -2317,7 +2351,11 @@ export function createCoordinator(options = {}) {
         let summaryText;
         if (outcome.kind === "incomplete") {
           reason = "verifier_ended_without_report";
-          summaryText = "验收器结束但未提交结构化验收报告";
+          const lastWords = typeof outcome.text === "string" && outcome.text.trim() ? outcome.text.trim().slice(0, 4000) : null;
+          const truncated = outcome.truncated === true;
+          summaryText = lastWords
+            ? `验收器结束但未提交结构化验收报告；末段输出（未提交，可能被截断${truncated ? "：max_tokens" : ""}）：${lastWords}`
+            : "验收器结束但未提交结构化验收报告";
         } else if (outcome.kind === "limit") {
           reason = "verifier_step_limit";
           summaryText = `验收器达到步数上限 ${outcome.maxSteps}`;
@@ -2387,6 +2425,41 @@ export function createCoordinator(options = {}) {
         // An empty allowedPaths list sets no gate (same semantics as Swarm),
         // and this is a parameter-level check, not an OS sandbox.
         if (order.mode === "implement" && Array.isArray(order.allowedPaths) && order.allowedPaths.length) {
+          // Audit warnings: shell tools and diff-style write tools
+          // carry no statically extractable target path, so the parameter
+          // gate cannot guard them. Warn (receipt + log) instead of passing
+          // silently; never reject a call here (client native permissions
+          // remain the real enforcement).
+          for (const call of outcome.calls) {
+            if (!isShellTool(call.name)) continue;
+            const command = typeof call.input?.command === "string" ? call.input.command.slice(0, 300) : null;
+            if (session.taskId) {
+              recordReceiptBestEffort({
+                taskId: session.taskId,
+                kind: "out_of_scope_shell_warning",
+                payload: { tool: call.name, command, allowedPaths: order.allowedPaths },
+              });
+            }
+            log(
+              `worker: shell tool ${call.name} cannot be reliably path-checked against allowedPaths (${order.allowedPaths.join(", ") || "none"}); relying on client permissions`,
+            );
+          }
+          for (const call of outcome.calls) {
+            if (!isWriteTool(call.name) || isShellTool(call.name)) continue;
+            const paths = extractWritePaths(call.name, call.input ?? {});
+            if (paths.length) continue;
+            const inputPreview = toolInputPreview(call.input);
+            if (session.taskId) {
+              recordReceiptBestEffort({
+                taskId: session.taskId,
+                kind: "unguarded_write_warning",
+                payload: { tool: call.name, input: inputPreview, allowedPaths: order.allowedPaths },
+              });
+            }
+            log(
+              `worker: unguarded write tool ${call.name} has no statically extractable path; allowedPaths (${order.allowedPaths.join(", ") || "none"}) cannot guard it, relying on client permissions (input: ${inputPreview})`,
+            );
+          }
           let violation = null;
           for (const call of outcome.calls) {
             if (!isWriteTool(call.name)) continue;
@@ -2530,8 +2603,19 @@ export function createCoordinator(options = {}) {
         // The Worker ended without a report, but its last words are real work:
         // a truncated final paragraph used to be dropped here, so the Lead
         // delivered a state narration instead of the (partial) answer. Surface
-        // it in the needs-decision content the Lead actually reads.
+        // it in the needs-decision content the Lead actually reads, labelled
+        // with the exact truncation flag worker.mjs computed.
         const lastWords = typeof outcome.text === "string" && outcome.text.trim() ? outcome.text.trim() : null;
+        const truncated = outcome.truncated === true;
+        const tailLabel = truncated ? "未提交为报告，因 max_tokens 被截断" : "未提交为报告，上游未标记截断";
+        log(`worker ended without submitting a report (truncated=${truncated})`);
+        if (session.taskId) {
+          recordReceiptBestEffort({
+            taskId: session.taskId,
+            kind: "worker_failed",
+            payload: { reason: "worker_ended_without_report", truncated },
+          });
+        }
         appendLeadDelegationFailureNote(session, "worker ended without submitting a report");
         return {
           kind: "result",
@@ -2539,7 +2623,7 @@ export function createCoordinator(options = {}) {
             status: "needs-decision",
             reasonCode: "WORKFLOW_INCOMPLETE",
             reason: lastWords
-              ? `worker ended without submitting a report；其最后一段输出（未提交为报告，可能被截断）：\n${lastWords.slice(0, 4000)}`
+              ? `worker ended without submitting a report；其最后一段输出（${tailLabel}）：\n${lastWords.slice(0, 4000)}`
               : "worker ended without submitting a report",
             next: "这不是供应商故障或额度限制。委派未完成：最终答复必须可见地说明哪里没完成与原因，不得只叙述已派工；可以带具体反馈用 fusion_delegate + reworkFeedback 重试。",
           }),
@@ -2728,10 +2812,10 @@ export function createCoordinator(options = {}) {
           }
           const note =
             verification === "verified"
-              ? "已记录 accept 审查；冻结验收命令全部通过（verification 记为 verified）。"
+              ? "已记录 accept 审查；自动检查已全部通过。最终答复用用户的语言如实说明（如「自动测试已全部通过」），不要声称没跑过的检查已通过。"
               : verification === "failed"
-                ? "已记录 accept 审查（带 verificationOverride）；验收命令存在失败项，最终回答必须如实披露；verification 仍记为 failed。"
-                : "已记录 accept 审查；验收命令未验证（verification 记为 unverified）。最终答复用用户的语言说明验证状态（如「已人工核对、未运行自动测试」），不要声称测试通过，也不要复述编排词汇。";
+                ? "已记录 accept 审查（带 verificationOverride）；自动检查存在失败项，最终答复必须如实说明（如「自动测试有失败项」）。"
+                : "已记录 accept 审查；自动检查尚未完成或未运行。最终答复用用户的语言如实说明做到了哪一步（如「已人工核对、未运行自动测试」），不要声称测试通过，也不要复述内部记录的名称或字段。";
           return {
             kind: "result",
             content: JSON.stringify({ status: "completed", verification, note }),
@@ -3311,7 +3395,7 @@ export function createCoordinator(options = {}) {
       next:
         state?.phase === "REVIEWING"
           ? state?.verification === "failed"
-            ? "验收命令有失败项：用 fusion_delegate + reworkFeedback 返工，或带 verificationOverride 用 fusion_finish_direct accept（仍记为 failed）"
+            ? "自动检查有失败项：用 fusion_delegate + reworkFeedback 返工，或带 verificationOverride 用 fusion_finish_direct accept（仍记为 failed）"
             : "用 fusion_finish_direct 记录 accept，或 fusion_delegate + reworkFeedback 返工"
           : state?.phase === "WORKER_RUNNING"
             ? "等 Worker 工具结果，或 fusion_delegate + reworkFeedback"

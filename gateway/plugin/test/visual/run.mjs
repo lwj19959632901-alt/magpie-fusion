@@ -7,10 +7,13 @@
 // (hello / options.get / options.set / text.copy / size / theme pushes).
 // PNGs + report.json land in out/ (gitignored).
 //
-// Fixtures: m1 (fusion + disabled advisor), m2 (long ids), empty, loading
-// (options.get held), foreign (another provider's editor), nocatalog (no
-// .generated/models.js -> the typer path), draft (options.set 429 keeps the
-// draft), saved (a successful apply). Checks: P1 no h-scroll, P2 no clipped
+// Fixtures: m1 (fusion + disabled advisor, plus latest-run receipt snapshots
+// served from .generated/receipt-<mode>.js), m2 (long ids, no receipts ->
+// strip hidden), empty, loading (options.get held), foreign (another
+// provider's editor), nocatalog (no .generated/models.js -> the typer path),
+// draft (options.set 429 keeps the draft), saved (a successful apply),
+// s-receipts (all three receipt rows: failed checks, cancelled, verified).
+// Checks: P1 no h-scroll, P2 no clipped
 // text, P3 call ids first-frame visible, P4 states not color-only, P5
 // contrast, P6 m2 height at 300px, P7 loading==ready geometry, P8 host theme,
 // P9 serif only on the three mode names, P10 reduced motion, P11 keyboard
@@ -52,9 +55,31 @@ const FUSION_PAIR = { id: "fusion", lead: "dumate/kimi-k31", worker: "workbuddy/
 const ADVISOR_OFF = { id: "advisor", workflow: "advisor", lead: "dumate/kimi-k3", worker: "dumate/kimi-k3", enabled: false, workflowOptions: { mode: "proactive", reviewEverySteps: 10 } };
 const ADVISOR_LONG = { id: "advisor", workflow: "advisor", lead: "verylongprovidername/some-extremely-long-model-identifier", worker: "verylongprovidername/some-extremely-long-model-identifier", workflowOptions: { mode: "proactive", reviewEverySteps: 10 } };
 const M1_PAIRS = [FUSION_PAIR, ADVISOR_OFF];
+const M1_RECEIPTS = {
+  fusion: {
+    schemaVersion: 1,
+    mode: "fusion",
+    phase: "COMPLETED",
+    verification: "verified",
+    checks: { total: 2, passed: 2, failed: 0 },
+    review: "accept",
+    reworkRounds: 0,
+    updatedAt: "2026-12-23T00:15:00.000Z",
+  },
+  swarm: {
+    schemaVersion: 1,
+    mode: "swarm",
+    phase: "PAUSED",
+    verification: "unverified",
+    checks: { total: 0, passed: 0, failed: 0 },
+    review: "rework",
+    reworkRounds: 2,
+    updatedAt: "2026-12-22T08:05:00.000Z",
+  },
+};
 
 const FIXTURES = {
-  m1: { pairs: M1_PAIRS, drive: "draft-swarm", ditto: ["advisor"] },
+  m1: { pairs: M1_PAIRS, drive: "draft-swarm", ditto: ["advisor"], receipts: M1_RECEIPTS },
   m2: { pairs: [ADVISOR_LONG], ditto: ["advisor"] },
   empty: { pairs: null }, // no pairs key at all: the unconfigured hint
   "s-loading": { pairs: M1_PAIRS, optionsGetDelayMs: 3_600_000 },
@@ -62,6 +87,42 @@ const FIXTURES = {
   "s-nocatalog": { pairs: M1_PAIRS, noCatalog: true, drive: "typer-bad", ditto: ["advisor"] },
   "s-draft": { pairs: M1_PAIRS, drive: "apply-fail", setError: { message: "rate limited: at most once a second (429)" }, ditto: ["advisor"] },
   "s-saved": { pairs: M1_PAIRS, drive: "apply-swarm", ditto: ["advisor", "swarm"] },
+  "s-receipts": {
+    pairs: M1_PAIRS,
+    ditto: ["advisor"],
+    receipts: {
+      fusion: {
+        schemaVersion: 1,
+        mode: "fusion",
+        phase: "COMPLETED",
+        verification: "failed",
+        checks: { total: 3, passed: 2, failed: 1 },
+        review: "needs-decision",
+        reworkRounds: 12,
+        updatedAt: "2026-12-23T00:15:00.000Z",
+      },
+      swarm: {
+        schemaVersion: 1,
+        mode: "swarm",
+        phase: "CANCELLED",
+        verification: "unverified",
+        checks: { total: 0, passed: 0, failed: 0 },
+        review: null,
+        reworkRounds: 0,
+        updatedAt: "2026-12-22T08:05:00.000Z",
+      },
+      advisor: {
+        schemaVersion: 1,
+        mode: "advisor",
+        phase: "COMPLETED",
+        verification: "verified",
+        checks: { total: 2, passed: 2, failed: 0 },
+        review: "accept",
+        reworkRounds: 0,
+        updatedAt: "2026-12-23T00:15:00.000Z",
+      },
+    },
+  },
 };
 
 // -------------------------------------------------- the in-page check script --
@@ -450,7 +511,7 @@ async function main() {
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "weave-visual-profile-"));
 
   // Mutable per-shot configuration read by the static server.
-  const current = { hostConfig: {}, modelsJs: null };
+  const current = { hostConfig: {}, modelsJs: null, receiptsJs: {} };
 
   const staticServer = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -466,6 +527,12 @@ async function main() {
     if (url.pathname.startsWith("/.generated/models.js")) {
       if (current.modelsJs === null) return send(404, "no catalog");
       return send(200, current.modelsJs, "application/javascript; charset=utf-8");
+    }
+    const receiptMatch = /^\/\.generated\/receipt-(fusion|swarm|advisor)\.js$/.exec(url.pathname);
+    if (receiptMatch) {
+      const body = current.receiptsJs[receiptMatch[1]];
+      if (!body) return send(404, "no receipt");
+      return send(200, body, "application/javascript; charset=utf-8");
     }
     return send(404, "not found");
   });
@@ -553,7 +620,7 @@ async function main() {
       shots.push({ fixture: "m2", width, theme });
     }
   }
-  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved"]) {
+  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts"]) {
     for (const theme of ["light", "dark"]) shots.push({ fixture, width: 480, theme });
   }
   shots.push({ fixture: "m1", width: 480, theme: "light", gray: true, name: "m1-480-light-gray" });
@@ -567,6 +634,10 @@ async function main() {
 
     // Configure the server for this shot.
     current.modelsJs = fixture.noCatalog ? null : `window.MAGPIE_FUSION_MODELS = ${JSON.stringify(CATALOG)};\n`;
+    current.receiptsJs = {};
+    for (const [mode, meta] of Object.entries(fixture.receipts ?? {})) {
+      current.receiptsJs[mode] = `window.MAGPIE_FUSION_RECEIPT_${mode.toUpperCase()} = ${JSON.stringify(meta)};\n`;
+    }
     // The P7 geometry shot needs a short loading window (600 ms) inside the
     // otherwise-instant m1 fixture.
     const isP7Shot = shot.fixture === "m1" && shot.width === 480 && shot.theme === "light" && !shot.gray;
