@@ -765,17 +765,13 @@ test("parallel wave: two workers emit tool_use in one response, mixed results ro
   assert.equal(receipts.filter((receipt) => receipt.kind === "swarm_report").length, 2);
   assert.equal(pendingCount(h.coordinator), 0);
 
-  const snapshot = h.coordinator.adminSnapshot();
-  assert.equal(snapshot.workflow, "swarm");
-  assert.deepEqual(snapshot.workerRoute, { providerId: "p-worker", modelId: "worker-model" });
-  assert.deepEqual(snapshot.verifierRoute, { providerId: "p-verifier", modelId: "verifier-model" });
-  assert.equal(snapshot.options.maxWorkers, 3);
-  assert.equal(snapshot.pending.total, 0);
-  assert.equal(snapshot.sessions.length, 1);
-  assert.equal(snapshot.sessions[0].key, "sess-swarm");
-  assert.equal(snapshot.sessions[0].workers.length, 2);
-  assert.equal(snapshot.tasks[0].taskId, info.taskId);
-  assert.equal(snapshot.tasks[0].phase, "COMPLETED");
+  assert.equal(h.coordinator.workerRoute.providerId, "p-worker");
+  assert.equal(h.coordinator.workerRoute.modelId, "worker-model");
+  assert.equal(h.coordinator.verifierRoute.providerId, "p-verifier");
+  assert.equal(h.coordinator.verifierRoute.modelId, "verifier-model");
+  assert.equal(h.coordinator.swarmOptions.maxWorkers, 3);
+  assert.equal(h.coordinator.sessions.size, 1);
+  assert.equal(h.coordinator.sessions.get("sess-swarm").workers.size, 2);
 
   const session = h.coordinator.session("sess-swarm");
   assert.ok(session.workers instanceof Map);

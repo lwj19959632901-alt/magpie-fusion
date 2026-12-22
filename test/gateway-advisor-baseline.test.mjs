@@ -287,11 +287,6 @@ test("baseline advisor latch: activeTurns is >0 mid-turn, 0 after, and pins the 
     const result = await turn;
     assert.equal(result.status, 200);
     assert.equal(mid.activeTurns, 0, "activeTurns returns to 0 after the turn settles");
-    // adminSnapshot also exposes activeTurns: back to 0 there as well.
-    const snap = coordinator.adminSnapshot();
-    const entry = snap.sessions.find((item) => item.key === "adv-latch");
-    assert.ok(entry, "the admin snapshot lists the session");
-    assert.equal(entry.activeTurns, 0);
   } finally {
     gate.open();
     coordinator.close();

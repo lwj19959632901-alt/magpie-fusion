@@ -71,7 +71,12 @@ export function normalizePath(raw) {
   }
 
   if (prefix) return `${prefix}${parts.join("/")}`;
-  return parts.length ? parts.join("/") : ".";
+  if (!parts.length) return ".";
+  const relative = parts.join("/");
+  // A relative path whose first segment looks like a drive spec ("C:") must
+  // stay relative: without the explicit "./" prefix a second normalizePath()
+  // call would re-read it as the drive root "C:/" (property-test counterexample).
+  return /^[A-Za-z]:$/.test(parts[0]) ? `./${relative}` : relative;
 }
 
 function isRelativeNormalized(candidate) {

@@ -11,7 +11,7 @@ response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.25.0` (user-facing name **Weave**; repo/package name
+- Version: `0.25.1` (user-facing name **Weave**; repo/package name
   `magpie-weave`, provider id `weave`, model prefix `weave/*`; since 0.23.0
   configuration lives only in Magpie's Weave plugin options — the legacy
   `~/.magpie-fusion/pairs.json` and the legacy option keys are never read, see
@@ -360,6 +360,13 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.25.1 Simplification, fix and property tests (2026-12-23)
+
+- **Per-turn plugin overhead 11.5ms → 2.8ms (4.1×; 200-turn fake-model benchmark)**: since 0.25.0 the receipt snapshot did a `readFileSync` compare before every atomic write (a Windows read ~6.5ms, 85% of plugin overhead). `receipts.mjs` now remembers the last content written by this process per path and ensures the directory once — same content only checks existence, different content writes without reading first.
+- **Fix `normalizePath` non-idempotence for drive-like relative paths** (counterexample found by the new property tests: `".\C:"` → `"C:"` → `"C:/"`): a relative path whose first segment is `C:` now renders with a `./` prefix, so a second call no longer re-reads it as the drive root.
+- **Dead-code and duplicate-doc cleanup**: removed the 1,073-line legacy state layer in `src/state.mjs` (only `openDb`/`withTransaction`, 57 lines, remain since `store.mjs` grew its own tables), two one-off scripts in `scripts/` (214 lines), the test-only `adminSnapshot` API (120 lines), and the plugin README changelog duplicated from the root README (837→644 lines).
+- **Property tests**: added `test/gateway-properties.test.mjs` (19 seeded property/invariant tests: path-gate boundaries and traversal, verbatim requirement quotes, delegation digest stability, exploration-trace byte budget, tool-face write exclusion, stop_reason mapping, context elision never touching recent/protected results, reducer guards, workflowOptions idempotence).
 
 ### 0.25.0 Full-stack close: run receipts, verification surface and wording (2026-12-23)
 

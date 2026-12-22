@@ -3403,57 +3403,6 @@ export function createCoordinator(options = {}) {
     };
   }
 
-  function adminSnapshot() {
-    const tasks = store.listTasks(20).map((task) => ({
-      taskId: task.taskId,
-      sessionKey: task.sessionKey,
-      phase: task.phase,
-      revision: task.revision,
-      updatedAt: task.updatedAt,
-      goal: task.state?.currentWorkOrder?.goal ?? null,
-      mode: task.state?.currentWorkOrder?.mode ?? null,
-      reworkRounds: task.state?.reworkRounds ?? 0,
-      report: task.state?.lastReport ? { status: task.state.lastReport.status, summary: String(task.state.lastReport.summary ?? "").slice(0, 300) } : null,
-      review: task.state?.review ? { decision: task.state.review.decision, reason: String(task.state.review.reason ?? "").slice(0, 300) } : null,
-      verification: task.state?.verification ?? null,
-      verificationReport: task.state?.verificationReport
-        ? {
-            outcome: task.state.verificationReport.outcome ?? null,
-            reason: task.state.verificationReport.reason ?? null,
-            checks: Array.isArray(task.state.verificationReport.checks) ? task.state.verificationReport.checks.length : 0,
-          }
-        : null,
-      abortReason: task.state?.abortReason ?? null,
-      workerCalls: store.listWorkerCalls(task.taskId, 12).map((call) => ({
-        step: call.step,
-        tools: call.tools,
-        status: call.status,
-        durationMs: call.durationMs,
-        at: call.at,
-      })),
-      receipts: store.listReceipts(task.taskId, 12).map((receipt) => ({ kind: receipt.kind, at: receipt.at })),
-      workOrders: store.workOrders(task.taskId, 5),
-    }));
-    return {
-      stage: 2,
-      workerRoute: { providerId: workerRoute.providerId, modelId: workerRoute.modelId },
-      workerTools: config.workerTools ?? "all",
-      pending: bridge.stats(),
-      sessions: [...sessions.values()].map((session) => ({
-        key: session.key,
-        taskId: session.taskId,
-        phase: sessionState(session)?.phase ?? null,
-        aborted: session.aborted,
-        worker: session.worker?.info() ?? null,
-        verifier: session.verifier?.info() ?? null,
-        pendingVerification: session.pendingVerification ? { orderId: session.pendingVerification.orderId } : null,
-        pendingLead: session.pendingLeadIds.length,
-        pendingDelegate: session.pendingDelegate?.toolUseId ?? null,
-      })),
-      tasks,
-    };
-  }
-
   const sessionAccessor = createSessionAccessor({ sessions, sweepSessions, touchSession });
 
   const coordinator = {
@@ -3469,7 +3418,6 @@ export function createCoordinator(options = {}) {
     handleTurn,
     abortSession,
     stateInfo,
-    adminSnapshot,
     review: (sessionKey, decision, reason, verdicts, extra) => recordReview(ensureSession(sessionKey), decision, reason, verdicts, extra),
     session: sessionAccessor,
     sessions,

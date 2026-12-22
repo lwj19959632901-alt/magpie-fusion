@@ -2995,41 +2995,6 @@ export function createSwarmCoordinator(options = {}) {
     };
   }
 
-  function adminSnapshot() {
-    return {
-      workflow: "swarm",
-      workerRoute: { providerId: workerRoute.providerId ?? null, modelId: workerRoute.modelId ?? null },
-      verifierRoute: { providerId: verifierRoute.providerId ?? null, modelId: verifierRoute.modelId ?? null },
-      options: { ...swarmOptions },
-      pending: bridge.stats(),
-      sessions: [...sessions.values()].map((session) => ({
-        key: session.key,
-        taskId: session.taskId,
-        finished: session.finished,
-        aborted: session.aborted,
-        boardLatestSeq: session.boardLatestSeq,
-        workers: [...session.workers.values()].map((worker) => ({
-          name: worker.name,
-          state: worker.state,
-          mode: worker.mode,
-          verification: worker.verification ?? null,
-          needsHuman: worker.needsHuman === true,
-          reason: worker.reason ?? null,
-        })),
-        verifier: {
-          active: Boolean(session.verifier?.loop),
-          batch: session.verifier?.batch ? [...session.verifier.batch] : [],
-        },
-      })),
-      tasks: store.listTasks(20).map((task) => ({
-        taskId: task.taskId,
-        sessionKey: task.sessionKey,
-        phase: task.phase,
-        updatedAt: task.updatedAt,
-      })),
-    };
-  }
-
   const sessionAccessor = createSessionAccessor({ sessions, sweepSessions, touchSession });
 
   const coordinator = {
@@ -3047,7 +3012,6 @@ export function createSwarmCoordinator(options = {}) {
     handleTurn,
     abortSession,
     stateInfo: (target) => stateInfo(target),
-    adminSnapshot,
     session: sessionAccessor,
     sessions,
     close: () => {

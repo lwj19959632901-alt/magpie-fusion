@@ -1268,41 +1268,6 @@ export function createAdvisorCoordinator(options = {}) {
     };
   }
 
-  function adminSnapshot() {
-    let tasks = [];
-    try {
-      tasks = store.listTasks(20).map((task) => ({
-        taskId: task.taskId,
-        sessionKey: task.sessionKey,
-        phase: task.phase,
-        updatedAt: task.updatedAt,
-        usage: store.usageByRole(task.taskId),
-      }));
-    } catch (err) {
-      log(`advisor admin snapshot tasks failed: ${err?.message ?? err}`);
-    }
-    return {
-      workflow: ADVISOR_WORKFLOW,
-      mode: opts.mode,
-      options: { ...opts },
-      mainRoute: { providerId: leadRoute.providerId, modelId: leadRoute.modelId },
-      advisorRoute: { providerId: workerRoute.providerId, modelId: workerRoute.modelId },
-      pending: bridge.stats(),
-      sessions: [...sessions.values()].map((session) => ({
-        key: session.key,
-        taskId: session.taskId,
-        mainSteps: session.mainSteps,
-        consultations: session.consultations,
-        deliveryReviews: session.deliveryReviews,
-        lastAdviceStatus: session.lastAdviceStatus,
-        aborted: session.aborted,
-        activeTurns: session.activeTurns,
-        pendingLead: session.pendingLeadIds.length,
-      })),
-      tasks,
-    };
-  }
-
   const sessionAccessor = createSessionAccessor({ sessions, sweepSessions, touchSession });
 
   const coordinator = {
@@ -1318,7 +1283,6 @@ export function createAdvisorCoordinator(options = {}) {
     handleTurn,
     abortSession,
     stateInfo,
-    adminSnapshot,
     session: sessionAccessor,
     sessions,
     close: () => {

@@ -357,13 +357,6 @@ test("verification lane: completed report with checks runs a fresh shell-only ve
     const info = coordinator.stateInfo(session);
     assert.equal(info.verification, "verified");
     assert.deepEqual(info.verificationReport, expectedReport);
-    const admin = coordinator.adminSnapshot();
-    const adminTask = admin.tasks.find((entry) => entry.taskId === task.taskId);
-    assert.equal(adminTask.verification, "verified");
-    assert.deepEqual(adminTask.verificationReport, { outcome: "verified", reason: null, checks: 1 });
-    const adminSession = admin.sessions.find((entry) => entry.key === sessionKey);
-    assert.equal(adminSession.verifier, null);
-    assert.equal(adminSession.pendingVerification, null);
   } finally {
     coordinator.close();
     store.close();

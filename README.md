@@ -8,7 +8,7 @@ Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `cli
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.25.0`（对外名称 **Weave**；仓库/包名 `magpie-weave`、provider id
+- 版本：`0.25.1`（对外名称 **Weave**；仓库/包名 `magpie-weave`、provider id
   `weave`、模型前缀 `weave/*`；0.23.0 起配置只保存在 Magpie 的 Weave 插件选项里，
   旧 `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下。）
 - 运行时：Node.js ≥ 22.5（使用内置 `node:sqlite`，零第三方依赖）
@@ -294,7 +294,7 @@ magpie-weave/
 ├── package.json            # Magpie 插件包清单（magpie 字段，名称 Weave）
 ├── src/
 │   ├── paths.mjs          # 共享路径/类型化错误（~/.magpie-fusion）
-│   └── state.mjs          # node:sqlite 状态层（schema/迁移/任务/事件）
+│   └── state.mjs          # node:sqlite 打开库/事务（openDb/withTransaction）
 ├── gateway/
 │   ├── coordinator.mjs    # Fusion 编排核心（Lead/Worker、验证车道、委派环熔断）
 │   ├── advisor.mjs        # Advisor 工作流（Main + 无工具顾问，on_demand/proactive）
@@ -372,6 +372,13 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.25.1 简化、修复与属性测试（2026-12-23）
+
+- **插件每回合开销 11.5ms → 2.8ms（4.1×；200 回合假模型实测）**：0.25.0 的回执快照每次回合都先 `readFileSync` 比较再原子写（Windows 上一次比较读 ~6.5ms，占插件开销 85%）；`receipts.mjs` 改为按路径记住本进程最后写入的内容、目录只建一次——内容相同只查存在，不同直接写，不再读整文件。
+- **修复 `normalizePath` 对形似盘符的相对路径不幂等**（新属性测试找到的反例：`".\C:"` → `"C:"` → `"C:/"`）：相对路径首段为 `C:` 时输出加 `./` 前缀，二次调用不再被当盘根。
+- **清理死代码与重复文档**：删除 1,073 行 `src/state.mjs` 旧状态层（自 `store.mjs` 独立后只保留 `openDb`/`withTransaction` 57 行）、`scripts/` 两个一次性脚本（214 行）、只在测试里调用的 `adminSnapshot` API（120 行）、插件 README 与根 README 重复的 changelog（837→644 行）。
+- **属性测试**：新增 `test/gateway-properties.test.mjs`（19 个固定种子的属性/不变量测试：路径门边界与穿越、要求逐字引用、委托摘要稳定性、探索轨迹字节预算、工具面写工具互斥、stop_reason 映射、上下文省略不触碰最近/受保护结果、事件 reducer 守卫、workflowOptions 幂等）。
 
 ### 0.25.0 全栈收口：运行回执、验证面与话术（2026-12-23）
 

@@ -89,19 +89,50 @@ export function renderReceiptJs(mode, meta) {
 }
 
 /**
+ * Per-process write memo. The receipt changes on almost every turn (updatedAt
+ * moves), so a disk read-compare before each write bought nothing after the
+ * first write; a full readFileSync on Windows measured ~6.5 ms per turn. Keep
+ * the last content this process wrote per resolved path instead: same bytes
+ * skip the write (after a cheap exists check), different bytes write without
+ * reading first.
+ */
+const writtenContent = new Map();
+const ensuredDirs = new Set();
+
+/**
  * Atomic write with content dedupe (same contract as models.mjs
  * writeModelsFile): a sibling temp file then rename over the target; returns
  * { changed: false } when the target already holds these bytes.
  */
 export function writeReceiptFile(file, content, { fsImpl = fs } = {}) {
   const target = path.resolve(file);
-  try {
-    if (fsImpl.readFileSync(target, "utf8") === content) return { changed: false, file: target };
-  } catch {
-    // Missing or unreadable: write it.
+  const remembered = writtenContent.get(target);
+  if (remembered === content) {
+    // Same bytes as this process last wrote: trust the memo, but still notice
+    // an external deletion so the file is recreated.
+    try {
+      if (typeof fsImpl.existsSync !== "function" || fsImpl.existsSync(target)) {
+        return { changed: false, file: target };
+      }
+    } catch {
+      // Fall through to the write.
+    }
+  } else if (remembered === undefined) {
+    // First write in this process: compare with whatever is already on disk.
+    try {
+      if (fsImpl.readFileSync(target, "utf8") === content) {
+        writtenContent.set(target, content);
+        return { changed: false, file: target };
+      }
+    } catch {
+      // Missing or unreadable: write it.
+    }
   }
   const dir = path.dirname(target);
-  fsImpl.mkdirSync(dir, { recursive: true });
+  if (!ensuredDirs.has(dir)) {
+    fsImpl.mkdirSync(dir, { recursive: true });
+    ensuredDirs.add(dir);
+  }
   const tmp = path.join(dir, `.${path.basename(target)}.tmp-${process.pid}-${Date.now().toString(36)}`);
   try {
     fsImpl.writeFileSync(tmp, content, "utf8");
@@ -114,6 +145,7 @@ export function writeReceiptFile(file, content, { fsImpl = fs } = {}) {
     }
     throw err;
   }
+  writtenContent.set(target, content);
   return { changed: true, file: target };
 }
 

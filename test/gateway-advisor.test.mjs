@@ -993,7 +993,7 @@ function storePhase(store, taskId) {
 
 // ---- session lifecycle ----------------------------------------------------
 
-test("session fresh turn resets turn-scoped state and creates a new task; stateInfo/adminSnapshot report workflow info", async () => {
+test("session fresh turn resets turn-scoped state and creates a new task; stateInfo reports workflow info", async () => {
   const { store, callLlm, coordinator } = makeCoordinator({
     workflowOptions: { mode: "on_demand" },
     script: [
@@ -1025,16 +1025,11 @@ test("session fresh turn resets turn-scoped state and creates a new task; stateI
   assert.equal(info.phase, "COMPLETED");
   assert.equal(coordinator.stateInfo(session).taskId, taskId1);
 
-  const snapshot = coordinator.adminSnapshot();
-  assert.equal(snapshot.workflow, "advisor");
-  assert.equal(snapshot.mode, "on_demand");
-  assert.equal(snapshot.sessions.length, 1);
-  assert.equal(snapshot.sessions[0].key, "s-session");
-  assert.equal(snapshot.sessions[0].consultations, 1);
-  assert.equal(snapshot.mainRoute.modelId, "main-model");
-  assert.equal(snapshot.advisorRoute.modelId, "advisor-model");
-  assert.equal(snapshot.tasks.length, 1);
-  assert.equal(snapshot.tasks[0].taskId, taskId1);
+  assert.equal(coordinator.mode, "on_demand");
+  assert.equal(coordinator.sessions.size, 1);
+  assert.equal(coordinator.sessions.get("s-session").consultations, 1);
+  assert.equal(coordinator.leadRoute.modelId, "main-model");
+  assert.equal(coordinator.workerRoute.modelId, "advisor-model");
 
   // Fresh user turn: reset transcript, counters and task; keep the per-session consult budget count.
   const res2 = fakeRes();
@@ -1080,7 +1075,7 @@ test("session TTL sweep evicts idle sessions (basic TTL/LRU)", async () => {
   assert.ok(coordinator.session("s-ttl"));
   clock += 2000;
   assert.equal(coordinator.session("s-ttl"), null);
-  assert.equal(coordinator.adminSnapshot().sessions.length, 0);
+  assert.equal(coordinator.sessions.size, 0);
   coordinator.close();
 });
 
