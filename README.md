@@ -1,4 +1,4 @@
-# Weave（magpie-fusion）
+# Weave（magpie-weave）
 
 **Weave（织流）** 是把 **Fusion / Swarm / Advisor 三种多模型工作流**装进 Magpie 的
 供应商插件：只有 `weave/fusion`、`weave/swarm`、`weave/advisor` 三个固定调用 id，
@@ -6,11 +6,16 @@
 看板、独立验收、顾问审阅——借用客户端原生工具执行读写与 shell，最后自己产出
 Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `client-codec`）。
 
-- 版本：`0.23.4`（对外名称 **Weave**；仓库/包名 `magpie-fusion`、provider id
+- 版本：`0.24.0`（对外名称 **Weave**；仓库/包名 `magpie-weave`、provider id
   `weave`、模型前缀 `weave/*`；0.23.0 起配置只保存在 Magpie 的 Weave 插件选项里，
   旧 `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下。）
 - 运行时：Node.js ≥ 22.5（使用内置 `node:sqlite`，零第三方依赖）
 - 许可证：Apache-2.0
+
+## 0.24.0 委派探索轨迹与仓库改名（2026-12-22）
+
+- **委派探索轨迹（Cognition 原则① / Ask Devin 配方）**：`fusion_delegate` 的 Worker 简报此前只有用户原文、Lead 压缩后的 goal/brief 与冻结工单；现在 `assembleBrief` 额外带上 Lead 委派前用只读客户端工具（Read/Grep 等）做过的探索——Lead 的叙述、工具调用与返回结果，按转录顺序原文渲染（`renderLeadExploration`，默认 12000 字节预算，超出时保留最近部分并标「已省略」）。rework 重建 Worker 时同样重发（`worker.start` 重置上下文后不会丢）。没有任何探索时该段不出现，直连委派的简报逐字节不变；网关内部 `fusion_*` 调用与用户原文不进轨迹段（前者是编排本身，后者已在 Original 段）。
+- **仓库/包名改为 `magpie-weave`**：0.21.0 把 provider id 与调用 id 前缀改成 `weave` 时保留了仓库/包名 `magpie-fusion`，读起来像 Fusion 专属插件；0.24.0 补完公开层改名（GitHub 仓库 + 两个 `package.json` 的 name + 安装命令 + 文档标题）。数据目录 `~/.magpie-fusion/`、`FUSION_*` 环境变量与内部 `fusion_*` 工具名是协议/数据名，保持不变；旧 GitHub 地址由 GitHub 自动重定向。
 
 ## 0.23.0 原生 options 配置与断代（2026-12-22）
 
@@ -120,7 +125,8 @@ Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `cli
 ## 0.21.0 调用 id 前缀改名（2026-12-20）
 
 - **provider id 与调用 id**：Magpie provider id 从 `fusion` 改为 `weave`，每条组合的模型调用 id 统一为 `weave/<pair id>`（面板、`/v1/models`、模型选择器、错误文案与日志前缀 `[weave]`/`[weave-plugin]` 同步）；不可达哨兵改为 `http://127.0.0.1:1/weave`，登录方式标签改为「本机 Weave（无需密钥）」。`workflow` 枚举 `fusion`/`swarm`/`advisor` 与显示名 `Fusion · ...` 保持不变。
-- **兼容边界**：数据目录 `~/.magpie-fusion/`、环境变量 `FUSION_PAIRS_FILE` / `FUSION_MAGPIE_DATA_DIR`、SQLite 库名与 schema、仓库/包名 `magpie-fusion` 不变；请求里的旧 `fusion/<pair id>` 仍会被规范化到同一组合，但出站模型引用里的 `fusion/...` 与裸 `fusion` 继续按自环拒绝，避免旧配置递归回本插件；模型目录同时过滤 `weave/*` 与旧 `fusion/*`。
+- **兼容边界**：数据目录 `~/.magpie-fusion/`、环境变量 `FUSION_PAIRS_FILE` / `FUSION_MAGPIE_DATA_DIR`、SQLite 库名与 schema 不变（仓库/包名见下一条）；请求里的旧 `fusion/<pair id>` 仍会被规范化到同一组合，但出站模型引用里的 `fusion/...` 与裸 `fusion` 继续按自环拒绝，避免旧配置递归回本插件；模型目录同时过滤 `weave/*` 与旧 `fusion/*`。
+- **仓库/包名（0.24.0）**：GitHub 仓库与包名由 `magpie-fusion` 改为 `magpie-weave`（旧地址由 GitHub 重定向）；安装命令改为 `magpie plugin add github:lwj19959632901-alt/magpie-weave`。数据目录 `~/.magpie-fusion/`、`FUSION_*` 环境变量与内部 `fusion_*` 工具名是协议/数据名，保持不变。
 - **升级**：现有 Magpie 模型选择器/客户端里保存的 `fusion/<pair id>` 需要改为 `weave/<pair id>`；插件账号条目需用 `magpie plugin login weave` 或在 Magpie UI 用「本机 Weave（无需密钥）」重新登录一次。
 
 ## 0.20.1 移除旧 auto 默认车道与关闭本地遥测（2026-12-20）
@@ -210,6 +216,7 @@ Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `cli
     `task/paused(path_gate_violation)`；留空不设闸。`explore`/`text` 工单的
     Worker 工具面从构造上去掉写工具。参数级检查（非 OS 沙箱），与 Swarm 的
     implement 路径门同语义。
+  - **委派探索轨迹（0.24.0）**：Worker 简报在用户原文与冻结工单之外，自动附带 Lead 委派前只读探索的轨迹（叙述 + 客户端只读工具调用与结果，12000 字节预算保留最近部分）；rework 重建 Worker 时同样重发；无探索则不加段。
 - **Swarm**：把 Antigravity `/swarm` 的协调者/命名工人/共享看板/独立验收语义搬进
   provider 插件，用客户端工具面替代其 worktree/子进程能力：
   - Coordinator 工具面 = 只读客户端工具 + `swarm_spawn` / `swarm_wait` /
@@ -254,7 +261,7 @@ Anthropic Messages 响应（Anthropic 默认恒等方言，OpenAI 兼容走 `cli
 
 ```bash
 # 1. 装进 Magpie（GitHub 仓库；Bun 把它装进 ~/.config/magpie/plugins）
-magpie plugin add github:lwj19959632901-alt/magpie-fusion
+magpie plugin add github:lwj19959632901-alt/magpie-weave
 
 # 2. 登录一次（keyless 方法也要一条账号条目，Magpie 才会运行 loader）
 magpie plugin login weave
@@ -346,7 +353,7 @@ HTTP 前都会断言；出站调用按宿主 `MAGPIE_ADDR` 走本机 Magpie 网�
 ## 仓库布局
 
 ```
-magpie-fusion/
+magpie-weave/
 ├── package.json            # Magpie 插件包清单（magpie 字段，名称 Weave）
 ├── src/
 │   ├── paths.mjs          # 共享路径/类型化错误（~/.magpie-fusion）

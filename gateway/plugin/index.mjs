@@ -104,7 +104,7 @@ const ROOT_MANIFEST = readRootManifest();
 function providerWebsite() {
   const url = String(ROOT_MANIFEST?.repository?.url ?? "").trim().replace(/^git\+/, "").replace(/\.git$/, "");
   if (/^https:\/\//.test(url)) return url;
-  return "https://github.com/lwj19959632901-alt/magpie-fusion";
+  return "https://github.com/lwj19959632901-alt/magpie-weave";
 }
 
 export const PROVIDER_ID = "weave";

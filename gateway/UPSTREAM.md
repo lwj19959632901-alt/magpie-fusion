@@ -389,6 +389,23 @@ were copied; the code is original to this repository.
 
 No Magpie core files were modified.
 
+## 0.24.0 provenance (2026-12-22)
+
+No upstream source files were copied. Two changes:
+
+1. **Public-name completion**: the GitHub repository and package name moved from
+   `magpie-fusion` to `magpie-weave` (the 0.21.0 rename changed the provider and
+   call-id surface to `weave` but kept the repo/package name, which read as a
+   Fusion-only plugin). The data dir `~/.magpie-fusion/`, the env vars, the SQLite
+   filename and the internal `fusion_*` tool names are protocol/data names and
+   stay unchanged.
+2. **Delegation exploration trace**: a Worker brief now also carries the Lead's
+   pre-delegation read-only exploration (narration, client read tools and their
+   results) rendered by `renderLeadExploration` — the Cognition "share full
+   trajectories" principle and the Ask Devin exploration-injection recipe
+   (cognition.com/blog/dont-build-multi-agents, read 2026-12-22). No code was
+   taken; the new brief section is original.
+
 ## Reference headers
 
 Files carrying adapted material carry a provenance comment in their header

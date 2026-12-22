@@ -1,4 +1,4 @@
-# Weave（magpie-fusion）
+# Weave（magpie-weave）
 
 把 **Fusion / Swarm / Advisor 三种工作流**挂到 Magpie 上，只有
 `weave/fusion`、`weave/swarm`、`weave/advisor` 三个固定调用 id：每个模式一组
@@ -214,7 +214,7 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 
 ```bash
 # 1. 装进 Magpie（GitHub 仓库；Bun 把它装进 ~/.config/magpie/plugins/node_modules）
-magpie plugin add github:lwj19959632901-alt/magpie-fusion
+magpie plugin add github:lwj19959632901-alt/magpie-weave
 
 # 2. 登录一次（keyless 方法也要一条账号条目，Magpie 才会运行 loader）
 magpie plugin login weave

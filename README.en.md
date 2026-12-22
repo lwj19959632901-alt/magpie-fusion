@@ -1,4 +1,4 @@
-# Weave (magpie-fusion)
+# Weave (magpie-weave)
 
 **Weave** publishes **three multi-model workflows — Fusion, Swarm and Advisor** —
 as a **Magpie provider plugin**: it serves exactly three fixed call ids,
@@ -9,13 +9,18 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.23.4` (user-facing name **Weave**; repo/package name
-  `magpie-fusion`, provider id `weave`, model prefix `weave/*`; since 0.23.0
+- Version: `0.24.0` (user-facing name **Weave**; repo/package name
+  `magpie-weave`, provider id `weave`, model prefix `weave/*`; since 0.23.0
   configuration lives only in Magpie's Weave plugin options — the legacy
   `~/.magpie-fusion/pairs.json` and the legacy option keys are never read, see
   the severance below.)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
+
+## 0.24.0 Delegation exploration trace and repo rename (2026-12-22)
+
+- **Delegation exploration trace (Cognition principle ① / Ask Devin recipe)**: the `fusion_delegate` Worker brief used to carry only the verbatim user request, the Lead-compressed goal/brief and the frozen work order; `assembleBrief` now also carries the Lead's pre-delegation exploration with its read-only client tools (Read/Grep and friends) — the Lead's narration, the tool calls and what they returned, rendered verbatim in transcript order (`renderLeadExploration`, 12000-byte budget by default, keeping the newest material with an omitted-marker when over). A rebuilt rework Worker gets it re-sent too (`worker.start` resets the context). With no exploration the section is absent and a direct delegation's brief stays byte-identical; gateway-internal `fusion_*` traffic and user texts never enter the trace (the former is the orchestration itself, the latter is already in the Original section).
+- **Repo/package name becomes `magpie-weave`**: 0.21.0 renamed the provider id and call-id prefix to `weave` but kept the repo/package name `magpie-fusion`, which reads like a Fusion-only plugin; 0.24.0 completes the public-layer rename (GitHub repo + both `package.json` names + the install command + doc titles). The data dir `~/.magpie-fusion/`, the `FUSION_*` env vars and the internal `fusion_*` tool names are protocol/data names and stay unchanged; GitHub redirects the old URL.
 
 ## 0.23.0 Native options configuration and severance (2026-12-22)
 
@@ -166,7 +171,8 @@ response itself.
 ## 0.21.0 call-id prefix rename (2026-12-20)
 
 - **Provider id and call ids**: the Magpie provider id changes from `fusion` to `weave`, so every pair's model call id is now `weave/<pair id>` (panel, `/v1/models`, model picker, error messages and log prefixes `[weave]`/`[weave-plugin]` follow). The unreachable sentinel becomes `http://127.0.0.1:1/weave`, and the auth label becomes "Local Weave (no API key)". The `workflow` enum (`fusion`/`swarm`/`advisor`) and display names (`Fusion · ...`) are unchanged.
-- **Compatibility**: the data dir `~/.magpie-fusion/`, env vars `FUSION_PAIRS_FILE` / `FUSION_MAGPIE_DATA_DIR`, SQLite filename/schema, and repo/package name `magpie-fusion` are unchanged. Incoming legacy `fusion/<pair id>` requests still normalize to the same pair, while outbound model refs starting with `fusion/...` or bare `fusion` remain refused as self-routes so old configs cannot recurse; the model catalog drops both `weave/*` and legacy `fusion/*`.
+- **Compatibility**: the data dir `~/.magpie-fusion/`, env vars `FUSION_PAIRS_FILE` / `FUSION_MAGPIE_DATA_DIR`, SQLite filename/schema are unchanged (repo/package name: see the next bullet). Incoming legacy `fusion/<pair id>` requests still normalize to the same pair, while outbound model refs starting with `fusion/...` or bare `fusion` remain refused as self-routes so old configs cannot recurse; the model catalog drops both `weave/*` and legacy `fusion/*`.
+- **Repo/package name (0.24.0)**: the GitHub repo and package name move from `magpie-fusion` to `magpie-weave` (GitHub redirects the old URL); the install command is now `magpie plugin add github:lwj19959632901-alt/magpie-weave`. The data dir `~/.magpie-fusion/`, the `FUSION_*` env vars and the internal `fusion_*` tool names are protocol/data names and stay unchanged.
 - **Upgrade**: re-select existing `fusion/<pair id>` entries in Magpie or clients as `weave/<pair id>`; sign in again with `magpie plugin login weave` or "Local Weave (no key needed)" in the Magpie UI.
 
 ## 0.20.1 Built-in auto lane removed and local telemetry off (2026-12-20)
@@ -261,6 +267,7 @@ Adapted to Magpie 0.1.6860–0.1.6870 gateway model-unserved refusal caching (#2
   `explore`/`text` orders get write tools stripped from the Worker face at
   construction. Parameter-level check, not an OS sandbox (same semantics as the
   Swarm path gate).
+  Since 0.24.0 the Worker brief also carries the Lead's pre-delegation exploration trace (narration, read-only client tool calls and their results; 12000-byte budget keeping the newest; re-sent when a rework rebuilds the Worker; no section when there was no exploration).
 - **Swarm**: Coordinator (`swarm_spawn`/`swarm_wait`/`swarm_post`/`swarm_read`/
   `swarm_verify`/`swarm_finish`/`fusion_read_state` + read-only client tools)
   spawns named workers with frozen briefs, `allowedPaths`, `checks` and
@@ -289,7 +296,7 @@ to `gateway/plugin/index.mjs`; the `magpie` manifest is named `Weave`):
 
 ```bash
 # 1. Install into Magpie (the GitHub repo; Bun puts it into ~/.config/magpie/plugins)
-magpie plugin add github:lwj19959632901-alt/magpie-fusion
+magpie plugin add github:lwj19959632901-alt/magpie-weave
 
 # 2. Log in once (even the keyless method needs an account entry)
 magpie plugin login weave
