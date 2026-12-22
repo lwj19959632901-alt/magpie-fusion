@@ -61,6 +61,9 @@ test("plugin package.json: magpie manifest, module entry and options", () => {
   // native options.set; the legacy leadModel/workerModel/servicePort keys are
   // gone (see pairs.mjs).
   assert.deepEqual(manifest.magpie.options, { pairs: [] });
+  // The root manifest is the one Magpie actually reads (it is the installed
+  // package root); pin its options to the same single key.
+  assert.deepEqual(rootManifest.magpie.options, { pairs: [] });
   assert.equal(manifest.magpie.maxConcurrency, 2);
   assert.equal(PROVIDER_MAX_CONCURRENCY, manifest.magpie.maxConcurrency);
   assert.equal(manifest.magpie.name, "Weave");
