@@ -304,7 +304,9 @@ test("resolveWorkflowOptions / resolveVerifierModel tolerate hand-built pairs", 
   assert.equal(resolveVerifierModel({ workflow: "swarm", workflowOptions: { verifierModel: " dumate/kimi-k31 " } }), "dumate/kimi-k31");
   assert.equal(resolveVerifierModel({ workflow: "swarm" }), "");
   assert.equal(resolveVerifierModel({ workflow: "advisor", workflowOptions: { verifierModel: "dumate/kimi-k31" } }), "");
-  assert.equal(resolveVerifierModel({ workflowOptions: { verifierModel: "dumate/kimi-k31" } }), "");
+  assert.equal(resolveVerifierModel({ workflow: "fusion", workflowOptions: { verifierModel: " dumate/verifier " } }), "dumate/verifier");
+  // A pair without a workflow field defaults to fusion, so its verifier option resolves.
+  assert.equal(resolveVerifierModel({ workflowOptions: { verifierModel: "dumate/kimi-k31" } }), "dumate/kimi-k31");
 });
 
 // ---- display names, overrides, cache key -----------------------------------
@@ -558,4 +560,22 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel and f
   assert.deepEqual(fu.workflowOptions, { maxVerifierSteps: 20 });
   assert.equal(fu.verifierModel, "");
   assert.equal(fu.config.maxVerifierSteps, 20);
+});
+
+test("engine dispatch: fusion routes an optional verifier model the same way swarm does", (t) => {
+  const { engine, seen } = dispatchHarness(
+    t,
+    { workflow: "fusion", workflowOptions: { verifierModel: "dumate/verifier" } },
+    "coordinatorFactory",
+  );
+  const options = seen();
+  assert.equal(engine.workflow, "fusion");
+  assert.deepEqual(engine.workflowOptions, { verifierModel: "dumate/verifier" });
+  assert.equal(options.verifierRoute.role, "verifier");
+  assert.equal(options.verifierRoute.modelId, "dumate/verifier");
+  assert.notEqual(options.verifierRoute, options.workerRoute);
+
+  // Without the option the fusion verifier still follows the Worker route.
+  const plain = dispatchHarness(t, { workflow: "fusion" }, "coordinatorFactory");
+  assert.equal(plain.seen().verifierRoute, plain.seen().workerRoute);
 });

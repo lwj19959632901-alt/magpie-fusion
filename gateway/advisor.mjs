@@ -98,21 +98,48 @@ export function normalizeAdvisorOptions(raw = {}) {
 }
 
 /**
- * Is the Advisor's answer a silent "no concerns"? Only the first non-empty line
- * counts; XML tags are stripped before matching so `<answer>NO_CONCERNS</answer>`
- * and leading markdown punctuation still parse.
+ * Length over which a post-NO_CONCERNS tail counts as substantive advice
+ * instead of a ceremonial footnote: the first-line match alone used to swallow
+ * real warnings ("NO_CONCERNS。另外 B 方案有越界写风险"), so the tail is read
+ * now. Calibrated for the Chinese deployment case: polite one-liners
+ * ("祝顺利！", "谢谢！") stay silent so good deliveries do not earn an extra
+ * review round; anything longer is treated as advice.
+ */
+const NO_CONCERNS_TAIL_LIMIT = 12;
+
+/**
+ * Is the Advisor's answer a silent "no concerns"? The first non-empty line must
+ * say NO_CONCERNS AND the remaining text must be substantively empty: a longer
+ * tail after the marker is advice (XML tags are stripped before matching so
+ * `<answer>NO_CONCERNS</answer>` and leading markdown punctuation still parse).
  */
 export function isNoConcerns(text) {
-  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
-    const line = rawLine.replace(/<[^>]*>/g, "").trim();
+  const lines = String(text ?? "").split(/\r?\n/);
+  let firstLineIndex = -1;
+  let bare = "";
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].replace(/<[^>]*>/g, "").trim();
     if (!line) continue;
-    const bare = line
+    firstLineIndex = index;
+    bare = line
       .replace(/^[\s>*#`"'\u3000\-]+/, "")
       .replace(/[\s*`"'\u3000]+$/, "")
       .trim();
-    return /^NO_CONCERNS\b/i.test(bare);
+    break;
   }
-  return false;
+  if (firstLineIndex === -1 || !/^NO_CONCERNS\b/i.test(bare)) return false;
+  // Substantive check: everything except the matched first line, tags stripped.
+  const rest = lines
+    .filter((_, index) => index !== firstLineIndex)
+    .map((line) => line.replace(/<[^>]*>/g, "").trim())
+    .filter(Boolean)
+    .join(" ");
+  // A one-line answer whose tags wrapped the marker (e.g.
+  // "<answer>NO_CONCERNS</answer>") leaves no rest; the marker line itself
+  // contributes nothing beyond the matched prefix.
+  const withinLine = bare.slice(/^NO_CONCERNS\b/i.exec(bare)[0].length).trim();
+  const tail = `${withinLine} ${rest}`.trim();
+  return tail.length <= NO_CONCERNS_TAIL_LIMIT;
 }
 
 /** Cloned tool definition kept to the three fields the gateway needs. */
@@ -1014,7 +1041,14 @@ export function createAdvisorCoordinator(options = {}) {
         usage: emitUsage,
       });
     }
-    const stepLimitText = `[advisor] 主循环达到 ${opts.maxMainSteps} 步上限，本轮暂停。`;
+    // Two channels (0.23.3), the Fusion/Swarm twin: the pause fact reaches the
+    // USER as plain text, the guidance for Main's next turn rides a
+    // main-transcript user block instead of the client-visible answer.
+    session.mainMessages.push({
+      role: "user",
+      content: [{ type: "text", text: `[提示] 本轮主循环达到 ${opts.maxMainSteps} 步上限，已暂停；请继续对话以恢复。` }],
+    });
+    const stepLimitText = "本轮处理在内部步骤达到上限后暂停，进度已保留；请继续对话以恢复。";
     if (session.taskId) {
       try {
         store.append(session.taskId, "task/paused", { reason: "advisor_main_step_limit" });

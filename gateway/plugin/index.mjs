@@ -454,7 +454,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     // requests drain.
     const workflow = resolveWorkflow(pair);
     const workflowOptions = resolveWorkflowOptions(pair);
-    const verifierModel = workflow === "swarm" ? resolveVerifierModel(pair) : "";
+    const verifierModel = workflow === "advisor" ? "" : resolveVerifierModel(pair);
     const configuredMaxVerifierSteps = workflowOptions.maxVerifierSteps;
     // The cache signature is the RESOLVED effective lead route list (0.23.0:
     // exactly the pair's own lead) plus the constant timeout / step budget /

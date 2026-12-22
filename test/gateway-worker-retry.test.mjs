@@ -197,3 +197,40 @@ test("worker retry: loop.abort() during backoff resolves as aborted", async () =
   assert.equal(outcome.reason, "user stopped");
   assert.ok(elapsed < 1000, `abort cut the backoff short (elapsed ${elapsed} ms)`);
 });
+
+test("worker telemetry: a max_tokens step records status truncated; stopReason is not invented", async () => {
+  // llm.mjs returns stopReason/degraded verbatim; the loop encodes truncation
+  // through the status column (no gateway_worker_calls migration).
+  const { loop, onCallRecords } = makeLoop([
+    {
+      content: [{ type: "text", text: "答案被截断的前半…" }],
+      text: "答案被截断的前半…",
+      toolUses: [],
+      usage: { input_tokens: 10, output_tokens: 100 },
+      stopReason: "max_tokens",
+      degraded: false,
+      durationMs: 5,
+    },
+  ]);
+  const outcome = await loop.step();
+  assert.equal(outcome.kind, "incomplete");
+  assert.equal(onCallRecords.length, 1);
+  assert.equal(onCallRecords[0].status, "truncated", "max_tokens encodes as status truncated");
+  assert.equal(onCallRecords[0].degraded, false);
+});
+
+test("worker telemetry: degraded (answered-but-empty) and normal text keep their statuses", async () => {
+  // Degraded: stop_reason end_turn but no text blocks — status stays "text",
+  // degraded rides the record so metrics can tell the two apart.
+  const { loop, onCallRecords } = makeLoop([
+    { content: [{ type: "thinking", thinking: "只想到这里" }], text: "", toolUses: [], usage: null, stopReason: "end_turn", degraded: true, durationMs: 3 },
+  ]);
+  await loop.step();
+  assert.deepEqual(onCallRecords.map((entry) => entry.status), ["text"]);
+  assert.equal(onCallRecords[0].degraded, true, "degraded rides the record without changing status");
+
+  const { loop: loop2, onCallRecords: records2 } = makeLoop([textResponse("完整回答")]);
+  await loop2.step();
+  assert.deepEqual(records2.map((entry) => entry.status), ["text"]);
+  assert.equal(records2[0].degraded, false);
+});

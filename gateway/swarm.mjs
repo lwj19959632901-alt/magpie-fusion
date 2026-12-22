@@ -2584,9 +2584,21 @@ export function createSwarmCoordinator(options = {}) {
       appendCoordinatorMessage(session, { role: "user", content: results });
     }
 
-    const stepLimitText =
-      `[swarm] Coordinator 内部循环达到 ${swarmOptions.maxCoordinatorSteps} 步上限，本轮暂停。` +
-      "用 fusion_read_state 或 swarm_read 查看状态后再继续。步上限可通过工作流配置调整。";
+    // Two channels (0.23.3), the Fusion twin: the pause fact reaches the USER
+    // as plain text, the operation guidance rides a coordinator-transcript
+    // user block instead of the client-visible answer.
+    appendCoordinatorMessage(session, {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text:
+            `[提示] 本轮 Coordinator 内部循环达到 ${swarmOptions.maxCoordinatorSteps} 步上限，已暂停。` +
+            `可用 fusion_read_state 或 swarm_read 查看状态后继续；步上限可通过工作流配置调整。`,
+        },
+      ],
+    });
+    const stepLimitText = "本轮处理在内部步骤达到上限后暂停，进度已保留；请继续对话以恢复。";
     emit.texts.push(stepLimitText);
     if (session.taskId) {
       try {

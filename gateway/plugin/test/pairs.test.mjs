@@ -396,7 +396,7 @@ test("normalizeWorkflow / resolveWorkflow: absent or invalid resolves to fusion 
 // ---- workflowOptions -------------------------------------------------------------
 
 test("WORKFLOW_OPTION_SPECS: the public per-workflow option surface", () => {
-  assert.deepEqual(Object.keys(WORKFLOW_OPTION_SPECS.fusion), ["maxVerifierSteps"]);
+  assert.deepEqual(Object.keys(WORKFLOW_OPTION_SPECS.fusion), ["maxVerifierSteps", "verifierModel"]);
   assert.ok(Object.keys(WORKFLOW_OPTION_SPECS.swarm).includes("maxWorkers"));
   assert.deepEqual(WORKFLOW_OPTION_SPECS.swarm.maxWorkers, { kind: "int", min: 1, max: 4 });
   assert.deepEqual(WORKFLOW_OPTION_SPECS.swarm.verifierModel, { kind: "model" });
@@ -435,7 +435,7 @@ test("normalizeWorkflowOptions: known keys clamp/validate, unknown keys and garb
   assert.ok(lines3.some((line) => /不能指向 weave 自身/.test(line)));
 });
 
-test("validatePair carries normalized workflowOptions only when non-empty; verifierModel is swarm-only", () => {
+test("validatePair carries normalized workflowOptions only when non-empty; verifierModel is fusion/swarm-only", () => {
   const bare = validatePair({ id: "swarm", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: {} }).pair;
   assert.equal("workflowOptions" in bare, false, "an empty options object is the default shape");
   const swarm = validatePair({
@@ -447,12 +447,16 @@ test("validatePair carries normalized workflowOptions only when non-empty; verif
   }).pair;
   assert.deepEqual(swarm.workflowOptions, { maxWorkers: 2, verifierModel: "dumate/kimi-k31" });
   assert.equal(resolveVerifierModel(swarm), "dumate/kimi-k31");
-  // On a fusion row verifierModel is an unknown key: dropped with a log.
+  // A fusion row carries the same verifier option (0.23.3 route knob).
+  const fusion = validatePair({ id: "fusion", lead: LEAD, worker: WORKER, workflowOptions: { verifierModel: "p/v" } }).pair;
+  assert.deepEqual(fusion.workflowOptions, { verifierModel: "p/v" });
+  assert.equal(resolveVerifierModel(fusion), "p/v");
+  // On an advisor row verifierModel is an unknown key: dropped with a log.
   const [lines, log] = collectLog();
-  const fusion = validatePair({ id: "fusion", lead: LEAD, worker: WORKER, workflowOptions: { verifierModel: "p/v" } }, { log }).pair;
-  assert.equal("workflowOptions" in fusion, false);
-  assert.ok(lines.some((line) => /fusion workflowOptions 忽略未知字段 verifierModel/.test(line)));
-  assert.equal(resolveVerifierModel(fusion), "", "non-swarm pairs have no verifier override");
+  const advisor = validatePair({ id: "advisor", lead: LEAD, worker: WORKER, workflow: "advisor", workflowOptions: { verifierModel: "p/v" } }, { log }).pair;
+  assert.equal("workflowOptions" in advisor, false);
+  assert.ok(lines.some((line) => /advisor workflowOptions 忽略未知字段 verifierModel/.test(line)));
+  assert.equal(resolveVerifierModel(advisor), "", "advisor pairs have no verifier override");
   // verifierModel field-level refusals (non-string, malformed, self-ref).
   assert.match(
     validatePair({ id: "swarm", lead: LEAD, worker: WORKER, workflow: "swarm", workflowOptions: { verifierModel: 42 } }).error,
@@ -713,4 +717,24 @@ test("engineCacheKey: resolved routes + worker + constants + imageForward + work
 test("fusionDataDir/PAIRS_DIRNAME: the engine store directory under home (pairs no longer live there)", () => {
   assert.equal(PAIRS_DIRNAME, ".magpie-fusion");
   assert.equal(fusionDataDir(path.join("home", "user")), path.join("home", "user", ".magpie-fusion"));
+});
+
+test("fusion workflowOptions accept verifierModel like swarm (route knob, default unchanged)", () => {
+  // The fusion spec now carries the model kind; normalize validates it.
+  assert.deepEqual(WORKFLOW_OPTION_SPECS.fusion.verifierModel, { kind: "model" });
+  const [lines, log] = collectLog();
+  const options = normalizeWorkflowOptions("fusion", { verifierModel: "dumate/kimi-k31", junk: 1 }, { log });
+  assert.deepEqual(options, { verifierModel: "dumate/kimi-k31" });
+  assert.ok(lines.some((line) => /fusion workflowOptions 忽略未知字段 junk/.test(line)));
+  // Garbage and self-refs are dropped with the same messages as swarm.
+  const [lines2, log2] = collectLog();
+  assert.deepEqual(normalizeWorkflowOptions("fusion", { verifierModel: "dumate/" }, { log: log2 }), {});
+  assert.ok(lines2.some((line) => /不是 provider\/model 或路由组名形式，已忽略/.test(line)));
+  const [lines3, log3] = collectLog();
+  assert.deepEqual(normalizeWorkflowOptions("fusion", { verifierModel: "weave/fusion" }, { log: log3 }), {});
+  assert.ok(lines3.some((line) => /不能指向 weave 自身/.test(line)));
+  // resolveVerifierModel resolves on a fusion pair too.
+  const pair = validatePair({ id: "fusion", lead: LEAD, worker: WORKER, workflowOptions: { verifierModel: "p/v" } }).pair;
+  assert.deepEqual(pair.workflowOptions, { verifierModel: "p/v" });
+  assert.equal(resolveVerifierModel(pair), "p/v");
 });

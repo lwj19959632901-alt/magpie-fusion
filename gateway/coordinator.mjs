@@ -77,6 +77,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { fusionError } from "../src/paths.mjs";
 import { callMessages, gatewayErrorResponse } from "./llm.mjs";
+import { extractWritePaths, isPathAllowed } from "./path-gate.mjs";
 import { loadPrompts } from "./prompts.mjs";
 import {
   createSessionBridge,
@@ -167,7 +168,7 @@ export const FUSION_TOOLS = Object.freeze([
         brief: { type: "string", description: "当前阶段的方案；临时推迟项写在这里。" },
         mode: { type: "string", enum: ["implement", "explore", "text"], description: "默认 implement。explore 只读；text 不需要工具。" },
         constraints: { ...stringList, description: "贯穿所有阶段的持久约束；不要冻结临时推迟项。" },
-        allowedPaths: { ...stringList, description: "允许修改的工作区相对路径（v1 仅记录，路径硬闸在 Stage 3）。" },
+        allowedPaths: { ...stringList, description: "允许修改的工作区相对路径（运行时路径闸强制执行：范围外的写操作被整步拒绝，连续 3 次熔断委派；留空则不设闸）。" },
         checks: {
           type: "array",
           description: "验收命令（在委派时冻结；Worker 提交 completed 报告后，若客户端提供 shell 工具，由全新上下文的独立验收器通过客户端 shell 执行）。",
@@ -989,7 +990,7 @@ export function createCoordinator(options = {}) {
     `- 你的工具里没有 Edit / Write / Bash 一类写工具；工作区改动只能通过 ${FUSION_TOOL_DELEGATE} 交给 Worker。\n` +
     `- 你还有 ${FUSION_TOOL_SUBMIT}（仅 takeover 后）、${FUSION_TOOL_READ_STATE}、${FUSION_TOOL_TAKEOVER}、${FUSION_TOOL_FINISH}。\n` +
     `- Worker 的工具调用会以本会话的 tool_use 出现，由 ${clientLabel} 的原生权限面执行；用户拒绝时你会看到拒绝结果。\n` +
-    `- 工单冻结的验收命令（checks）在 Worker 提交 completed 报告后，由全新上下文的独立验收器通过客户端 shell 工具执行（${clientLabel} 的原生权限与拒绝仍然生效）；accept 会如实记录当前 verification（verified / failed / unverified）。验收失败（failed）时 accept 需传有实质理由的 verificationOverride，且仍记为 failed；未验证（unverified）必须如实说明。\n` +
+    `- 工单冻结的验收命令（checks）在 Worker 提交 completed 报告后，由全新上下文的独立验收器通过客户端 shell 工具执行（${clientLabel} 的原生权限与拒绝仍然生效）；accept 会如实记录当前 verification（verified / failed / unverified）。验收失败（failed）时 accept 需传有实质理由的 verificationOverride，且仍记为 failed。这些是给你看的编排记录：最终答复里用用户的语言说明验证状态（如「已人工核对、未运行自动测试」），不要把工单、验收命令或 verification 字段名复述给用户。\n` +
     `- Worker 路由：${workerRoute.providerId}/${workerRoute.modelId}。状态见 magpie 网关的 Weave 插件（任务记录与运行日志在 magpie 日志里）。\n`;
 
   /** Promote one session to "most recently used" (LRU key + idle TTL anchor). */
@@ -1821,9 +1822,23 @@ export function createCoordinator(options = {}) {
       appendLeadMessage(session, { role: "user", content: [...results, ...(session.deferredFusion ?? [])] });
       session.deferredFusion = [];
     }
-    const stepLimitText =
-      `[weave] Lead 内部循环达到 ${config.maxLeadSteps} 步上限，本轮暂停。用 fusion_read_state 查看状态后再继续。` +
-      `步上限可通过组合配置调整。`;
+    // Two channels (0.23.3): the pause fact reaches the USER as plain text
+    // (no orchestration vocabulary), while the operation guidance for the
+    // Lead's next turn rides a Lead transcript user block — the old single
+    // string put tool names and config knobs into the client-visible answer
+    // (blind-eval t05/t11: the pause narration WAS the whole answer).
+    appendLeadMessage(session, {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text:
+            `[提示] 本轮 Lead 内部循环达到 ${config.maxLeadSteps} 步上限，已暂停。` +
+            `可用 fusion_read_state 查看状态后继续；步上限可通过组合配置调整。`,
+        },
+      ],
+    });
+    const stepLimitText = "本轮处理在内部步骤达到上限后暂停，进度已保留；请继续对话以恢复。";
     emit.texts.push(stepLimitText);
     if (writer) writeSealedText(writer, stepLimitText);
     if (session.taskId) {
@@ -1840,7 +1855,13 @@ export function createCoordinator(options = {}) {
 
   /** The Worker's vision paragraph, only for a pair that forwards images. */
   function makeWorker(session, order, parsed) {
-    const clientTools = workerToolsFor(parsed.tools, config.workerTools);
+    // Non-implement orders carry no write surface at all (the Swarm twin:
+    // swarmWorkerClientTools filters isWriteTool off the client face), so an
+    // explore/text Worker cannot even address a write tool.
+    const clientTools =
+      order.mode === "implement"
+        ? workerToolsFor(parsed.tools, config.workerTools)
+        : workerToolsFor(parsed.tools, config.workerTools).filter((tool) => !isWriteTool(tool.name));
     session.workerClientTools = clientTools;
     const loop = createWorkerLoop({
       route: workerRoute,
@@ -2092,10 +2113,11 @@ export function createCoordinator(options = {}) {
     ].join("\n\n");
   }
 
-  /** Fresh verifier loop: workerRoute, prompts.verifier, shell-only face, verifier role telemetry. */
+  /** Fresh verifier loop: verifierRoute ?? workerRoute, prompts.verifier, shell-only face, verifier role telemetry. */
   function makeVerifier(session, order, parsed, shellTools) {
+    const verifierRoute = options.verifierRoute && typeof options.verifierRoute === "object" ? options.verifierRoute : workerRoute;
     return createWorkerLoop({
-      route: workerRoute,
+      route: verifierRoute,
       system: prompts.verifier,
       tools: verifierFace(shellTools),
       callLlm,
@@ -2115,15 +2137,15 @@ export function createCoordinator(options = {}) {
           sessionKey: session.key,
           step: call.step,
           role: "verifier",
-          provider: workerRoute.providerId,
-          model: workerRoute.modelId,
+          provider: verifierRoute.providerId,
+          model: verifierRoute.modelId,
           tools: call.tools ?? [],
           status: call.status,
           durationMs: call.durationMs,
           error: call.error ?? null,
         });
         if (call.usage && typeof call.usage === "object") {
-          const identity = usageIdentity(call.route ?? workerRoute);
+          const identity = usageIdentity(call.route ?? verifierRoute);
           recordUsageBestEffort({
             taskId: session.taskId,
             sessionKey: session.key,
@@ -2267,6 +2289,28 @@ export function createCoordinator(options = {}) {
   }
 
   /**
+   * A delegation ended in a needs-decision terminal state (provider error /
+   * no report / step limit). Like the orphan hint, a fixed note block rides
+   * the Lead transcript as a user message so the next Lead step — including a
+   * turn that starts fresh after a truncation — still sees "the delegation did
+   * not finish", instead of re-deriving "I already delegated" from a tool
+   * result that the elision may have compacted (blind-eval pathology #2).
+   */
+  function appendLeadDelegationFailureNote(session, detail) {
+    appendLeadMessage(session, {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text:
+            `[提示] 委派未完成（${detail}）：这是真实失败，不是已派工的进行时。` +
+            `最终答复必须可见地说明哪里没完成与原因；等待用户决定，或按工具结果里的指引处理。`,
+        },
+      ],
+    });
+  }
+
+  /**
    * Advance the Worker by one LLM step. Returns {kind:'suspend'} after
    * registering tool_use blocks into `emit`, or {kind:'result', content} when
    * the Worker produced a report / stopped / errored.
@@ -2286,6 +2330,79 @@ export function createCoordinator(options = {}) {
     if (session.worker !== worker || signal?.aborted) return { kind: "aborted" };
     switch (outcome.kind) {
       case "tools": {
+        // Path gate (0.23.3, the Swarm twin of swarm.mjs's implement guard):
+        // an implement order with a non-empty allowedPaths list rejects a
+        // write tool call whose target lies outside the list WHOLE-STEP —
+        // the calls are answered in-process and the Worker loop retries with
+        // the error result. Three consecutive rejections fuse the delegation
+        // (task/paused with reason path_gate_violation) instead of looping.
+        // An empty allowedPaths list sets no gate (same semantics as Swarm),
+        // and this is a parameter-level check, not an OS sandbox.
+        if (order.mode === "implement" && Array.isArray(order.allowedPaths) && order.allowedPaths.length) {
+          let violation = null;
+          for (const call of outcome.calls) {
+            if (!isWriteTool(call.name)) continue;
+            const paths = extractWritePaths(call.name, call.input ?? {});
+            if (!paths.length) continue;
+            const outside = paths.filter((candidate) => !isPathAllowed(order.allowedPaths, candidate));
+            if (outside.length) {
+              violation = { call, outside };
+              break;
+            }
+          }
+          if (violation) {
+            session.workerPathRejections = (session.workerPathRejections ?? 0) + 1;
+            if (session.taskId) {
+              recordReceiptBestEffort({
+                taskId: session.taskId,
+                kind: "worker_path_rejected",
+                payload: { tool: violation.call.name, paths: violation.outside, attempts: session.workerPathRejections },
+              });
+            }
+            if (session.workerPathRejections > 2) {
+              session.worker?.abort("path_gate_violation");
+              session.worker = null;
+              session.workerFlow = false;
+              if (session.taskId) {
+                try {
+                  store.append(session.taskId, "task/paused", { reason: "path_gate_violation" });
+                } catch {
+                  // Racing terminal transition.
+                }
+              }
+              return {
+                kind: "result",
+                content: JSON.stringify({
+                  status: "needs-decision",
+                  reasonCode: "worker-path-gate-violation",
+                  reason: `路径门熔断：Worker 连续 ${session.workerPathRejections} 次尝试写 allowedPaths（${order.allowedPaths.join(", ")}）之外的路径（最后一次：${violation.outside.join(", ")}），委派已终止。`,
+                  next: "说明越界情况；确需修改这些路径，请用 fusion_delegate 传更大的 allowedPaths 重新发起（会走范围扩展记录），或向用户说明阻碍。",
+                }),
+              };
+            }
+            worker.ingest(
+              outcome.calls.map((call) =>
+                call === violation.call
+                  ? {
+                      type: "tool_result",
+                      tool_use_id: call.workerToolUseId,
+                      is_error: true,
+                      content:
+                        `路径门拒绝了工具 "${call.name}"：目标 ${violation.outside.join(", ")} 不在本工单的 allowedPaths（${order.allowedPaths.join(
+                          ", ",
+                        )}）内；整步未执行。请只修改允许的路径后重试。`,
+                    }
+                  : {
+                      type: "tool_result",
+                      tool_use_id: call.workerToolUseId,
+                      is_error: true,
+                      content: "同一步包含越界的写操作，整步被拒绝，本调用未执行；请修正后重新调用。",
+                    },
+              ),
+            );
+            return advanceWorker({ session, parsed, emit, signal, writer });
+          }
+        }
         if (outcome.text) {
           emit.texts.push(outcome.text);
           // A Worker step reached from a streaming driveLead: its text is a
@@ -2362,13 +2479,21 @@ export function createCoordinator(options = {}) {
             // Racing terminal transition.
           }
         }
+        // The Worker ended without a report, but its last words are real work:
+        // a truncated final paragraph used to be dropped here, so the Lead
+        // delivered a state narration instead of the (partial) answer. Surface
+        // it in the needs-decision content the Lead actually reads.
+        const lastWords = typeof outcome.text === "string" && outcome.text.trim() ? outcome.text.trim() : null;
+        appendLeadDelegationFailureNote(session, "worker ended without submitting a report");
         return {
           kind: "result",
           content: JSON.stringify({
             status: "needs-decision",
             reasonCode: "WORKFLOW_INCOMPLETE",
-            reason: "worker ended without submitting a report",
-            next: "这不是供应商故障或额度限制。说明缺失的报告，等待用户决定；可以带具体反馈用 fusion_delegate + reworkFeedback 重试。",
+            reason: lastWords
+              ? `worker ended without submitting a report；其最后一段输出（未提交为报告，可能被截断）：\n${lastWords.slice(0, 4000)}`
+              : "worker ended without submitting a report",
+            next: "这不是供应商故障或额度限制。委派未完成：最终答复必须可见地说明哪里没完成与原因，不得只叙述已派工；可以带具体反馈用 fusion_delegate + reworkFeedback 重试。",
           }),
         };
       }
@@ -2380,29 +2505,49 @@ export function createCoordinator(options = {}) {
             // Racing terminal transition.
           }
         }
+        appendLeadDelegationFailureNote(session, `Worker 达到步数上限 ${outcome.maxSteps}`);
         return {
           kind: "result",
           content: JSON.stringify({
             status: "needs-decision",
             reasonCode: "worker-step-limit",
             reason: `Worker 达到步数上限 ${outcome.maxSteps}`,
-            next: "不要无限重试；说明未完成的工作并等待用户决定。",
+            next: "委派未完成：最终答复必须可见地说明哪里没完成与原因，不得只叙述已派工；不要无限重试。",
           }),
         };
       }
       case "aborted":
         return { kind: "result", isError: true, content: `Worker 已中止：${outcome.reason ?? "aborted"}` };
       case "error":
-      default:
+      default: {
+        const orderMode = order.mode;
+        appendLeadDelegationFailureNote(session, String(outcome.message ?? "Worker 调用失败"));
+        if (session.taskId) {
+          try {
+            store.append(session.taskId, "task/paused", { reason: "worker-provider-error" });
+          } catch {
+            // Racing terminal transition.
+          }
+        }
+        // Bounded fallback for pure-writing orders (0.23.3): a text order needs
+        // no workspace write (the Lead's face has no write tools anyway) and a
+        // persistent 4xx/provider failure must not deadlock into "I delegated"
+        // narration (blind-eval t16/t20). Implement orders keep Worker-only
+        // delivery: the Lead says the delegation failed and waits.
+        const next =
+          orderMode === "text"
+            ? "说明供应商错误，不要声称完成；可对瞬时错误做一次有界重试。若工人持续不可用而本工单不需要工作区写权限，可由你直接完成交付，并一句说明（如「工人暂不可用，本次由我直接完成」）。"
+            : "说明供应商错误，不要声称完成；可对瞬时错误做一次有界重试。委派未完成：最终答复必须可见地说明哪里没完成与原因，不得只叙述已派工；不要无限重试。";
         return {
           kind: "result",
           content: JSON.stringify({
             status: "needs-decision",
             reasonCode: "worker-provider-error",
             reason: String(outcome.message ?? "Worker 调用失败"),
-            next: "说明供应商错误，不要声称完成；可对瞬时错误做一次有界重试。",
+            next,
           }),
         };
+      }
     }
   }
 
@@ -2452,7 +2597,7 @@ export function createCoordinator(options = {}) {
         return {
           kind: "result",
           content:
-            "已记录 Lead 接管意图。注意：v1 的 Lead 工具面仍不含 Edit/Write/Bash（写工具硬闸在 Stage 3 落地）；" +
+            "已记录 Lead 接管意图。注意：v1 的 Lead 工具面仍不含 Edit/Write/Bash；" +
             "你的修正应通过 fusion_submit_result 记录，实际写操作继续走 Worker 工单。",
         };
       }
@@ -2538,7 +2683,7 @@ export function createCoordinator(options = {}) {
               ? "已记录 accept 审查；冻结验收命令全部通过（verification 记为 verified）。"
               : verification === "failed"
                 ? "已记录 accept 审查（带 verificationOverride）；验收命令存在失败项，最终回答必须如实披露；verification 仍记为 failed。"
-                : "已记录 accept 审查；验收命令未验证（verification 记为 unverified），最终回答必须如实说明未验证。";
+                : "已记录 accept 审查；验收命令未验证（verification 记为 unverified）。最终答复用用户的语言说明验证状态（如「已人工核对、未运行自动测试」），不要声称测试通过，也不要复述编排词汇。";
           return {
             kind: "result",
             content: JSON.stringify({ status: "completed", verification, note }),
@@ -2550,7 +2695,12 @@ export function createCoordinator(options = {}) {
         } catch (err) {
           return { kind: "result", isError: true, content: String(err?.message ?? err) };
         }
-        return { kind: "result", content: JSON.stringify({ status: "completed", verification: "unverified" }) };
+        // A DIRECT answer has no frozen checks, so there is no verification
+        // semantics to report — the field used to push the orchestration word
+        // "unverified" into the Lead's tool result, which leaked into final
+        // answers on pure-QA turns (blind-eval t18). The audit record above
+        // keeps verification: "unverified" for the task history.
+        return { kind: "result", content: JSON.stringify({ status: "completed" }) };
       }
 
       case FUSION_TOOL_DELEGATE: {
@@ -2661,20 +2811,35 @@ export function createCoordinator(options = {}) {
             session.worker = makeWorker(session, order, parsed);
           }
           session.workOrderHasReport = false;
-          // Rework restarts the Worker's context (worker.start resets it), so
+          // The path-gate streak is CONSECUTIVE rejections: rebuilding the
+          // Worker for a rework restarts it (the swarm.mjs:1483 twin), so an
+          // earlier delegation's violations cannot pre-fuse the new round.
+          session.workerPathRejections = 0;
+          // Rework restarts the Worker's context (worker.start REPLACES the
+          // message list), so the rebuilt Worker would otherwise know only the
+          // feedback text. Re-send the frozen work order the same way a fresh
+          // delegate does (assembleBrief), with the reworkFeedback as the stage
+          // brief: order fields survive a cross-turn recovery (session.texts
+          // may already belong to the new turn, so user texts are NOT re-fed);
           // this turn's forwarded images ride along again.
-          session.worker.start(reworkFeedback, session.parkedImages ?? []);
-          const reworkedOrder = sessionState(session)?.currentWorkOrder;
+          const resumedOrder = sessionState(session)?.currentWorkOrder ?? reworkOrder;
+          const reworkBrief = assembleBrief({
+            order: resumedOrder,
+            brief: reworkFeedback,
+            requirements: (resumedOrder.constraints ?? []).filter((item) => item.provenance === "user").map((item) => item.text),
+            checks: resumedOrder.checks ?? [],
+          });
+          session.worker.start(reworkBrief, session.parkedImages ?? []);
           try {
             store.append(session.taskId, "child/accepted", {
-              operationId: reworkedOrder?.operationId ?? "",
+              operationId: resumedOrder?.operationId ?? "",
               child: session.workerChildId ?? "worker",
               messageId: `msgf_${randomUUID()}`,
             });
           } catch (err) {
             log(`rework child/accepted rejected: ${err?.message ?? err}`);
           }
-          session.pendingDelegate = { toolUseId: call.id, orderId: reworkedOrder?.id ?? null };
+          session.pendingDelegate = { toolUseId: call.id, orderId: resumedOrder?.id ?? null };
           return complete(await advanceWorker({ session, parsed, emit, signal, writer }));
         }
         if (session.worker && !session.workOrderHasReport) {
@@ -2726,6 +2891,9 @@ export function createCoordinator(options = {}) {
         store.recordWorkOrder(order);
         session.worker = makeWorker(session, order, parsed);
         session.workOrderHasReport = false;
+        // A fresh work order also restarts the consecutive path-gate streak
+        // (the swarm.mjs:1179 per-worker counter twin).
+        session.workerPathRejections = 0;
         session.workerFlow = true;
         session.workerChildId = prepared.state.reservedChild ?? null;
         session.worker.start(assembleBrief({ order, brief, texts: session.texts, requirements, checks: order.checks }), session.parkedImages ?? []);

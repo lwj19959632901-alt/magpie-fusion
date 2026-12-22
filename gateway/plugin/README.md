@@ -203,7 +203,7 @@ Magpie 后，插件在本进程内完成编排：规划、委派、共享看板�
 
 ## Magpie 路由组适配（0.17.0）
 
-- **模型引用**：`leadModel` / `workerModel`、pair 的 `lead`/`worker`/`leadFallbacks` 与 Swarm `verifierModel` 接受 `provider/model`、`group/<id>` / `auto/<model>`（可带 `:<effort>` / 尾部 `[1m]`），以及 `GroupFor` 可解析的裸组名/id（`Opus anywhere`、`opus-anywhere`）或裸模型 id（`glm-5.3`）；`dumate/`、`/x` 等畸形斜杠仍拒绝。
+- **模型引用**：`leadModel` / `workerModel`、pair 的 `lead`/`worker`/`leadFallbacks` 与 fusion/swarm `verifierModel` 接受 `provider/model`、`group/<id>` / `auto/<model>`（可带 `:<effort>` / 尾部 `[1m]`），以及 `GroupFor` 可解析的裸组名/id（`Opus anywhere`、`opus-anywhere`）或裸模型 id（`glm-5.3`）；`dumate/`、`/x` 等畸形斜杠仍拒绝。
 - **目录与面板**：`maxContext` 多一级 `max_context_window` 回退；路由组条目按精确/裸别名/slug/`auto-<slug>`/显示名匹配主 Lead 元数据，歧义时不猜测；面板把这些 `group/*`、`auto/*` 条目放进最前的「路由组」分组，其余按 provider 分组，手填裸组名可校验并保存。
 - **自环与递归边界**：`weave/...` 与裸 `weave`（含 `:<effort>`/`[1m]`），以及旧 `fusion/...` / 裸 `fusion` 继续拒绝。⚠ `/v1/models` 不含路由组成员列表，插件无法检测包含 `weave/*`（或旧 `fusion/*`）的路由组；若把它用作模型槽会回连本插件递归，请让路由组排除 `weave` 与 `fusion`。
 
@@ -257,8 +257,8 @@ Weave 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 | `enabled` | 布尔；只在停用时写 `false`（已停用模式不注册、请求得到「已停用」400） | 启用 |
 
 选型说明一句：角色槽就是成本路由旋钮——Lead/Coordinator/Main 主槽用强模型，工人与
-顾问槽配更快更便宜的模型即可省钱；Swarm 验证者（`verifierModel`）建议配与工人不同
-的模型以保持对抗（缺省空 = 同 Worker 路由）；短任务与紧耦合编码不必硬开 Swarm。
+顾问槽配更快更便宜的模型即可省钱；fusion/swarm 验证者（`verifierModel`）建议配与工人
+不同的模型以保持对抗（缺省空 = 同 Worker 路由）；短任务与紧耦合编码不必硬开 Swarm。
 
 空 `pairs`（或未设置）= **未配置**：不注册任何模型，对模式 id 的请求按 400 契约
 拒绝；面板永不写出 `[]`（清空最后一个已配置模式会被拒绝并解释）。
@@ -282,7 +282,7 @@ Weave 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 
 | workflow | `lead` 槽 | `worker` 槽 | 额外模型 | `workflowOptions`（默认 / 钳制范围） |
 | --- | --- | --- | --- | --- |
-| `fusion` | Lead：只读规划/审查/验收 | Worker：持久执行与返工 | 验收器沿用 Worker 路由（shell-only） | `maxVerifierSteps` 12 / 1–64 |
+| `fusion` | Lead：只读规划/审查/验收 | Worker：持久执行与返工 | `verifierModel` 可空（默认 Worker 路由，shell-only） | `maxVerifierSteps` 12 / 1–64；`verifierModel` `""` |
 | `swarm` | Coordinator：只读规划/拆片/仲裁 | 默认命名工人模型 | `verifierModel` 可空（默认 Worker 路由） | `maxWorkers` 3 / 1–4；`verifierMode` `auto\|off` / `auto`；`verifierModel` `""`；`maxWorkerSteps` 60 / 1–150；`maxReverify` 2 / 0–5；`maxReworkRounds` 3 / 0–10；`maxCoordinatorSteps` 64 / 1–200 |
 | `advisor` | Main：持全部客户端工具，负责实际工作与交付 | Advisor：无工具，只读快照 | — | `mode` `on_demand\|proactive` / `on_demand`；`reviewEverySteps` 10 / 1–50；`autoOnFailures` 0 / 0–10；`maxConsultations` 30 / 0–999；`advisorTimeoutMs` 300000 / 10000–600000；`maxAdviceChars` 6000 / 500–20000；`maxSnapshotChars` 120000 / 20000–500000；`maxDeliveryReviews` 2 / 0–5；`maxMainSteps` 64 / 1–200 |
 
@@ -292,7 +292,7 @@ Weave 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
   都被丢弃（同一条承认规则）；引擎侧记一行日志，绝不改名后注册。
 - `workflowOptions` 必须是对象；只保留该工作流的已知字段（未知字段忽略并 log），
   数字字段按表中范围 clamp，数字字符串也接受（面板表单值）。
-- Swarm 的 `workflowOptions.verifierModel` 非空时必须是可路由模型引用（`provider/model`、路由组引用或裸组名），且不能指向 `weave` 自身（含裸 `weave` 与后缀形式；旧 `fusion` 同样拒绝）；非 Swarm 工作流里的 `verifierModel` 被忽略。
+- fusion/swarm 的 `workflowOptions.verifierModel` 非空时必须是可路由模型引用（`provider/model`、路由组引用或裸组名），且不能指向 `weave` 自身（含裸 `weave` 与后缀形式；旧 `fusion` 同样拒绝）；advisor 工作流里的 `verifierModel` 被忽略。
 - **只有非 `fusion` 行写出 `workflow` 字段**；`workflowOptions` 只在归一化后有键时
   写出；`enabled` 只在停用时写 `false`。
 - 工作流、归一化选项与解析出的 verifier 路由都进入 `engineCacheKey`；改动后保存

@@ -242,12 +242,25 @@ test("isNoConcerns: first non-empty line, optional XML tags/markdown decoration"
   assert.equal(isNoConcerns("<answer>NO_CONCERNS</answer>"), true);
   assert.equal(isNoConcerns("<verdict>\nNO_CONCERNS\n</verdict>"), true);
   assert.equal(isNoConcerns("**NO_CONCERNS**"), true);
-  assert.equal(isNoConcerns("NO_CONCERNS: looks complete"), true);
+  assert.equal(isNoConcerns("NO_CONCERNS."), true);
   assert.equal(isNoConcerns("问题：缺少对用户要求的验证"), false);
   assert.equal(isNoConcerns("NO_CONCERNS_NEXT"), false);
   assert.equal(isNoConcerns("不是 NO_CONCERNS"), false);
   assert.equal(isNoConcerns(""), false);
   assert.equal(isNoConcerns(null), false);
+});
+
+test("isNoConcerns: a substantive tail after NO_CONCERNS is advice, not silence", () => {
+  // First line says NO_CONCERNS but the rest carries a real warning: the
+  // old first-line short-circuit swallowed it and delivered without review.
+  assert.equal(isNoConcerns("NO_CONCERNS。另外注意 B 方案有越界写风险，建议回滚"), false);
+  assert.equal(isNoConcerns("<answer>NO_CONCERNS</answer>\n但 checks 2 实际失败了，建议先修复"), false);
+  // Polite/ceremonial tails (below the threshold) stay silent: a good delivery
+  // must not earn an extra review round just for saying thanks.
+  assert.equal(isNoConcerns("NO_CONCERNS\n\n祝顺利！"), true);
+  assert.equal(isNoConcerns("NO_CONCERNS. Nice work!"), true);
+  // An empty tail (tags only) stays silent.
+  assert.equal(isNoConcerns("<verdict>\nNO_CONCERNS\n</verdict>"), true);
 });
 
 // ---- on-demand flow -------------------------------------------------------

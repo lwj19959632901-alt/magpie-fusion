@@ -9,7 +9,7 @@ board, independent verification, tool-less advisor review), uses the client's
 native tools for file/shell execution, and produces the Anthropic Messages
 response itself.
 
-- Version: `0.23.2` (user-facing name **Weave**; repo/package name
+- Version: `0.23.3` (user-facing name **Weave**; repo/package name
   `magpie-fusion`, provider id `weave`, model prefix `weave/*`; since 0.23.0
   configuration lives only in Magpie's Weave plugin options — the legacy
   `~/.magpie-fusion/pairs.json` and the legacy option keys are never read, see
@@ -233,7 +233,7 @@ Adapted to Magpie 0.1.6860–0.1.6870 gateway model-unserved refusal caching (#2
 
 ## Magpie routing-group adaptation (0.17.0)
 
-- **Model references**: `leadModel` / `workerModel` / pair `lead` / `worker` / `leadFallbacks` / Swarm `verifierModel` accept qualified `provider/model` ids, routing-group refs `group/<id>` / `auto/<model>` (with Magpie's `:<effort>` and trailing `[1m]` suffixes), and bare group names/ids or bare model ids accepted by Magpie's `GroupFor` (e.g. `Opus anywhere`, `opus-anywhere`, `glm-5.3`). Malformed slash forms (`dumate/`, `/x`) stay rejected.
+- **Model references**: `leadModel` / `workerModel` / pair `lead` / `worker` / `leadFallbacks` / fusion and swarm `verifierModel` accept qualified `provider/model` ids, routing-group refs `group/<id>` / `auto/<model>` (with Magpie's `:<effort>` and trailing `[1m]` suffixes), and bare group names/ids or bare model ids accepted by Magpie's `GroupFor` (e.g. `Opus anywhere`, `opus-anywhere`, `glm-5.3`). Malformed slash forms (`dumate/`, `/x`) stay rejected.
 - **Catalog metadata**: `/v1/models` parsing adds a `max_context_window` fallback (`maxContext` → `max_context` → `max_context_window`). Routing-group rows supply primary-Lead context, output, `maxContext` and input modalities through suffix-stripped exact refs, bare id/name, slug, `auto-<slug>`, and display-name/slug matching; ambiguous aliases yield no entry and fall back to defaults.
 - **Panel**: `group/*` and `auto/*` catalog rows are collected into a first dedicated `路由组` optgroup, while other models remain grouped by provider; hand-entered bare group names validate and save, and hints/errors match.
 - **Self-loop boundary**: `weave/...` and bare `weave` (including `:<effort>`/`[1m]` suffixes), plus the pre-0.21.0 `fusion/...` and bare `fusion`, are refused. ⚠ Magpie's `/v1/models` does not expose routing-group membership, so the plugin cannot detect a group containing `weave/*` (or legacy `fusion/*`) at runtime; using such a group as Lead/Worker/verifier routes back into Weave and recurses — keep both `weave` and `fusion` out of groups used as routes.
@@ -242,7 +242,7 @@ Adapted to Magpie 0.1.6860–0.1.6870 gateway model-unserved refusal caching (#2
 
 | workflow | `lead` slot | `worker` slot | extra model | `workflowOptions` |
 | --- | --- | --- | --- | --- |
-| `fusion` (default) | **Lead**: strong model, read-only planning/delegation/review | **Worker**: persistent executor, submits reports | verifier runs on the Worker route with a shell-only tool face | `maxVerifierSteps` (default 12, clamp 1–64) |
+| `fusion` (default) | **Lead**: strong model, read-only planning/delegation/review | **Worker**: persistent executor, submits reports | optional `verifierModel` (defaults to the Worker route, shell-only tool face; a strong verifier model is recommended) | `maxVerifierSteps` (default 12, clamp 1–64), `verifierModel` |
 | `swarm` | **Coordinator**: read-only planner, splitter, board moderator, verdict owner | **Default Worker model** for named workers with isolated contexts and `allowedPaths` | optional `verifierModel` (defaults to the Worker route) | `maxWorkers` 3, `verifierMode` `auto\|off`, `maxWorkerSteps` 60, `maxReverify` 2, `maxReworkRounds` 3, `maxCoordinatorSteps` 64 |
 | `advisor` | **Main**: owns all client tools (writes and shell included), does the work and delivers | **Advisor**: **tool-less**, reads a transcript snapshot and returns text advice | — | `mode` `on_demand\|proactive`, `reviewEverySteps` 10, and more (see below) |
 
@@ -253,7 +253,14 @@ Adapted to Magpie 0.1.6860–0.1.6870 gateway model-unserved refusal caching (#2
   read `verified`/`failed`/`unverified`, and a `failed` accept needs a
   substantive override while the recorded state stays `failed`) and a
   **delegation loop breaker** (3rd identical normalized digest warns, 5th is
-  refused with zero side effects; reset only on a new user turn).
+  refused with zero side effects; reset only on a new user turn). Since 0.23.3
+  a non-empty `allowedPaths` list on an `implement` order is enforced at
+  runtime: out-of-scope write calls reject the whole step (the error result
+  feeds the Worker loop), three consecutive rejections fuse the delegation with
+  `task/paused(path_gate_violation)`; an empty list sets no gate, and
+  `explore`/`text` orders get write tools stripped from the Worker face at
+  construction. Parameter-level check, not an OS sandbox (same semantics as the
+  Swarm path gate).
 - **Swarm**: Coordinator (`swarm_spawn`/`swarm_wait`/`swarm_post`/`swarm_read`/
   `swarm_verify`/`swarm_finish`/`fusion_read_state` + read-only client tools)
   spawns named workers with frozen briefs, `allowedPaths`, `checks` and
@@ -343,8 +350,8 @@ order; synthetic example data):
 - The 0.22 per-pair strategy fields (timeouts/steps/cooldown/budget/tools/
   `clientLabel`/`contextLimit`/`outputLimit`/`leadFallbacks`) are built-in
   constants again; hand-edited ones are ignored.
-- A non-empty Swarm `workflowOptions.verifierModel` must be a routable model
-  ref that does not point at `weave` itself (legacy `fusion` is also refused).
+- A non-empty fusion/swarm `workflowOptions.verifierModel` must be a routable model
+  ref that does not point at `weave` itself.
 - The workflow and the normalized options are part of the engine cache key,
   so a change takes effect on the next request while in-flight requests drain
   on the old engine. Model display names use the workflow prefix
@@ -377,7 +384,7 @@ Advisor is enough.
 
 The self-loop sentinel refuses `weave/...`, bare `weave`, legacy `fusion/...`
 and bare `fusion` (including `:<effort>`/`[1m]` suffixes) for `lead`/`worker`
-and a Swarm `verifierModel`, both at construction and before every outbound
+and a fusion/swarm `verifierModel`, both at construction and before every outbound
 HTTP write. Outbound calls follow the host's `MAGPIE_ADDR` (default
 `http://127.0.0.1:3425`) over `node:http`.
 

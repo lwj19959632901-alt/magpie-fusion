@@ -396,15 +396,22 @@ export function createWorkerLoop(options = {}) {
       const content = Array.isArray(response.content) ? response.content : [];
       const text = typeof response.text === "string" ? response.text : "";
       const toolUses = Array.isArray(response.toolUses) ? response.toolUses : [];
+      // Truncation signal (0.23.3): llm.mjs passes the upstream stop_reason
+      // through; max_tokens means the output was cut mid-answer. Encoded as a
+      // distinct status so gateway_worker_calls needs no new column; degraded
+      // (answered-but-empty) rides the record unchanged — a transport error is
+      // a different beast and keeps its own status.
+      const truncated = response.stopReason === "max_tokens";
       record({
-        status: toolUses.length ? "tool_use" : "text",
+        status: toolUses.length ? "tool_use" : truncated ? "truncated" : "text",
         tools: toolUses.map((call) => call.name),
         durationMs: response.durationMs,
         usage: response.usage,
+        degraded: response.degraded === true,
       });
       if (!toolUses.length) {
         pushAssistant(content);
-        return { kind: "incomplete", text, usage: response.usage };
+        return { kind: "incomplete", text, truncated, usage: response.usage };
       }
 
       const submit = toolUses.find((call) => call.name === submitTool);

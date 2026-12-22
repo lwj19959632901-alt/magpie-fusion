@@ -138,6 +138,7 @@ export const WORKFLOW_DISPLAY_NAMES = Object.freeze({ fusion: "Fusion", swarm: "
 export const WORKFLOW_OPTION_SPECS = Object.freeze({
   fusion: Object.freeze({
     maxVerifierSteps: Object.freeze({ kind: "int", min: 1, max: 64 }),
+    verifierModel: Object.freeze({ kind: "model" }),
   }),
   swarm: Object.freeze({
     maxWorkers: Object.freeze({ kind: "int", min: 1, max: 4 }),
@@ -378,12 +379,14 @@ export function resolveWorkflowOptions(pair) {
 }
 
 /**
- * The optional Swarm verifier model override (a routable model ref), trimmed,
- * or "" (fall back to the pair's worker route). Non-swarm pairs have no such
- * option (normalizeWorkflowOptions drops it).
+ * The optional verifier model override (a routable model ref), trimmed, or ""
+ * (fall back to the pair's worker route). Fusion and swarm both accept the
+ * option (normalizeWorkflowOptions drops it for other workflows and for
+ * non-swarm/fusion pairs).
  */
 export function resolveVerifierModel(pair) {
-  if (resolveWorkflow(pair) !== "swarm") return "";
+  const workflow = resolveWorkflow(pair);
+  if (workflow !== "swarm" && workflow !== "fusion") return "";
   const options = resolveWorkflowOptions(pair);
   return typeof options.verifierModel === "string" ? options.verifierModel : "";
 }
@@ -550,7 +553,7 @@ export function validatePair(raw, { log } = {}) {
     if (typeof raw.workflowOptions !== "object" || Array.isArray(raw.workflowOptions)) {
       return { error: `${id}: workflowOptions 必须是对象` };
     }
-    if (workflow === "swarm" && raw.workflowOptions.verifierModel !== undefined && raw.workflowOptions.verifierModel !== null) {
+    if ((workflow === "swarm" || workflow === "fusion") && raw.workflowOptions.verifierModel !== undefined && raw.workflowOptions.verifierModel !== null) {
       const rawVerifier = raw.workflowOptions.verifierModel;
       if (typeof rawVerifier !== "string") {
         return { error: `${id}: workflowOptions.verifierModel 必须是 provider/model 或路由组名字符串` };

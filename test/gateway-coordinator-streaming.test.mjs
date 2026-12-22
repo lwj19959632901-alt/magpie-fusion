@@ -633,7 +633,7 @@ test("streaming: step-limit path streams its synthetic notice and finishes throu
     const { state } = writerFactory.writers[0];
     assert.equal(state.failErr, null);
     assert.ok(state.finishArgs, "writer.finish ran");
-    assert.match(state.deltas.join(""), /步上限/);
+    assert.match(state.deltas.join(""), /内部步骤达到上限后暂停/);
     assert.equal(state.finishArgs.messageId, "msg_limit_1");
     assert.equal(state.finishArgs.stopReason, "end_turn");
   } finally {

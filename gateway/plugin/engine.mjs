@@ -388,8 +388,10 @@ export function createFusionEngine(options = {}) {
   const leadTimeoutMs = resolveLeadTimeoutMs();
   const workerRole = workflow === "advisor" ? "advisor" : "worker";
   const workerRoute = resolveMagpieRoute(options.workerModel ?? primaryLeadModel, { role: workerRole });
+  // Fusion and swarm both accept an independent verifier model (0.23.3);
+  // advisor has no verifier lane at all.
   const verifierModelId =
-    workflow === "swarm" ? String(options.verifierModel ?? workflowOptions.verifierModel ?? "").trim() : "";
+    workflow === "advisor" ? "" : String(options.verifierModel ?? workflowOptions.verifierModel ?? "").trim();
   const verifierRoute = verifierModelId
     ? resolveMagpieRoute(verifierModelId, { role: "verifier" })
     : workerRoute;

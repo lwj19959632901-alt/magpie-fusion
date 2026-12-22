@@ -776,6 +776,63 @@ test("rework: same Worker continues and the round counter advances", async () =>
   }
 });
 
+test("rework rebuilds the Worker with the frozen work order, not just the feedback", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [
+        toolUse(
+          "fusion_delegate",
+          {
+            goal: "修好 rpc 重连",
+            brief: "只改 src/rpc.mjs",
+            requirements: ["修好 rpc 重连"],
+            constraints: ["不引入新依赖"],
+            allowedPaths: ["src/rpc.mjs"],
+          },
+          "d1",
+        ),
+      ],
+    },
+    { model: "worker-model", content: [toolUse("fusion_submit_result", { summary: "第一次", status: "completed", unresolved: [] }, "s1")] },
+    { model: "lead-model", content: [toolUse("fusion_delegate", { reworkFeedback: "重连两次仍失败，补上退避并覆盖测试" }, "d2")] },
+    { model: "worker-model", content: [toolUse("Read", { path: "rpc.mjs" }, "r1")] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const parsed = {
+      model: "auto",
+      stream: true,
+      messages: [{ role: "user", content: [{ type: "text", text: "修好 rpc 重连" }] }],
+      tools: CLIENT_TOOLS,
+    };
+    const res = fakeRes();
+    // One turn carries the whole chain: the submitted report (no frozen
+    // checks -> no verifier lane) returns the review-ready result, and the
+    // Lead's rework delegate rebuilds the Worker in the same driveLead loop
+    // (the rebuilt Worker's Read call suspends the turn).
+    await coordinator.handleTurn({ parsed, res });
+    // The first worker call is the pre-rework run; the rebuilt Worker's
+    // opening message is the second.
+    const workerOpens = llm.calls
+      .filter((call) => call.model === "worker-model")
+      .map((call) => (Array.isArray(call.messages[0]?.content) ? call.messages[0].content[0]?.text ?? "" : call.messages[0]?.content ?? ""));
+    assert.equal(workerOpens.length, 2);
+    const reworkOpen = workerOpens[1];
+    // The feedback itself must be there...
+    assert.match(reworkOpen, /重连两次仍失败/);
+    // ...AND the frozen work order + verbatim user requirement ride along.
+    assert.match(reworkOpen, /Frozen work order/);
+    assert.match(reworkOpen, /修好 rpc 重连/);
+    assert.match(reworkOpen, /不引入新依赖/);
+    assert.match(reworkOpen, /src\/rpc\.mjs/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
 test("review: requirement verdicts are mandatory for accept", () => {
   const store = createGatewayStore({ file: ":memory:" });
   const coordinator = createCoordinator({
@@ -2510,7 +2567,7 @@ test("rework after abort rebuilds the Worker from the persisted work order", asy
     assert.ok(store.listEvents(state.taskId, 50).some((event) => event.type === "work-order/reworked"));
     const workerCalls = llm.calls.filter((call) => call.model === "worker-model");
     assert.equal(workerCalls.length, 2, "first run + one rebuilt rework run");
-    assert.equal(workerCalls[1].messages[0].content, "补上退避测试", "rework feedback opens the rebuilt Worker");
+    assert.match(workerCalls[1].messages[0].content, /补上退避测试/, "the rework feedback is the rebuilt Worker's stage brief");
   } finally {
     coordinator.close();
     store.close();
@@ -2629,6 +2686,331 @@ test("fresh turn with a Lead client tool call never grows parsed.messages on app
     assert.equal(session.leadMessages[0], originalMessage, "untouched messages still share their reference");
     assert.equal(session.leadMessages[1].role, "assistant");
     assert.equal(session.leadMessages[1].content[0].id, "toolu_lead_clean_1");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("advanceWorker: an incomplete Worker outcome carries its last text into the Lead's needs-decision content", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("fusion_delegate", { goal: "g", brief: "b", mode: "text" }, "d1")] },
+    { model: "worker-model", content: [{ type: "text", text: "我把方案的前半部分写完了，后半部分被截断…" }] },
+    { model: "lead-model", content: [{ type: "text", text: "收尾回答" }] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const turn = await coordinator.handleTurn({ parsed: directParsed("随便写点什么"), res: fakeRes(), sessionKey: "incomplete-text" });
+    assert.equal(turn.status, 200);
+    const state = store.listTasks(1)[0];
+    assert.equal(store.loadState(state.taskId).phase, "PAUSED");
+    // The Lead's next request must see the Worker's truncated text, not just
+    // the bare reasonCode: the discarded text was the whole point of the
+    // blind-eval failure (Lead narrates instead of delivering).
+    const nextLead = llm.calls.filter((call) => call.model === "lead-model")[1];
+    assert.ok(nextLead, "the Lead drove another step");
+    const results = nextLead.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+    const decision = results.find((block) => block.type === "tool_result" && block.tool_use_id === "d1");
+    assert.ok(decision);
+    const payload = JSON.parse(decision.content);
+    assert.equal(payload.status, "needs-decision");
+    assert.equal(payload.reasonCode, "WORKFLOW_INCOMPLETE");
+    assert.match(payload.reason, /我把方案的前半部分写完了/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("path gate: an implement worker writing outside allowedPaths is rejected whole-step and fused after three tries", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const writes = [
+    [toolUse("Write", { path: "other/evil.mjs", content: "x" }, "w1")],
+    [toolUse("Edit", { path: "elsewhere/also-outside.mjs" }, "w2")],
+    [toolUse("Write", { path: "again/outside.mjs" }, "w3")],
+  ];
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["只改 src"], allowedPaths: ["src"], mode: "implement" }, "d1")],
+    },
+    { model: "worker-model", content: writes[0] },
+    { model: "worker-model", content: writes[1] },
+    { model: "worker-model", content: writes[2] },
+    { model: "lead-model", content: [{ type: "text", text: "收到结果。" }] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const turn = await coordinator.handleTurn({ parsed: directParsed("只改 src 里的文件"), res: fakeRes(), sessionKey: "path-gate-1" });
+    assert.equal(turn.status, 200);
+    // Three consecutive violations -> the breaker ends the delegation in the
+    // same turn (the fourth attempt never runs, mirroring Swarm).
+    const state = store.listTasks(1)[0];
+    const taskState = store.loadState(state.taskId);
+    assert.equal(taskState.phase, "PAUSED", "the breaker ended the delegation");
+    assert.match(String(taskState.abortReason ?? ""), /path_gate_violation/, "the pause reason names the gate");
+    const workerModels = llm.calls.filter((call) => call.model === "worker-model").length;
+    assert.equal(workerModels, 3, "three rejected steps, then fused");
+    // The Lead's tool_result explains the rejection with the offending path.
+    const nextLead = llm.calls.filter((call) => call.model === "lead-model")[1];
+    const results = nextLead.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+    const decision = results.find((block) => block.type === "tool_result" && block.tool_use_id === "d1");
+    assert.ok(decision, "the Lead got the fused gate result");
+    assert.match(decision.content, /路径门/);
+    assert.match(decision.content, /again\/outside\.mjs/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("path gate: the rejection counter resets when the Worker is rebuilt for a rework", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    {
+      model: "lead-model",
+      content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["只改 src"], allowedPaths: ["src"], mode: "implement" }, "d1")],
+    },
+    { model: "worker-model", content: [toolUse("Write", { path: "other/evil.mjs", content: "x" }, "w1")] },
+    { model: "worker-model", content: [toolUse("Write", { path: "also/outside.mjs", content: "x" }, "w2")] },
+    { model: "worker-model", content: [toolUse("fusion_submit_result", { summary: "第一次", status: "completed", unresolved: [] }, "s1")] },
+    { model: "lead-model", content: [toolUse("fusion_delegate", { reworkFeedback: "返工重写" }, "d2")] },
+    { model: "worker-model", content: [toolUse("Write", { path: "again/outside.mjs", content: "x" }, "w3")] },
+    { model: "worker-model", content: [toolUse("fusion_submit_result", { summary: "第二次", status: "completed", unresolved: [] }, "s2")] },
+    { model: "lead-model", content: [{ type: "text", text: "收尾。" }] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const turn = await coordinator.handleTurn({ parsed: directParsed("只改 src 里的文件"), res: fakeRes(), sessionKey: "{{SECRET_d3jdo6j9}}" });
+    assert.equal(turn.status, 200);
+    // Two rejections in the first delegation, one more after the rework: the
+    // streak must RESTART with the rebuilt Worker (the swarm.mjs:1483 twin),
+    // so the third rejection is attempt 1 again, never a fuse.
+    const workerCalls = llm.calls.filter((call) => call.model === "worker-model");
+    assert.equal(workerCalls.length, 5, "the rebuilt Worker survived its first rejection and reported");
+    const state = store.listTasks(1)[0];
+    const taskState = store.loadState(state.taskId);
+    assert.notEqual(taskState.phase, "PAUSED", "no fuse: the rework restarted the streak");
+    assert.doesNotMatch(String(taskState.abortReason ?? ""), /path_gate_violation/);
+    assert.match(JSON.stringify(workerCalls[4].messages), /路径门拒绝/, "the rebuilt Worker was told its write was rejected");
+    const rejects = store.listReceipts(state.taskId, 50).filter((receipt) => receipt.kind === "worker_path_rejected");
+    assert.equal(rejects.length, 3);
+    assert.equal(rejects[0].payload.attempts, 1, "the post-rework rejection counts from 1 again");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("path gate: in-scope writes pass and an empty allowedPaths work order sets no gate", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  // allowedPaths omitted entirely (like a text order): the gate must stay off.
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["写一个新文件"], mode: "implement" }, "d1")] },
+    { model: "worker-model", content: [toolUse("Write", { path: "anywhere/okay.mjs" }, "w1")] },
+    { model: "lead-model", content: [{ type: "text", text: "收到。" }] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({ parsed: directParsed("写一个新文件"), res, sessionKey: "{{SECRET_t8jq5o63}}" });
+    assert.equal(turn.status, 200);
+    // The Write call is forwarded to the client (suspended turn).
+    const blocks = streamedToolUse(res, "Write");
+    assert.ok(blocks, "an in-scope write (empty allowedPaths) reaches the client");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("path gate: explore workers get write tools removed from their face", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["只读代码不改动"], mode: "explore" }, "d1")] },
+    { model: "worker-model", content: [{ type: "text", text: "探索结果" }] },
+    { model: "lead-model", content: [{ type: "text", text: "好的。" }] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const res = fakeRes();
+    await coordinator.handleTurn({ parsed: directParsed("只读代码不改动"), res, sessionKey: "{{SECRET_z3b90l6s}}" });
+    const workerCall = llm.calls.find((call) => call.model === "worker-model");
+    const names = workerCall.tools.map((tool) => tool.name);
+    assert.equal(names.includes("Write"), false, "explore face has no write tool");
+    assert.equal(names.includes("Read"), true, "explore face keeps read tools");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("DIRECT finish: the Lead's tool result no longer carries verification:\"unverified\"", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("fusion_finish_direct", { reason: "纯问答，直接回答" }, "f1")] },
+    { model: "lead-model", content: [{ type: "text", text: "这是答案。" }] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const turn = await coordinator.handleTurn({ parsed: directParsed("一个纯问答"), res: fakeRes(), sessionKey: "{{SECRET_bkz3scw9}}" });
+    assert.equal(turn.status, 200);
+    const task = store.listTasks(1)[0];
+    // The audit record keeps the honest unverified marker.
+    const completed = store.listEvents(task.taskId, 50).find((event) => event.type === "task/completed");
+    assert.equal(completed.payload.verification, "unverified");
+    // But the tool_result the Lead reads has no verification semantics at all:
+    // a pure-QA turn must not teach the model the word "unverified".
+    const finishCall = llm.calls[1];
+    const results = finishCall.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+    const decision = results.find((block) => block.type === "tool_result" && block.tool_use_id === "f1");
+    const payload = JSON.parse(decision.content);
+    assert.equal(payload.status, "completed");
+    assert.equal("verification" in payload, false, "no verification field on the DIRECT result");
+    assert.equal(JSON.stringify(payload).includes("unverified"), false);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("accept note for unverified verification speaks the user-facing wording, not the orchestration word alone", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const llm = scriptedLlm([
+    { model: "lead-model", content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["修好 rpc 重连"], mode: "text" }, "d1")] },
+    { model: "worker-model", content: [toolUse("fusion_submit_result", { summary: "第一次", status: "completed", unresolved: [] }, "s1")] },
+    { model: "lead-model", content: [toolUse("fusion_finish_direct", { reason: "核对了改动与报告一致；本工单没有冻结检查也没有 shell 工具，未运行自动测试", requirements: [{ index: 1, met: true, evidence: "worker 报告与改动说明一致，src/rpc.mjs 已更新" }] }, "f1")] },
+    { model: "lead-model", content: [{ type: "text", text: "完成。" }] },
+  ]);
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const turn = await coordinator.handleTurn({ parsed: directParsed("修好 rpc 重连"), res: fakeRes(), sessionKey: "{{SECRET_9v0yswkb}}" });
+    assert.equal(turn.status, 200);
+    const finishCall = llm.calls.filter((call) => call.model === "lead-model")[1];
+    const results = finishCall.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+    const decision = results.find((block) => block.type === "tool_result" && block.tool_use_id === "f1");
+    const payload = JSON.parse(decision.content);
+    assert.equal(payload.verification, "unverified", "the structured field stays for the Lead");
+    assert.match(payload.note, /用户的语言/);
+    assert.match(payload.note, /不要复述编排词汇/);
+    assert.doesNotMatch(payload.note, /必须如实说明未验证/);
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("lead step limit: the pause text the user sees is free of orchestration vocabulary, the Lead keeps the guidance", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  // A lead that always mixes a fusion tool with a client tool burns every step
+  // (the E17 deadlock path) and lands on the step-limit branch.
+  const llm = scriptedLlm(
+    Array.from({ length: 9 }, () => ({
+      model: "lead-model",
+      content: [toolUse("fusion_read_state", {}, "toolu_limit_s"), toolUse("Read", { path: "x" }, "toolu_limit_r")],
+    })),
+  );
+  const coordinator = createCoordinator({
+    store,
+    leadRoute: LEAD_ROUTE,
+    workerRoute: WORKER_ROUTE,
+    callLlm: llm,
+    prompts: loadPrompts(),
+    config: { maxLeadSteps: 2 },
+  });
+  try {
+    const res = fakeRes();
+    const turn = await coordinator.handleTurn({ parsed: directParsed("循环"), res, sessionKey: "{{SECRET_bk5y8d2j}}" });
+    assert.equal(turn.status, 200);
+    const text = streamedText(res);
+    // User-visible: the pause fact, no tool names, no config knobs, no [weave].
+    assert.match(text, /本轮处理在内部步骤达到上限后暂停/);
+    assert.doesNotMatch(text, /fusion_read_state/);
+    assert.doesNotMatch(text, /\[weave\]/);
+    assert.doesNotMatch(text, /组合配置/);
+    // The Lead's transcript keeps the operational guidance for the next turn.
+    const guidance = llm.calls
+      .flatMap((call) => call.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : [])))
+      .filter((block) => block.type === "text" && String(block.text).includes("步上限"));
+    assert.ok(guidance.length, "the Lead transcript carries the step-limit guidance");
+    assert.match(guidance[0].text, /fusion_read_state 查看状态后继续/);
+    const task = store.listTasks(1)[0];
+    assert.equal(store.loadState(task.taskId).phase, "PAUSED");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("worker-provider-error: a text order authorizes the Lead to finish directly and the guidance lands on the Lead face", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const boom = Object.assign(new Error("返回 HTTP 429"), { code: "llm_upstream_status", details: { status: 429 } });
+  const leadScripts = [
+    { model: "lead-model", content: [toolUse("fusion_delegate", { goal: "g", brief: "把用户要的总结写出来", requirements: ["修好 rpc 重连"], mode: "text" }, "d1")] },
+    { model: "lead-model", content: [{ type: "text", text: "工人暂不可用，本次由我直接完成。以下是总结……" }] },
+  ];
+  const workerCall = { model: "worker-model", content: [] };
+  const calls = [];
+  const llm = async (request) => {
+    calls.push({ model: request.route.modelId, messages: request.messages });
+    const scripted = request.route.modelId === "worker-model" ? workerCall : leadScripts.shift();
+    if (request.route.modelId === "worker-model") throw boom;
+    if (!scripted) throw new Error("script exhausted");
+    const content = scripted.content ?? [];
+    return { message: { content }, content, text: "", toolUses: content.filter((b) => b.type === "tool_use"), usage: { input_tokens: 10, output_tokens: 5 }, stopReason: "tool_use", durationMs: 1 };
+  };
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm, prompts: loadPrompts() });
+  try {
+    const turn = await coordinator.handleTurn({ parsed: directParsed("修好 rpc 重连"), res: fakeRes(), sessionKey: "{{SECRET_4wmpb06j}}" });
+    assert.equal(turn.status, 200);
+    const task = store.listTasks(1)[0];
+    assert.equal(store.loadState(task.taskId).phase, "PAUSED");
+    const nextLead = calls.filter((call) => call.model === "lead-model")[1];
+    const results = nextLead.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+    const decision = results.find((block) => block.type === "tool_result" && block.tool_use_id === "d1");
+    const payload = JSON.parse(decision.content);
+    assert.equal(payload.status, "needs-decision");
+    assert.equal(payload.reasonCode, "worker-provider-error");
+    // The next text authorizes the bounded fallback for text orders.
+    assert.match(payload.next, /工人暂不可用，本次由我直接完成/);
+    // The visible-failure guidance also rides a Lead transcript block so a
+    // turn truncation cannot erase it.
+    const guidance = results.filter((block) => block.type === "text" && String(block.text).includes("委派未完成"));
+    assert.ok(guidance.length, "a [提示] block names the unfinished delegation");
+  } finally {
+    coordinator.close();
+    store.close();
+  }
+});
+
+test("worker-provider-error: an implement order keeps the no-fallback contract", async () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const boom = Object.assign(new Error("返回 HTTP 429"), { code: "llm_upstream_status", details: { status: 429 } });
+  const leadScripts2 = [
+    { model: "lead-model", content: [toolUse("fusion_delegate", { goal: "g", brief: "b", requirements: ["修好 rpc 重连"], mode: "implement" }, "d1")] },
+    { model: "lead-model", content: [{ type: "text", text: "工人调用失败，等待用户决定。" }] },
+  ];
+  const llm2 = async (request) => {
+    realCalls2.push({ model: request.route.modelId, messages: request.messages });
+    if (request.route.modelId === "worker-model") throw boom;
+    const scripted = leadScripts2.shift();
+    if (!scripted) throw new Error("script exhausted");
+    const content = scripted.content ?? [];
+    return { message: { content }, content, text: "", toolUses: content.filter((b) => b.type === "tool_use"), usage: { input_tokens: 10, output_tokens: 5 }, stopReason: "tool_use", durationMs: 1 };
+  };
+  llm2.calls = [];
+  const realCalls2 = llm2.calls;
+  const coordinator = createCoordinator({ store, leadRoute: LEAD_ROUTE, workerRoute: WORKER_ROUTE, callLlm: llm2, prompts: loadPrompts() });
+  try {
+    const turn = await coordinator.handleTurn({ parsed: directParsed("修好 rpc 重连"), res: fakeRes(), sessionKey: "{{SECRET_8zmfhq73}}" });
+    assert.equal(turn.status, 200);
+    const nextLead = realCalls2.filter((call) => call.model === "lead-model")[1];
+    const results = nextLead.messages.flatMap((message) => (Array.isArray(message.content) ? message.content : []));
+    const decision = results.find((block) => block.type === "tool_result" && block.tool_use_id === "d1");
+    const payload = JSON.parse(decision.content);
+    assert.doesNotMatch(payload.next, /由我直接完成/, "implement orders keep Worker-only delivery");
+    assert.match(payload.next, /最终答复必须可见地说明哪里没完成与原因/);
   } finally {
     coordinator.close();
     store.close();

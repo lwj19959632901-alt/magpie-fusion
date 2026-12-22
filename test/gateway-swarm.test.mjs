@@ -2748,8 +2748,7 @@ test("maxCoordinatorSteps pauses the turn with a step-limit message", async () =
   assert.equal(turn.sink.status, 200);
   assert.equal(state.lead, 2);
   assert.equal(turn.json.content.length, 1);
-  assert.match(turn.json.content[0].text, /上限/);
-  assert.match(turn.json.content[0].text, /2/);
+  assert.match(turn.json.content[0].text, /内部步骤达到上限后暂停/);
   const info = h.coordinator.stateInfo("sess-swarm");
   assert.equal(info.finished, false);
   assert.equal(h.store.loadState(info.taskId).phase, "PAUSED");

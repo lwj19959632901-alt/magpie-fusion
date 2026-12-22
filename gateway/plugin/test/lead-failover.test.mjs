@@ -683,8 +683,8 @@ test("engine level: config.maxLeadSteps caps the lead loop with task/paused(lead
     });
     assert.equal(response.status, 200);
     const text = responseText(await response.json());
-    assert.match(text, /Lead 内部循环达到 2 步上限，本轮暂停/);
-    assert.match(text, /步上限可通过组合配置调整/, "the neutral wording points at the pair field");
+    assert.match(text, /本轮处理在内部步骤达到上限后暂停/);
+    assert.doesNotMatch(text, /组合配置|fusion_read_state/, "the user text carries no orchestration vocabulary");
     assert.deepEqual(fetch.attempts, ["x/primary", "x/primary"], "exactly the 2-step budget was spent");
     const task = store.listTasks(1)[0];
     assert.equal(task.phase, "PAUSED");
@@ -710,7 +710,7 @@ test("engine level: a non-numeric or out-of-range config.maxLeadSteps keeps the 
       sessionKey: "engine-cap-garbage",
     });
     assert.equal(response.status, 200);
-    assert.match(responseText(await response.json()), /达到 8 步上限/);
+    assert.match(responseText(await response.json()), /内部步骤达到上限后暂停/);
     assert.equal(garbage.attempts.length, 8, "the 8 default budget was spent");
   } finally {
     garbageEngine.close();
@@ -725,7 +725,7 @@ test("engine level: a non-numeric or out-of-range config.maxLeadSteps keeps the 
       sessionKey: "engine-cap-zero",
     });
     assert.equal(response.status, 200);
-    assert.match(responseText(await response.json()), /达到 1 步上限/);
+    assert.match(responseText(await response.json()), /内部步骤达到上限后暂停/);
     assert.equal(zero.attempts.length, 1, "the clamped 1-step budget was spent");
   } finally {
     zeroEngine.close();
@@ -770,7 +770,7 @@ test("plugin surface: the constant step budget reaches the engine config; a 0.22
   });
   assert.equal(response.status, 200);
   const text = responseText(await response.json());
-  assert.match(text, /Lead 内部循环达到 8 步上限，本轮暂停/);
+  assert.match(text, /本轮处理在内部步骤达到上限后暂停/);
   assert.equal(leadCalls.length, 8, "the CONSTANT budget capped the loop — the 0.22 field's 2 was ignored");
   const task = store.listTasks(1)[0];
   assert.equal(task.phase, "PAUSED");
