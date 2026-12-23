@@ -9,15 +9,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import FusionPlugin from "../index.mjs";
-import { createFusionEngine } from "../engine.mjs";
+import SwarmPlugin from "../index.mjs";
+import { createSwarmEngine } from "../engine.mjs";
 import { currentMagpieSession } from "../routes.mjs";
 
 const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-io-lifecycle-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-io-lifecycle-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -32,7 +32,7 @@ async function makePlugin(t, { createEngine, pairs = pairsDoc(), input = {} } = 
   // the host's options.set would.
   const live = { pairs };
   const magpie = { log() {}, option: (_provider, name) => live[name], ...(input.magpie ?? {}) };
-  const plugin = await FusionPlugin(
+  const plugin = await SwarmPlugin(
     {
       ...input,
       magpie,
@@ -52,7 +52,7 @@ async function installedFetch(plugin) {
 }
 
 const ask = (fetchImpl, model = "swarm") =>
-  fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
+  fetchImpl("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
@@ -62,7 +62,7 @@ const ask = (fetchImpl, model = "swarm") =>
 test("engine.close(): a throwing coordinator.close still closes the store and surfaces the error", () => {
   const store = { closed: 0, close() { this.closed += 1; } };
   const lines = [];
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModel: LEAD,
     workerModel: WORKER,
     store,
@@ -89,7 +89,7 @@ test("engine.close(): both halves are attempted even when both throw; the first 
   };
   const lines = [];
   let coordinatorClosed = 0;
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModel: LEAD,
     workerModel: WORKER,
     store,
@@ -111,7 +111,7 @@ test("engine.close(): both halves are attempted even when both throw; the first 
 test("engine.close(): healthy coordinator reaches store.close()", () => {
   const store = { closed: 0, close() { this.closed += 1; } };
   let coordinatorClosed = 0;
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModel: LEAD,
     workerModel: WORKER,
     store,
@@ -156,7 +156,7 @@ test("dispose: closes retired engines still draining even after a newer generati
   assert.equal(generation, 1);
 
   // New generation replaces the cache entry while gen 1 is still draining:
-  // the host's options.set lands in the live cell, and fusion is a KNOWN id,
+  // the host's options.set lands in the live cell, and swarm is a KNOWN id,
   // so the next request's signature check refreshes immediately.
   live.pairs = pairsDoc("p/new-lead", "p/new-worker");
   const next = await ask(fetchImpl, "swarm");
@@ -231,24 +231,24 @@ test("routing load: reports per-model concurrency percentage while responses are
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
   assert.deepEqual(reports, [
-    { provider: "weave", loads: { swarm: 50 } },
-    { provider: "weave", loads: { swarm: 100 } },
+    { provider: "swarm", loads: { swarm: 50 } },
+    { provider: "swarm", loads: { swarm: 100 } },
   ]);
 
   streams[0]();
   assert.equal(await first.text(), "ok");
-  assert.deepEqual(reports[2], { provider: "weave", loads: { swarm: 50 } });
+  assert.deepEqual(reports[2], { provider: "swarm", loads: { swarm: 50 } });
   streams[1]();
   assert.equal(await second.text(), "ok");
-  assert.deepEqual(reports[3], { provider: "weave", loads: { swarm: 0 } });
+  assert.deepEqual(reports[3], { provider: "swarm", loads: { swarm: 0 } });
 
   // Another mode reports under its own listed model id.
   const swarm = await ask(fetchImpl, "swarm");
   assert.equal(swarm.status, 200);
-  assert.deepEqual(reports[4], { provider: "weave", loads: { swarm: 50 } });
+  assert.deepEqual(reports[4], { provider: "swarm", loads: { swarm: 50 } });
   streams[2]();
   assert.equal(await swarm.text(), "ok");
-  assert.deepEqual(reports[5], { provider: "weave", loads: { swarm: 0 } });
+  assert.deepEqual(reports[5], { provider: "swarm", loads: { swarm: 0 } });
 });
 
 test("routing load: an engine failure releases the slot and reports idle", async (t) => {
@@ -335,7 +335,7 @@ test("routing session: the incoming x-magpie-session reaches engine.respond asyn
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const withSession = await fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
+  const withSession = await fetchImpl("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "sess-plugin-1" },
     body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),

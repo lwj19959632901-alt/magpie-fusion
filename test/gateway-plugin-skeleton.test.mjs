@@ -1,6 +1,6 @@
 // Magpie plugin skeleton tests: the declared shape of package.json,
 // config/auth/provider hooks, the keyless loader contract, data-directory
-// independence and the route layer (including the fusion self-loop sentinel).
+// independence and the route layer (including the swarm self-loop sentinel).
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import FusionPlugin, {
+import SwarmPlugin, {
   AUTO_MODEL,
   PROVIDER_ID,
   PROVIDER_MAX_CONCURRENCY,
@@ -47,9 +47,16 @@ function assertValidIcon(icon) {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.26.2");
-  assert.equal(rootManifest.version, "0.26.2");
-  assert.equal(manifest.name, "magpie-weave");
+  assert.equal(manifest.version, "0.27.0");
+  assert.equal(rootManifest.version, "0.27.0");
+  assert.equal(manifest.name, "magpie-swarm");
+  assert.equal(
+    manifest.description,
+    "Swarm: the Antigravity Swarm workflow as a Magpie provider plugin — a Coordinator splits work across named Workers with a shared board and independent verification, all routed through the local Magpie gateway",
+  );
+  assert.equal(rootManifest.name, "magpie-swarm");
+  assert.equal(rootManifest.description, manifest.description);
+  assert.equal(rootManifest.repository.url, "git+https://github.com/lwj19959632901-alt/magpie-swarm.git");
   assert.equal(manifest.type, "module");
   assert.equal(manifest.main, "./index.mjs");
   assert.equal(manifest.exports, "./index.mjs");
@@ -66,14 +73,14 @@ test("plugin package.json: magpie manifest, module entry and options", () => {
   assert.deepEqual(rootManifest.magpie.options, { pairs: [] });
   assert.equal(manifest.magpie.maxConcurrency, 2);
   assert.equal(PROVIDER_MAX_CONCURRENCY, manifest.magpie.maxConcurrency);
-  assert.equal(manifest.magpie.name, "Weave");
+  assert.equal(manifest.magpie.name, "Swarm");
   // New Magpie manifest metadata: inline SVG icon and localized panel titles.
   assert.equal(manifest.magpie.icon, rootManifest.magpie.icon, "both manifests carry the same icon");
   assertValidIcon(manifest.magpie.icon);
-  const titles = { zh: "Weave（织流）", "zh-TW": "Weave（織流）", en: "Weave" };
-  assert.deepEqual(manifest.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Weave", titles }]);
+  const titles = { zh: "Swarm（蜂群）", "zh-TW": "Swarm（蜂群）", en: "Swarm" };
+  assert.deepEqual(manifest.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Swarm", titles }]);
   assert.deepEqual(rootManifest.magpie.panels, [
-    { slot: "provider", file: "gateway/plugin/panel.html", title: "Weave", titles },
+    { slot: "provider", file: "gateway/plugin/panel.html", title: "Swarm", titles },
   ]);
 });
 
@@ -86,12 +93,12 @@ test("PROVIDER_WEBSITE matches the root package.json repository URL", () => {
 
 // ---- config / auth / provider hooks ---------------------------------------
 
-test("plugin config registers weave without injecting a default auto model", async () => {
-  const plugin = await FusionPlugin({ magpie: {} }, {});
+test("plugin config registers swarm without injecting a default auto model", async () => {
+  const plugin = await SwarmPlugin({ magpie: {} }, {});
   const config = {};
   await plugin.config(config);
   const provider = config.provider[PROVIDER_ID];
-  assert.equal(provider.name, "Weave");
+  assert.equal(provider.name, "Swarm");
   assert.equal(provider.npm, "@ai-sdk/anthropic");
   assert.equal(provider.api, SENTINEL_BASE_URL);
   assert.equal(provider.website, PROVIDER_WEBSITE);
@@ -120,7 +127,7 @@ test("plugin config registers weave without injecting a default auto model", asy
   const overridden = { provider: { [PROVIDER_ID]: { website: "https://example.test/custom" } } };
   await plugin.config(overridden);
   assert.equal(overridden.provider[PROVIDER_ID].website, "https://example.test/custom");
-  assert.equal(overridden.provider[PROVIDER_ID].name, "Weave");
+  assert.equal(overridden.provider[PROVIDER_ID].name, "Swarm");
 
   assert.equal(plugin.auth.provider, PROVIDER_ID);
   assert.equal(plugin.auth.single, true);
@@ -128,12 +135,12 @@ test("plugin config registers weave without injecting a default auto model", asy
   const method = plugin.auth.methods[0];
   assert.equal(method.type, "api");
   assert.equal(method.keyless, true);
-  assert.equal(method.label, "本机 Weave（无需密钥）");
+  assert.equal(method.label, "本机 Swarm（无需密钥）");
   assert.match(method.label, /无需密钥/);
   assert.deepEqual(method.labels, {
-    zh: "本机 Weave（无需密钥）",
-    "zh-TW": "本機 Weave（無需金鑰）",
-    en: "Local Weave (no API key)",
+    zh: "本机 Swarm（无需密钥）",
+    "zh-TW": "本機 Swarm（無需金鑰）",
+    en: "Local Swarm (no API key)",
   });
   for (const [locale, text] of Object.entries(method.labels)) {
     assert.equal(typeof text, "string", `labels.${locale} must be a string`);
@@ -147,7 +154,7 @@ test("plugin config registers weave without injecting a default auto model", asy
 });
 
 test("keyless loader: no account returns {}, an account returns the sentinel fetch", async () => {
-  const plugin = await FusionPlugin({ magpie: {} }, {});
+  const plugin = await SwarmPlugin({ magpie: {} }, {});
   assert.deepEqual(await plugin.auth.loader(async () => null), {});
   assert.deepEqual(await plugin.auth.loader(async () => undefined), {});
   assert.deepEqual(await plugin.auth.loader(async () => { throw new Error("not signed in"); }), {});
@@ -159,9 +166,9 @@ test("keyless loader: no account returns {}, an account returns the sentinel fet
 });
 
 test("plugin fetch without any configured mode refuses with the 400 contract instead of connecting anywhere", async () => {
-  const plugin = await FusionPlugin({ magpie: {} }, {});
+  const plugin = await SwarmPlugin({ magpie: {} }, {});
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
-  const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
+  const res = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "s1" },
     body: JSON.stringify({ model: "swarm", stream: true, messages: [{ role: "user", content: "hi" }] }),
@@ -170,11 +177,11 @@ test("plugin fetch without any configured mode refuses with the 400 contract ins
   assert.equal(res.headers.get("x-should-retry"), "false");
   const body = await res.json();
   assert.equal(body.type, "error");
-  assert.equal(body.error.code, "weave_mode_not_configured");
+  assert.equal(body.error.code, "swarm_mode_not_configured");
   assert.match(body.error.message, /swarm 模式还没有配置/);
   assert.match(body.error.message, /已配置的调用 id：无/);
 
-  const badJson = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
+  const badJson = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: "{not json",
@@ -185,11 +192,11 @@ test("plugin fetch without any configured mode refuses with the 400 contract ins
 // ---- data directory -------------------------------------------------------
 
 test("plugin data dir is independent from the retired standalone-gateway directory", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-plugin-home-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-plugin-home-"));
   const legacy = path.join(home, ".retired-gateway");
   const db = pluginDbFile({ USERPROFILE: home });
-  assert.equal(path.basename(db), "gateway-fusion.db");
-  assert.equal(path.dirname(db), path.join(home, ".magpie-fusion"));
+  assert.equal(path.basename(db), "gateway-swarm.db");
+  assert.equal(path.dirname(db), path.join(home, ".magpie-swarm"));
   const relative = path.relative(legacy, db);
   assert.ok(relative.startsWith("..") || path.isAbsolute(relative), `DB must not live under ${legacy}: ${db}`);
   assert.notEqual(pluginDataDir({ USERPROFILE: home }), legacy);
@@ -197,9 +204,9 @@ test("plugin data dir is independent from the retired standalone-gateway directo
 
   fs.rmSync(home, { recursive: true, force: true });
 
-  const custom = path.resolve("D:/tmp/fusion-plugin-test");
-  assert.equal(pluginDataDir({ FUSION_MAGPIE_DATA_DIR: custom }), custom);
-  assert.equal(pluginDbFile({ FUSION_MAGPIE_DATA_DIR: custom }), path.join(custom, "gateway-fusion.db"));
+  const custom = path.resolve("D:/tmp/swarm-plugin-test");
+  assert.equal(pluginDataDir({ SWARM_MAGPIE_DATA_DIR: custom }), custom);
+  assert.equal(pluginDbFile({ SWARM_MAGPIE_DATA_DIR: custom }), path.join(custom, "gateway-swarm.db"));
 });
 
 // ---- routes ---------------------------------------------------------------
@@ -281,11 +288,14 @@ test("routes: MAGPIE_ADDR selects the gateway base URL with loopback normalizati
   assert.equal(auto.provider, "auto");
   assert.equal(auto.model, "glm-5.3:high[1m]");
   assert.equal(auto.role, "worker");
-  assert.throws(() => resolveMagpieRoute("weave", { env: {} }), /不能指向 weave 自身/);
-  assert.throws(() => resolveMagpieRoute("Weave:high[1m]", { env: {} }), /不能指向 weave 自身/);
-  assert.throws(() => resolveMagpieRoute("Weave/auto", { env: {} }), /不能指向 weave 自身/);
-  assert.throws(() => resolveMagpieRoute("fusion", { env: {} }), /不能指向 weave 自身/, "legacy provider id stays refused");
-  assert.throws(() => resolveMagpieRoute("Fusion/auto", { env: {} }), /不能指向 weave 自身/);
+  assert.throws(() => resolveMagpieRoute("swarm", { env: {} }), /不能指向 swarm 自身/);
+  assert.throws(() => resolveMagpieRoute("Swarm:high[1m]", { env: {} }), /不能指向 swarm 自身/);
+  assert.throws(() => resolveMagpieRoute("Swarm/auto", { env: {} }), /不能指向 swarm 自身/);
+  assert.throws(() => resolveMagpieRoute("weave", { env: {} }), /不能指向 swarm 自身/, "legacy weave provider id stays refused");
+  assert.throws(() => resolveMagpieRoute("Weave:high[1m]", { env: {} }), /不能指向 swarm 自身/);
+  assert.throws(() => resolveMagpieRoute("Weave/auto", { env: {} }), /不能指向 swarm 自身/);
+  assert.throws(() => resolveMagpieRoute("fusion", { env: {} }), /不能指向 swarm 自身/, "legacy provider id stays refused");
+  assert.throws(() => resolveMagpieRoute("Fusion/auto", { env: {} }), /不能指向 swarm 自身/);
 });
 
 test("routes: internal calls forward the incoming x-magpie-session when one is set", async () => {
@@ -353,8 +363,8 @@ test("routes: createMagpieCallLlm asserts the sentinel before any HTTP write", a
     },
   });
   await assert.rejects(
-    callLlm({ route: { providerId: "magpie", modelId: "weave/auto", baseUrl: MAGPIE_BASE_URL, apiKey: MAGPIE_API_KEY } }),
-    /lead\/worker 不能指向 weave 自身/,
+    callLlm({ route: { providerId: "magpie", modelId: "swarm/auto", baseUrl: MAGPIE_BASE_URL, apiKey: MAGPIE_API_KEY } }),
+    /lead\/worker 不能指向 swarm 自身/,
   );
   assert.equal(calls, 0);
   assert.equal(fetches, 0);
@@ -411,7 +421,7 @@ test("createMagpieCallLlm speaks anthropic-messages over node:http, not global f
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => {
-    throw new Error("global fetch must not be used for outbound Fusion calls");
+    throw new Error("global fetch must not be used for outbound Swarm calls");
   };
   try {
     const callLlm = createMagpieCallLlm({

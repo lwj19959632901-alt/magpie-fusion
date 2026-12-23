@@ -1,4 +1,4 @@
-// gateway/plugin/index.mjs — the Magpie plugin surface for the Weave Swarm engine.
+// gateway/plugin/index.mjs — the Magpie plugin surface for the Swarm engine.
 //
 // Apache-2.0. Original to this repository.
 //
@@ -6,7 +6,7 @@
 // magpie-community auth providers): config() registers one provider, auth
 // declares a keyless api method and a loader whose custom fetch() becomes the
 // provider transport. Requests arrive as Anthropic Messages (npm:
-// "@ai-sdk/anthropic"), are executed in-process by the Weave Swarm engine
+// "@ai-sdk/anthropic"), are executed in-process by the Swarm engine
 // (gateway/plugin/engine.mjs), and the response is produced by this plugin:
 // the provider's `api` is an unreachable sentinel and nothing ever connects to
 // it.
@@ -22,12 +22,12 @@
 // the servicePort option and the legacy leadModel/workerModel option keys are
 // all GONE — none of them is read or fallen back to.
 //
-// One fixed mode (0.26.0 — Swarm-only): Weave serves exactly the call id
-// weave/swarm — one Coordinator+Worker combo, read from options.pairs by
+// One fixed mode (0.26.0 — Swarm-only): Swarm serves exactly the call id
+// swarm/swarm — one Coordinator+Worker combo, read from options.pairs by
 // pairs.mjs. Only a mode that is both configured and enabled is registered
 // with Magpie: the registered model map is EXACTLY the enabled modes (ghost
 // ids from earlier edits are dropped), and a request for an unconfigured,
-// disabled or unknown id gets an explicit 400 (code weave_mode_not_configured,
+// disabled or unknown id gets an explicit 400 (code swarm_mode_not_configured,
 // x-should-retry: false) — never a silent fallback to another combo.
 //
 // Live option reads (2026-12-22): options.set reloads the plugin host, but
@@ -54,7 +54,7 @@
 //
 // Image intake (0.26.1): the declared modalities.input mirrors the pair's Lead
 // (Coordinator) catalog entry — ["text"] without one. There is no image
-// forwarding lane (the Fusion parking lived in the removed coordinator.mjs;
+// forwarding lane (the removed legacy parking lane lived in the removed coordinator.mjs;
 // Swarm workers receive text briefs), so the Worker's modality never widens
 // the declaration.
 
@@ -62,7 +62,7 @@ import fs from "node:fs";
 
 import { adaptResponse, detectDialect, normalizeRequest, openAiErrorBody } from "../client-codec.mjs";
 import { responsesErrorBody } from "../responses-codec.mjs";
-import { createFusionEngine, resolveClientLabel } from "./engine.mjs";
+import { createSwarmEngine, resolveClientLabel } from "./engine.mjs";
 import { createModelsCatalogRefresher, defaultModelsFile, deleteLegacyGeneratedFiles, readModelsSnapshotFile } from "./models.mjs";
 import {
   DEFAULT_CONTEXT_LIMIT,
@@ -100,11 +100,11 @@ const ROOT_MANIFEST = readRootManifest();
 function providerWebsite() {
   const url = String(ROOT_MANIFEST?.repository?.url ?? "").trim().replace(/^git\+/, "").replace(/\.git$/, "");
   if (/^https:\/\//.test(url)) return url;
-  return "https://github.com/lwj19959632901-alt/magpie-weave";
+  return "https://github.com/lwj19959632901-alt/magpie-swarm";
 }
 
-export const PROVIDER_ID = "weave";
-export const PROVIDER_NAME = "Weave";
+export const PROVIDER_ID = "swarm";
+export const PROVIDER_NAME = "Swarm";
 export const PROVIDER_WEBSITE = providerWebsite();
 /** Mirrors root package.json magpie.maxConcurrency; the load percentage is relative to it. */
 export const PROVIDER_MAX_CONCURRENCY = (() => {
@@ -112,7 +112,7 @@ export const PROVIDER_MAX_CONCURRENCY = (() => {
   return Number.isInteger(value) && value > 0 ? value : 2;
 })();
 /** Never connected to: loader.fetch produces every response in-process. */
-export const SENTINEL_BASE_URL = "http://127.0.0.1:1/weave";
+export const SENTINEL_BASE_URL = "http://127.0.0.1:1/swarm";
 /**
  * Minimum gap between unknown-model forced options reloads (ms). A known
  * (enabled) id's request always compares the options signature; only the
@@ -144,12 +144,12 @@ function jsonError(status, message, { code, headers } = {}) {
 
 /**
  * jsonError in the caller's dialect (P1-7): OpenAI Chat and Responses get
- * their own error shapes. `code` (e.g. weave_mode_not_configured) is carried
+ * their own error shapes. `code` (e.g. swarm_mode_not_configured) is carried
  * in the OpenAI and Responses bodies; the Anthropic body stays type + message.
  * `headers` rides on the Response (the 400 mode refusal sends
  * x-should-retry: false so Magpie passes it to the client with no failover
  * and no bench — a 404 or a "model not found" wording would bench the whole
- * weave account, yetone/magpie@5674a65 internal/gateway/fallback.go:2826).
+ * swarm account, yetone/magpie@5674a65 internal/gateway/fallback.go:2826).
  */
 function dialectError(status, message, dialect, { code, headers } = {}) {
   const body = { type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message, ...(code ? { code } : {}) } };
@@ -191,9 +191,9 @@ function stableJson(value) {
  * magpie.option() (see the header note); `options` is the fallback for hosts
  * without magpie.option and for tests.
  */
-export const FusionPlugin = async (input = {}, options = {}) => {
+export const SwarmPlugin = async (input = {}, options = {}) => {
   const magpie = input?.magpie ?? input ?? {};
-  const log = typeof magpie?.log === "function" ? (message) => magpie.log(`[weave] ${message}`) : (message) => console.log(`[weave-plugin] ${message}`);
+  const log = typeof magpie?.log === "function" ? (message) => magpie.log(`[swarm] ${message}`) : (message) => console.log(`[swarm-plugin] ${message}`);
   const now = typeof input?.now === "function" ? input.now : () => Date.now();
 
   // Per-model concurrency reported to Magpie's magpie.load: 100% means
@@ -291,8 +291,8 @@ export const FusionPlugin = async (input = {}, options = {}) => {
    * again in retireReplacedEngines) replayed those notices and rebuilt lists
    * needlessly. The cache is recomputed when the options signature changes.
    * (0.26.1: no imageForward entry any more — the forwarding flag left with
-   * the Fusion parking lane, and a catalog modality flip no longer changes
-   * engine behavior.)
+   * the removed image-forwarding lane, and a catalog modality flip no longer
+   * changes engine behavior.)
    */
   let routeCache = new Map();
   let routeCacheStateSignature = null;
@@ -365,7 +365,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     if (second.pair) return second.pair;
     // An unconfigured, disabled or unknown mode is an explicit refusal, never
     // a fallback to another combo. providerFetch maps it to the 400
-    // weave_mode_not_configured contract.
+    // swarm_mode_not_configured contract.
     throw second.error;
   };
 
@@ -440,7 +440,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       record = null;
     }
     if (!record) {
-      const engine = (input?.createEngine ?? createFusionEngine)({
+      const engine = (input?.createEngine ?? createSwarmEngine)({
         leadModels,
         workerModel,
         workflow,
@@ -449,13 +449,13 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         // config reaches the coordinator ONLY through options.config (engine.mjs
         // forwards it verbatim). leadTools/workerTools (null = no ceiling) narrow
         // the two client faces and are read by Swarm. (0.26.2 removed the
-        // historical Fusion maxLeadSteps/leadCooldownMs config keys and their
+        // historical maxLeadSteps/leadCooldownMs config keys and their
         // cache-key components — Swarm never read them.)
         config: {
           leadTools,
           workerTools,
         },
-        // input.engineOptions: extra createFusionEngine options (tests only);
+        // input.engineOptions: extra createSwarmEngine options (tests only);
         // a key it sets overrides the pair-derived value, including config.
         ...(input?.engineOptions ?? {}),
         log,
@@ -468,7 +468,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   };
   const acquireEngine = (pair) => {
     if (disposed) {
-      const err = new Error("Weave 插件正在关闭，已拒绝新请求");
+      const err = new Error("Swarm 插件正在关闭，已拒绝新请求");
       err.code = "plugin_disposed";
       throw err;
     }
@@ -553,7 +553,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     const signal = init?.signal ?? (isRequest ? requestInput.signal : undefined);
     // Header/path dialect for errors that fire before the body is readable.
     const dialectForErrors = detectDialect({ headers, path: requestUrl });
-    if (disposed) return dialectError(503, "Weave 插件正在关闭，已拒绝新请求", dialectForErrors);
+    if (disposed) return dialectError(503, "Swarm 插件正在关闭，已拒绝新请求", dialectForErrors);
     touchCatalog();
     try {
       signal?.throwIfAborted?.();
@@ -569,16 +569,16 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       else raw = await new Request(requestInput, init).text();
     } catch (err) {
       if (signal?.aborted) return dialectError(499, "请求已中止", dialectForErrors);
-      return dialectError(400, `Weave 插件无法读取请求体：${err?.message ?? err}`, dialectForErrors);
+      return dialectError(400, `Swarm 插件无法读取请求体：${err?.message ?? err}`, dialectForErrors);
     }
     let parsed;
     try {
       parsed = JSON.parse(raw);
     } catch (err) {
-      return dialectError(400, `Weave 插件只接受 JSON 请求体：${err?.message ?? err}`, dialectForErrors);
+      return dialectError(400, `Swarm 插件只接受 JSON 请求体：${err?.message ?? err}`, dialectForErrors);
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return dialectError(400, "Weave 插件只接受 JSON 对象请求体", dialectForErrors);
+      return dialectError(400, "Swarm 插件只接受 JSON 对象请求体", dialectForErrors);
     }
     // The codec decides how this client speaks: anthropic (default,
     // byte-identical), openai (Chat Completions) or responses (OpenAI
@@ -593,26 +593,26 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     let lease;
     let pair;
     try {
-      // Exact mode id ("weave/" stripped; legacy "fusion/" accepted too). An
+      // Exact mode id ("swarm/" stripped; legacy "weave/" and "fusion/" accepted too). An
       // unconfigured, disabled or unknown id throws the
-      // weave_mode_not_configured refusal — never a fallback.
+      // swarm_mode_not_configured refusal — never a fallback.
       pair = pairForRequest(parsed.model);
       lease = acquireEngine(pair);
     } catch (err) {
-      if (err?.code === "plugin_disposed") return dialectError(503, "Weave 插件正在关闭，已拒绝新请求", dialect);
+      if (err?.code === "plugin_disposed") return dialectError(503, "Swarm 插件正在关闭，已拒绝新请求", dialect);
       if (err?.code === MODE_ERROR_CODE) {
         // Plain 400, code in the OpenAI/Responses bodies, x-should-retry:
         // false, no Retry-After: Magpie passes it to the client untouched (no
         // failover, no bench — retryable() at yetone/magpie@5674a65
         // internal/gateway/fallback.go:2826 treats 404 as retryable and would
-        // bench the whole weave account).
+        // bench the whole swarm account).
         return dialectError(400, String(err?.message ?? err), dialect, { code: MODE_ERROR_CODE, headers: { "x-should-retry": "false" } });
       }
       return dialectError(400, String(err?.message ?? err), dialect);
     }
     if (disposed) {
       lease.release();
-      return dialectError(503, "Weave 插件正在关闭，已拒绝新请求", dialect);
+      return dialectError(503, "Swarm 插件正在关闭，已拒绝新请求", dialect);
     }
     try {
       const clientLabel = resolveClientLabel({ headers, pair, dialect });
@@ -634,7 +634,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     } catch (err) {
       lease.release();
       log(`respond failed: ${err?.message ?? err}`);
-      return dialectError(500, "Weave 插件内部错误", dialect);
+      return dialectError(500, "Swarm 插件内部错误", dialect);
     }
   };
 
@@ -728,11 +728,11 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         {
           type: "api",
           keyless: true,
-          label: "本机 Weave（无需密钥）",
+          label: "本机 Swarm（无需密钥）",
           labels: {
-            zh: "本机 Weave（无需密钥）",
-            "zh-TW": "本機 Weave（無需金鑰）",
-            en: "Local Weave (no API key)",
+            zh: "本机 Swarm（无需密钥）",
+            "zh-TW": "本機 Swarm（無需金鑰）",
+            en: "Local Swarm (no API key)",
           },
           authorize() {
             return { type: "success", key: "local" };
@@ -859,6 +859,6 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   };
 };
 
-export default FusionPlugin;
+export default SwarmPlugin;
 
 export const _internal = { AUTO_MODEL, SENTINEL_BASE_URL, PROVIDER_ID };

@@ -1,10 +1,10 @@
-// Streaming wiring (contract §4/§5): createFusionEngine injects
+// Streaming wiring (contract §4/§5): createSwarmEngine injects
 // createStreamWriter into createCoordinator, and respond() passes
 // streamDeltas: parsed.stream === true to coordinator.handleTurn.
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createFusionEngine } from "../engine.mjs";
+import { createSwarmEngine } from "../engine.mjs";
 import { createStreamWriter } from "../../session-bridge.mjs";
 
 const LEAD = "dumate/kimi-k31";
@@ -14,9 +14,9 @@ function fakeStore() {
   return { closed: 0, close() { this.closed += 1; } };
 }
 
-test("createFusionEngine: passes streamWriter === createStreamWriter to the coordinator factory", () => {
+test("createSwarmEngine: passes streamWriter === createStreamWriter to the coordinator factory", () => {
   let received = null;
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModel: LEAD,
     workerModel: WORKER,
     store: fakeStore(),
@@ -39,7 +39,7 @@ test("createFusionEngine: passes streamWriter === createStreamWriter to the coor
 
 test("respond(): passes streamDeltas true only when parsed.stream === true", async () => {
   const calls = [];
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModel: LEAD,
     workerModel: WORKER,
     store: fakeStore(),

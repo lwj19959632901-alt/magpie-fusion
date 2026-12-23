@@ -19,7 +19,7 @@ import {
 } from "../gateway/swarm.mjs";
 import { createGatewayStore } from "../gateway/store.mjs";
 import { loadPrompts } from "../gateway/prompts.mjs";
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 
 // ---- fixtures -------------------------------------------------------------
 
@@ -47,10 +47,10 @@ const DEFAULT_MODEL_TOOL_NAMES = [
   "Bash",
   "MultiEdit",
   "StrReplace",
-  "fusion_submit_result",
+  "swarm_submit_result",
   "swarm_post",
   "swarm_read",
-  "fusion_read_state",
+  "swarm_read_state",
 ];
 
 function fakeRes() {
@@ -231,9 +231,9 @@ test("exports: tool names, coordinator tools and option normalization match the 
     "swarm_read",
     "swarm_verify",
     "swarm_finish",
-    "fusion_read_state",
+    "swarm_read_state",
   ]);
-  assert.equal(SWARM_VERIFY_SUBMIT_TOOL, "fusion_submit_verification");
+  assert.equal(SWARM_VERIFY_SUBMIT_TOOL, "swarm_submit_verification");
   assert.deepEqual(
     SWARM_COORDINATOR_TOOLS.map((tool) => tool.name),
     [...SWARM_TOOL_NAMES],
@@ -299,7 +299,9 @@ test("tools helpers: verifierToolsFor keeps only shell tools within the ceiling;
   assert.equal(isShellTool("Edit"), false);
   assert.equal(isShellTool("Write"), false);
   assert.equal(isShellTool("Read"), false);
-  assert.ok(selfRouteProblem({ providerId: "weave", modelId: "weave/x" }));
+  assert.ok(selfRouteProblem({ providerId: "swarm", modelId: "swarm/x" }));
+  assert.ok(selfRouteProblem({ providerId: "magpie", modelId: "swarm/worker" }));
+  assert.ok(selfRouteProblem({ providerId: "weave", modelId: "weave/x" }), "legacy weave provider id stays refused");
   assert.ok(selfRouteProblem({ providerId: "magpie", modelId: "weave/worker" }));
   assert.ok(selfRouteProblem({ providerId: "fusion", modelId: "fusion/x" }), "legacy provider id stays refused");
   assert.ok(selfRouteProblem({ providerId: "magpie", modelId: "fusion/worker" }));
@@ -645,7 +647,7 @@ test("parallel wave: two workers emit tool_use in one response, mixed results ro
           assert.equal(results[0].tool_use_id, `${name}-e1`);
           assert.equal(results[0].content, `edited ${name}`);
           return reply(
-            tu("fusion_submit_result", { status: "completed", summary: `${name} 完成`, unresolved: [] }, `${name}-sub`),
+            tu("swarm_submit_result", { status: "completed", summary: `${name} 完成`, unresolved: [] }, `${name}-sub`),
           );
         }
         throw new Error(`unexpected worker ${name} call ${state.worker[name]}`);
@@ -663,13 +665,13 @@ test("parallel wave: two workers emit tool_use in one response, mixed results ro
     blocks.map((block) => block.name),
     ["Edit", "Edit"],
   );
-  for (const block of blocks) assert.ok(block.id.startsWith("toolu_fusions_"));
+  for (const block of blocks) assert.ok(block.id.startsWith("toolu_swarms_"));
   assert.notEqual(blocks[0].id, blocks[1].id);
   const idA = blocks.find((block) => block.input.file_path === "src/a/index.js").id;
   const idB = blocks.find((block) => block.input.file_path === "src/b/index.js").id;
   assert.equal(t1.json.stop_reason, "tool_use");
-  assert.match(t1.body, /toolu_fusions_/);
-  assert.doesNotMatch(t1.body, /swarm_spawn|swarm_wait|fusion_submit_result/);
+  assert.match(t1.body, /toolu_swarms_/);
+  assert.doesNotMatch(t1.body, /swarm_spawn|swarm_wait|swarm_submit_result/);
 
   // Mixed-order tool_results: b first, then a. Each must reach the right worker.
   const t2 = await sendTurn(h, {
@@ -679,7 +681,7 @@ test("parallel wave: two workers emit tool_use in one response, mixed results ro
   assert.deepEqual(t2.assistant.content, [{ type: "text", text: "最终答复：完成。" }]);
   assert.equal(t2.json.stop_reason, "end_turn");
   assert.doesNotMatch(t2.body, /先规划/);
-  assert.doesNotMatch(t2.body, /swarm_finish|swarm_wait|swarm_spawn|fusion_submit_result/);
+  assert.doesNotMatch(t2.body, /swarm_finish|swarm_wait|swarm_spawn|swarm_submit_result/);
 
   assert.equal(state.waitSummary.workers.length, 2);
   assert.deepEqual(
@@ -782,7 +784,7 @@ test("parallel wave: two workers emit tool_use in one response, mixed results ro
 
 // ---- board / single-object sugar / internal worker tools --------------------
 
-test("board post/read, single-object spawn sugar, worker internal tools (swarm_post/swarm_read/fusion_read_state), report posts", async () => {
+test("board post/read, single-object spawn sugar, worker internal tools (swarm_post/swarm_read/swarm_read_state), report posts", async () => {
   const state = { lead: 0, w1: 0, w2: 0, w1Face: null, w1ReadSeen: null, w1StateSeen: null, board: null };
   const h = makeHarness({
     handler: async (entry) => {
@@ -838,13 +840,13 @@ test("board post/read, single-object spawn sugar, worker internal tools (swarm_p
             const results = toolResultBlocksOf(entry);
             assert.equal(results[0].tool_use_id, "w1-read");
             state.w1ReadSeen = results[0].content;
-            return reply(tu("fusion_read_state", {}, "w1-state"));
+            return reply(tu("swarm_read_state", {}, "w1-state"));
           }
           if (state.w1 === 4) {
             const results = toolResultBlocksOf(entry);
             assert.equal(results[0].tool_use_id, "w1-state");
             state.w1StateSeen = JSON.parse(results[0].content);
-            return reply(tu("fusion_submit_result", { status: "completed", summary: "文案已写好" }, "w1-sub"));
+            return reply(tu("swarm_submit_result", { status: "completed", summary: "文案已写好" }, "w1-sub"));
           }
           throw new Error("w1 too many calls");
         }
@@ -855,7 +857,7 @@ test("board post/read, single-object spawn sugar, worker internal tools (swarm_p
             const results = toolResultBlocksOf(entry);
             assert.equal(results[0].tool_use_id, "w2-read");
             assert.ok(Array.isArray(JSON.parse(results[0].content).posts));
-            return reply(tu("fusion_submit_result", { status: "completed", summary: "调查完成" }, "w2-sub"));
+            return reply(tu("swarm_submit_result", { status: "completed", summary: "调查完成" }, "w2-sub"));
           }
           throw new Error("w2 too many calls");
         }
@@ -876,10 +878,10 @@ test("board post/read, single-object spawn sugar, worker internal tools (swarm_p
   assert.deepEqual(state.w1Face, [
     "Read",
     "Grep",
-    "fusion_submit_result",
+    "swarm_submit_result",
     "swarm_post",
     "swarm_read",
-    "fusion_read_state",
+    "swarm_read_state",
   ]);
   assert.equal(state.w1Face.includes("Edit"), false);
   assert.equal(state.w1Face.includes("Bash"), false);
@@ -957,7 +959,7 @@ test("path gate rejects an out-of-allowed write internally without emitting it, 
           const results = toolResultBlocksOf(entry);
           assert.equal(results[0].tool_use_id, "w-edit-2");
           assert.equal(results[0].content, "ok");
-          return reply(tu("fusion_submit_result", { status: "completed", summary: "修改完成" }, "w-sub"));
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "修改完成" }, "w-sub"));
         }
         throw new Error("worker too many");
       }
@@ -971,7 +973,7 @@ test("path gate rejects an out-of-allowed write internally without emitting it, 
   assert.equal(blocks.length, 1);
   assert.equal(blocks[0].name, "Edit");
   assert.equal(blocks[0].input.file_path, "src/allowed/file.js");
-  assert.ok(blocks[0].id.startsWith("toolu_fusions_"));
+  assert.ok(blocks[0].id.startsWith("toolu_swarms_"));
   assert.doesNotMatch(t1.body, /outside\/secret\.txt/, "rejected call must never reach the client");
   const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(blocks[0].id, "ok")]) });
   assert.deepEqual(t2.assistant.content, [{ type: "text", text: "修复完成。" }]);
@@ -1060,7 +1062,7 @@ test("implement worker shell calls emit only an out_of_scope_shell_warning recei
         if (state.worker === 2) {
           const results = toolResultBlocksOf(entry);
           assert.equal(results[0].content, "clean");
-          return reply(tu("fusion_submit_result", { status: "completed", summary: "执行完 shell" }, "w-sub"));
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "执行完 shell" }, "w-sub"));
         }
         throw new Error("worker too many");
       }
@@ -1074,7 +1076,7 @@ test("implement worker shell calls emit only an out_of_scope_shell_warning recei
   assert.equal(blocks.length, 1);
   assert.equal(blocks[0].name, "Bash");
   assert.equal(blocks[0].input.command, "git status --short");
-  assert.ok(blocks[0].id.startsWith("toolu_fusions_"));
+  assert.ok(blocks[0].id.startsWith("toolu_swarms_"));
   const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(blocks[0].id, "clean")]) });
   assert.equal(t2.sink.status, 200);
   assert.deepEqual(t2.assistant.content, [{ type: "text", text: "完成。" }]);
@@ -1151,7 +1153,7 @@ test("worker sees unread @name and @all board mentions once before its next step
             1,
             "the note appears exactly once across the whole transcript",
           );
-          return reply(tu("fusion_submit_result", { status: "completed", summary: "调查完成" }, "w-sub"));
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "调查完成" }, "w-sub"));
         }
         throw new Error("worker too many");
       }
@@ -1211,14 +1213,14 @@ test("swarm verifier rejects a submit before any shell tool call, then accepts a
       }
       if (entry.role === "worker") {
         state.worker += 1;
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "实现完成" }, "w-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "实现完成" }, "w-sub"));
       }
       if (entry.role === "verifier") {
         state.verifier += 1;
         if (state.verifier === 1) {
           return reply(
             tu(
-              "fusion_submit_verification",
+              "swarm_submit_verification",
               {
                 summary: "未运行命令就提交",
                 workers: [
@@ -1247,7 +1249,7 @@ test("swarm verifier rejects a submit before any shell tool call, then accepts a
           assert.equal(results[0].content, "pass");
           return reply(
             tu(
-              "fusion_submit_verification",
+              "swarm_submit_verification",
               {
                 summary: "执行后通过",
                 workers: [
@@ -1273,7 +1275,7 @@ test("swarm verifier rejects a submit before any shell tool call, then accepts a
   const bash = toolUseBlocks(t1)[0];
   assert.equal(bash.name, "Bash");
   assert.equal(bash.input.command, "npm test");
-  assert.ok(bash.id.startsWith("toolu_fusionv_"));
+  assert.ok(bash.id.startsWith("toolu_swarmv_"));
   const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(bash.id, "pass")]) });
   assert.equal(t2.sink.status, 200);
   assert.deepEqual(t2.assistant.content, [{ type: "text", text: "完成。" }]);
@@ -1356,7 +1358,7 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
         if (state.worker === 2) {
           const results = toolResultBlocksOf(entry);
           assert.equal(results[0].content, "edited");
-          return reply(tu("fusion_submit_result", { status: "completed", summary: "API 已实现" }, "w-sub"));
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "API 已实现" }, "w-sub"));
         }
         throw new Error("worker too many");
       }
@@ -1373,7 +1375,7 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
           assert.equal(results[0].content, "3 tests passed");
           return reply(
             tu(
-              "fusion_submit_verification",
+              "swarm_submit_verification",
               {
                 summary: "全部 check 通过",
                 workers: [
@@ -1404,7 +1406,7 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
   const editBlock = toolUseBlocks(t1)[0];
   assert.equal(toolUseBlocks(t1).length, 1);
   assert.equal(editBlock.name, "Edit");
-  assert.ok(editBlock.id.startsWith("toolu_fusions_"));
+  assert.ok(editBlock.id.startsWith("toolu_swarms_"));
   assert.equal(editBlock.input.file_path, "src/index.js");
 
   const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(editBlock.id, "edited")]) });
@@ -1412,9 +1414,9 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
   const bashBlock = toolUseBlocks(t2)[0];
   assert.equal(toolUseBlocks(t2).length, 1);
   assert.equal(bashBlock.name, "Bash");
-  assert.ok(bashBlock.id.startsWith("toolu_fusionv_"));
+  assert.ok(bashBlock.id.startsWith("toolu_swarmv_"));
   assert.equal(bashBlock.input.command, "npm test");
-  assert.doesNotMatch(t2.body, /fusion_submit_verification|swarm_wait/);
+  assert.doesNotMatch(t2.body, /swarm_submit_verification|swarm_wait/);
 
   const t3 = await sendTurn(h, {
     messages: [
@@ -1428,13 +1430,13 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
   assert.equal(t3.sink.status, 200);
   assert.deepEqual(t3.assistant.content, [{ type: "text", text: "交付完成。" }]);
   assert.equal(t3.json.stop_reason, "end_turn");
-  assert.doesNotMatch(t3.body, /全部 check 通过|swarm_finish|fusion_submit_verification|swarm_wait/);
+  assert.doesNotMatch(t3.body, /全部 check 通过|swarm_finish|swarm_submit_verification|swarm_wait/);
 
   assert.deepEqual(state.finishResult, { status: "completed", verification: "verified", summary: "全部完成" });
   assert.equal(state.waitSummary.workers[0].verification.outcome, "verified");
   assert.equal(state.workerFace.length, DEFAULT_MODEL_TOOL_NAMES.length);
   assert.deepEqual(state.workerFace, DEFAULT_MODEL_TOOL_NAMES);
-  assert.deepEqual(state.verifierFace, ["Bash", "fusion_submit_verification", "fusion_read_state"]);
+  assert.deepEqual(state.verifierFace, ["Bash", "swarm_submit_verification", "swarm_read_state"]);
   assert.match(state.verifierBrief, /npm test/);
   assert.match(state.verifierBrief, /npm run lint/);
   assert.match(state.verifierBrief, /API 已实现/);
@@ -1467,7 +1469,7 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
   assert.deepEqual(roleCounts, { lead: 4, worker: 2, verifier: 2 });
   const verifierCalls = workerCalls.filter((call) => call.role === "verifier");
   assert.ok(verifierCalls.some((call) => call.tools.includes("Bash") && call.status === "tool_use"));
-  assert.ok(verifierCalls.some((call) => call.tools.includes("fusion_submit_verification")));
+  assert.ok(verifierCalls.some((call) => call.tools.includes("swarm_submit_verification")));
 
   const receipts = h.store.listReceipts(info.taskId, 100);
   const verdictReceipts = receipts.filter((receipt) => receipt.kind === "swarm_verdict");
@@ -1533,7 +1535,7 @@ test("verifier fix triggers bounded worker rework with fresh context and feedbac
         state.workerBriefs.push(briefOf(entry));
         if (state.worker === 1) {
           assert.equal(entry.messages.length, 1);
-          return reply(tu("fusion_submit_result", { status: "completed", summary: "first try" }, "w-sub-1"));
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "first try" }, "w-sub-1"));
         }
         if (state.worker === 2) {
           // Fresh loop context: one opening brief carrying the verifier feedback.
@@ -1542,7 +1544,7 @@ test("verifier fix triggers bounded worker rework with fresh context and feedbac
           assert.match(brief, /修复加法/);
           assert.match(brief, /expected 2 got 1/);
           assert.match(brief, /check-1/);
-          return reply(tu("fusion_submit_result", { status: "completed", summary: "second try fixed" }, "w-sub-2"));
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "second try fixed" }, "w-sub-2"));
         }
         throw new Error(`unexpected worker call ${state.worker}`);
       }
@@ -1559,7 +1561,7 @@ test("verifier fix triggers bounded worker rework with fresh context and feedbac
           assert.equal(results[0].content, "FAIL: expected 2 got 1");
           return reply(
             tu(
-              "fusion_submit_verification",
+              "swarm_submit_verification",
               {
                 summary: "第一次验收失败",
                 workers: [
@@ -1581,7 +1583,7 @@ test("verifier fix triggers bounded worker rework with fresh context and feedbac
           assert.equal(results[0].content, "1 test passed");
           return reply(
             tu(
-              "fusion_submit_verification",
+              "swarm_submit_verification",
               {
                 summary: "第二次验收通过",
                 workers: [
@@ -1609,14 +1611,14 @@ test("verifier fix triggers bounded worker rework with fresh context and feedbac
   const bash1 = toolUseBlocks(t1)[0];
   assert.equal(toolUseBlocks(t1).length, 1);
   assert.equal(bash1.name, "Bash");
-  assert.ok(bash1.id.startsWith("toolu_fusionv_"));
+  assert.ok(bash1.id.startsWith("toolu_swarmv_"));
 
   const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(bash1.id, "FAIL: expected 2 got 1")]) });
   assert.equal(t2.sink.status, 200);
   const bash2 = toolUseBlocks(t2)[0];
   assert.equal(toolUseBlocks(t2).length, 1);
   assert.equal(bash2.name, "Bash");
-  assert.ok(bash2.id.startsWith("toolu_fusionv_"));
+  assert.ok(bash2.id.startsWith("toolu_swarmv_"));
   assert.notEqual(bash2.id, bash1.id);
 
   const transcript = [
@@ -1741,7 +1743,7 @@ test("maxReverify exhaustion marks needs_human; swarm_finish gates failed verifi
       if (entry.role === "worker") {
         state.worker += 1;
         return reply(
-          tu("fusion_submit_result", { status: "completed", summary: `v${state.worker}` }, `w-sub-${state.worker}`),
+          tu("swarm_submit_result", { status: "completed", summary: `v${state.worker}` }, `w-sub-${state.worker}`),
         );
       }
       if (entry.role === "verifier") {
@@ -1754,7 +1756,7 @@ test("maxReverify exhaustion marks needs_human; swarm_finish gates failed verifi
           assert.equal(results[0].content, "FAIL once");
           return reply(
             tu(
-              "fusion_submit_verification",
+              "swarm_submit_verification",
               {
                 summary: "第一次失败",
                 workers: [
@@ -1774,7 +1776,7 @@ test("maxReverify exhaustion marks needs_human; swarm_finish gates failed verifi
           assert.equal(results[0].content, "FAIL twice");
           return reply(
             tu(
-              "fusion_submit_verification",
+              "swarm_submit_verification",
               {
                 summary: "第二次仍失败",
                 workers: [
@@ -1913,14 +1915,14 @@ test("a direct verifier needs_human verdict marks the worker needs_human and sti
       }
       if (entry.role === "worker") {
         state.worker += 1;
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "已实现" }, "w-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "已实现" }, "w-sub"));
       }
       if (entry.role === "verifier") {
         state.verifier += 1;
         if (state.verifier === 1) return reply(tu("Bash", { command: "npm test" }, "v-bash"));
         return reply(
           tu(
-            "fusion_submit_verification",
+            "swarm_submit_verification",
             {
               summary: "环境不可用",
               workers: [
@@ -1999,7 +2001,7 @@ test("no shell tool in the client face records unverified/no_shell_tool without 
       }
       if (entry.role === "worker") {
         state.worker += 1;
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "已实现" }, "w-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "已实现" }, "w-sub"));
       }
       state.verifier += 1;
       throw new Error("verifier must not be called when no shell tool exists");
@@ -2066,7 +2068,7 @@ test("verifierMode off records unverified/verifier_disabled without calling the 
       }
       if (entry.role === "worker") {
         state.worker += 1;
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "已实现" }, "w-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "已实现" }, "w-sub"));
       }
       state.verifier += 1;
       throw new Error("verifier must not be called when verifierMode is off");
@@ -2120,7 +2122,7 @@ test("swarm_finish rejects active workers and spawn after finish is rejected", a
         throw new Error(`unexpected lead ${state.lead}`);
       }
       if (entry.role === "worker") {
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "文本完成" }, "w-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "文本完成" }, "w-sub"));
       }
       throw new Error("unexpected role");
     },
@@ -2174,7 +2176,7 @@ test("coordinator pure text is rejected while workers are active and swarm_wait 
         throw new Error(`unexpected lead ${state.lead}`);
       }
       if (entry.role === "worker") {
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "done" }, "w-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "done" }, "w-sub"));
       }
       throw new Error("unexpected role");
     },
@@ -2234,12 +2236,12 @@ test("dependsOn unlocks a dependent worker only after its dependency completes a
         if (name === "a") {
           state.aBrief = briefOf(entry);
           return reply(
-            tu("fusion_submit_result", { status: "completed", summary: "A 已完成：新增 src/a/api.js" }, "a-sub"),
+            tu("swarm_submit_result", { status: "completed", summary: "A 已完成：新增 src/a/api.js" }, "a-sub"),
           );
         }
         if (name === "b") {
           state.bBrief = briefOf(entry);
-          return reply(tu("fusion_submit_result", { status: "completed", summary: "B 已完成" }, "b-sub"));
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "B 已完成" }, "b-sub"));
         }
         throw new Error(`unknown worker ${name}`);
       }
@@ -2293,7 +2295,7 @@ test("a non-completed dependency blocks the dependent worker with dependency_fai
         const name = workerNameOf(entry);
         state.workerBriefs.push(name);
         if (name === "a") throw new Error("boom");
-        if (name === "c") return reply(tu("fusion_submit_result", { status: "completed", summary: "调查完成" }, "c-sub"));
+        if (name === "c") return reply(tu("swarm_submit_result", { status: "completed", summary: "调查完成" }, "c-sub"));
         throw new Error(`worker ${name} must not be called`);
       }
       throw new Error("unexpected role");
@@ -2362,7 +2364,7 @@ test("worker failure is isolated: one worker fails while a sibling still emits a
           if (state.worker.c === 2) {
             const results = toolResultBlocksOf(entry);
             assert.equal(results[0].content, "c result");
-            return reply(tu("fusion_submit_result", { status: "completed", summary: "C done" }, "c-sub"));
+            return reply(tu("swarm_submit_result", { status: "completed", summary: "C done" }, "c-sub"));
           }
         }
         throw new Error(`unexpected worker call ${name}`);
@@ -2525,7 +2527,7 @@ test("maxWorkers caps concurrent worker steps with Promise.allSettled", async ()
         state.peak = Math.max(state.peak, state.active);
         await new Promise((resolve) => setTimeout(resolve, 5));
         state.active -= 1;
-        return reply(tu("fusion_submit_result", { status: "completed", summary: `${name} done` }, `${name}-sub`));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: `${name} done` }, `${name}-sub`));
       }
       throw new Error("unexpected role");
     },
@@ -2636,7 +2638,7 @@ test("swarm_verify manually re-verifies an already verified worker with a fresh 
       }
       if (entry.role === "worker") {
         state.worker += 1;
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "v1" }, "w-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "v1" }, "w-sub"));
       }
       if (entry.role === "verifier") {
         state.verifier += 1;
@@ -2648,7 +2650,7 @@ test("swarm_verify manually re-verifies an already verified worker with a fresh 
           assert.equal(toolResultBlocksOf(entry)[0].content, "pass");
           return reply(
             tu(
-              "fusion_submit_verification",
+              "swarm_submit_verification",
               {
                 summary: "第一次通过",
                 workers: [
@@ -2667,7 +2669,7 @@ test("swarm_verify manually re-verifies an already verified worker with a fresh 
           assert.equal(toolResultBlocksOf(entry)[0].content, "pass again");
           return reply(
             tu(
-              "fusion_submit_verification",
+              "swarm_submit_verification",
               {
                 summary: "第二次通过",
                 workers: [
@@ -2690,13 +2692,13 @@ test("swarm_verify manually re-verifies an already verified worker with a fresh 
   const messages = [{ role: "user", content: "实现并验证。" }];
   const t1 = await sendTurn(h, { messages });
   const bash1 = toolUseBlocks(t1)[0];
-  assert.ok(bash1.id.startsWith("toolu_fusionv_"));
+  assert.ok(bash1.id.startsWith("toolu_swarmv_"));
   const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(bash1.id, "pass")]) });
   assert.equal(t2.sink.status, 200);
   const blocks2 = toolUseBlocks(t2);
   assert.equal(blocks2.length, 1);
   assert.equal(blocks2[0].name, "Bash");
-  assert.ok(blocks2[0].id.startsWith("toolu_fusionv_"));
+  assert.ok(blocks2[0].id.startsWith("toolu_swarmv_"));
   assert.notEqual(blocks2[0].id, bash1.id);
   const t3 = await sendTurn(h, {
     messages: [
@@ -2790,7 +2792,7 @@ test("non-switchable coordinator LLM error returns a 502 JSON error; switchable 
     leadRoutes: [LEAD_ROUTE, secondLead],
     handler: async (entry) => {
       if (entry.route.providerId === "p-lead") {
-        throw fusionError("llm_upstream_unreachable", "primary down");
+        throw swarmError("llm_upstream_unreachable", "primary down");
       }
       return reply("failover 成功。");
     },
@@ -2814,7 +2816,7 @@ test("non-switchable coordinator LLM error returns a 502 JSON error; switchable 
 test("coordinator refusal: the gateway HTTP status and retry headers reach the response", async () => {
   const h = makeHarness({
     handler: async () => {
-      throw fusionError("llm_upstream_status", "p-lead/lead-model 返回 HTTP 429", {
+      throw swarmError("llm_upstream_status", "p-lead/lead-model 返回 HTTP 429", {
         status: 429,
         retryAfterMs: 45_000,
         shouldRetry: false,
@@ -2843,7 +2845,7 @@ test("swarm_spawn workerModel resolves via resolveRoute and rejects self/missing
     if (spec === "good/model") {
       return { providerId: "p-good", modelId: "good-model", baseUrl: "http://127.0.0.1:5/v1", apiKey: "k" };
     }
-    if (spec === "weave/self") return { providerId: "weave", modelId: "weave/self", baseUrl: "x", apiKey: "k" };
+    if (spec === "swarm/self") return { providerId: "swarm", modelId: "swarm/self", baseUrl: "x", apiKey: "k" };
     throw new Error("unknown model");
   };
   const h = makeHarness({
@@ -2852,7 +2854,7 @@ test("swarm_spawn workerModel resolves via resolveRoute and rejects self/missing
       if (entry.route.providerId === "p-good") {
         state.workerCalls += 1;
         assert.equal(workerNameOf(entry), "ok");
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "good model done" }, "ok-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "good model done" }, "ok-sub"));
       }
       if (entry.role !== "lead") throw new Error(`unexpected route ${entry.route.providerId}/${entry.route.modelId}`);
       state.lead += 1;
@@ -2862,7 +2864,7 @@ test("swarm_spawn workerModel resolves via resolveRoute and rejects self/missing
             "swarm_spawn",
             {
               workers: [
-                { name: "self", mode: "text", goal: "g1", brief: "b1", workerModel: "weave/self" },
+                { name: "self", mode: "text", goal: "g1", brief: "b1", workerModel: "swarm/self" },
                 { name: "missing", mode: "text", goal: "g2", brief: "b2", workerModel: "nope/model" },
                 { name: "ok", mode: "text", goal: "g3", brief: "b3", workerModel: "good/model" },
               ],
@@ -2887,7 +2889,7 @@ test("swarm_spawn workerModel resolves via resolveRoute and rejects self/missing
   assert.equal(turn.sink.status, 200);
   assert.deepEqual(turn.assistant.content, [{ type: "text", text: "完成。" }]);
   assert.equal(state.spawnError.is_error, true);
-  assert.match(state.spawnError.content, /weave\/self/);
+  assert.match(state.spawnError.content, /swarm\/self/);
   assert.match(state.spawnError.content, /自环/);
   assert.match(state.spawnError.content, /解析失败/);
   const info = h.coordinator.stateInfo("sess-swarm");
@@ -2902,7 +2904,7 @@ test("swarm_spawn workerModel resolves via resolveRoute and rejects self/missing
   h.store.close();
 });
 
-test("verifierModel resolves through resolveRoute and rejects a fusion self-loop at construction", () => {
+test("verifierModel resolves through resolveRoute and rejects a swarm self-loop at construction", () => {
   const store = createGatewayStore({ file: ":memory:" });
   const prompts = loadPrompts();
   const routeCalls = [];
@@ -2913,7 +2915,7 @@ test("verifierModel resolves through resolveRoute and rejects a fusion self-loop
         ? { providerId: "p-verifier-x", modelId: "verifier-x", baseUrl: "http://127.0.0.1:4/v1", apiKey: "k" }
         : { providerId: "p-good", modelId: "good-model", baseUrl: "http://127.0.0.1:5/v1", apiKey: "k" };
     }
-    if (spec === "weave/self") return { providerId: "weave", modelId: "weave/self", baseUrl: "x", apiKey: "k" };
+    if (spec === "swarm/self") return { providerId: "swarm", modelId: "swarm/self", baseUrl: "x", apiKey: "k" };
     throw new Error("unknown model");
   };
   assert.throws(
@@ -2927,7 +2929,7 @@ test("verifierModel resolves through resolveRoute and rejects a fusion self-loop
         leadRoute: LEAD_ROUTE,
         workerRoute: WORKER_ROUTE,
         verifierRoute: undefined,
-        workflowOptions: { verifierModel: "weave/self" },
+        workflowOptions: { verifierModel: "swarm/self" },
         resolveRoute,
       }),
     (err) => err.code === "swarm_route_self_loop",
@@ -2981,7 +2983,7 @@ test("swarm_spawn reworkFeedback re-queues a terminated worker with fresh contex
       if (entry.role === "worker") {
         state.worker += 1;
         state.briefs.push(briefOf(entry));
-        return reply(tu("fusion_submit_result", { status: "completed", summary: `v${state.worker}` }, `w-sub-${state.worker}`));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: `v${state.worker}` }, `w-sub-${state.worker}`));
       }
       throw new Error("unexpected role");
     },
@@ -3032,7 +3034,7 @@ test("a fresh user turn resets workers/board/finished and starts a new task", as
         }
         throw new Error("lead too many");
       }
-      if (entry.role === "worker") return reply(tu("fusion_submit_result", { status: "completed", summary: "done" }, "w-sub"));
+      if (entry.role === "worker") return reply(tu("swarm_submit_result", { status: "completed", summary: "done" }, "w-sub"));
       throw new Error("unexpected role");
     },
   });
@@ -3092,7 +3094,7 @@ test("partial tool_results across a multi-worker wave return 400 and leave the p
         state.worker[name] = (state.worker[name] ?? 0) + 1;
         if (state.worker[name] === 1)
           return reply(tu("Edit", { file_path: `src/${name}/x.js`, old_string: "a", new_string: "b" }, `${name}-edit`));
-        return reply(tu("fusion_submit_result", { status: "completed", summary: `${name} done` }, `${name}-sub`));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: `${name} done` }, `${name}-sub`));
       }
       throw new Error("unexpected role");
     },
@@ -3163,7 +3165,7 @@ test("a verifier LLM failure marks the batch unverified/verifier_error and still
       }
       if (entry.role === "worker") {
         state.worker += 1;
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "完成" }, "w-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "完成" }, "w-sub"));
       }
       if (entry.role === "verifier") {
         state.verifierCalls += 1;
@@ -3316,7 +3318,7 @@ test("incomplete verifier: its unsubmitted last output, marked possibly truncate
       }
       if (entry.role === "worker") {
         state.worker += 1;
-        return reply(tu("fusion_submit_result", { status: "completed", summary: "worker 完成" }, "w-sub"));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "worker 完成" }, "w-sub"));
       }
       if (entry.role === "verifier") {
         state.verifier += 1;
@@ -3565,7 +3567,7 @@ test("swarm_finish frozen requirements: spawn dedupes in first-appearance order;
       }
       if (entry.role === "worker") {
         const name = workerNameOf(entry);
-        return reply(tu("fusion_submit_result", { status: "completed", summary: `${name} 完成` }, `${name}-sub`));
+        return reply(tu("swarm_submit_result", { status: "completed", summary: `${name} 完成` }, `${name}-sub`));
       }
       throw new Error(`unexpected role ${entry.role}`);
     },
@@ -3618,7 +3620,7 @@ test("swarm_finish requirements stay optional when no worker froze any requireme
         }
         throw new Error(`unexpected lead call ${state.lead}`);
       }
-      if (entry.role === "worker") return reply(tu("fusion_submit_result", { status: "completed", summary: "好" }, "w-sub"));
+      if (entry.role === "worker") return reply(tu("swarm_submit_result", { status: "completed", summary: "好" }, "w-sub"));
       throw new Error(`unexpected role ${entry.role}`);
     },
   });
@@ -3651,7 +3653,7 @@ test("swarm_finish free-standing requirements keep the pre-freeze contract (non-
         }
         throw new Error(`unexpected lead call ${state.lead}`);
       }
-      if (entry.role === "worker") return reply(tu("fusion_submit_result", { status: "completed", summary: "好" }, "w-sub"));
+      if (entry.role === "worker") return reply(tu("swarm_submit_result", { status: "completed", summary: "好" }, "w-sub"));
       throw new Error(`unexpected role ${entry.role}`);
     },
   });
@@ -3686,7 +3688,7 @@ test("swarm_finish free-standing requirements still reject met=true with empty e
         }
         throw new Error(`unexpected lead call ${state.lead}`);
       }
-      if (entry.role === "worker") return reply(tu("fusion_submit_result", { status: "completed", summary: "好" }, "w-sub"));
+      if (entry.role === "worker") return reply(tu("swarm_submit_result", { status: "completed", summary: "好" }, "w-sub"));
       throw new Error(`unexpected role ${entry.role}`);
     },
   });

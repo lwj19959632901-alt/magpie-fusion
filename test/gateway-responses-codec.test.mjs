@@ -485,7 +485,7 @@ test("responsesErrorBody accepts anthropic error envelopes and Error shapes", ()
     { error: { message: "empty", type: "api_error", param: null, code: null } },
   );
   assert.deepEqual(responsesErrorBody({}), {
-    error: { message: "Fusion 内部错误", type: "api_error", param: null, code: null },
+    error: { message: "Swarm 内部错误", type: "api_error", param: null, code: null },
   });
   const err = new TypeError("boom");
   err.code = "E_BOOM";

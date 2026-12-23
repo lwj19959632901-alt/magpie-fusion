@@ -19,8 +19,8 @@ import {
   openAiErrorBody,
   openAiStreamFromAnthropic,
 } from "../gateway/client-codec.mjs";
-import FusionPlugin from "../gateway/plugin/index.mjs";
-import { createFusionEngine, resolveSessionKey } from "../gateway/plugin/engine.mjs";
+import SwarmPlugin from "../gateway/plugin/index.mjs";
+import { createSwarmEngine, resolveSessionKey } from "../gateway/plugin/engine.mjs";
 import { createGatewayStore } from "../gateway/store.mjs";
 import { writeAssistantStream } from "../gateway/session-bridge.mjs";
 
@@ -28,7 +28,7 @@ const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-dialect-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-dialect-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -37,7 +37,7 @@ function memoryStore() {
   return createGatewayStore({ file: ":memory:" });
 }
 
-function textLlm(text = "fusion answer") {
+function textLlm(text = "swarm answer") {
   const calls = [];
   const fn = async (request) => {
     calls.push(request);
@@ -55,7 +55,7 @@ function textLlm(text = "fusion answer") {
 
 function engineWith(callLlm, extra = {}) {
   const store = memoryStore();
-  return createFusionEngine({
+  return createSwarmEngine({
     leadModel: LEAD,
     workerModel: WORKER,
     store,
@@ -110,31 +110,31 @@ test("detectDialect: ambiguous requests stay anthropic, markers and overrides de
   }
 
   // Explicit override wins over shape and over ambiguity.
-  assert.equal(detectDialect({ headers: { "x-fusion-client": "openai" }, body: plain }), "openai");
-  assert.equal(detectDialect({ headers: { "x-fusion-dialect": "openai" }, body: plain }), "openai");
+  assert.equal(detectDialect({ headers: { "x-swarm-client": "openai" }, body: plain }), "openai");
+  assert.equal(detectDialect({ headers: { "x-swarm-dialect": "openai" }, body: plain }), "openai");
   assert.equal(detectDialect({ body: { ...plain, dialect: "openai" } }), "openai");
   assert.equal(detectDialect({ body: { ...plain, format: "openai" } }), "openai");
   assert.equal(
-    detectDialect({ headers: { "x-fusion-client": "anthropic" }, body: { messages: [{ role: "tool", content: "x" }] } }),
+    detectDialect({ headers: { "x-swarm-client": "anthropic" }, body: { messages: [{ role: "tool", content: "x" }] } }),
     "anthropic",
     "the explicit anthropic token beats openai markers",
   );
   assert.equal(
-    detectDialect({ headers: { "x-fusion-client": "dsh" }, body: plain }),
+    detectDialect({ headers: { "x-swarm-client": "dsh" }, body: plain }),
     "anthropic",
     "a non-dialect client label is not an override",
   );
   // Headers win over body fields.
   assert.equal(
-    detectDialect({ headers: { "x-fusion-dialect": "openai" }, body: { ...plain, dialect: "anthropic" } }),
+    detectDialect({ headers: { "x-swarm-dialect": "openai" }, body: { ...plain, dialect: "anthropic" } }),
     "openai",
   );
 });
 
 test("detectDialect: Responses dialect via explicit override or Responses-only shapes", () => {
   const plain = { model: "auto", messages: [{ role: "user", content: "hi" }] };
-  assert.equal(detectDialect({ headers: { "x-fusion-dialect": "responses" }, body: plain }), "responses");
-  assert.equal(detectDialect({ headers: { "x-fusion-client": "responses" }, body: plain }), "responses");
+  assert.equal(detectDialect({ headers: { "x-swarm-dialect": "responses" }, body: plain }), "responses");
+  assert.equal(detectDialect({ headers: { "x-swarm-client": "responses" }, body: plain }), "responses");
   assert.equal(detectDialect({ body: { ...plain, dialect: "responses" } }), "responses");
   assert.equal(detectDialect({ body: { ...plain, format: "responses" } }), "responses");
 
@@ -180,14 +180,14 @@ test("detectDialect: Responses dialect via explicit override or Responses-only s
 });
 
 test("detectDialect: endpoint path is the last-resort fallback below explicit headers and markers", () => {
-  assert.equal(detectDialect({ path: "http://127.0.0.1:1/weave/v1/responses" }), "responses");
+  assert.equal(detectDialect({ path: "http://127.0.0.1:1/swarm/v1/responses" }), "responses");
   assert.equal(detectDialect({ path: "/responses/" }), "responses");
   assert.equal(detectDialect({ path: "/v1/chat/completions" }), "openai");
   assert.equal(detectDialect({ path: "/v1/messages" }), "anthropic");
-  assert.equal(detectDialect({ path: "http://127.0.0.1:1/weave/v1/responses?x=1" }), "responses");
+  assert.equal(detectDialect({ path: "http://127.0.0.1:1/swarm/v1/responses?x=1" }), "responses");
   // Explicit overrides and body markers outrank the path.
   assert.equal(
-    detectDialect({ headers: { "x-fusion-dialect": "anthropic" }, path: "/v1/responses" }),
+    detectDialect({ headers: { "x-swarm-dialect": "anthropic" }, path: "/v1/responses" }),
     "anthropic",
   );
   assert.equal(
@@ -196,7 +196,7 @@ test("detectDialect: endpoint path is the last-resort fallback below explicit he
   );
   assert.equal(detectDialect({ body: { input: "hi" }, path: "/v1/chat/completions" }), "responses");
   // Unknown paths keep the historical anthropic default.
-  assert.equal(detectDialect({ path: "/weave/v1/unknown" }), "anthropic");
+  assert.equal(detectDialect({ path: "/swarm/v1/unknown" }), "anthropic");
 });
 
 // ---- inbound normalization ---------------------------------------------------
@@ -571,12 +571,12 @@ test("resolveSessionKey: header order, metadata, user field, then digest", () =>
   const meta = { session_id: "meta-id" };
   const body = { metadata: meta, user: "tenant", messages: [{ role: "user", content: "hi" }] };
   assert.equal(
-    resolveSessionKey({ headers: { "x-magpie-session": "m", "x-fusion-session": "f", "x-session-id": "s" }, body }),
+    resolveSessionKey({ headers: { "x-magpie-session": "m", "x-swarm-session": "f", "x-session-id": "s" }, body }),
     "hdr:m",
     "x-magpie-session stays first (Anthropic invariant)",
   );
   assert.equal(
-    resolveSessionKey({ headers: { "x-fusion-session": "f", "x-session-id": "s", "x-client-session": "c" }, body }),
+    resolveSessionKey({ headers: { "x-swarm-session": "f", "x-session-id": "s", "x-client-session": "c" }, body }),
     "hdr:f",
   );
   assert.equal(resolveSessionKey({ headers: { "x-session-id": "s", "x-client-session": "c" }, body }), "hdr:s");
@@ -589,15 +589,15 @@ test("resolveSessionKey: header order, metadata, user field, then digest", () =>
   );
   assert.match(resolveSessionKey({ headers: {}, body: { messages: [{ role: "user", content: "hi" }] } }), /^conv:[0-9a-f]{20}$/);
   const sources = [];
-  resolveSessionKey({ headers: { "x-fusion-session": "f" }, body: {}, onSource: (source) => sources.push(source) });
-  assert.deepEqual(sources, ["x-fusion-session"], "the winning source is reported for the debug log");
+  resolveSessionKey({ headers: { "x-swarm-session": "f" }, body: {}, onSource: (source) => sources.push(source) });
+  assert.deepEqual(sources, ["x-swarm-session"], "the winning source is reported for the debug log");
 });
 
 // ---- client label (P1-6) ---------------------------------------------------------
 
 test("clientLabelFor: header name > pair label > dialect default; dialect tokens are not names", () => {
-  assert.equal(clientLabelFor({ headers: { "x-fusion-client": "acme-ide" }, dialect: "openai" }), "acme-ide");
-  assert.equal(clientLabelFor({ headers: { "x-fusion-client": "openai" }, pair: { clientLabel: "acme" }, dialect: "openai" }), "acme");
+  assert.equal(clientLabelFor({ headers: { "x-swarm-client": "acme-ide" }, dialect: "openai" }), "acme-ide");
+  assert.equal(clientLabelFor({ headers: { "x-swarm-client": "openai" }, pair: { clientLabel: "acme" }, dialect: "openai" }), "acme");
   assert.equal(clientLabelFor({ pair: { clientLabel: "acme" }, dialect: "openai" }), "acme");
   assert.equal(clientLabelFor({ dialect: "openai" }), "客户端");
   assert.equal(clientLabelFor({ dialect: "anthropic" }), "Anthropic");
@@ -605,10 +605,10 @@ test("clientLabelFor: header name > pair label > dialect default; dialect tokens
 
 test("clientLabelFor: responses uses the openai default and ignores the bare dialect token", () => {
   assert.equal(clientLabelFor({ dialect: "responses" }), "客户端");
-  assert.equal(clientLabelFor({ headers: { "x-fusion-client": "responses" }, dialect: "responses" }), "客户端");
-  assert.equal(clientLabelFor({ headers: { "x-fusion-client": "codex" }, dialect: "responses" }), "codex");
+  assert.equal(clientLabelFor({ headers: { "x-swarm-client": "responses" }, dialect: "responses" }), "客户端");
+  assert.equal(clientLabelFor({ headers: { "x-swarm-client": "codex" }, dialect: "responses" }), "codex");
   assert.equal(
-    clientLabelFor({ headers: { "x-fusion-client": "responses" }, pair: { clientLabel: "acme" }, dialect: "responses" }),
+    clientLabelFor({ headers: { "x-swarm-client": "responses" }, pair: { clientLabel: "acme" }, dialect: "responses" }),
     "acme",
   );
   assert.equal(clientLabelFor({ pair: { clientLabel: "acme" }, dialect: "responses" }), "acme");
@@ -630,7 +630,7 @@ test("engine level: anthropic invariance — an anthropic request keeps the exac
     assert.deepEqual(message.content, [{ type: "text", text: "identical" }]);
     assert.equal(message.stop_reason, "end_turn");
     assert.equal(message.stop_sequence, null);
-    assert.match(message.id, /^msg_fusion_/);
+    assert.match(message.id, /^msg_swarm_/);
     const request = llm.calls[0];
     assert.match(request.system, /由 Anthropic 网关强制执行/, "no clientLabel → the default prompt is unchanged");
   } finally {
@@ -645,15 +645,15 @@ test("engine level: session-key headers feed resolveSessionKey; source is logged
   try {
     const response = await engine.respond({
       body: { model: "auto", stream: false, messages: [{ role: "user", content: "hi" }] },
-      headers: { "x-fusion-session": "sess-openai" },
+      headers: { "x-swarm-session": "sess-openai" },
       dialect: "openai",
       clientLabel: "acme",
     });
     assert.equal(response.status, 200);
     const session = engine.coordinator.session("hdr:sess-openai");
-    assert.ok(session, "the x-fusion-session header lands in the shared hdr: key space");
+    assert.ok(session, "the x-swarm-session header lands in the shared hdr: key space");
     assert.equal(session.clientLabel, "acme");
-    assert.ok(lines.some((line) => /session key source: x-fusion-session/.test(line)), "the winning source is logged");
+    assert.ok(lines.some((line) => /session key source: x-swarm-session/.test(line)), "the winning source is logged");
   } finally {
     engine.close();
   }
@@ -664,18 +664,18 @@ test("engine level: session-key headers feed resolveSessionKey; source is logged
 test("plugin surface: an openai request round-trips chat.completion through providerFetch", async (t) => {
   const dir = tempDir(t);
   const llm = textLlm("openai surface answer");
-  const plugin = await FusionPlugin(
+  const plugin = await SwarmPlugin(
     {
       magpie: { log() {} },
       modelsCatalogFile: path.join(dir, "models.js"),
-      createEngine: (options) => createFusionEngine({ ...options, store: memoryStore(), callLlm: llm }),
+      createEngine: (options) => createSwarmEngine({ ...options, store: memoryStore(), callLlm: llm }),
     },
     { pairs: [{ id: "swarm", lead: "x/a", worker: "x/w", workflow: "swarm" }] },
   );
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
-  const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
+  const res = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-fusion-session": "oa-surf-1", "x-fusion-client": "acme-ide" },
+    headers: { "content-type": "application/json", "x-swarm-session": "oa-surf-1", "x-swarm-client": "acme-ide" },
     body: JSON.stringify({
       model: "swarm",
       stream: false,
@@ -691,10 +691,10 @@ test("plugin surface: an openai request round-trips chat.completion through prov
   assert.equal(body.choices[0].message.role, "assistant");
   assert.equal(body.choices[0].message.content, "openai surface answer");
   assert.ok(llm.calls.length === 1);
-  assert.match(llm.calls[0].system, /由 acme-ide 网关强制执行/, "x-fusion-client sets the Lead label through the plugin path");
+  assert.match(llm.calls[0].system, /由 acme-ide 网关强制执行/, "x-swarm-client sets the Lead label through the plugin path");
 
   // Same surface, anthropic dialect: the response shape is untouched.
-  const res2 = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
+  const res2 = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "anthropic-surf-1" },
     body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),

@@ -309,7 +309,7 @@ test("store: appendSwarmPost validates taskId/sender/content/recipients/kind", (
 });
 
 test("store: swarm posts persist across reopen and keep incrementing seq", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-swarm-store-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-store-"));
   const file = path.join(dir, "gateway.db");
   try {
     const first = createGatewayStore({ file, pruneOnOpen: false });

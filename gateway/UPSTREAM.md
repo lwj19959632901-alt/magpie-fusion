@@ -1,9 +1,36 @@
-# gateway/UPSTREAM.md — provenance record for the Fusion gateway (Stage 1 + 2)
+# gateway/UPSTREAM.md — provenance record for the Swarm gateway (formerly the Weave and Fusion gateways; Stage 1 + 2)
 
 Everything under `gateway/` is Apache-2.0, same as the rest of this repository.
 This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
+
+> **2026-12-23 (0.27.0) note.** This release finishes the Fusion/Weave → Swarm
+> naming: error/function/plugin factory symbols (`FusionError`/`fusionError` →
+> `SwarmError`/`swarmError`, `fusionCallerError` → `swarmCallerError`,
+> `createFusionEngine` → `createSwarmEngine`, `FusionPlugin` → `SwarmPlugin`,
+> `fusionDataDir` → `swarmDataDir`, `PAIRS_DIRNAME` → `SWARM_DATA_DIRNAME`),
+> the data directory `~/.magpie-swarm/` and database `gateway-swarm.db` (hard
+> rename, no migration, the old `~/.magpie-fusion/` is not read and is left
+> as-is), the `SWARM_*` env vars
+> (`SWARM_MAGPIE_DATA_DIR`, `SWARM_GATEWAY_DB`, `SWARM_RETENTION_DAYS`,
+> `SWARM_GATEWAY_WORKER`, `SWARM_GATEWAY_WORKER_TOOLS`), the model-visible
+> internal tool names `swarm_submit_result` / `swarm_read_state` /
+> `swarm_submit_verification`, the protocol headers `x-swarm-client` /
+> `x-swarm-dialect` / `x-swarm-session`, the IDs `msg_swarm_*` /
+> `toolu_swarm{w,l,v,s}_` / `chatcmpl-swarm` / `resp_swarm`, the generated
+> globals `MAGPIE_SWARM_MODELS` / `MAGPIE_SWARM_RECEIPT_<MODE>`, the log
+> prefixes `[swarm]` / `[swarm-plugin]` / `[swarm-gateway]` and the SQLite
+> savepoint prefix `swarm_sp_`. The self-route refusal covers current `swarm`
+> plus legacy `weave` and `fusion`, `normalizePairId` strips `swarm/` and the
+> legacy `weave/`/`fusion/` prefixes, the retired call ids `weave/fusion` /
+> `weave/advisor` (and the rest) still get a 400, and the old provider `weave`
+> is no longer registered, so clients holding `weave/swarm` must re-select
+> `swarm/swarm`. In the history rows below, `Fusion`, `Weave`, `fusion_*`,
+> `weave_*`, `toolu_fusion*`, `~/.magpie-fusion`, etc. are records of the
+> version at the time and upstream attribution: they are kept as provenance and
+> do not name anything current. The upstream `dsh-model-fusion` attribution
+> stays unchanged.
 
 > **2026-11-18 note.** The standalone 127.0.0.1:3426 gateway was retired once the
 > engine moved into the Magpie plugin (`gateway/plugin/`). Deleted:

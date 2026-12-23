@@ -1,9 +1,10 @@
-// gateway/tool-face.mjs tool-face alias test: gateway-internal fusion tools
-// (the wire names stay fusion_*) must be excluded from the Lead/Worker faces
-// under BOTH names a client can send — the bare tool name and the MCP alias
-// (mcp__<server>__<name>). Also covers the pair ceilings (leadTools /
-// workerTools): they only REMOVE client tools — writes stay out of the Lead
-// face, and the internal names stay out of both whatever the ceiling lists.
+// gateway/tool-face.mjs tool-face alias test: gateway-internal Swarm tools
+// (swarm_submit_result, swarm_read_state, swarm_submit_verification) must be
+// excluded from the Lead/Worker faces under BOTH names a client can send — the
+// bare tool name and the MCP alias (mcp__<server>__<name>). Also covers the
+// pair ceilings (leadTools / workerTools) and the shell-only verifier face:
+// the ceilings only REMOVE client tools — writes stay out of the Lead face,
+// and the internal names stay out of every face whatever the ceiling lists.
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -17,15 +18,15 @@ import {
 import { verifierToolsFor } from "../gateway/swarm.mjs";
 
 const MIXED_TOOLS = [
-  { name: "fusion_delegate", description: "bare internal name", input_schema: { type: "object", properties: {} } },
+  { name: "swarm_submit_result", description: "bare internal name", input_schema: { type: "object", properties: {} } },
   {
-    name: "mcp__plugin_other-host_fusion__fusion_delegate",
+    name: "mcp__plugin_other-host_swarm__swarm_submit_result",
     description: "the MCP alias of the same tool",
     input_schema: { type: "object", properties: {} },
   },
-  { name: "mcp__x__fusion_finish_direct", description: "aliased internal tool", input_schema: { type: "object", properties: {} } },
+  { name: "mcp__x__swarm_read_state", description: "aliased internal tool", input_schema: { type: "object", properties: {} } },
   { name: "mcp__x__other_tool", description: "an unrelated MCP tool", input_schema: { type: "object", properties: {} } },
-  { name: "fusion_delegate_v2", description: "near-miss, not an internal name", input_schema: { type: "object", properties: {} } },
+  { name: "swarm_submit_result_v2", description: "near-miss, not an internal name", input_schema: { type: "object", properties: {} } },
   { name: "Read", description: "read a file", input_schema: { type: "object", properties: {} } },
   { name: "Edit", description: "edit a file", input_schema: { type: "object", properties: {} } },
   { name: "Bash", description: "run a command", input_schema: { type: "object", properties: {} } },
@@ -33,27 +34,28 @@ const MIXED_TOOLS = [
 
 test("isGatewayInternalTool: exact names and mcp__<server>__<name> aliases only", () => {
   for (const name of [
-    "fusion_delegate",
-    "fusion_finish_direct",
-    "mcp__plugin_other-host_fusion__fusion_delegate",
-    "mcp__x__fusion_finish_direct",
-    "mcp__x__fusion_read_state",
+    "swarm_submit_result",
+    "swarm_read_state",
+    "swarm_submit_verification",
+    "mcp__plugin_other-host_swarm__swarm_submit_result",
+    "mcp__x__swarm_read_state",
+    "mcp__x__swarm_submit_verification",
   ]) {
     assert.equal(isGatewayInternalTool(name), true, `${name} should be gateway-internal`);
   }
-  for (const name of ["mcp__x__other_tool", "fusion_delegate_v2", "Read", "mcp__x__", "", null, undefined]) {
+  for (const name of ["mcp__x__other_tool", "swarm_submit_result_v2", "Read", "mcp__x__", "", null, undefined, 42]) {
     assert.equal(isGatewayInternalTool(name), false, `${String(name)} should not be gateway-internal`);
   }
 });
 
-test("leadToolsFor: MCP-aliased fusion tools never reach the Lead face", () => {
+test("leadToolsFor: MCP-aliased Swarm internal tools never reach the Lead face", () => {
   const names = leadToolsFor(MIXED_TOOLS).map((tool) => tool.name);
   // Only the unrelated MCP tool, the near-miss and the read tool survive.
-  assert.deepEqual(names, ["mcp__x__other_tool", "fusion_delegate_v2", "Read"]);
+  assert.deepEqual(names, ["mcp__x__other_tool", "swarm_submit_result_v2", "Read"]);
   for (const forbidden of [
-    "fusion_delegate",
-    "mcp__plugin_other-host_fusion__fusion_delegate",
-    "mcp__x__fusion_finish_direct",
+    "swarm_submit_result",
+    "mcp__plugin_other-host_swarm__swarm_submit_result",
+    "mcp__x__swarm_read_state",
     "Edit",
     "Bash",
   ]) {
@@ -72,18 +74,19 @@ test("leadToolsFor: the leadTools ceiling narrows the face and never re-admits w
   assert.deepEqual(leadToolsFor(CLIENT, ["Read"]).map((tool) => tool.name), ["Read"]);
   // No ceiling keeps the historical behavior: reads + unrelated MCP tools, no writes.
   assert.deepEqual(leadToolsFor(CLIENT, null).map((tool) => tool.name), ["Read", "Glob", "mcp__x__other_tool"]);
-  // An empty ceiling hides the whole client face (the five fusion tools are
-  // appended by driveLead, outside this helper).
+  // An empty ceiling hides the whole client face (the Swarm internal tools are
+  // appended by the coordinator, outside this helper).
   assert.deepEqual(leadToolsFor(CLIENT, []).map((tool) => tool.name), []);
   // The ceiling only removes: naming a write tool cannot re-admit it, nor can
-  // naming a bare/aliased fusion tool re-admit those.
+  // naming a bare/aliased Swarm internal tool re-admit those.
   assert.deepEqual(leadToolsFor(CLIENT, ["Bash"]).map((tool) => tool.name), []);
+  assert.deepEqual(leadToolsFor(CLIENT, ["Read", "Bash"]).map((tool) => tool.name), ["Read"]);
   const INTERNAL = [
-    { name: "fusion_delegate", input_schema: { type: "object", properties: {} } },
-    { name: "mcp__plugin_other-host_fusion__fusion_delegate", input_schema: { type: "object", properties: {} } },
+    { name: "swarm_submit_result", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__plugin_other-host_swarm__swarm_submit_result", input_schema: { type: "object", properties: {} } },
   ];
   assert.deepEqual(
-    leadToolsFor(INTERNAL, ["fusion_delegate", "mcp__plugin_other-host_fusion__fusion_delegate"]).map((tool) => tool.name),
+    leadToolsFor(INTERNAL, ["swarm_submit_result", "mcp__plugin_other-host_swarm__swarm_submit_result"]).map((tool) => tool.name),
     [],
   );
 });
@@ -99,7 +102,7 @@ test("workerToolsFor: the workerTools ceiling intersects the face after internal
   // The pair ceiling keeps the listed tools; the Worker keeps its writes
   // (only the Lead is write-blind), so Edit/Bash survive when listed.
   assert.deepEqual(workerToolsFor(CLIENT, ["Read", "Edit", "Bash"]).map((tool) => tool.name), ["Read", "Edit", "Bash"]);
-  // No ceiling keeps the whole client face (still minus fusion internals).
+  // No ceiling keeps the whole client face (still minus Swarm internals).
   assert.deepEqual(workerToolsFor(CLIENT, null).map((tool) => tool.name), [
     "Read",
     "Edit",
@@ -107,27 +110,28 @@ test("workerToolsFor: the workerTools ceiling intersects the face after internal
     "LocalToolSearch",
     "mcp__x__other_tool",
   ]);
-  // An empty ceiling hides the client face; naming a fusion internal (bare or
+  // An empty ceiling hides the client face; naming a Swarm internal (bare or
   // aliased) cannot re-admit it.
   assert.deepEqual(workerToolsFor(CLIENT, []).map((tool) => tool.name), []);
   const INTERNAL = [
-    { name: "fusion_submit_result", input_schema: { type: "object", properties: {} } },
-    { name: "mcp__x__fusion_read_state", input_schema: { type: "object", properties: {} } },
+    { name: "swarm_submit_result", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__x__swarm_read_state", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__x__swarm_submit_verification", input_schema: { type: "object", properties: {} } },
   ];
   assert.deepEqual(
-    workerToolsFor(INTERNAL, ["fusion_submit_result", "mcp__x__fusion_read_state"]).map((tool) => tool.name),
+    workerToolsFor(INTERNAL, ["swarm_submit_result", "mcp__x__swarm_read_state", "mcp__x__swarm_submit_verification"]).map((tool) => tool.name),
     [],
   );
 });
 
-test("workerToolsFor: MCP-aliased fusion tools never reach the Worker face (configured=null)", () => {
+test("workerToolsFor: MCP-aliased Swarm internal tools never reach the Worker face (configured=null)", () => {
   const names = workerToolsFor(MIXED_TOOLS, null).map((tool) => tool.name);
   // The Worker keeps writes (only the Lead is write-blind) minus internal names.
-  assert.deepEqual(names, ["mcp__x__other_tool", "fusion_delegate_v2", "Read", "Edit", "Bash"]);
+  assert.deepEqual(names, ["mcp__x__other_tool", "swarm_submit_result_v2", "Read", "Edit", "Bash"]);
   for (const forbidden of [
-    "fusion_delegate",
-    "mcp__plugin_other-host_fusion__fusion_delegate",
-    "mcp__x__fusion_finish_direct",
+    "swarm_submit_result",
+    "mcp__plugin_other-host_swarm__swarm_submit_result",
+    "mcp__x__swarm_read_state",
   ]) {
     assert.equal(names.includes(forbidden), false, `${forbidden} must not reach the Worker`);
   }
@@ -149,7 +153,7 @@ test("shell classifier split: isShellTool covers shell names/aliases, never file
   ]) {
     assert.equal(isShellTool(name), true, `${name} should classify as a shell tool`);
   }
-  for (const name of ["Edit", "Write", "MultiEdit", "apply_patch", "create_file", "Read", "Grep", "Glob", "WebFetch", "fusion_delegate", "BashTool", "", null]) {
+  for (const name of ["Edit", "Write", "MultiEdit", "apply_patch", "create_file", "Read", "Grep", "Glob", "WebFetch", "swarm_submit_result", "BashTool", "", null]) {
     assert.equal(isShellTool(name), false, `${String(name)} should not classify as a shell tool`);
   }
   // isWriteTool keeps its historical union (file writes OR shell tools).
@@ -163,17 +167,17 @@ test("shell classifier split: isShellTool covers shell names/aliases, never file
 
 test("verification submit tool is gateway-internal (bare + MCP alias) and excluded from Lead/Worker faces", () => {
   for (const name of [
-    "fusion_submit_verification",
-    "mcp__plugin_other-host_fusion__fusion_submit_verification",
-    "mcp__x__fusion_submit_verification",
+    "swarm_submit_verification",
+    "mcp__plugin_other-host_swarm__swarm_submit_verification",
+    "mcp__x__swarm_submit_verification",
   ]) {
     assert.equal(isGatewayInternalTool(name), true, `${name} should be gateway-internal`);
   }
   const CLIENT = [
     { name: "Bash", description: "run", input_schema: { type: "object", properties: {} } },
-    { name: "fusion_submit_verification", description: "bare internal", input_schema: { type: "object", properties: {} } },
+    { name: "swarm_submit_verification", description: "bare internal", input_schema: { type: "object", properties: {} } },
     {
-      name: "mcp__x__fusion_submit_verification",
+      name: "mcp__x__swarm_submit_verification",
       description: "aliased internal",
       input_schema: { type: "object", properties: {} },
     },
@@ -183,11 +187,11 @@ test("verification submit tool is gateway-internal (bare + MCP alias) and exclud
   assert.deepEqual(workerToolsFor(CLIENT, null).map((tool) => tool.name), ["Bash", "Read"]);
   // A ceiling naming the internal tool cannot re-admit it.
   assert.deepEqual(
-    leadToolsFor(CLIENT, ["fusion_submit_verification", "mcp__x__fusion_submit_verification", "Read"]).map((tool) => tool.name),
+    leadToolsFor(CLIENT, ["swarm_submit_verification", "mcp__x__swarm_submit_verification", "Read"]).map((tool) => tool.name),
     ["Read"],
   );
   assert.deepEqual(
-    workerToolsFor(CLIENT, ["fusion_submit_verification", "mcp__x__fusion_submit_verification", "Bash"]).map((tool) => tool.name),
+    workerToolsFor(CLIENT, ["swarm_submit_verification", "mcp__x__swarm_submit_verification", "Bash"]).map((tool) => tool.name),
     ["Bash"],
   );
 });
@@ -201,10 +205,16 @@ test("verifierToolsFor: shell-only client face, intersected with workerTools cei
     { name: "run_command", description: "run command", input_schema: { type: "object", properties: {} } },
     { name: "mcp__x__shell", description: "aliased shell", input_schema: { type: "object", properties: {} } },
     { name: "mcp__x__other_tool", description: "unrelated", input_schema: { type: "object", properties: {} } },
+    { name: "swarm_submit_verification", description: "internal submit", input_schema: { type: "object", properties: {} } },
+    { name: "mcp__x__swarm_read_state", description: "internal read state", input_schema: { type: "object", properties: {} } },
   ];
   assert.deepEqual(verifierToolsFor(CLIENT).map((tool) => tool.name), ["Bash", "run_command", "mcp__x__shell"]);
   assert.deepEqual(verifierToolsFor(CLIENT, ["Read", "Bash"]).map((tool) => tool.name), ["Bash"]);
   assert.deepEqual(verifierToolsFor(CLIENT, ["Read", "Edit", "Write"]).map((tool) => tool.name), []);
+  assert.deepEqual(
+    verifierToolsFor(CLIENT, ["swarm_submit_verification", "mcp__x__swarm_read_state", "mcp__x__shell"]).map((tool) => tool.name),
+    ["mcp__x__shell"],
+  );
   assert.deepEqual(verifierToolsFor(CLIENT, []).map((tool) => tool.name), []);
   // Cloned tools keep description/input_schema shape.
   const [bash] = verifierToolsFor(CLIENT, ["Bash"]);

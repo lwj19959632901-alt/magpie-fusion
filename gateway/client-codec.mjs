@@ -1,4 +1,4 @@
-// gateway/client-codec.mjs — client dialect codec for the Fusion engine.
+// gateway/client-codec.mjs — client dialect codec for the Swarm engine.
 //
 // Pure functions: no engine/store/pairs imports, no I/O. The engine's internal
 // wire shape is Anthropic Messages; this file detects the caller's dialect,
@@ -8,8 +8,8 @@
 // Anthropic is the default and the identity dialect: requests without any
 // OpenAI marker pass through untouched (the byte-equality invariant).
 // An OpenAI client whose request carries NO marker (plain text chat, no
-// tools) must self-identify — header `x-fusion-client: openai`,
-// `x-fusion-dialect: openai`, or a body field `dialect`/`format` = "openai" —
+// tools) must self-identify — header `x-swarm-client: openai`,
+// `x-swarm-dialect: openai`, or a body field `dialect`/`format` = "openai" —
 // otherwise it is served as Anthropic (see gateway/UPSTREAM.md).
 
 import {
@@ -25,10 +25,10 @@ import {
 export { DIALECT_RESPONSES, normalizeResponsesRequest };
 
 /** Header that may carry either a dialect token or a free-form client label. */
-export const CLIENT_HEADER = "x-fusion-client";
-export const DIALECT_HEADER = "x-fusion-dialect";
+export const CLIENT_HEADER = "x-swarm-client";
+export const DIALECT_HEADER = "x-swarm-dialect";
 /** Session-id headers, in precedence order (x-magpie-session stays first). */
-export const SESSION_HEADERS = ["x-magpie-session", "x-fusion-session", "x-session-id", "x-client-session"];
+export const SESSION_HEADERS = ["x-magpie-session", "x-swarm-session", "x-session-id", "x-client-session"];
 
 export const DIALECT_ANTHROPIC = "anthropic";
 export const DIALECT_OPENAI = "openai";
@@ -134,7 +134,7 @@ export function detectDialect({ headers, body, path } = {}) {
 }
 
 /**
- * The Lead-facing client label (P1-6 input): an x-fusion-client value that is
+ * The Lead-facing client label (P1-6 input): an x-swarm-client value that is
  * a real name wins over the pair's configured clientLabel; a bare dialect
  * token in that header is not a name and does not become one.
  */
@@ -155,7 +155,7 @@ function openAiPartToBlock(part) {
   if (part.type === "text" || part.type === "input_text") return { type: "text", text: String(part.text ?? "") };
   if (part.type === "refusal") return { type: "text", text: String(part.refusal ?? part.text ?? "") };
   if (part.type === "image_url") {
-    // Weave never dereferences the URL: a base64 data: URL becomes an image, a
+    // Swarm never dereferences the URL: a base64 data: URL becomes an image, a
     // public http(s) URL is passed on as a URL image for the Magpie gateway to
     // fetch, and anything else leaves a text marker at the image's position.
     const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
@@ -364,7 +364,7 @@ function openAiUsage(usage) {
 /** {type:'error',error:{type,message}} -> {error:{message,type,code}}. */
 export function openAiErrorBody(anthropicError) {
   const error = isPlainObject(anthropicError?.error) ? anthropicError.error : {};
-  return { error: { message: String(error.message ?? "Fusion 内部错误"), type: String(error.type ?? "api_error"), code: error.code ?? null } };
+  return { error: { message: String(error.message ?? "Swarm 内部错误"), type: String(error.type ?? "api_error"), code: error.code ?? null } };
 }
 
 /** Internal anthropic message JSON -> OpenAI chat.completion JSON. */
@@ -380,7 +380,7 @@ export function openAiCompletionBody(message) {
       }))
     : undefined;
   return {
-    id: String(message?.id ?? "chatcmpl-fusion"),
+    id: String(message?.id ?? "chatcmpl-swarm"),
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model: String(message?.model ?? "auto"),
@@ -413,7 +413,7 @@ export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
     async start(controller) {
       const reader = source.getReader();
       let buffer = "";
-      let messageId = "chatcmpl-fusion";
+      let messageId = "chatcmpl-swarm";
       let model = "auto";
       let promptTokens = 0;
       let toolIndex = -1;

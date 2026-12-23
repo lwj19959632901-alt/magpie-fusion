@@ -1,8 +1,9 @@
-# Weave (magpie-weave)
+# Swarm (magpie-swarm)
 
-**Weave** publishes **the Swarm multi-model workflow** as a **Magpie provider
-plugin**: it serves exactly one fixed call id, `weave/swarm`, one
-Coordinator+Worker combo — the mode is the identity. It is a port of Google
+**Swarm** publishes **the Swarm multi-model workflow** as a **Magpie provider
+plugin**: it serves exactly one fixed call id, `swarm/swarm` (provider `swarm` +
+the single workflow `swarm`), one Coordinator+Worker combo — the mode is the
+identity. It is a port of Google
 Antigravity's swarm mode: a Coordinator splits the work across named Workers
 that run in parallel over a shared board, then an independent Verifier checks
 the result. A request enters Magpie, the plugin orchestrates in-process, uses
@@ -11,24 +12,27 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.26.2` (user-facing name **Weave**; repo/package name
-  `magpie-weave`, provider id `weave`, model prefix `weave/*`; since 0.26.0
+- Version: `0.27.0` (user-facing name **Swarm**; repo/package name
+  `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
-  configuration lives only in Magpie's Weave plugin options — the legacy
+  configuration lives only in Magpie's Swarm plugin options — the legacy
   `~/.magpie-fusion/pairs.json` and the legacy option keys are never read, see
-  the severance below.)
+  the severance below; since 0.27.0 the data dir `~/.magpie-swarm/`, SQLite
+  database `gateway-swarm.db` and `SWARM_*` env vars are hard-renamed — the old
+  `~/.magpie-fusion/`, `gateway-fusion.db` and `FUSION_*` are not migrated and
+  are never read.)
 - Runtime: Node.js >= 22.5 (built-in `node:sqlite`, zero third-party dependencies)
 - License: Apache-2.0
 
 ## Beginner's guide (start here)
 
-**What is Weave?** It is a Magpie provider plugin. Once installed and configured, your client's model list gains one name you can pick like any other model:
+**What is Swarm?** It is a Magpie provider plugin. Once installed and configured, your client's model list gains one name you can pick like any other model:
 
-- `weave/swarm`
+- `swarm/swarm`
 
-It is not a new AI model; it is a **multi-model workflow** — **Swarm**, a port of Google Antigravity's swarm mode. Picking it tells Weave to make a group of models work together. Which two models back it is up to you in the Weave panel in Magpie.
+It is not a new AI model; it is a **multi-model workflow** — the **Swarm** workflow, a port of Google Antigravity's swarm mode. Picking it makes a group of models work together. Which two models back it is up to you in the Swarm panel in Magpie.
 
-> Since 0.26.0 Weave keeps only the Swarm mode. The earlier Fusion (strong Lead + cheap Worker) and Advisor (working model + tool-less consultant) were removed — doing one thing well is simpler and more reliable than maintaining three orchestrators. The old call ids `weave/fusion` and `weave/advisor` now get an explicit 400.
+> Since 0.26.0 the plugin keeps only the Swarm mode. The earlier Fusion (strong Lead + cheap Worker) and Advisor (working model + tool-less consultant) were removed — doing one thing well is simpler and more reliable than maintaining three orchestrators. The old call ids `weave/fusion` and `weave/advisor` now get an explicit 400.
 
 ### What Swarm does (in plain words)
 
@@ -42,46 +46,46 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 
 ### Should I use it? (30-second decision)
 
-1. Just a question / a one-line edit / one tightly coupled task → **no Weave needed**; pick a plain model.
-2. Work that splits into independent pieces and needs parallel execution + independent verification → `weave/swarm`.
+1. Just a question / a one-line edit / one tightly coupled task → **no Swarm needed**; pick a plain model.
+2. Work that splits into independent pieces and needs parallel execution + independent verification → `swarm/swarm`.
 3. Not sure the task splits → start with a plain model; switch to Swarm once you confirm it breaks into non-overlapping subtasks.
 
 ### How to call it (5 steps)
 
 > Requires Magpie running on this machine (gateway default `http://127.0.0.1:3425`) and your client connected to Magpie.
 
-1. **Install (once)**: `magpie plugin add github:lwj19959632901-alt/magpie-weave`
-2. **Sign in once**: `magpie plugin login weave`, or in the Magpie UI open Weave → "Local Weave (no key needed)".
+1. **Install (once)**: `magpie plugin add github:lwj19959632901-alt/magpie-swarm`
+2. **Sign in once**: `magpie plugin login swarm`, or in the Magpie UI open Swarm → "Local Swarm (no key needed)".
 3. **Restart Magpie once** (first install only).
-4. **Configure Swarm**: open the Weave panel in Magpie (the provider editor). There is a single Swarm column: pick a Coordinator (Lead slot) and a Worker model (they may be the same; shown as 〃 = follow), tune `maxWorkers` and the other options as needed, then click "Apply" in the column header. **Only configured and enabled modes register in the model list.**
-5. **Call it**: pick `weave/swarm` in your client's model selector and chat as usual — or call the Magpie API directly with `model` set to `weave/swarm`:
+4. **Configure Swarm**: open the Swarm panel in Magpie (the provider editor). There is a single Swarm column: pick a Coordinator (Lead slot) and a Worker model (they may be the same; shown as 〃 = follow), tune `maxWorkers` and the other options as needed, then click "Apply" in the column header. **Only configured and enabled modes register in the model list.**
+5. **Call it**: pick `swarm/swarm` in your client's model selector and chat as usual — or call the Magpie API directly with `model` set to `swarm/swarm`:
    - Anthropic Messages: `POST http://127.0.0.1:3425/v1/messages`
    - OpenAI Chat compatible: `POST http://127.0.0.1:3425/v1/chat/completions`
    - OpenAI Responses: `POST http://127.0.0.1:3425/v1/responses`
 
-   Check registration with `curl http://127.0.0.1:3425/v1/models | grep weave`.
+   Check registration with `curl http://127.0.0.1:3425/v1/models | grep swarm`.
 
 > Editing the config needs no restart: clicking "Apply" reloads the plugin and refreshes the model list automatically; an in-flight request finishes on the old config and the next one uses the new one.
 
 ### FAQ (for newcomers)
 
-**Q: Is this a new model?** No. It is a fixed call id of a workflow. The actual models are the Coordinator / Worker you assign to Swarm in the Weave panel.
+**Q: Is this a new model?** No. It is a fixed call id of a workflow. The actual models are the Coordinator / Worker you assign to Swarm in the Swarm panel.
 
-**Q: Why don't I see `weave/swarm` in the model list?** Only configured and enabled modes register. Open the Weave panel, pick a Coordinator and Worker for Swarm, then click "Apply".
+**Q: Why don't I see `swarm/swarm` in the model list?** Only configured and enabled modes register. Open the Swarm panel, pick a Coordinator and Worker for Swarm, then click "Apply".
 
-**Q: I picked `weave/swarm` and got a 400 (`weave_mode_not_configured`)?** The mode is not configured or is disabled — configure and enable it in the panel. Weave accepts only `weave/swarm`; the old `weave/fusion`, `weave/advisor` and custom ids are gone.
+**Q: I picked `swarm/swarm` and got a 400 (`swarm_mode_not_configured`)?** The mode is not configured or is disabled — configure and enable it in the panel. Swarm accepts only `swarm/swarm`; the old `weave/fusion`, `weave/advisor` and custom ids are gone.
 
 **Q: Can Coordinator and Worker be the same model?** Yes — the Worker then follows the Coordinator (shown as 〃 in the panel).
 
 **Q: Is it slower or more expensive than a plain model?** Yes — a Swarm turn calls the Coordinator + every Worker + the Verifier. To save cost: put a strong model good at splitting and judging in the Coordinator slot and a faster, cheaper model in the Worker slot; give the verifier a different model than the workers so it stays adversarial. Skip Swarm for short tasks.
 
-**Q: Does Weave send my data anywhere else?** No. The plugin itself makes no outbound calls and has no telemetry; model calls go through your local Magpie gateway to the models you chose in the panel. Local state (tasks, events, board) lives in local SQLite (`~/.magpie-fusion/`).
+**Q: Does Swarm send my data anywhere else?** No. The plugin itself makes no outbound calls and has no telemetry; model calls go through your local Magpie gateway to the models you chose in the panel. Local state (tasks, events, board) lives in local SQLite (`~/.magpie-swarm/`).
 
-**Q: Which clients and protocols are supported?** Any client connected to Magpie. Native support: Anthropic Messages (default), OpenAI Chat Completions compatible, and OpenAI Responses (`/v1/responses`). File/shell tools are executed by your client's native tools; the Weave plugin never runs commands itself.
+**Q: Which clients and protocols are supported?** Any client connected to Magpie. Native support: Anthropic Messages (default), OpenAI Chat Completions compatible, and OpenAI Responses (`/v1/responses`). File/shell tools are executed by your client's native tools; the Swarm plugin never runs commands itself.
 
-**Q: Do images work?** Whether `weave/swarm` accepts images now depends entirely on the **Coordinator** you configured for Swarm in the panel (since 0.26.1). Public http(s) image URLs and base64 `data:` images reach the Coordinator; local/private/reserved addresses become placeholder text and are not forwarded. A text-only Coordinator makes `weave/swarm` declare text-only too — Magpie then rejects images at the gateway, so do not send images to a text-only model. Images are never forwarded to workers.
+**Q: Do images work?** Whether `swarm/swarm` accepts images now depends entirely on the **Coordinator** you configured for Swarm in the panel (since 0.26.1). Public http(s) image URLs and base64 `data:` images reach the Coordinator; local/private/reserved addresses become placeholder text and are not forwarded. A text-only Coordinator makes `swarm/swarm` declare text-only too — Magpie then rejects images at the gateway, so do not send images to a text-only model. Images are never forwarded to workers.
 
-**Q: Where is the configuration stored?** Only in Magpie's Weave plugin option `options.pairs` (since 0.23.0). The old `~/.magpie-fusion/pairs.json` and old option keys are never read — re-pick the combo in the panel once after upgrading.
+**Q: Where is the configuration stored?** Only in Magpie's Swarm plugin option `options.pairs` (since 0.23.0). The old `~/.magpie-fusion/pairs.json` and old option keys are never read — re-pick the combo in the panel once after upgrading.
 
 **Q: What do the words in the panel mean?** See the glossary below.
 
@@ -97,7 +101,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 | allowedPaths | Paths the Worker may write; out-of-scope writes are rejected at runtime, and repeated violations pause the task |
 | frozen checks | Verification commands fixed when the worker is spawned; the Worker cannot change them; the verifier runs them as-is |
 | verification result | `pass` / `fix` / `needs_human`, recorded by the Verifier |
-| routing group | A Magpie model-group reference (`group/<id>`, `auto/<model>` or a group name) usable in the Lead/Worker slots — keep weave itself out of groups you use as routes |
+| routing group | A Magpie model-group reference (`group/<id>`, `auto/<model>` or a group name) usable in the Lead/Worker slots — keep swarm itself out of groups you use as routes |
 
 ## The Swarm workflow (technical details)
 
@@ -110,7 +114,7 @@ independent-verification semantics into a provider plugin, using the client
 tool face in place of its worktree/subprocess capabilities:
 
 - Coordinator (`swarm_spawn`/`swarm_wait`/`swarm_post`/`swarm_read`/
-  `swarm_verify`/`swarm_finish`/`fusion_read_state` + read-only client tools)
+  `swarm_verify`/`swarm_finish`/`swarm_read_state` + read-only client tools)
   spawns named workers with frozen briefs, `allowedPaths`, `checks` and
   `dependsOn` DAG validation; waves run up to `maxWorkers` concurrently with a
   path gate rejecting out-of-scope writes (three consecutive rejections fuse the
@@ -137,28 +141,28 @@ tool face in place of its worktree/subprocess capabilities:
 ## Install (Magpie plugin)
 
 The repository root `package.json` is the Magpie plugin package (`main` points
-to `gateway/plugin/index.mjs`; the `magpie` manifest is named `Weave`):
+to `gateway/plugin/index.mjs`; the `magpie` manifest is named `Swarm`):
 
 ```bash
 # 1. Install into Magpie (the GitHub repo; Bun puts it into ~/.config/magpie/plugins)
-magpie plugin add github:lwj19959632901-alt/magpie-weave
+magpie plugin add github:lwj19959632901-alt/magpie-swarm
 
 # 2. Log in once (even the keyless method needs an account entry)
-magpie plugin login weave
-# or in the Magpie UI: Weave -> "Local Weave (no key needed)"
+magpie plugin login swarm
+# or in the Magpie UI: Swarm -> "Local Swarm (no key needed)"
 
 # 3. Restart Magpie once; mode edits after that need no restart
 ```
 
-After installing, once Swarm is configured and enabled in the Weave
-panel, `curl http://127.0.0.1:3425/v1/models | grep weave` should
-list `"id":"weave/swarm"` (only this one call id exists; only configured and
+After installing, once Swarm is configured and enabled in the Swarm
+panel, `curl http://127.0.0.1:3425/v1/models | grep swarm` should
+list `"id":"swarm/swarm"` (only this one call id exists; only configured and
 enabled modes register). Full documentation (Chinese) lives in
 [README.md](README.md) and [gateway/plugin/README.md](gateway/plugin/README.md).
 
 ## Configuration (options)
 
-Configuration lives only in Magpie's Weave plugin option `options.pairs` (the
+Configuration lives only in Magpie's Swarm plugin option `options.pairs` (the
 combo-table array): the panel saves through the native `options.set`, and the
 host reloads the plugin and refreshes the model list on its own — no restart,
 no "refresh models" click. The 0.22 `~/.magpie-fusion/pairs.json`,
@@ -199,14 +203,15 @@ example data):
   their Fusion lanes are deleted too — only the 180 s fuse and the no-op tool
   ceilings remain); hand-edited ones are ignored.
 - A non-empty `workflowOptions.verifierModel` must be a routable model
-  ref that does not point at `weave` itself.
+  ref that does not point at `swarm` itself (the legacy `weave`/`fusion`
+  segments are refused too).
 - The workflow and the normalized options are part of the engine cache key,
   so a change takes effect on the next request while in-flight requests drain
   on the old engine. Model display names use the workflow prefix
   (`Swarm · lead+worker`, collapsing to `Swarm · lead` when both roles are the
   same model); only configured and enabled modes register models.
 
-**Usage (the Weave panel, provider editor)**: the single-column Swarm ledger —
+**Usage (the Swarm panel, provider editor)**: the single-column Swarm ledger —
 click a cell to pick a model (one roaming native `<select>` for the whole page;
 when the model catalog is not generated yet the cell becomes a text field so
 you can type a `provider/model` or group name), "Apply" in the column head
@@ -226,8 +231,9 @@ its own mistakes pass; a stronger model is a good pick). Short tasks and tightly
 coupled coding do not need a Swarm: the splitting, board and arbitration overhead
 does not pay for itself there — a plain model is enough.
 
-The self-loop sentinel refuses `weave/...`, bare `weave`, legacy `fusion/...`
-and bare `fusion` (including `:<effort>`/`[1m]` suffixes) for `lead`/`worker`
+The self-loop sentinel refuses `swarm/...`, bare `swarm`, legacy `weave/...`,
+bare `weave`, legacy `fusion/...` and bare `fusion` (including `:<effort>`/`[1m]`
+suffixes) for `lead`/`worker`
 and `verifierModel`, both at construction and before every outbound
 HTTP write. Outbound calls follow the host's `MAGPIE_ADDR` (default
 `http://127.0.0.1:3425`) over `node:http`.
@@ -238,6 +244,10 @@ HTTP write. Outbound calls follow the host's `MAGPIE_ADDR` (default
 node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
+
+Measured for 0.27.0 (2026-12-23): after the unified Swarm naming (Fusion/Weave
+leftovers cleaned up), all four gates are green — engine/workflow layer `299/299`, plugin layer `159/159`,
+visual `40/40`, `git diff --check` clean.
 
 Measured for 0.26.2 (2026-12-23): after removing the Fusion leftover constants
 and dead code, the engine/workflow layer passes `299/299` (14 dead-code tests
@@ -332,6 +342,66 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.27.0 Unified naming: Fusion/Weave leftovers all become Swarm (2026-12-23)
+
+- **Public identity**: repo/package name `magpie-weave` → `magpie-swarm` (the
+  GitHub repo is renamed and the old URL redirects; install command
+  `magpie plugin add github:lwj19959632901-alt/magpie-swarm`); plugin display
+  name Weave → Swarm (Chinese: Swarm（蜂群）); provider id `weave` → `swarm`;
+  the single call id `weave/swarm` → `swarm/swarm` (provider `swarm` + the
+  single workflow `swarm`); unreachable sentinel `http://127.0.0.1:1/weave` →
+  `http://127.0.0.1:1/swarm`; error code `weave_mode_not_configured` →
+  `swarm_mode_not_configured`; auth-method label "Local Weave (no key needed)"
+  → "Local Swarm (no key needed)"; the provider `website` URL now points at
+  `https://github.com/lwj19959632901-alt/magpie-swarm`.
+- **Code symbols**: `FusionError`/`fusionError` → `SwarmError`/`swarmError`,
+  `fusionCallerError` → `swarmCallerError`, `createFusionEngine` →
+  `createSwarmEngine`, `FusionPlugin` → `SwarmPlugin`, `fusionDataDir` →
+  `swarmDataDir`, `PAIRS_DIRNAME` → `SWARM_DATA_DIRNAME`; log prefixes
+  `[fusion]`/`[fusion-plugin]`/`[fusion-gateway]` →
+  `[swarm]`/`[swarm-plugin]`/`[swarm-gateway]`, SQLite savepoint prefix
+  `fusion_sp_` → `swarm_sp_`.
+- **Data directory and SQLite**: `~/.magpie-fusion/` → `~/.magpie-swarm/`,
+  `gateway-fusion.db` → `gateway-swarm.db`. Hard rename, no migration, the old
+  directory is never read (the old `~/.magpie-fusion/` is left as-is and is not
+  moved automatically).
+- **Environment variables**: `FUSION_MAGPIE_DATA_DIR` → `SWARM_MAGPIE_DATA_DIR`,
+  `FUSION_GATEWAY_DB` → `SWARM_GATEWAY_DB`, `FUSION_RETENTION_DAYS` →
+  `SWARM_RETENTION_DAYS`, `FUSION_GATEWAY_WORKER` → `SWARM_GATEWAY_WORKER`,
+  `FUSION_GATEWAY_WORKER_TOOLS` → `SWARM_GATEWAY_WORKER_TOOLS`.
+- **Model-visible internal tool names**: `fusion_submit_result` →
+  `swarm_submit_result`, `fusion_read_state` → `swarm_read_state`,
+  `fusion_submit_verification` → `swarm_submit_verification`; `fusion_delegate` /
+  `fusion_takeover` / `fusion_finish_direct` were removed with Fusion/Advisor in
+  0.26.0 and are no longer part of the internal tool face.
+- **Protocol headers**: `x-fusion-client` → `x-swarm-client`, `x-fusion-dialect`
+  → `x-swarm-dialect`, `x-fusion-session` → `x-swarm-session`.
+- **IDs and defaults**: `msg_fusion_*` → `msg_swarm_*`,
+  `toolu_fusion{w,l,v,s}_` → `toolu_swarm{w,l,v,s}_`, `chatcmpl-fusion` →
+  `chatcmpl-swarm`, `resp_fusion` → `resp_swarm`; the default error text
+  "Fusion 内部错误" → "Swarm 内部错误".
+- **Generated globals**: `MAGPIE_FUSION_MODELS` → `MAGPIE_SWARM_MODELS`,
+  `MAGPIE_FUSION_RECEIPT_<MODE>` → `MAGPIE_SWARM_RECEIPT_<MODE>`.
+- **Repo metadata and license**: the GitHub About description becomes the Swarm
+  description and the topics include `swarm`, `multi-agent`, `coordinator`, etc.
+  with no `fusion` (the repo is renamed `magpie-swarm`); the LICENSE copyright
+  holder changes from `magpie-fusion contributors` to `magpie-swarm contributors`
+  (the third-party attribution appendix stays as-is); the `.gitignore` comments
+  say Swarm (ignore rules unchanged, legacy `pairs.js` stays ignored).
+- **Legacy boundary kept**: the self-route refusal covers current `swarm` plus
+  legacy `weave` and `fusion` (provider segments and bare names, with suffixes);
+  `normalizePairId` strips `swarm/` and the legacy `weave/`/`fusion/` prefixes;
+  retired call ids `weave/fusion`, `weave/advisor` (and the rest) still return
+  400; the old `weave/swarm` is no longer registered, so clients must re-select
+  `swarm/swarm`; existing `magpie-weave` installs must be reinstalled from the
+  new repo as `magpie-swarm`, log in to `swarm` again, and re-enter the pair in
+  the panel (plugin options do not migrate with the package/provider-id rename);
+  the upstream `dsh-model-fusion` attribution
+  (`gateway/UPSTREAM.md`) and the Fusion/Weave/Advisor narration and old names
+  in historical changelog entries stay unchanged.
+- **Verification**: see the 0.27.0 measurement under Tests (all four gates green:
+  299/159/40/40).
 
 ### 0.26.2 Cleanup of Fusion leftovers: step-budget/cooldown/context-aging constants and dead code (2026-12-23)
 

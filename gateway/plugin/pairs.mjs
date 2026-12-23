@@ -11,7 +11,7 @@
 // are all GONE — none of them is read, written or fallen back to (verified at
 // the break: no user configuration needed preserving).
 //
-// Weave serves exactly one call id — weave/swarm — and the model id IS the
+// Swarm serves exactly one call id — swarm/swarm — and the model id IS the
 // workflow name (users cannot edit ids). Only a mode that is both configured
 // (has a lead) and enabled is registered with Magpie and served; a request for
 // an unconfigured, disabled or unknown id gets an explicit error, never a
@@ -37,10 +37,10 @@
 // follow. The engine's `worker || lead` fallback (index.mjs) makes both
 // shapes behave the same.
 //
-// 🔴 self-loop: a pair whose lead/worker provider segment is "weave" (or the
-// legacy "fusion") would route the outbound call straight back into this
-// plugin, so those entries are refused (routes.mjs refuses them again at
-// request time).
+// 🔴 self-loop: a pair whose lead/worker provider segment is "swarm" (or the
+// legacy "weave" 0.21-0.26 / "fusion" pre-0.21) would route the outbound call
+// straight back into this plugin, so those entries are refused (routes.mjs
+// refuses them again at request time).
 //
 // Model refs: a lead/worker may be a fully-qualified `provider/model` id, a
 // routing-group ref (`group/<id>` / `auto/<model>`), or a bare name/id
@@ -59,10 +59,10 @@
 import os from "node:os";
 import path from "node:path";
 
-export const PAIRS_DIRNAME = ".magpie-fusion";
+export const SWARM_DATA_DIRNAME = ".magpie-swarm";
 /** The plugin's data directory under `home` (engine store; pairs no longer live here). */
-export function fusionDataDir(home) {
-  return path.join(home, PAIRS_DIRNAME);
+export function swarmDataDir(home) {
+  return path.join(home, SWARM_DATA_DIRNAME);
 }
 
 /**
@@ -70,10 +70,16 @@ export function fusionDataDir(home) {
  * stricter: the id must equal its workflow name.
  */
 export const PAIR_ID_PATTERN = /^[A-Za-z0-9._-]{1,40}$/;
-export const WEAVE_PROVIDER_SEGMENT = "weave";
+export const SWARM_PROVIDER_SEGMENT = "swarm";
+/** 0.21-0.26 provider id; still refused as a self-route so old configs cannot loop. */
+export const LEGACY_WEAVE_PROVIDER_SEGMENT = "weave";
 /** Pre-0.21.0 provider id; still refused as a self-route so old configs cannot loop. */
 export const LEGACY_PROVIDER_SEGMENT = "fusion";
-const SELF_PROVIDER_SEGMENTS = Object.freeze([WEAVE_PROVIDER_SEGMENT, LEGACY_PROVIDER_SEGMENT]);
+const SELF_PROVIDER_SEGMENTS = Object.freeze([
+  SWARM_PROVIDER_SEGMENT,
+  LEGACY_WEAVE_PROVIDER_SEGMENT,
+  LEGACY_PROVIDER_SEGMENT,
+]);
 /** Catalog provider prefixes Magpie gives routing-group entries. */
 export const ROUTING_GROUP_PROVIDERS = Object.freeze(["group", "auto"]);
 /** The lead-call fuse: 180 s — 120 s would cut healthy slow reasoners mid-turn. */
@@ -109,7 +115,7 @@ export const WORKFLOW_OPTION_SPECS = Object.freeze({
 
 /**
  * The provider segment of a model id: text before the first "/". An id without
- * a slash is its own segment, so "weave" alone is refused like "weave/auto".
+ * a slash is its own segment, so "swarm" alone is refused like "swarm/auto".
  */
 export function providerSegment(modelId) {
   const raw = String(modelId ?? "").trim();
@@ -185,12 +191,12 @@ function groupSlug(value) {
 }
 
 /**
- * True when a ref routes back to this plugin's provider: a "weave/..."
- * provider segment (or the pre-0.21.0 legacy "fusion/..."), or the bare
- * provider name (including a bare ref carrying the :<effort>/[1m] suffix
+ * True when a ref routes back to this plugin's provider: a "swarm/..."
+ * provider segment (or legacy "weave/..." / pre-0.21.0 "fusion/..."), or the
+ * bare provider name (including a bare ref carrying the :<effort>/[1m] suffix
  * Magpie strips before provider lookup).
  */
-export function isWeaveSelfRef(modelId) {
+export function isSwarmSelfRef(modelId) {
   if (typeof modelId !== "string") return false;
   const raw = modelId.trim();
   if (!raw) return false;
@@ -199,9 +205,9 @@ export function isWeaveSelfRef(modelId) {
 }
 
 /**
- * A requested model id as the mode key: trimmed, with one leading "weave/"
- * provider prefix (or the pre-0.21.0 legacy "fusion/" prefix) stripped. No
- * suffix stripping here on purpose: Magpie removes :<effort> and [1m] marks
+ * A requested model id as the mode key: trimmed, with one leading "swarm/"
+ * provider prefix (or legacy "weave/" / pre-0.21.0 "fusion/" prefix) stripped.
+ * No suffix stripping here on purpose: Magpie removes :<effort> and [1m] marks
  * before the plugin ever sees the id (measured 2026-12-21), so normalizePairId
  * must not invent a second stripper. The retired pre-0.22.0 "auto" call id is
  * NOT aliased to fusion: it refuses as unknown, so a stale client gets an
@@ -209,7 +215,7 @@ export function isWeaveSelfRef(modelId) {
  */
 export function normalizePairId(modelId) {
   const raw = String(modelId ?? "").trim();
-  return raw.replace(/^(?:weave|fusion)\//i, "").trim();
+  return raw.replace(/^(?:swarm|weave|fusion)\//i, "").trim();
 }
 
 /**
@@ -302,8 +308,8 @@ export function normalizeWorkflowOptions(workflow, raw, { log } = {}) {
         emit(`pairs: ${wf} workflowOptions.${key} ${candidate} 不是 provider/model 或路由组名形式，已忽略`);
         continue;
       }
-      if (isWeaveSelfRef(candidate)) {
-        emit(`pairs: ${wf} workflowOptions.${key} 不能指向 weave 自身，已忽略`);
+      if (isSwarmSelfRef(candidate)) {
+        emit(`pairs: ${wf} workflowOptions.${key} 不能指向 swarm 自身，已忽略`);
         continue;
       }
       out[key] = candidate;
@@ -416,12 +422,12 @@ export function resolveMaxContext(pair, { catalog } = {}) {
 }
 
 /**
- * The advertised INPUT modalities of a weave model, derived from the data
+ * The advertised INPUT modalities of a swarm model, derived from the data
  * path: the client's content all flows to the Coordinator (Lead slot), so
  * the declaration is exactly the PRIMARY Lead's input modalities
  * (["text"] when unknown). Since 0.26.1 there is no image-forwarding lane
- * (the Fusion Lead->Worker parking lived in the removed coordinator.mjs and
- * Swarm workers only receive text briefs), so the Worker's modality never
+ * (the removed legacy Lead->Worker parking lived in the removed coordinator.mjs
+ * and Swarm workers only receive text briefs), so the Worker's modality never
  * augments the declaration — advertising an image intake the engine cannot
  * route would invite clients to send images to a text-only Coordinator.
  */
@@ -454,8 +460,8 @@ export function validatePair(raw, { log } = {}) {
   if (!worker) return { error: `${id}: worker 必须是非空模型 id` };
   if (!isRoutableModelId(lead)) return { error: `${id}: lead ${lead} 不是 provider/model 或路由组名形式（如 dumate/kimi-k31、opus-anywhere）` };
   if (!isRoutableModelId(worker)) return { error: `${id}: worker ${worker} 不是 provider/model 或路由组名形式（如 workbuddy/hy4flash、opus-anywhere）` };
-  if (isWeaveSelfRef(lead) || isWeaveSelfRef(worker)) {
-    return { error: `${id}: lead/worker 不能指向 weave 自身` };
+  if (isSwarmSelfRef(lead) || isSwarmSelfRef(worker)) {
+    return { error: `${id}: lead/worker 不能指向 swarm 自身` };
   }
   let workflow = DEFAULT_WORKFLOW;
   if (raw.workflow !== undefined && raw.workflow !== null && !(typeof raw.workflow === "string" && raw.workflow.trim() === "")) {
@@ -482,8 +488,8 @@ export function validatePair(raw, { log } = {}) {
       if (verifier && !isRoutableModelId(verifier)) {
         return { error: `${id}: workflowOptions.verifierModel ${verifier} 不是 provider/model 或路由组名形式` };
       }
-      if (verifier && isWeaveSelfRef(verifier)) {
-        return { error: `${id}: workflowOptions.verifierModel 不能指向 weave 自身` };
+      if (verifier && isSwarmSelfRef(verifier)) {
+        return { error: `${id}: workflowOptions.verifierModel 不能指向 swarm 自身` };
       }
     }
     const options = normalizeWorkflowOptions(workflow, raw.workflowOptions, { log: emit });
@@ -591,13 +597,13 @@ export function servedPairs(pairs) {
 export function loadPairs({ pairs, log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   if (!Array.isArray(pairs)) {
-    emit("pairs: options 中没有组合；weave/swarm 未配置（0.23 起旧 pairs.json 不再读取）");
+    emit("pairs: options 中没有组合；swarm/swarm 未配置（0.23 起旧 pairs.json 不再读取）");
     return { pairs: [] };
   }
   const sanitized = sanitizePairs(pairs, { log: emit });
   const filtered = strictSwarmFilter(sanitized, { log: emit });
   if (filtered.length === 0 && sanitized.length === 0 && pairs.length === 0) {
-    emit("pairs: options 中没有组合；weave/swarm 未配置（0.23 起旧 pairs.json 不再读取）");
+    emit("pairs: options 中没有组合；swarm/swarm 未配置（0.23 起旧 pairs.json 不再读取）");
   }
   return { pairs: filtered };
 }
@@ -633,7 +639,7 @@ export function resolveLeadTimeoutMs() {
 /**
  * The pair's Lead tool ceiling: always null (no ceiling) — 0.23.0 removed the
  * per-pair leadTools field, so the Lead keeps every non-write, non-internal
- * client tool and the five fusion tools are appended outside the face.
+ * client tool and the Swarm internal tools are appended outside the face.
  */
 export function resolveLeadTools() {
   return null;
@@ -646,9 +652,9 @@ export function resolveLeadTools() {
  * writing role).
  *
  * 🔴 Named resolvePairWorkerTools on purpose: gateway/worker.mjs already
- * exports an env-based resolveWorkerTools (re-exported by coordinator.mjs),
- * and both resolve to null — a wrong import between the two would be silent,
- * so the names must not be interchangeable.
+ * exports an env-based resolveWorkerTools (re-exported by the removed
+ * coordinator.mjs), and both resolve to null — a wrong import between the two
+ * would be silent, so the names must not be interchangeable.
  */
 export function resolvePairWorkerTools() {
   return null;
@@ -662,8 +668,8 @@ export function resolvePairWorkerTools() {
  * index.mjs keys its engine Map on this string. options.routes accepts a
  * resolveLeadRoutes result already computed by the caller, so a request does
  * not resolve the list twice. (0.26.1: the imageForward flag left the key;
- * 0.26.2: the historical Fusion lead step/cooldown/context-budget constants
- * left the key with their removed Fusion lanes.)
+ * 0.26.2: the historical lead step/cooldown/context-budget constants left the
+ * key with their removed legacy lanes.)
  */
 export function engineCacheKey(pair, { log, routes } = {}) {
   const list = Array.isArray(routes) ? routes : resolveLeadRoutes(pair, { log });
@@ -680,9 +686,9 @@ export function engineCacheKey(pair, { log, routes } = {}) {
  * index.mjs maps it to a plain 400 with x-should-retry: false — no failover,
  * no model bench.
  */
-export const MODE_ERROR_CODE = "weave_mode_not_configured";
+export const MODE_ERROR_CODE = "swarm_mode_not_configured";
 
-/** A weave_mode_not_configured Error: refusal kind + user-facing message. */
+/** A swarm_mode_not_configured Error: refusal kind + user-facing message. */
 function modeError(kind, message) {
   const error = new Error(message);
   error.code = MODE_ERROR_CODE;
@@ -711,7 +717,7 @@ export function resolveModePair(pairs, requestedId) {
         pair: null,
         error: modeError(
           "disabled",
-          `Weave 的 ${wanted} 模式已停用（调用 id weave/${wanted}）。已配置的调用 id：${configured}。请在 Weave 面板启用后再试。`,
+          `Swarm 的 ${wanted} 模式已停用（调用 id swarm/${wanted}）。已配置的调用 id：${configured}。请在 Swarm 面板启用后再试。`,
         ),
       };
     }
@@ -719,7 +725,7 @@ export function resolveModePair(pairs, requestedId) {
       pair: null,
       error: modeError(
         "unconfigured",
-        `Weave 的 ${wanted} 模式还没有配置（调用 id weave/${wanted}）。已配置的调用 id：${configured}。请在 Weave 面板配置后再试；0.23 起配置只保存在 Magpie 的 Weave 插件选项里，旧 pairs.json 与旧选项键不再读取。`,
+        `Swarm 的 ${wanted} 模式还没有配置（调用 id swarm/${wanted}）。已配置的调用 id：${configured}。请在 Swarm 面板配置后再试；0.23 起配置只保存在 Magpie 的 Swarm 插件选项里，旧 pairs.json 与旧选项键不再读取。`,
       ),
     };
   }
@@ -727,7 +733,7 @@ export function resolveModePair(pairs, requestedId) {
     pair: null,
     error: modeError(
       "unknown",
-      `Weave 只有 weave/swarm 一个调用 id，请求里的 id 不是它。已配置的调用 id：${configured}。`,
+      `Swarm 只有 swarm/swarm 一个调用 id，请求里的 id 不是它。已配置的调用 id：${configured}。`,
     ),
   };
 }

@@ -2,35 +2,27 @@
 // coordinator (0.26.0 dropped Fusion and Advisor; only Swarm remains).
 //
 // Contents:
-//   * gateway-internal tool names (the legacy fusion_* protocol names stay:
-//     they are wire/data names) and their MCP-alias-tolerant classifier;
+//   * the gateway-internal Swarm tool names (submit, read-state,
+//     verification-submit) and their MCP-alias-tolerant classifier;
 //   * write/shell classification and the Lead / Worker tool-face filters;
 //   * the requirement-quote and check-list normalizers used by swarm_spawn.
 
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 import { READ_STATE_TOOL, SUBMIT_TOOL, VERIFICATION_SUBMIT_TOOL } from "./worker.mjs";
 
-export const FUSION_TOOL_DELEGATE = "fusion_delegate";
-export const FUSION_TOOL_SUBMIT = SUBMIT_TOOL;
-export const FUSION_TOOL_READ_STATE = READ_STATE_TOOL;
-export const FUSION_TOOL_TAKEOVER = "fusion_takeover";
-export const FUSION_TOOL_FINISH = "fusion_finish_direct";
-
 /** Internal tool names that must never be forwarded to the client. */
-export const FUSION_TOOL_NAMES = Object.freeze([
-  FUSION_TOOL_DELEGATE,
-  FUSION_TOOL_SUBMIT,
-  FUSION_TOOL_READ_STATE,
-  FUSION_TOOL_TAKEOVER,
-  FUSION_TOOL_FINISH,
+export const INTERNAL_TOOL_NAMES = Object.freeze([
+  SUBMIT_TOOL,
+  READ_STATE_TOOL,
+  VERIFICATION_SUBMIT_TOOL,
 ]);
 
 /**
- * Gateway-internal tool names: the five legacy fusion names plus the verifier's
- * submission tool. MCP clients expose every MCP tool as
+ * Gateway-internal tool names: the Swarm submit, read-state and verifier
+ * submission tools. MCP clients expose every MCP tool as
  * mcp__<server>__<name>, so an MCP-aliased twin is classified the same way.
  */
-const GATEWAY_INTERNAL_TOOL_NAMES = Object.freeze([...FUSION_TOOL_NAMES, VERIFICATION_SUBMIT_TOOL]);
+const GATEWAY_INTERNAL_TOOL_NAMES = INTERNAL_TOOL_NAMES;
 
 /** The bare tool name behind an MCP alias (mcp__<server>__<tool> -> <tool>). */
 function mcpToolTail(text) {
@@ -48,7 +40,7 @@ export function isGatewayInternalTool(name) {
 
 /** The read-only state tool definition appended to Worker / Verifier faces. */
 export const READ_STATE_TOOL_DEF = Object.freeze({
-  name: FUSION_TOOL_READ_STATE,
+  name: READ_STATE_TOOL,
   description: "只读读取当前任务状态（工单、报告、返工轮数、Worker 调用）。压缩上下文后或不确定时再读。",
   input_schema: { type: "object", properties: {} },
 });
@@ -139,14 +131,14 @@ export function normalizeRequirements(raw, { required = false } = {}) {
   const list = [...new Set((Array.isArray(raw) ? raw : []).map((item) => String(item ?? "").trim()).filter(Boolean))];
   if (!list.length) {
     if (!required) return [];
-    throw fusionError(
+    throw swarmError(
       "requirements_missing",
       "requirements 需要逐字引用用户的硬性要求（1-20 条用户原话：必需行为、名字、字符串、格式、验收标准）",
     );
   }
   const bad = list.find((text) => text.length < 4 || text.length > 600);
   if (list.length > 20 || bad !== undefined) {
-    throw fusionError("requirements_invalid", "requirements 必须是 1-20 条、每条 4-600 字符的引用", {
+    throw swarmError("requirements_invalid", "requirements 必须是 1-20 条、每条 4-600 字符的引用", {
       count: list.length,
       badLength: bad === undefined ? null : bad.length,
     });
@@ -159,7 +151,7 @@ export function assertRequirementQuotes(requirements, texts) {
   const haystack = normalizeQuote((Array.isArray(texts) ? texts : []).join("\n"));
   const missing = (Array.isArray(requirements) ? requirements : []).filter((text) => !haystack.includes(normalizeQuote(text)));
   if (missing.length) {
-    throw fusionError(
+    throw swarmError(
       "requirements_mismatch",
       `requirements 必须是用户原话的逐字引用；以下内容没有在用户消息中逐字出现：${JSON.stringify(missing.slice(0, 3))}。` +
         "请照抄原文（空白可以不同，其他必须一致）；你自己的解读写进 brief 或 constraints。",

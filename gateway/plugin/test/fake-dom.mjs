@@ -1,4 +1,4 @@
-// A fake DOM + Magpie bridge for the 0.23 Weave panel tests (panel.js runs in
+// A fake DOM + Magpie bridge for the 0.23 Swarm panel tests (panel.js runs in
 // a node:vm context against this). Unlike the 0.22 harness this builds only
 // the panel.html static skeleton (#app/#banner/#hint/#status/#park): the
 // whole ledger is panel-built through createElement, so the harness must
@@ -294,7 +294,7 @@ function buildSkeleton(env) {
     if (parent) parent.appendChild(created);
     return created;
   };
-  const app = el("main", { id: "app", className: "wrap", attrs: { lang: "zh-CN", "aria-label": "Weave 模式" } });
+  const app = el("main", { id: "app", className: "wrap", attrs: { lang: "zh-CN", "aria-label": "Swarm 模式" } });
   el("div", { id: "banner", hidden: true }, app);
   el("p", { id: "hint", className: "hint", hidden: true }, app);
   el("p", { id: "status", attrs: { role: "status", "aria-live": "polite" } }, app);
@@ -312,7 +312,7 @@ function buildSkeleton(env) {
  * Date.now for cooldown assertions.
  */
 export function runPanel({
-  provider = { id: "weave", name: "Weave" },
+  provider = { id: "swarm", name: "Swarm" },
   options = {},
   models,
   receipts,
@@ -417,7 +417,7 @@ export function runPanel({
           const data = receipts && Object.prototype.hasOwnProperty.call(receipts, mode) ? receipts[mode] : undefined;
           Promise.resolve().then(() => {
             if (data !== undefined && data !== null) {
-              sandbox[`MAGPIE_FUSION_RECEIPT_${mode.toUpperCase()}`] = data;
+              sandbox[`MAGPIE_SWARM_RECEIPT_${mode.toUpperCase()}`] = data;
               if (typeof child.onload === "function") child.onload();
             } else if (typeof child.onerror === "function") {
               child.onerror(new Error("404"));
@@ -427,7 +427,7 @@ export function runPanel({
           Promise.resolve().then(() => scriptLoader(child, sandbox));
         } else if (models !== undefined && models !== null) {
           Promise.resolve().then(() => {
-            sandbox.MAGPIE_FUSION_MODELS = models;
+            sandbox.MAGPIE_SWARM_MODELS = models;
             if (typeof child.onload === "function") child.onload();
           });
         } else {

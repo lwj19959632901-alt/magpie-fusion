@@ -383,7 +383,7 @@ test("baseline swarm waiting: the 400 sentence is the exact Swarm wording", asyn
 test("baseline swarm step limit: user text is the shared sentence, the transcript hint is Swarm-only, the event reason is coordinator_step_limit", async () => {
   // Pins the 0.23.3 dual channel: the USER-visible text is the shared plain
   // sentence (no orchestration vocabulary), while the coordinator transcript
-  // gets the Swarm-flavoured [提示] block (fusion_read_state 或 swarm_read /
+  // gets the Swarm-flavoured [提示] block (swarm_read_state 或 swarm_read /
   // 工作流配置), and task/paused carries reason coordinator_step_limit.
   let call = 0;
   const callLlm = async (request) => {
@@ -415,7 +415,7 @@ test("baseline swarm step limit: user text is the shared sentence, the transcrip
     const hint = blocks.find((block) => block.type === "text" && String(block.text).startsWith("[提示]"));
     assert.ok(hint, "the transcript carries the [提示] hint block");
     assert.match(hint.text, /\[提示\] 本轮 Coordinator 内部循环达到 2 步上限，已暂停。/);
-    assert.ok(hint.text.includes("fusion_read_state 或 swarm_read"), "the Swarm hint names both read tools");
+    assert.ok(hint.text.includes("swarm_read_state 或 swarm_read"), "the Swarm hint names both read tools");
     assert.ok(hint.text.includes("工作流配置"), "the Swarm hint says 工作流配置");
     assert.equal(hint.text.includes("组合配置"), false, "the Fusion wording must not leak into Swarm");
     // Event channel: task/paused with the Swarm reason string.

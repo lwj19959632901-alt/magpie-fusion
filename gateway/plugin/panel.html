@@ -1,6 +1,6 @@
 <!doctype html>
-<!-- Weave mode panel (0.23): one three-column ledger — a column per fixed
-     mode (Fusion / Swarm / Advisor), rows for the call id, the two roles, the
+<!-- Swarm mode panel (0.23; Swarm-only since 0.26.0): a ledger for the one fixed
+     mode (Swarm), with rows for the call id, the two roles, the
      two options, the state and the column remark. Exactly ONE roaming native
      <select> covers the cell under the pointer or focus; the user's own click
      or Alt+Down/F4/Space opens its native list. Saving is explicit per column
@@ -99,7 +99,7 @@ tr.r-nt[hidden]{display:none}
   background:var(--accent);vertical-align:middle}
 /* a stopped or cleared column: struck, but kept at fg-2 (>= 6.3:1 on every card) */
 .off .m:not(.ditto):not(.na),.off .cid .t{text-decoration:line-through;text-decoration-thickness:1px;color:var(--fg-2)}
-/* a hand-typed id that is not provider/model (or points at weave itself) */
+/* a hand-typed id that is not provider/model (or points at swarm itself) */
 .bad>.box>.v{box-shadow:inset 3px 0 0 var(--red)}
 .bad .pv{color:var(--fg)}
 .stx{display:block;padding:7px 8px 8px;font-size:12px;line-height:1.35;color:var(--sec)}
@@ -168,7 +168,7 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 </style>
 </head>
 <body>
-<main class="wrap" id="app" lang="zh-CN" aria-label="Weave 模式">
+<main class="wrap" id="app" lang="zh-CN" aria-label="Swarm 模式">
   <div id="banner" hidden></div>
   <p class="hint" id="hint" hidden></p>
   <p id="status" role="status" aria-live="polite"></p>

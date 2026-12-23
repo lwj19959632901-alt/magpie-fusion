@@ -1,5 +1,5 @@
 // Magpie plugin engine tests: the self-produced Anthropic SSE envelope (ping
-// first), non-stream JSON, the fusion self-loop refusals (lead, worker,
+// first), non-stream JSON, the swarm self-loop refusals (lead, worker,
 // runtime) and abort propagation through the LLM call and the session bridge.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -8,14 +8,14 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { createFusionEngine } from "../gateway/plugin/engine.mjs";
-import { assertNotWeaveRoute, assertOutboundRoute, resolveMagpieRoute } from "../gateway/plugin/routes.mjs";
+import { createSwarmEngine } from "../gateway/plugin/engine.mjs";
+import { assertNotSwarmRoute, assertOutboundRoute, resolveMagpieRoute } from "../gateway/plugin/routes.mjs";
 import { createGatewayStore } from "../gateway/store.mjs";
 
 const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
 
-function textLlm(text = "hello from fusion") {
+function textLlm(text = "hello from swarm") {
   const calls = [];
   const fn = async (request) => {
     calls.push(request);
@@ -36,7 +36,7 @@ function textLlm(text = "hello from fusion") {
 
 function engineWith(callLlm, extra = {}) {
   const store = createGatewayStore({ file: ":memory:" });
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModel: LEAD,
     workerModel: WORKER,
     store,
@@ -198,7 +198,7 @@ test("an orphaned tool_result degrades into a fresh turn instead of refusing the
 });
 
 test("an orphan turn whose only user message is filtered still gets the recovery hint", async () => {
-  // A tool_result for a toolu_fusionw_* id is dropped by sanitize (worker
+  // A tool_result for a toolu_swarmw_* id is dropped by sanitize (worker
   // commentary); when that was the ONLY user block, no user message survives
   // and the hint becomes a fresh user message on the Lead path.
   const llm = textLlm("只剩提示");
@@ -209,7 +209,7 @@ test("an orphan turn whose only user message is filtered still gets the recovery
         model: "auto",
         stream: false,
         messages: [
-          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_fusionw_dead", content: "x" }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_swarmw_dead", content: "x" }] },
         ],
       },
       sessionKey: "filtered-1",
@@ -259,41 +259,41 @@ test("a partial tool_result batch still refuses with the waiting 400", async () 
   }
 });
 
-test("self-loop: leadModel weave/auto is refused at construction", () => {
+test("self-loop: leadModel swarm/auto is refused at construction", () => {
   assert.throws(
     () =>
-      createFusionEngine({
-        leadModel: "weave/auto",
+      createSwarmEngine({
+        leadModel: "swarm/auto",
         store: createGatewayStore({ file: ":memory:" }),
         callLlm: textLlm(),
         log: () => {},
       }),
-    (err) => /lead\/worker 不能指向 weave 自身/.test(err.message) && err.code === "weave_self_route",
+    (err) => /lead\/worker 不能指向 swarm 自身/.test(err.message) && err.code === "swarm_self_route",
   );
 });
 
-test("self-loop: workerModel weave/auto is refused at construction", () => {
+test("self-loop: workerModel swarm/auto is refused at construction", () => {
   assert.throws(
     () =>
-      createFusionEngine({
+      createSwarmEngine({
         leadModel: LEAD,
-        workerModel: "weave/auto",
+        workerModel: "swarm/auto",
         store: createGatewayStore({ file: ":memory:" }),
         callLlm: textLlm(),
         log: () => {},
       }),
-    (err) => /lead\/worker 不能指向 weave 自身/.test(err.message) && err.code === "weave_self_route",
+    (err) => /lead\/worker 不能指向 swarm 自身/.test(err.message) && err.code === "swarm_self_route",
   );
 });
 
 test("self-loop: runtime assertion runs before every outbound HTTP write", () => {
   assert.throws(
-    () => assertOutboundRoute({ modelId: "weave/auto" }),
-    /lead\/worker 不能指向 weave 自身/,
+    () => assertOutboundRoute({ modelId: "swarm/auto" }),
+    /lead\/worker 不能指向 swarm 自身/,
   );
   assert.throws(
-    () => assertNotWeaveRoute("weave/auto", { role: "worker" }),
-    /lead\/worker 不能指向 weave 自身/,
+    () => assertNotSwarmRoute("swarm/auto", { role: "worker" }),
+    /lead\/worker 不能指向 swarm 自身/,
   );
   assert.doesNotThrow(() => assertOutboundRoute(resolveMagpieRoute(LEAD)));
 });
@@ -347,9 +347,9 @@ test("abort: signal aborts the in-flight LLM call and the pending session, not a
 });
 test("engine-created store disables local telemetry by default (opt-in telemetry:true writes usage)", async () => {
   const runTurn = async (extra = {}) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-engine-telemetry-"));
-    const dbFile = path.join(dir, "gateway-fusion.db");
-    const engine = createFusionEngine({
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-engine-telemetry-"));
+    const dbFile = path.join(dir, "gateway-swarm.db");
+    const engine = createSwarmEngine({
       leadModel: LEAD,
       workerModel: WORKER,
       dataDir: dir,

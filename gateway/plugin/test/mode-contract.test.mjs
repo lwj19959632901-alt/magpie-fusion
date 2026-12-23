@@ -2,7 +2,7 @@
 // unconfigured, disabled or unknown call id is an explicit 400 in the caller's
 // dialect — never a fallback to another combo — with x-should-retry: false and
 // no Retry-After, so Magpie passes it to the client without failover and
-// without benching the weave account (a 404 or a "model not found" wording
+// without benching the swarm account (a 404 or a "model not found" wording
 // would bench it: yetone/magpie@5674a65 internal/gateway/fallback.go:2809,2826).
 // The fixture seeds the plugin through the factory `options` argument — the
 // same object magpie.option() would return live (0.23: options.pairs is the
@@ -16,11 +16,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import FusionPlugin from "../index.mjs";
+import SwarmPlugin from "../index.mjs";
 import { MODE_ERROR_CODE } from "../pairs.mjs";
 
 async function makePlugin(t, pairs) {
-  const plugin = await FusionPlugin(
+  const plugin = await SwarmPlugin(
     {
       magpie: { log() {} },
       modelsCatalog: false,
@@ -38,21 +38,21 @@ const DISABLED_PAIRS = [{ id: "swarm", lead: "x/b", worker: "x/w", enabled: fals
 /** One refusal in each dialect: { dialect -> { status, headers, body } }. */
 async function refuseInAllDialects(fetch, model) {
   const out = {};
-  const anthropic = await fetch("http://127.0.0.1:1/weave/v1/messages", {
+  const anthropic = await fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   out.anthropic = { status: anthropic.status, headers: anthropic.headers, body: await anthropic.json() };
 
-  const openai = await fetch("http://127.0.0.1:1/weave/v1/messages", {
+  const openai = await fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-fusion-dialect": "openai" },
+    headers: { "content-type": "application/json", "x-swarm-dialect": "openai" },
     body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   out.openai = { status: openai.status, headers: openai.headers, body: await openai.json() };
 
-  const responses = await fetch("http://127.0.0.1:1/weave/v1/responses", {
+  const responses = await fetch("http://127.0.0.1:1/swarm/v1/responses", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ model, input: "hi" }),
@@ -92,7 +92,7 @@ test("contract: an unconfigured mode and a disabled mode refuse in every dialect
   const unconfigured = await refuseInAllDialects(empty.fetch, "swarm");
   for (const [dialect, refusal] of Object.entries(unconfigured)) {
     const message = assertContract(refusal, dialect);
-    assert.match(message, /swarm 模式还没有配置（调用 id weave\/swarm）/, dialect);
+    assert.match(message, /swarm 模式还没有配置（调用 id swarm\/swarm）/, dialect);
     assert.match(message, /已配置的调用 id：无/, dialect);
     assert.match(message, /旧 pairs\.json 与旧选项键不再读取/, dialect);
   }
@@ -101,7 +101,7 @@ test("contract: an unconfigured mode and a disabled mode refuse in every dialect
   const disabled = await refuseInAllDialects(fetch, "swarm");
   for (const [dialect, refusal] of Object.entries(disabled)) {
     const message = assertContract(refusal, dialect);
-    assert.match(message, /swarm 模式已停用（调用 id weave\/swarm）/, dialect);
+    assert.match(message, /swarm 模式已停用（调用 id swarm\/swarm）/, dialect);
     assert.match(message, /已配置的调用 id：无/, dialect);
   }
 });

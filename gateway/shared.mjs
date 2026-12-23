@@ -1,16 +1,18 @@
-// gateway/shared.mjs — the machinery the three workflow coordinators (Fusion:
-// coordinator.mjs, Swarm: swarm.mjs, Advisor: advisor.mjs) share byte-for-byte.
+// gateway/shared.mjs — the machinery the Swarm coordinator (swarm.mjs) shares
+// with the rest of the Swarm gateway.
 //
 // The 0.22 audit found the session / telemetry / serialization machinery
-// triplicated across the three files, and drift between the copies had
-// already produced one real bug ("Fusion 少中止控制"). This file is the merge
-// destination for the pieces that are identical today; anything that differs
-// per workflow stays in its own coordinator, so a real difference can never be
-// silently averaged away. Scope rule: pure helpers and per-engine factories
-// only — no module-level mutable state, no session maps, no store singletons.
-// Each coordinator's closure builds its own instances (createSwarmCoordinator
-// and friends call the factories once per engine), because the clock (the
-// options.now injection) and the per-session turn queue are engine-scoped.
+// triplicated across the three coordinators that existed then (Fusion, Swarm,
+// Advisor), and drift between the copies had already produced one real bug.
+// This file is the merge destination for the pieces that are identical today;
+// anything that differs per workflow stays in its own coordinator, so a real
+// difference can never be silently averaged away. Since 0.26.0 Swarm is the
+// only workflow; the legacy Fusion and Advisor coordinators are gone. Scope
+// rule: pure helpers and per-engine factories only — no module-level mutable
+// state, no session maps, no store singletons. Each engine's closure builds its
+// own instances (createSwarmCoordinator calls the factories once per engine),
+// because the clock (the options.now injection) and the per-session turn queue
+// are engine-scoped.
 
 import { deriveSessionKey } from "./session-bridge.mjs";
 
@@ -72,11 +74,11 @@ export function createRecordUsageBestEffort({ store, log }) {
 // ---------------------------------------------------------------------------
 // session machinery
 //
-// Only the pieces that are byte-identical across the three coordinators live
-// here. The clock stays the caller's nowMs (the options.now injection — never
-// a Date.now() default in shared code), and sweepSessions / ensureSession /
-// evictSession stay in each coordinator because their protection and eviction
-// semantics genuinely differ per workflow.
+// Only the pieces that are byte-identical across the coordinators live here.
+// The clock stays the caller's nowMs (the options.now injection — never a
+// Date.now() default in shared code), and sweepSessions / ensureSession /
+// evictSession stay in the Swarm coordinator because their protection and
+// eviction semantics belong to that workflow.
 // ---------------------------------------------------------------------------
 
 /** Promote one session to "most recently used" (LRU key + idle TTL anchor). */
@@ -130,7 +132,7 @@ export function createSessionAccessor({ sessions, sweepSessions, touchSession })
 /**
  * The one user-visible sentence for a step-limit pause (0.23.3 dual channel):
  * plain narration with no orchestration vocabulary. The per-workflow [提示]
- * transcript hint and the task/paused reason stay in each coordinator.
+ * transcript hint and the task/paused reason stay in the Swarm coordinator.
  */
 export const STEP_LIMIT_TEXT = "本轮处理在内部步骤达到上限后暂停，进度已保留；请继续对话以恢复。";
 
@@ -144,7 +146,7 @@ export const STEP_LIMIT_TEXT = "本轮处理在内部步骤达到上限后暂停
  * sessionKey has fully settled. Different sessions never wait for each other.
  * The chain entry is deleted once its last queued turn settles, so the map
  * stays bounded by the number of concurrently active sessions. The map is
- * created per engine (one factory call per coordinator closure): a module-level
+ * created per engine (one factory call per engine closure): a module-level
  * map would serialize the same sessionKey across different engines.
  */
 export function createSessionTurnQueue({ runTurn, abortResult }) {

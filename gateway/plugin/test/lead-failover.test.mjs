@@ -1,5 +1,5 @@
 // Lead-failover plugin tests (0.26.0 Swarm-only): the engine's effective route
-// list and fuse (createFusionEngine surface, the self-loop sentinel on
+// list and fuse (createSwarmEngine surface, the self-loop sentinel on
 // fallbacks), the per-pair engine cache keying on the RESOLVED route list and
 // the image-forwarding flag, and the engine-level REAL mapping — real
 // gateway/llm.mjs callMessages over an injected fetchImpl, proving that an
@@ -10,21 +10,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import FusionPlugin from "../index.mjs";
-import { createFusionEngine } from "../engine.mjs";
+import SwarmPlugin from "../index.mjs";
+import { createSwarmEngine } from "../engine.mjs";
 import { callMessages } from "../../llm.mjs";
 import { createGatewayStore } from "../../store.mjs";
 
-const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-lead-failover-data-"));
-const PREVIOUS_DATA_DIR = process.env.FUSION_MAGPIE_DATA_DIR;
+const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-lead-failover-data-"));
+const PREVIOUS_DATA_DIR = process.env.SWARM_MAGPIE_DATA_DIR;
 
 before(() => {
-  process.env.FUSION_MAGPIE_DATA_DIR = DATA_DIR;
+  process.env.SWARM_MAGPIE_DATA_DIR = DATA_DIR;
 });
 
 after(() => {
-  if (PREVIOUS_DATA_DIR === undefined) delete process.env.FUSION_MAGPIE_DATA_DIR;
-  else process.env.FUSION_MAGPIE_DATA_DIR = PREVIOUS_DATA_DIR;
+  if (PREVIOUS_DATA_DIR === undefined) delete process.env.SWARM_MAGPIE_DATA_DIR;
+  else process.env.SWARM_MAGPIE_DATA_DIR = PREVIOUS_DATA_DIR;
   try {
     fs.rmSync(DATA_DIR, { recursive: true, force: true });
   } catch {
@@ -33,7 +33,7 @@ after(() => {
 });
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-lead-failover-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-lead-failover-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -54,11 +54,11 @@ function waitFor(predicate, timeoutMs = 2000) {
   });
 }
 
-// ---- createFusionEngine surface ---------------------------------------------
+// ---- createSwarmEngine surface ---------------------------------------------
 
-test("createFusionEngine: the effective route list and the constant fuse reach the coordinator", () => {
+test("createSwarmEngine: the effective route list and the constant fuse reach the coordinator", () => {
   const store = memoryStore();
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModels: ["dumate/kimi-k31", "glm/glm-4.7", "mini/max-m1"],
     workerModel: "workbuddy/hy4flash",
     store,
@@ -79,9 +79,9 @@ test("createFusionEngine: the effective route list and the constant fuse reach t
   }
 });
 
-test("createFusionEngine: one leadModel means one route; the fuse is the 180 s constant", () => {
+test("createSwarmEngine: one leadModel means one route; the fuse is the 180 s constant", () => {
   const store = memoryStore();
-  const single = createFusionEngine({
+  const single = createSwarmEngine({
     leadModel: "dumate/kimi-k31",
     workerModel: "workbuddy/hy4flash",
     store,
@@ -98,23 +98,23 @@ test("createFusionEngine: one leadModel means one route; the fuse is the 180 s c
   }
 });
 
-test("createFusionEngine: a weave fallback is refused at construction (self-loop sentinel)", () => {
+test("createSwarmEngine: a swarm fallback is refused at construction (self-loop sentinel)", () => {
   assert.throws(
     () =>
-      createFusionEngine({
-        leadModels: ["dumate/kimi-k31", "weave/auto"],
+      createSwarmEngine({
+        leadModels: ["dumate/kimi-k31", "swarm/auto"],
         workerModel: "workbuddy/hy4flash",
         store: memoryStore(),
         callLlm: async () => ({ content: [] }),
         log: () => {},
       }),
-    (err) => err.code === "weave_self_route" && /lead\/worker 不能指向 weave 自身/.test(err.message),
+    (err) => err.code === "swarm_self_route" && /lead\/worker 不能指向 swarm 自身/.test(err.message),
   );
 });
 
-test("createFusionEngine: a direct duplicate leadModels list collapses to one route", () => {
+test("createSwarmEngine: a direct duplicate leadModels list collapses to one route", () => {
   const store = memoryStore();
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModels: ["x/a", "x/a", "x/b", " x/a "],
     workerModel: "x/w",
     store,
@@ -130,10 +130,10 @@ test("createFusionEngine: a direct duplicate leadModels list collapses to one ro
   }
 });
 
-test("createFusionEngine without any lead model keeps the configuration error", () => {
+test("createSwarmEngine without any lead model keeps the configuration error", () => {
   assert.throws(
     () =>
-      createFusionEngine({
+      createSwarmEngine({
         workerModel: "workbuddy/hy4flash",
         store: memoryStore(),
         callLlm: async () => ({ content: [] }),
@@ -151,20 +151,20 @@ async function cacheKeyPlugin(t, { pairs, catalog }) {
   const catalogFile = path.join(dir, "models.js");
   if (catalog) fs.writeFileSync(catalogFile, catalog, "utf8");
   const builds = [];
-  const plugin = await FusionPlugin(
+  const plugin = await SwarmPlugin(
     {
       magpie: { log() {}, option: (_provider, name) => live[name] },
       modelsCatalogFile: catalogFile,
       createEngine(options) {
         builds.push(options.config ?? null);
-        return createFusionEngine({ ...options, store: memoryStore(), callLlm: async () => ({ content: [] }) });
+        return createSwarmEngine({ ...options, store: memoryStore(), callLlm: async () => ({ content: [] }) });
       },
     },
     {},
   );
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const ask = async (session, model) => {
-    const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
+    const res = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
       method: "POST",
       headers: { "content-type": "application/json", "x-magpie-session": session },
       body: JSON.stringify({
@@ -183,7 +183,7 @@ async function cacheKeyPlugin(t, { pairs, catalog }) {
 }
 
 const snapshotWith = (entries) =>
-  `window.MAGPIE_FUSION_MODELS = ${JSON.stringify(entries.map(([id, input]) => ({ id, provider: id.split("/")[0], model: id.split("/")[1], name: id, context: 200_000, output: 8_192, input })))};\n`;
+  `window.MAGPIE_SWARM_MODELS = ${JSON.stringify(entries.map(([id, input]) => ({ id, provider: id.split("/")[0], model: id.split("/")[1], name: id, context: 200_000, output: 8_192, input })))};\n`;
 
 const KEYED_PAIRS = [{ id: "swarm", lead: "x/text-lead", worker: "x/vision-worker" }];
 
@@ -298,7 +298,7 @@ function routingFetch(handlers) {
 
 function failoverEngine(fetch, extra = {}) {
   const store = memoryStore();
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModels: ["x/primary", "x/fallback"],
     workerModel: "x/worker",
     store,

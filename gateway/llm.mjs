@@ -3,7 +3,7 @@
 //
 // Apache-2.0. Original to this repository. Why non-streaming by default: the
 // gateway has to inspect the complete content block list before it can decide
-// whether a tool_use is a gateway-internal Fusion tool (executed server-side,
+// whether a tool_use is a gateway-internal Swarm tool (executed server-side,
 // never sent to the client) or a client tool (injected into the response).
 // Token-level passthrough would require buffering the stream anyway, so the
 // default calls upstream with stream:false and synthesizes the client-facing
@@ -20,7 +20,7 @@
 // The configured baseURL already ends in /v1, so /messages is appended; one
 // implementation for both dialects.
 
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 
 /** Per-call fuse; a hung upstream must not pin a session forever. */
 export const DEFAULT_LLM_TIMEOUT_MS = 600_000;
@@ -40,7 +40,7 @@ export const LLM_UPSTREAM_STREAM_ERROR = "llm_upstream_stream_error";
  */
 export function upstreamMessagesUrl(baseUrl) {
   const base = String(baseUrl ?? "").trim().replace(/\/+$/, "");
-  if (!base) throw fusionError("lead_route_invalid", "lead 路由的 baseUrl 为空", { baseUrl });
+  if (!base) throw swarmError("lead_route_invalid", "lead 路由的 baseUrl 为空", { baseUrl });
   return base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
 }
 
@@ -192,7 +192,7 @@ function aggregateResult(message, { route, url, durationMs }) {
  */
 function classifyBodyFailure(err, { timedOut, aborted, streaming, route, url, timeoutMs }) {
   if (timedOut) {
-    return fusionError("llm_timeout", `upstream did not answer within ${timeoutMs} ms`, {
+    return swarmError("llm_timeout", `upstream did not answer within ${timeoutMs} ms`, {
       provider: route.providerId,
       model: route.modelId,
       url,
@@ -200,15 +200,15 @@ function classifyBodyFailure(err, { timedOut, aborted, streaming, route, url, ti
     });
   }
   if (aborted) {
-    return fusionError("llm_aborted", `LLM call aborted: ${err?.message ?? err}`, { url });
+    return swarmError("llm_aborted", `LLM call aborted: ${err?.message ?? err}`, { url });
   }
   // A throwing onTextDelta is the CALLER's own error (a dead client sink, a
   // bug in the writer): hand it back untouched instead of dressing it up as an
   // upstream failure the failover logic would then try to route around.
-  if (err?.fusionCallerError === true) return err.cause ?? err;
-  if (err && typeof err.code === "string" && err.name === "FusionError") return err;
+  if (err?.swarmCallerError === true) return err.cause ?? err;
+  if (err && typeof err.code === "string" && err.name === "SwarmError") return err;
   if (streaming) return streamFailure(route, url, String(err?.message ?? err));
-  return fusionError("llm_upstream_unreachable", `${route.providerId}/${route.modelId} 不可达：${err?.message ?? err}`, {
+  return swarmError("llm_upstream_unreachable", `${route.providerId}/${route.modelId} 不可达：${err?.message ?? err}`, {
     provider: route.providerId,
     model: route.modelId,
     url,
@@ -216,7 +216,7 @@ function classifyBodyFailure(err, { timedOut, aborted, streaming, route, url, ti
 }
 
 function streamFailure(route, url, reason, extra) {
-  return fusionError(LLM_UPSTREAM_STREAM_ERROR, `${route.providerId}/${route.modelId} 流式响应中途失败：${reason}`, {
+  return swarmError(LLM_UPSTREAM_STREAM_ERROR, `${route.providerId}/${route.modelId} 流式响应中途失败：${reason}`, {
     provider: route.providerId,
     model: route.modelId,
     url,
@@ -298,7 +298,7 @@ function createStreamState({ route, url, onTextDelta }) {
       onTextDelta(text);
     } catch (err) {
       const wrapped = new Error(String(err?.message ?? err), { cause: err });
-      wrapped.fusionCallerError = true;
+      wrapped.swarmCallerError = true;
       throw wrapped;
     }
   }
@@ -742,7 +742,7 @@ async function raceAbort(promise, signal) {
  *
  * Returns {message, content, text, toolUses, usage, stopReason, durationMs,
  * request, degraded} — identical for both modes.
- * Throws fusionError("llm_upstream_*") — never a bare Error, so the caller can
+ * Throws swarmError("llm_upstream_*") — never a bare Error, so the caller can
  * decide between "provider failure" and "gateway bug".
  * `degraded` is true when the upstream answered 200 but the message carries no
  * usable text (soft-throttle shapes like an empty thinking block or an empty
@@ -752,7 +752,7 @@ async function raceAbort(promise, signal) {
 export async function callMessages(options = {}) {
   const route = options.route;
   if (!route || typeof route !== "object") {
-    throw fusionError("llm_route_required", "callMessages requires a resolved provider route");
+    throw swarmError("llm_route_required", "callMessages requires a resolved provider route");
   }
   const url = upstreamMessagesUrl(route.baseUrl);
   const wantStream = options.stream === true;
@@ -779,7 +779,7 @@ export async function callMessages(options = {}) {
 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
-    throw fusionError("llm_fetch_unavailable", "no fetch implementation available for the gateway LLM calls");
+    throw swarmError("llm_fetch_unavailable", "no fetch implementation available for the gateway LLM calls");
   }
 
   // Combine the caller's signal with a per-call fuse. The timer sets timedOut
@@ -790,12 +790,12 @@ export async function callMessages(options = {}) {
   let timedOut = false;
   const onAbort = () => controller.abort(options.signal?.reason);
   if (options.signal) {
-    if (options.signal.aborted) throw fusionError("llm_aborted", "LLM call aborted before it started");
+    if (options.signal.aborted) throw swarmError("llm_aborted", "LLM call aborted before it started");
     options.signal.addEventListener("abort", onAbort, { once: true });
   }
   const timer = setTimeout(() => {
     timedOut = true;
-    controller.abort(fusionError("llm_timeout", `upstream did not answer within ${timeoutMs} ms`));
+    controller.abort(swarmError("llm_timeout", `upstream did not answer within ${timeoutMs} ms`));
   }, timeoutMs);
   timer.unref?.();
 
@@ -826,7 +826,7 @@ export async function callMessages(options = {}) {
   } catch (err) {
     dispose();
     if (timedOut) {
-      throw fusionError("llm_timeout", `upstream did not answer within ${timeoutMs} ms`, {
+      throw swarmError("llm_timeout", `upstream did not answer within ${timeoutMs} ms`, {
         provider: route.providerId,
         model: route.modelId,
         url,
@@ -834,9 +834,9 @@ export async function callMessages(options = {}) {
       });
     }
     if (controller.signal.aborted) {
-      throw fusionError("llm_aborted", `LLM call aborted: ${err?.message ?? err}`, { url });
+      throw swarmError("llm_aborted", `LLM call aborted: ${err?.message ?? err}`, { url });
     }
-    throw fusionError("llm_upstream_unreachable", `${route.providerId}/${route.modelId} 不可达：${err?.message ?? err}`, {
+    throw swarmError("llm_upstream_unreachable", `${route.providerId}/${route.modelId} 不可达：${err?.message ?? err}`, {
       provider: route.providerId,
       model: route.modelId,
       url,
@@ -862,7 +862,7 @@ export async function callMessages(options = {}) {
       raw = "";
     }
     dispose();
-    throw fusionError("llm_upstream_status", `${route.providerId}/${route.modelId} 返回 HTTP ${res.status}`, {
+    throw swarmError("llm_upstream_status", `${route.providerId}/${route.modelId} 返回 HTTP ${res.status}`, {
       status: res.status,
       provider: route.providerId,
       model: route.modelId,
@@ -911,7 +911,7 @@ export async function callMessages(options = {}) {
   try {
     message = JSON.parse(raw);
   } catch (err) {
-    throw fusionError("llm_upstream_invalid_json", `${route.providerId}/${route.modelId} 返回的不是 JSON：${err?.message ?? err}`, {
+    throw swarmError("llm_upstream_invalid_json", `${route.providerId}/${route.modelId} 返回的不是 JSON：${err?.message ?? err}`, {
       provider: route.providerId,
       model: route.modelId,
       body: raw.slice(0, 2000),

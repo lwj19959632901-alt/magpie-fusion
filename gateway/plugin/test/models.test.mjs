@@ -1,4 +1,4 @@
-// The Fusion panel's model catalog (gateway/plugin/models.mjs): /v1/models ->
+// The Swarm panel's model catalog (gateway/plugin/models.mjs): /v1/models ->
 // .generated/models.js (served like a sibling of panel.html, but under a
 // dot-prefixed directory the host's pathsStamp walk skips), generated off the
 // request path.
@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import FusionPlugin from "../index.mjs";
+import SwarmPlugin from "../index.mjs";
 import {
   MODELS_FAILURE_TTL_MS,
   MODELS_GLOBAL,
@@ -35,7 +35,7 @@ import { resolveInputModalities } from "../pairs.mjs";
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-models-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-models-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -74,13 +74,14 @@ function payload(models) {
 
 const sample = payload([
   { id: "workbuddy/hy4flash", display_name: "Hy4 flash", context_length: 960_000 },
-  { id: "weave/auto", display_name: "Weave", context_window: 200_000 },
+  { id: "swarm/auto", display_name: "Swarm", context_window: 200_000 },
+  { id: "weave/auto", display_name: "Legacy Weave", context_window: 100_000 },
   { id: "dumate/kimi-k31", display_name: "Kimi K3.1", context_length: 1_000_000 },
   { id: "dumate/kimi-k31", display_name: "duplicate", context_length: 5 },
   { id: "no-slash-model" },
   { id: "dumate/", context_length: 1 },
   { id: "opencode-zen-free/big/path", magpie_label: "Big · Zen", max_input_tokens: 128_000 },
-  { id: "weave/auto" },
+  { id: "swarm/auto" },
   { id: "", display_name: "empty" },
   { id: "workbuddy/kimi-k3.1-pro", display_name: "Kimi-K3.1-Pro", context_length: 1_048_576 },
   { id: "fusion/auto", display_name: "Legacy Fusion", context_length: 100_000 },
@@ -89,6 +90,7 @@ const sample = payload([
 test("splitModelId: first slash only, both sides required", () => {
   assert.deepEqual(splitModelId("dumate/kimi-k31"), { provider: "dumate", model: "kimi-k31", id: "dumate/kimi-k31" });
   assert.deepEqual(splitModelId("a/b/c"), { provider: "a", model: "b/c", id: "a/b/c" });
+  assert.equal(splitModelId("swarm"), null);
   assert.equal(splitModelId("weave"), null);
   assert.equal(splitModelId("fusion"), null);
   assert.equal(splitModelId("dumate/"), null);
@@ -96,13 +98,13 @@ test("splitModelId: first slash only, both sides required", () => {
   assert.equal(splitModelId(undefined), null);
 });
 
-test("catalogFromModelsPayload: drops weave/*, legacy fusion/* and shapeless ids, dedupes, sorts by provider then model", () => {
+test("catalogFromModelsPayload: drops swarm/*, legacy weave/* and fusion/*, and shapeless ids, dedupes, sorts by provider then model", () => {
   const catalog = catalogFromModelsPayload(sample);
   assert.deepEqual(
     catalog.map((entry) => entry.id),
     ["dumate/kimi-k31", "opencode-zen-free/big/path", "workbuddy/hy4flash", "workbuddy/kimi-k3.1-pro"],
   );
-  assert.equal(catalog.some((entry) => entry.provider === "weave" || entry.provider === "fusion"), false);
+  assert.equal(catalog.some((entry) => entry.provider === "swarm" || entry.provider === "weave" || entry.provider === "fusion"), false);
   // First entry wins on a duplicate id.
   assert.equal(catalog[0].name, "Kimi K3.1");
   assert.equal(catalog[0].context, 1_000_000);
@@ -275,11 +277,11 @@ test("readModelsSnapshotFile: write -> read round-trip keeps context+output+inpu
   assert.deepEqual(resolveInputModalities(pair, { catalog: readModelsSnapshotFile(file) }), ["text", "image"]);
 
   assert.equal(readModelsSnapshotFile(path.join(dir, "missing.js")), null, "a missing file is null, never a throw");
-  fs.writeFileSync(file, "window.MAGPIE_FUSION_MODELS = not json;", "utf8");
+  fs.writeFileSync(file, "window.MAGPIE_SWARM_MODELS = not json;", "utf8");
   assert.equal(readModelsSnapshotFile(file), null, "unparsable content is null");
   fs.writeFileSync(file, "// no assignment here", "utf8");
   assert.equal(readModelsSnapshotFile(file), null, "a file without = is null");
-  fs.writeFileSync(file, 'window.MAGPIE_FUSION_MODELS = {"id":"p/m"};', "utf8");
+  fs.writeFileSync(file, 'window.MAGPIE_SWARM_MODELS = {"id":"p/m"};', "utf8");
   assert.equal(readModelsSnapshotFile(file), null, "a non-array payload is not a catalog");
 });
 
@@ -289,9 +291,10 @@ test("renderModelsJs: stable bytes for the same catalog, and the panel's global"
   assert.equal(renderModelsJs(catalogFromModelsPayload(sample)), first);
   assert.match(first, new RegExp(`window\\.${MODELS_GLOBAL} = \\[`));
   assert.match(first, /"id":"dumate\/kimi-k31"/);
+  assert.doesNotMatch(first, /swarm\//);
   assert.doesNotMatch(first, /weave\//);
   assert.doesNotMatch(first, /fusion\//);
-  assert.equal(renderModelsJs([]).includes("window.MAGPIE_FUSION_MODELS = [];"), true);
+  assert.equal(renderModelsJs([]).includes("window.MAGPIE_SWARM_MODELS = [];"), true);
 });
 
 test("writeModelsFile: writes once, skips identical content, rewrites on change, leaves no temp files", (t) => {
@@ -402,7 +405,7 @@ test("pathsStamp view: the TTL refresh leaves no stamp-visible trace", async (t)
   const before = stampView(dir);
 
   let calls = 0;
-  const plugin = await FusionPlugin(
+  const plugin = await SwarmPlugin(
     {
       magpie: {},
       modelsCatalogFetch: async () => {
@@ -431,7 +434,7 @@ test("pathsStamp view: the TTL refresh leaves no stamp-visible trace", async (t)
     assert.equal(after.get(rel), stamp, `${rel}: mtime/size unchanged (the stamp walk sees nothing)`);
   }
   // The artifacts themselves exist, under the skipped directory.
-  assert.match(fs.readFileSync(path.join(dir, ".generated", "models.js"), "utf8"), /window\.MAGPIE_FUSION_MODELS = \[/);
+  assert.match(fs.readFileSync(path.join(dir, ".generated", "models.js"), "utf8"), /window\.MAGPIE_SWARM_MODELS = \[/);
 });
 
 test("refresher: a fetch failure logs and resolves null (never throws), and a later retry succeeds", async (t) => {
@@ -743,7 +746,7 @@ test("refresher: a failed start retries on its own backoff until the gateway ans
   scheduler.fireNext();
   await refresher.refresh();
   assert.equal(calls, 3);
-  assert.match(fs.readFileSync(file, "utf8"), /window\.MAGPIE_FUSION_MODELS = \[/);
+  assert.match(fs.readFileSync(file, "utf8"), /window\.MAGPIE_SWARM_MODELS = \[/);
   assert.deepEqual(
     scheduler.pending().map((entry) => entry.delayMs),
     [MODELS_TTL_MS],
@@ -892,7 +895,7 @@ test("plugin wiring: config() touches the catalog, provider.models() does NOT fe
     calls += 1;
     return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
   };
-  const plugin = await FusionPlugin({ magpie: {}, modelsCatalogFetch: fetchImpl, modelsCatalogFile: file }, {});
+  const plugin = await SwarmPlugin({ magpie: {}, modelsCatalogFetch: fetchImpl, modelsCatalogFile: file }, {});
 
   // The provider-listing hook runs inside magpie's own provider path; fetching
   // the gateway from there is the wait loop P1-3 forbids.
@@ -909,14 +912,14 @@ test("plugin wiring: config() touches the catalog, provider.models() does NOT fe
   for (let i = 0; i < 50 && calls === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(calls, 1, "the scheduled refresh runs after config() returned");
   for (let i = 0; i < 50 && !fs.existsSync(file); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.match(fs.readFileSync(file, "utf8"), /window\.MAGPIE_FUSION_MODELS = \[/);
-  assert.equal(config.provider.weave.name, "Weave");
+  assert.match(fs.readFileSync(file, "utf8"), /window\.MAGPIE_SWARM_MODELS = \[/);
+  assert.equal(config.provider.swarm.name, "Swarm");
 });
 
 test("plugin wiring: modelsCatalog:false disables the refresher entirely", async (t) => {
   const dir = tempDir(t);
   let calls = 0;
-  const plugin = await FusionPlugin(
+  const plugin = await SwarmPlugin(
     {
       magpie: {},
       modelsCatalog: false,
@@ -939,7 +942,7 @@ describe("config() model declarations", () => {
   it("declares each configured pair model with reasoning and a single max variant", async (t) => {
     const dir = tempDir(t);
     // modelsCatalog:false keeps config() free of side effects.
-    const plugin = await FusionPlugin(
+    const plugin = await SwarmPlugin(
       {
         magpie: {},
         modelsCatalog: false,
@@ -949,7 +952,7 @@ describe("config() model declarations", () => {
     );
     const config = {};
     await plugin.config(config);
-    const models = config.provider.weave.models;
+    const models = config.provider.swarm.models;
     assert.deepEqual(Object.keys(models), ["swarm"], "the configured swarm mode registers");
     const swarm = models.swarm;
     assert.equal(swarm.reasoning, true);

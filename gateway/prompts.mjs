@@ -12,7 +12,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 
 /** This module's directory; the prompts sit beside it. */
 export function promptsDir() {
@@ -47,10 +47,10 @@ export function loadPrompts(options = {}) {
     try {
       text = read(file);
     } catch (err) {
-      throw fusionError("prompt_unreadable", `cannot read ${file}: ${err?.message ?? err}`, { file });
+      throw swarmError("prompt_unreadable", `cannot read ${file}: ${err?.message ?? err}`, { file });
     }
     if (typeof text !== "string" || text.trim() === "") {
-      throw fusionError("prompt_empty", `prompt file is empty: ${file}`, { file });
+      throw swarmError("prompt_empty", `prompt file is empty: ${file}`, { file });
     }
     texts[role] = text;
     digests[role] = sha256Hex(text);

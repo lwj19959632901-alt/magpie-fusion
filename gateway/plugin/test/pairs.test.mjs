@@ -19,17 +19,17 @@ import {
   MIN_CONTEXT_LIMIT,
   MIN_OUTPUT_LIMIT,
   MODE_ERROR_CODE,
-  PAIRS_DIRNAME,
+  SWARM_DATA_DIRNAME,
   WORKFLOWS,
   WORKFLOW_OPTION_SPECS,
   catalogEntryFor,
   engineCacheKey,
-  fusionDataDir,
+  swarmDataDir,
   isPairEnabled,
   isQualifiedModelId,
   isRoutableModelId,
   isRoutingGroupRef,
-  isWeaveSelfRef,
+  isSwarmSelfRef,
   loadPairs,
   normalizeContextLimit,
   normalizeOutputLimit,
@@ -93,14 +93,25 @@ test("validatePair: bad shapes refuse — non-object, bad id, empty or malformed
   assert.ok(validatePair({ id: "t", lead: "group/team-pool", worker: "auto/glm-5.3" }).pair);
 });
 
-test("validatePair: weave self-loops refuse (weave and the legacy fusion provider segment)", () => {
-  for (const self of ["weave/fusion", "weave/auto", "fusion/x", "weave", "weave:high"]) {
-    assert.match(validatePair({ id: "t", lead: self, worker: WORKER }).error, /不能指向 weave 自身/, self);
-    assert.match(validatePair({ id: "t", lead: LEAD, worker: self }).error, /不能指向 weave 自身/, self);
+test("validatePair: swarm self-loops refuse (swarm and the legacy weave/fusion provider segments)", () => {
+  for (const self of [
+    "swarm/auto",
+    "weave/auto",
+    "fusion/x",
+    "swarm",
+    "weave",
+    "fusion",
+    "swarm:high",
+    "weave:high",
+    "fusion:high[1m]",
+  ]) {
+    assert.match(validatePair({ id: "t", lead: self, worker: WORKER }).error, /不能指向 swarm 自身/, self);
+    assert.match(validatePair({ id: "t", lead: LEAD, worker: self }).error, /不能指向 swarm 自身/, self);
   }
-  assert.equal(isWeaveSelfRef("weave/fusion"), true);
-  assert.equal(isWeaveSelfRef("fusion"), true, "the bare legacy provider name loops too");
-  assert.equal(isWeaveSelfRef("dumate/kimi-k31"), false);
+  for (const self of ["swarm/auto", "weave/auto", "fusion/x", "swarm", "weave", "fusion"]) {
+    assert.equal(isSwarmSelfRef(self), true, self);
+  }
+  assert.equal(isSwarmSelfRef("dumate/kimi-k31"), false);
 });
 
 test("validatePair: workflow must be swarm when present", () => {
@@ -221,11 +232,11 @@ test("loadPairs: a missing, non-array or empty options.pairs means unconfigured 
   for (const pairs of [undefined, null, "nope", 42, {}]) {
     const [lines, log] = collectLog();
     assert.deepEqual(loadPairs({ pairs, log }), { pairs: [] });
-    assert.deepEqual(lines, ["pairs: options 中没有组合；weave/swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
+    assert.deepEqual(lines, ["pairs: options 中没有组合；swarm/swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
   }
   const [lines, log] = collectLog();
   assert.deepEqual(loadPairs({ pairs: [], log }), { pairs: [] });
-  assert.deepEqual(lines, ["pairs: options 中没有组合；weave/swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
+  assert.deepEqual(lines, ["pairs: options 中没有组合；swarm/swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
 });
 
 test("loadPairs: sanitize + strict filter; garbage never throws; disabled rows load but do not serve", () => {
@@ -258,26 +269,26 @@ test("isPairEnabled/servedPairs: absent means enabled, only false parks a mode",
 
 // ---- resolveModePair: the mode refusal contract ---------------------------------
 
-test("resolveModePair: an exact enabled hit wins, with one weave/ (or legacy fusion/) prefix stripped", () => {
+test("resolveModePair: an exact enabled hit wins, with one swarm/ (or legacy weave/ / fusion/) prefix stripped", () => {
   const rows = [{ id: "swarm", name: "Swarm · kimi-k31+hy4flash", lead: LEAD, worker: WORKER }];
-  for (const id of ["swarm", "weave/swarm", "fusion/swarm"]) {
+  for (const id of ["swarm", "swarm/swarm", "weave/swarm", "fusion/swarm"]) {
     const { pair, error } = resolveModePair(rows, id);
     assert.equal(error, null, id);
     assert.equal(pair.id, "swarm");
   }
-  assert.equal(resolveModePair(rows, " weave/swarm ").pair.id, "swarm", "whitespace is trimmed");
+  assert.equal(resolveModePair(rows, " swarm/swarm ").pair.id, "swarm", "whitespace is trimmed");
   assert.equal(resolveModePair(rows, "swarm/swarm/swarm").error.modeErrorKind, "unknown", "only ONE prefix is stripped");
 });
 
 test("resolveModePair: disabled, unconfigured and unknown are three distinct refusals", () => {
   const disabledRows = [{ id: "swarm", lead: LEAD, worker: WORKER, enabled: false }];
-  const disabled = resolveModePair(disabledRows, "weave/swarm");
+  const disabled = resolveModePair(disabledRows, "swarm/swarm");
   assert.equal(disabled.pair, null);
   assert.equal(disabled.error.code, MODE_ERROR_CODE);
   assert.equal(disabled.error.modeErrorKind, "disabled");
   assert.equal(
     disabled.error.message,
-    "Weave 的 swarm 模式已停用（调用 id weave/swarm）。已配置的调用 id：无。请在 Weave 面板启用后再试。",
+    "Swarm 的 swarm 模式已停用（调用 id swarm/swarm）。已配置的调用 id：无。请在 Swarm 面板启用后再试。",
   );
 
   const unconfigured = resolveModePair([], "swarm");
@@ -285,12 +296,17 @@ test("resolveModePair: disabled, unconfigured and unknown are three distinct ref
   assert.match(unconfigured.error.message, /swarm 模式还没有配置/);
   assert.match(unconfigured.error.message, /已配置的调用 id：无/);
 
-  const unknown = resolveModePair([{ id: "swarm", lead: LEAD, worker: WORKER }], "weave/auto");
+  const unknown = resolveModePair([{ id: "swarm", lead: LEAD, worker: WORKER }], "swarm/auto");
   assert.equal(unknown.error.modeErrorKind, "unknown", "the retired auto id refuses as unknown");
   assert.equal(
     unknown.error.message,
-    "Weave 只有 weave/swarm 一个调用 id，请求里的 id 不是它。已配置的调用 id：swarm。",
+    "Swarm 只有 swarm/swarm 一个调用 id，请求里的 id 不是它。已配置的调用 id：swarm。",
   );
+  for (const retired of ["weave/fusion", "weave/advisor", "swarm/fusion", "swarm/advisor", "swarm/whatever"]) {
+    const res = resolveModePair([{ id: "swarm", lead: LEAD, worker: WORKER }], retired);
+    assert.equal(res.error.modeErrorKind, "unknown", retired);
+    assert.equal(res.error.code, "swarm_mode_not_configured", retired);
+  }
 });
 
 test("resolveModePair: the configured list names enabled ids only, 无 when none; non-array input is all-unconfigured", () => {
@@ -301,16 +317,19 @@ test("resolveModePair: the configured list names enabled ids only, 无 when none
   assert.match(off.error.message, /已配置的调用 id：无。/);
   for (const bad of [undefined, null, "nope"]) {
     assert.equal(resolveModePair(bad, "swarm").error.modeErrorKind, "unconfigured");
-    assert.equal(resolveModePair(bad, "weave/whatever").error.modeErrorKind, "unknown");
+    assert.equal(resolveModePair(bad, "swarm/whatever").error.modeErrorKind, "unknown");
   }
-  assert.equal(MODE_ERROR_CODE, "weave_mode_not_configured");
+  assert.equal(MODE_ERROR_CODE, "swarm_mode_not_configured");
 });
 
 // ---- ids, refs and display names ------------------------------------------------
 
 test("normalizePairId / pairDisplayName helpers", () => {
-  assert.equal(normalizePairId("weave/swarm"), "swarm");
-  assert.equal(normalizePairId("fusion/swarm"), "swarm", "the legacy provider prefix strips too");
+  assert.equal(normalizePairId("swarm/swarm"), "swarm");
+  assert.equal(normalizePairId("weave/swarm"), "swarm", "the legacy weave provider prefix strips too");
+  assert.equal(normalizePairId("fusion/swarm"), "swarm", "the legacy fusion provider prefix strips too");
+  assert.equal(normalizePairId("Weave/swarm"), "swarm", "prefix stripping is case-insensitive");
+  assert.equal(normalizePairId("FUSION/swarm"), "swarm", "prefix stripping is case-insensitive");
   assert.equal(normalizePairId("Swarm"), "Swarm", "no lowercasing — an unknown id stays actionable");
   assert.equal(normalizePairId(null), "");
   assert.equal(normalizePairId(42), "42", "a non-string stringifies and stays actionable (unknown)");
@@ -386,8 +405,11 @@ test("normalizeWorkflowOptions: known keys clamp/validate, unknown keys and garb
   assert.ok(lines2.some((line) => /swarm workflowOptions 必须是对象，已忽略/.test(line)));
   assert.deepEqual(normalizeWorkflowOptions("swarm", undefined), {});
   const [lines3, log3] = collectLog();
-  assert.deepEqual(normalizeWorkflowOptions("swarm", { verifierModel: "weave/fusion" }, { log: log3 }), {});
-  assert.ok(lines3.some((line) => /不能指向 weave 自身/.test(line)));
+  assert.deepEqual(normalizeWorkflowOptions("swarm", { verifierModel: "swarm/fusion" }, { log: log3 }), {});
+  assert.ok(lines3.some((line) => /不能指向 swarm 自身/.test(line)));
+  const [lines3b, log3b] = collectLog();
+  assert.deepEqual(normalizeWorkflowOptions("swarm", { verifierModel: "weave/auto" }, { log: log3b }), {});
+  assert.ok(lines3b.some((line) => /不能指向 swarm 自身/.test(line)));
 });
 
 test("validatePair carries normalized workflowOptions only when non-empty", () => {
@@ -406,8 +428,8 @@ test("validatePair carries normalized workflowOptions only when non-empty", () =
     /verifierModel 必须是 provider\/model 或路由组名字符串/,
   );
   assert.match(
-    validatePair({ id: "swarm", lead: LEAD, worker: WORKER, workflowOptions: { verifierModel: "weave/x" } }).error,
-    /verifierModel 不能指向 weave 自身/,
+    validatePair({ id: "swarm", lead: LEAD, worker: WORKER, workflowOptions: { verifierModel: "swarm/x" } }).error,
+    /verifierModel 不能指向 swarm 自身/,
   );
   assert.deepEqual(resolveWorkflowOptions(swarm), { maxWorkers: 2, verifierModel: "dumate/kimi-k31" });
 });
@@ -598,7 +620,7 @@ test("engineCacheKey: resolved routes + worker + constants + workflow(Options)",
 
 // ---- misc ---------------------------------------------------------------------------
 
-test("fusionDataDir/PAIRS_DIRNAME: the engine store directory under home (pairs no longer live there)", () => {
-  assert.equal(PAIRS_DIRNAME, ".magpie-fusion");
-  assert.equal(fusionDataDir(path.join("home", "user")), path.join("home", "user", ".magpie-fusion"));
+test("swarmDataDir/SWARM_DATA_DIRNAME: the engine store directory under home (pairs no longer live there)", () => {
+  assert.equal(SWARM_DATA_DIRNAME, ".magpie-swarm");
+  assert.equal(swarmDataDir(path.join("home", "user")), path.join("home", "user", ".magpie-swarm"));
 });

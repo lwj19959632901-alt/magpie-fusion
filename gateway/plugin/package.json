@@ -1,7 +1,7 @@
 {
-  "name": "magpie-weave",
-  "version": "0.26.2",
-  "description": "Weave: a Swarm workflow as a Magpie provider plugin — a Coordinator splits work across named Workers with a shared board and independent verification, all routed through the local Magpie gateway",
+  "name": "magpie-swarm",
+  "version": "0.27.0",
+  "description": "Swarm: the Antigravity Swarm workflow as a Magpie provider plugin — a Coordinator splits work across named Workers with a shared board and independent verification, all routed through the local Magpie gateway",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -27,18 +27,18 @@
   ],
   "license": "Apache-2.0",
   "magpie": {
-    "name": "Weave",
+    "name": "Swarm",
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxMTE4MjciLz48ZyBmaWxsPSJub25lIiBzdHJva2U9IiNmOWZhZmIiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIj48cGF0aCBkPSJNMTYgMjJDMTYgMTIgMzIgMTIgMzIgMzJDMzIgNTIgNDggNTIgNDggNDIiLz48cGF0aCBkPSJNNDggMjJDNDggMTIgMzIgMTIgMzIgMzJDMzIgNTIgMTYgNTIgMTYgNDIiLz48L2c+PC9zdmc+",
     "maxConcurrency": 2,
     "panels": [
       {
         "slot": "provider",
         "file": "panel.html",
-        "title": "Weave",
+        "title": "Swarm",
         "titles": {
-          "zh": "Weave（织流）",
-          "zh-TW": "Weave（織流）",
-          "en": "Weave"
+          "zh": "Swarm（蜂群）",
+          "zh-TW": "Swarm（蜂群）",
+          "en": "Swarm"
         }
       }
     ],

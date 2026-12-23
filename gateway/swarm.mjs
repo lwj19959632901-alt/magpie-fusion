@@ -37,18 +37,17 @@
 //     as failed), validates optional requirement verdicts, writes board/receipt,
 //     task/completed and marks the session finished.
 //
-// Like coordinator.mjs this module deliberately does not use the streaming
-// writer: assistant text is only produced for the coordinator's final reply and
-// the client response is written buffered through writeAssistantStream.
+// This module deliberately does not use the streaming writer: assistant text
+// is only produced for the coordinator's final reply and the client response
+// is written buffered through writeAssistantStream.
 
 import { randomUUID } from "node:crypto";
 
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 import { callMessages, gatewayErrorResponse } from "./llm.mjs";
 import { loadPrompts } from "./prompts.mjs";
 import {
-  FUSION_TOOL_NAMES,
-  FUSION_TOOL_READ_STATE,
+  INTERNAL_TOOL_NAMES,
   READ_STATE_TOOL_DEF,
   assertRequirementQuotes,
   isShellTool,
@@ -76,6 +75,7 @@ import {
   writeAssistantStream,
 } from "./session-bridge.mjs";
 import {
+  READ_STATE_TOOL,
   SUBMIT_TOOL,
   VERIFICATION_SUBMIT_TOOL,
   createWorkerLoop,
@@ -123,7 +123,7 @@ const WORKER_NAME_PATTERN = /^[a-z][a-z0-9-]{0,20}$/;
 const MAX_RECIPIENTS = 32;
 const MAX_BOARD_CONTENT = 4000;
 
-/** The verifier's structured batch submit tool (same name as the fusion lane). */
+/** The verifier's structured batch submit tool (VERIFICATION_SUBMIT_TOOL). */
 export const SWARM_VERIFY_SUBMIT_TOOL = VERIFICATION_SUBMIT_TOOL;
 
 /** The seven internal tools the Swarm coordinator owns. */
@@ -134,7 +134,7 @@ export const SWARM_TOOL_NAMES = Object.freeze([
   "swarm_read",
   "swarm_verify",
   "swarm_finish",
-  FUSION_TOOL_READ_STATE,
+  READ_STATE_TOOL,
 ]);
 
 const stringList = { type: "array", items: { type: "string" } };
@@ -170,7 +170,7 @@ const WORKER_SPAWN_PROPERTIES = {
   allowedPaths: { ...stringList, description: "implement 必填且非空；并行 implement worker 之间必须互不重叠。" },
   checks: CHECKS_SCHEMA,
   dependsOn: { ...stringList, description: "依赖的 worker 名称（须已存在或同批，不可成环）。" },
-  workerModel: { type: "string", description: "可选的 worker 模型 id（经 resolveRoute 解析；不可指向 weave 自身）。" },
+  workerModel: { type: "string", description: "可选的 worker 模型 id（经 resolveRoute 解析；不可指向 swarm 自身）。" },
   reworkFeedback: { type: "string", description: "给已存在 worker 的非空返工反馈。" },
 };
 
@@ -336,9 +336,9 @@ const VERIFIER_SUBMIT_TOOL_DEF = {
   },
 };
 
-const WORKER_INTERNAL_NAMES = new Set(["swarm_post", "swarm_read", FUSION_TOOL_READ_STATE]);
+const WORKER_INTERNAL_NAMES = new Set(["swarm_post", "swarm_read", READ_STATE_TOOL]);
 
-const ALL_INTERNAL_NAMES = new Set([...FUSION_TOOL_NAMES, ...SWARM_TOOL_NAMES, SWARM_VERIFY_SUBMIT_TOOL]);
+const ALL_INTERNAL_NAMES = new Set([...INTERNAL_TOOL_NAMES, ...SWARM_TOOL_NAMES, SWARM_VERIFY_SUBMIT_TOOL]);
 
 const SWITCHABLE_ERROR_CODES = new Set([
   "llm_upstream_status",
@@ -389,9 +389,10 @@ export function isSwarmWorkerTerminal(state) {
   return TERMINAL_WORKER_STATES.has(state);
 }
 
-// The shell classifier used to live here as a byte-identical copy of
-// coordinator.mjs's; the 0.23.3 engine merge single-sources it there and this
-// re-export keeps swarm.mjs importers on the same function object.
+// The shell classifier used to live here as a byte-identical copy of the
+// removed coordinator.mjs; the 0.23.3 engine merge single-sources it in
+// tool-face.mjs and this re-export keeps swarm.mjs importers on the same
+// function object.
 export { isShellTool };
 
 /**
@@ -421,8 +422,8 @@ function stripInternalClientTools(clientTools = []) {
 
 /**
  * Self-loop sentinel: a route whose provider segment is this plugin's own id
- * ("weave", or the pre-0.21.0 legacy "fusion") is rejected (WORKFLOW §3.1
- * invariant 2). Returns a message or null.
+ * ("swarm", or legacy "weave" 0.21-0.26 / pre-0.21.0 "fusion") is rejected
+ * (WORKFLOW §3.1 invariant 2). Returns a message or null.
  */
 export function selfRouteProblem(route) {
   if (!route || typeof route !== "object") return "路由不是对象";
@@ -430,8 +431,9 @@ export function selfRouteProblem(route) {
   const modelId = typeof route.modelId === "string" ? route.modelId.trim() : "";
   if (!providerId || !modelId) return "路由缺少 providerId/modelId";
   const segment = providerId === "magpie" ? modelId.split("/")[0] : providerId;
-  if (segment.toLowerCase() === "weave" || segment.toLowerCase() === "fusion") {
-    return `路由 ${providerId}/${modelId} 指向本插件自身（weave），拒绝自环`;
+  const lower = segment.toLowerCase();
+  if (lower === "swarm" || lower === "weave" || lower === "fusion") {
+    return `路由 ${providerId}/${modelId} 指向本插件自身（swarm），拒绝自环`;
   }
   return null;
 }
@@ -528,7 +530,7 @@ function findDependencyCycle(graph) {
  * Validate + normalize a verifier batch report against the frozen batch spec
  * `[{name, checks:[{id,...}]}]`. Covers every batch worker exactly once and
  * every frozen check id exactly once, statuses/verdicts valid, failed/error
- * checks carry a non-empty summary. Throws a FusionError with code
+ * checks carry a non-empty summary. Throws a SwarmError with code
  * verification_report_invalid.
  */
 export function normalizeBatchVerificationReport(input, batchSpec = []) {
@@ -536,9 +538,9 @@ export function normalizeBatchVerificationReport(input, batchSpec = []) {
   const batchNames = specList.map((spec) => spec.name);
   const specByName = new Map(specList.map((spec) => [spec.name, spec]));
   const reject = (message, details) => {
-    throw fusionError("verification_report_invalid", message, details);
+    throw swarmError("verification_report_invalid", message, details);
   };
-  if (!isPlainObject(input)) reject("fusion_submit_verification 需要对象参数");
+  if (!isPlainObject(input)) reject("swarm_submit_verification 需要对象参数");
   const summary = typeof input.summary === "string" ? input.summary.trim() : "";
   if (!summary) reject("verification summary 不能为空");
   if (summary.length > 2000) reject("verification summary 超过 2000 字符");
@@ -605,9 +607,9 @@ export function normalizeBatchVerificationReport(input, batchSpec = []) {
 
 export function createSwarmCoordinator(options = {}) {
   const store = options.store;
-  if (!store) throw fusionError("swarm_store_required", "createSwarmCoordinator requires a store");
+  if (!store) throw swarmError("swarm_store_required", "createSwarmCoordinator requires a store");
   const leadRoute = options.leadRoute;
-  if (!leadRoute) throw fusionError("swarm_route_required", "createSwarmCoordinator requires a resolved lead route");
+  if (!leadRoute) throw swarmError("swarm_route_required", "createSwarmCoordinator requires a resolved lead route");
   const leadRoutes =
     Array.isArray(options.leadRoutes) && options.leadRoutes.filter((route) => route && typeof route === "object").length
       ? options.leadRoutes.filter((route) => route && typeof route === "object")
@@ -636,16 +638,16 @@ export function createSwarmCoordinator(options = {}) {
     (typeof options.verifierModel === "string" ? options.verifierModel.trim() : "");
   if (!verifierRoute && verifierModelSpec) {
     if (!resolveRoute) {
-      throw fusionError("swarm_route_invalid", "workflowOptions.verifierModel 需要 resolveRoute 才能解析");
+      throw swarmError("swarm_route_invalid", "workflowOptions.verifierModel 需要 resolveRoute 才能解析");
     }
     let resolved;
     try {
       resolved = resolveRoute(verifierModelSpec, "swarm-verifier");
     } catch (err) {
-      throw fusionError("swarm_route_invalid", `无法解析 verifierModel "${verifierModelSpec}"：${err?.message ?? err}`);
+      throw swarmError("swarm_route_invalid", `无法解析 verifierModel "${verifierModelSpec}"：${err?.message ?? err}`);
     }
     const problem = selfRouteProblem(resolved);
-    if (problem) throw fusionError("swarm_route_self_loop", problem);
+    if (problem) throw swarmError("swarm_route_self_loop", problem);
     verifierRoute = resolved;
   }
   verifierRoute = verifierRoute ?? workerRoute;
@@ -826,7 +828,7 @@ export function createSwarmCoordinator(options = {}) {
 
   function pushBoardPost(session, { sender, recipients, kind, content, raw = false }) {
     const text = String(content ?? "");
-    if (!text.trim()) throw fusionError("swarm_post_invalid", "看板帖子需要非空 content");
+    if (!text.trim()) throw swarmError("swarm_post_invalid", "看板帖子需要非空 content");
     const post = store.appendSwarmPost({
       taskId: session.taskId,
       sender,
@@ -840,10 +842,10 @@ export function createSwarmCoordinator(options = {}) {
 
   function handleBoardPost(session, sender, input) {
     const content = typeof input?.content === "string" ? input.content : "";
-    if (!content.trim()) throw fusionError("swarm_post_invalid", "swarm_post 需要非空 content");
+    if (!content.trim()) throw swarmError("swarm_post_invalid", "swarm_post 需要非空 content");
     let kind = null;
     if (input?.kind !== undefined && input?.kind !== null) {
-      if (typeof input.kind !== "string") throw fusionError("swarm_post_invalid", "swarm_post.kind 必须是字符串");
+      if (typeof input.kind !== "string") throw swarmError("swarm_post_invalid", "swarm_post.kind 必须是字符串");
       kind = input.kind.trim() || null;
     }
     const post = pushBoardPost(session, { sender, recipients: input?.to, kind, content });
@@ -1061,7 +1063,7 @@ export function createSwarmCoordinator(options = {}) {
         // At most 3 internal-only continuation steps per wave; the 4th
         // internal-only answer is rejected and the owner fails with
         // internal_step_limit instead of looping forever.
-        throw fusionError("swarm_internal_step_limit", `单波内部工具续步超过上限 3（${role}）`);
+        throw swarmError("swarm_internal_step_limit", `单波内部工具续步超过上限 3（${role}）`);
       }
     }
     return response;
@@ -1769,7 +1771,7 @@ export function createSwarmCoordinator(options = {}) {
     if (outcome.kind === "incomplete") {
       // The worker ended without a report, but its last words may be real
       // work (and max_tokens means they were cut mid-sentence). Keep the
-      // tail (same 4000-char cap as Fusion), the truncation flag and one log
+      // tail (4000-char cap), the truncation flag and one log
       // line; waitSummary exposes both to the coordinator.
       const lastWords = typeof outcome.text === "string" && outcome.text.trim() ? outcome.text.trim().slice(0, 4000) : null;
       const truncated = outcome.truncated === true;
@@ -2401,7 +2403,7 @@ export function createSwarmCoordinator(options = {}) {
         return handleSwarmVerify(session, input, parsed, emit, signal);
       case "swarm_finish":
         return finishSwarm(session, input);
-      case FUSION_TOOL_READ_STATE:
+      case READ_STATE_TOOL:
         return { kind: "result", content: JSON.stringify(stateInfo(session)) };
       default:
         return { kind: "result", isError: true, content: `未知 Swarm 工具：${call.name}` };
@@ -2461,7 +2463,7 @@ export function createSwarmCoordinator(options = {}) {
     const details = { failures };
     if (terminal.status !== 502) details.status = terminal.status;
     if (Object.keys(terminal.headers).length) details.retryHeaders = terminal.headers;
-    throw fusionError(
+    throw swarmError(
       "lead_all_routes_failed",
       `全部 lead 路由已试尽（${failures.map((failure) => failure.route).join(" → ")}）：${failures
         .map((failure) => `${failure.route}：${failure.message}`)
@@ -2693,9 +2695,9 @@ export function createSwarmCoordinator(options = {}) {
       appendCoordinatorMessage(session, { role: "user", content: results });
     }
 
-    // Two channels (0.23.3), the Fusion twin: the pause fact reaches the USER
-    // as plain text, the operation guidance rides a coordinator-transcript
-    // user block instead of the client-visible answer.
+    // Two channels (0.23.3): the pause fact reaches the USER as plain text,
+    // the operation guidance rides a coordinator-transcript user block instead
+    // of the client-visible answer.
     appendCoordinatorMessage(session, {
       role: "user",
       content: [
@@ -2703,7 +2705,7 @@ export function createSwarmCoordinator(options = {}) {
           type: "text",
           text:
             `[提示] 本轮 Coordinator 内部循环达到 ${swarmOptions.maxCoordinatorSteps} 步上限，已暂停。` +
-            `可用 fusion_read_state 或 swarm_read 查看状态后继续；步上限可通过工作流配置调整。`,
+            `可用 swarm_read_state 或 swarm_read 查看状态后继续；步上限可通过工作流配置调整。`,
         },
       ],
     });

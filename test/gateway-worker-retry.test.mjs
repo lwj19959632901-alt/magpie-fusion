@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { createWorkerLoop } from "../gateway/worker.mjs";
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 
 const WORKER_ROUTE = { providerId: "p-worker", modelId: "worker-model", baseUrl: "http://127.0.0.1:3/v1", apiKey: "k" };
 
@@ -43,9 +43,9 @@ function makeLoop(outcomes, extra = {}) {
 
 test("worker retry: transient transport errors recover on the single default retry", async () => {
   const transient = [
-    ["llm_upstream_unreachable", fusionError("llm_upstream_unreachable", "connect ECONNREFUSED")],
-    ["llm_timeout", fusionError("llm_timeout", "upstream did not answer within 100 ms")],
-    ["llm_upstream_status 503", fusionError("llm_upstream_status", "p-worker/worker-model 返回 HTTP 503", { status: 503 })],
+    ["llm_upstream_unreachable", swarmError("llm_upstream_unreachable", "connect ECONNREFUSED")],
+    ["llm_timeout", swarmError("llm_timeout", "upstream did not answer within 100 ms")],
+    ["llm_upstream_status 503", swarmError("llm_upstream_status", "p-worker/worker-model 返回 HTTP 503", { status: 503 })],
   ];
   for (const [label, err] of transient) {
     const { loop, calls, onCallRecords } = makeLoop([err, textResponse(`recovered after ${label}`)]);
@@ -63,8 +63,8 @@ test("worker retry: transient transport errors recover on the single default ret
 
 test("worker retry: exhausted retries return the final error kind after maxTransportRetries+1 attempts", async () => {
   const { loop, calls, onCallRecords } = makeLoop([
-    fusionError("llm_timeout", "first timeout"),
-    fusionError("llm_timeout", "second timeout"),
+    swarmError("llm_timeout", "first timeout"),
+    swarmError("llm_timeout", "second timeout"),
   ]);
   const outcome = await loop.step();
   assert.equal(calls.length, 2, "default maxTransportRetries 1 => 2 attempts");
@@ -77,9 +77,9 @@ test("worker retry: exhausted retries return the final error kind after maxTrans
   // Explicit budget of 2 retries => 3 attempts, final error wins.
   const explicit = makeLoop(
     [
-      fusionError("llm_upstream_unreachable", "down 1"),
-      fusionError("llm_upstream_unreachable", "down 2"),
-      fusionError("llm_upstream_unreachable", "down 3"),
+      swarmError("llm_upstream_unreachable", "down 1"),
+      swarmError("llm_upstream_unreachable", "down 2"),
+      swarmError("llm_upstream_unreachable", "down 3"),
     ],
     { maxTransportRetries: 2 },
   );
@@ -89,7 +89,7 @@ test("worker retry: exhausted retries return the final error kind after maxTrans
   assert.match(outcome2.message, /down 3/);
 
   // maxTransportRetries: 0 disables retries entirely.
-  const disabled = makeLoop([fusionError("llm_timeout", "no retry")], { maxTransportRetries: 0 });
+  const disabled = makeLoop([swarmError("llm_timeout", "no retry")], { maxTransportRetries: 0 });
   const outcome3 = await disabled.loop.step();
   assert.equal(disabled.calls.length, 1);
   assert.equal(outcome3.kind, "error");
@@ -97,11 +97,11 @@ test("worker retry: exhausted retries return the final error kind after maxTrans
 
 test("worker retry: non-retryable errors are attempted exactly once", async () => {
   const cases = [
-    ["llm_upstream_invalid_json", fusionError("llm_upstream_invalid_json", "返回的不是 JSON")],
-    ["llm_upstream_stream_error", fusionError("llm_upstream_stream_error", "流中断")],
-    ["llm_aborted", fusionError("llm_aborted", "LLM call aborted")],
-    ["llm_upstream_status 429", fusionError("llm_upstream_status", "返回 HTTP 429", { status: 429 })],
-    ["llm_upstream_status 404", fusionError("llm_upstream_status", "返回 HTTP 404", { status: 404 })],
+    ["llm_upstream_invalid_json", swarmError("llm_upstream_invalid_json", "返回的不是 JSON")],
+    ["llm_upstream_stream_error", swarmError("llm_upstream_stream_error", "流中断")],
+    ["llm_aborted", swarmError("llm_aborted", "LLM call aborted")],
+    ["llm_upstream_status 429", swarmError("llm_upstream_status", "返回 HTTP 429", { status: 429 })],
+    ["llm_upstream_status 404", swarmError("llm_upstream_status", "返回 HTTP 404", { status: 404 })],
     ["AbortError", Object.assign(new Error("aborted"), { name: "AbortError" })],
     ["generic error", new Error("boom")],
   ];
@@ -116,10 +116,10 @@ test("worker retry: non-retryable errors are attempted exactly once", async () =
 
 test("worker retry: gateway no-retry and positive Retry-After hints suppress the bounded retry", async () => {
   const hinted = [
-    ["X-Should-Retry:false on 503", fusionError("llm_upstream_status", "返回 HTTP 503", { status: 503, shouldRetry: false })],
-    ["Retry-After on 503", fusionError("llm_upstream_status", "返回 HTTP 503", { status: 503, retryAfterMs: 120_000 })],
-    ["Retry-After on 429", fusionError("llm_upstream_status", "返回 HTTP 429", { status: 429, retryAfterMs: 1_000 })],
-    ["timeout with Retry-After", fusionError("llm_timeout", "timed out", { retryAfterMs: 500 })],
+    ["X-Should-Retry:false on 503", swarmError("llm_upstream_status", "返回 HTTP 503", { status: 503, shouldRetry: false })],
+    ["Retry-After on 503", swarmError("llm_upstream_status", "返回 HTTP 503", { status: 503, retryAfterMs: 120_000 })],
+    ["Retry-After on 429", swarmError("llm_upstream_status", "返回 HTTP 429", { status: 429, retryAfterMs: 1_000 })],
+    ["timeout with Retry-After", swarmError("llm_timeout", "timed out", { retryAfterMs: 500 })],
   ];
   for (const [label, err] of hinted) {
     const { loop, calls } = makeLoop([err, textResponse("must not be reached")]);
@@ -127,7 +127,7 @@ test("worker retry: gateway no-retry and positive Retry-After hints suppress the
     assert.equal(calls.length, 1, label);
     assert.equal(outcome.kind, "error", label);
   }
-  const { loop, calls } = makeLoop([fusionError("llm_upstream_status", "返回 HTTP 503", { status: 503, shouldRetry: true }), textResponse("ok")]);
+  const { loop, calls } = makeLoop([swarmError("llm_upstream_status", "返回 HTTP 503", { status: 503, shouldRetry: true }), textResponse("ok")]);
   const outcome = await loop.step();
   assert.equal(calls.length, 2, "explicit X-Should-Retry:true does not suppress the retry");
   assert.equal(outcome.text, "ok");
@@ -145,7 +145,7 @@ test("worker retry: abort during backoff stops immediately without a second atte
     maxTransportRetries: 1,
     callLlm: async () => {
       callCount += 1;
-      throw fusionError("llm_upstream_unreachable", "connect ECONNREFUSED");
+      throw swarmError("llm_upstream_unreachable", "connect ECONNREFUSED");
     },
   });
   loop.start("brief");
@@ -166,7 +166,7 @@ test("worker retry: no retry when the signal is already aborted", async () => {
   const controller = new AbortController();
   controller.abort();
   const { loop, calls } = makeLoop([
-    fusionError("llm_upstream_unreachable", "connect ECONNREFUSED"),
+    swarmError("llm_upstream_unreachable", "connect ECONNREFUSED"),
     textResponse("must not run"),
   ]);
   const outcome = await loop.step(controller.signal);
@@ -184,7 +184,7 @@ test("worker retry: loop.abort() during backoff resolves as aborted", async () =
     maxTransportRetries: 1,
     callLlm: async () => {
       callCount += 1;
-      throw fusionError("llm_timeout", "slow upstream");
+      throw swarmError("llm_timeout", "slow upstream");
     },
   });
   loop.start("brief");

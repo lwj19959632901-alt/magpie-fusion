@@ -10,11 +10,11 @@
 // The client round trip this file implements:
 //
 //   client --POST /v1/messages--> gateway
-//     gateway asks the Lead LLM; the Lead may call fusion_delegate (internal).
+//     gateway asks the Lead LLM; the Lead may call Swarm internal tools.
 //     The gateway starts the Worker loop; the Worker's tool calls cannot be
 //     executed in-process — they run through the client's own permission
 //     surface. So the gateway emits them as `tool_use` blocks of the CURRENT
-//     response (ids prefixed toolu_fusionw_) and ends the response with
+//     response (ids prefixed toolu_swarmw_) and ends the response with
 //     stop_reason=tool_use.
 //   The client executes, then --POST /v1/messages--> gateway with the tool_result.
 //     classify() matches the tool_use ids against the pending map, the result
@@ -38,14 +38,14 @@
 import { createHash, randomUUID } from "node:crypto";
 
 /** Worker-injected tool_use ids. Never appears in a client-native id. */
-export const WORKER_TOOL_ID_PREFIX = "toolu_fusionw_";
+export const WORKER_TOOL_ID_PREFIX = "toolu_swarmw_";
 /** Lead's own client-executed tool_use ids are the upstream ids; this prefix is
  * only used when the upstream id is missing (defensive). */
-export const LEAD_TOOL_ID_PREFIX = "toolu_fusionl_";
+export const LEAD_TOOL_ID_PREFIX = "toolu_swarml_";
 /** Verifier-injected tool_use ids (fresh verification lane, 0.14 §A). */
-export const VERIFIER_TOOL_ID_PREFIX = "toolu_fusionv_";
+export const VERIFIER_TOOL_ID_PREFIX = "toolu_swarmv_";
 /** Swarm-injected tool_use ids (named worker / batch coordination, 0.15 §3.4). */
-export const SWARM_TOOL_ID_PREFIX = "toolu_fusions_";
+export const SWARM_TOOL_ID_PREFIX = "toolu_swarms_";
 
 export const PENDING_TIMEOUT_DEFAULT_MS = 600_000;
 
@@ -555,7 +555,7 @@ export function writeAssistantStream(sink, options = {}) {
     input_tokens: Number.isFinite(options.usage?.input_tokens) ? options.usage.input_tokens : approxTokens(JSON.stringify(options.messages ?? "")),
     output_tokens: Number.isFinite(options.usage?.output_tokens) ? options.usage.output_tokens : approxTokens(text),
   };
-  const messageId = options.messageId ?? `msg_fusion_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const messageId = options.messageId ?? `msg_swarm_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
   if (options.stream !== true) {
     const message = {
@@ -649,7 +649,7 @@ export function writeAssistantStream(sink, options = {}) {
  *
  * Two things cannot be known before finish(): the upstream message id and the
  * final usage. message_start is written when begin() (or the first textDelta)
- * runs, so it carries a generated `msg_fusion_*` id and input_tokens 0 unless
+ * runs, so it carries a generated `msg_swarm_*` id and input_tokens 0 unless
  * begin({ messageId, usage }) supplied them; finish()'s values then land in
  * message_delta / the aggregated JSON. begin() therefore takes an optional
  * seed for callers that DO know them up front.
@@ -694,7 +694,7 @@ export function createStreamWriter(sink, { model, stream = true, messages } = {}
     emit("message_start", {
       type: "message_start",
       message: {
-        id: seed.messageId ?? `msg_fusion_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+        id: seed.messageId ?? `msg_swarm_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
         type: "message",
         role: "assistant",
         model: modelId,
@@ -763,7 +763,7 @@ export function createStreamWriter(sink, { model, stream = true, messages } = {}
       input_tokens: Number.isFinite(options.usage?.input_tokens) ? options.usage.input_tokens : approxTokens(JSON.stringify(messages ?? "")),
       output_tokens: Number.isFinite(options.usage?.output_tokens) ? options.usage.output_tokens : approxTokens(text),
     };
-    const messageId = options.messageId ?? `msg_fusion_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+    const messageId = options.messageId ?? `msg_swarm_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
     if (!streaming) {
       const message = {

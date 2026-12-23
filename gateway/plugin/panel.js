@@ -1,8 +1,8 @@
-// gateway/plugin/panel.js — the Weave panel (0.26: single-column Swarm ledger).
+// gateway/plugin/panel.js — the Swarm panel (0.26: single-column Swarm ledger).
 //
 // Apache-2.0. Original to this repository.
 //
-// Since 0.26.0 Weave is Swarm-only: one column — call id, the two roles
+// Since 0.26.0 the plugin is Swarm-only: one column — call id, the two roles
 // (协调者 / 工人), the two options (验证者 / 并发工人), the state and the
 // remark. Exactly ONE roaming native <select> covers the cell under the
 // pointer or focus (showPicker() throws in a cross-origin iframe): the
@@ -24,7 +24,7 @@
 // never fork.
 //
 // 🔴 Magpie draws a `provider`-slot panel in EVERY provider's editor, while
-// the options written here belong to the Weave plugin. The startup gate
+// the options written here belong to the Swarm plugin. The startup gate
 // checks the editor's provider id first: any other provider gets a two-line
 // note and no writable control, and options.set stays unreachable.
 (function () {
@@ -94,7 +94,11 @@
     if (!v) return false;
     var i = v.indexOf("/");
     var seg = i < 0 ? v : v.slice(0, i);
-    return seg === "weave" || seg === "fusion";
+    if (i < 0) {
+      if (seg.slice(-4) === "[1m]") seg = seg.slice(0, -4).trim();
+      seg = seg.replace(/:(none|minimal|low|medium|high|xhigh|max|off)$/, "").trim();
+    }
+    return seg === "swarm" || seg === "weave" || seg === "fusion";
   }
   function specOf(mode, key) {
     return MODE[mode].options.filter(function (o) {
@@ -210,7 +214,7 @@
   function setReady() {
     if (readyDone) return;
     readyDone = true;
-    document.documentElement.setAttribute("data-weave-ready", "1");
+    document.documentElement.setAttribute("data-swarm-ready", "1");
   }
   function statusLine(text) {
     statusEl.textContent = text;
@@ -233,15 +237,15 @@
         return {
           kind: "must",
           head: "调用 id 刚注册",
-          text: "weave/" + mode + " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。",
+          text: "swarm/" + mode + " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。",
         };
       }
       return {
         kind: "must",
         head: after.lead ? "调用 id 已停用" : "调用 id 已移除",
         text: after.lead
-          ? "weave/" + mode + " 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。"
-          : "weave/" + mode + " 的配置已删除。模型列表会自动更新；在那之前调用会收到明确的报错。",
+          ? "swarm/" + mode + " 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。"
+          : "swarm/" + mode + " 的配置已删除。模型列表会自动更新；在那之前调用会收到明确的报错。",
       };
     }
     if (!ra) return null;
@@ -342,7 +346,7 @@
   var ntRow;
   function build() {
     table = document.createElement("table");
-    table.setAttribute("aria-label", "Weave Swarm 配置");
+    table.setAttribute("aria-label", "Swarm 配置");
     var thead = document.createElement("thead");
     var htr = document.createElement("tr");
     MODES.forEach(function (m) {
@@ -532,8 +536,8 @@
     var view = null;
     if (lock === "error-bridge") view = { kind: "alert", text: "页面桥接未加载。请在 Magpie 窗口里重新打开本页。" };
     else if (lock === "error-ready") view = { kind: "alert", text: "与 Magpie 握手失败：" + errorReason };
-    else if (lock === "error-load") view = { kind: "alert", text: "读取 Weave 模式失败：" + errorReason + "。", act: "retry-load", actText: "重试加载" };
-    else if (lock === "loading") view = { kind: "info", text: "正在读取 Weave 模式与模型清单…" };
+    else if (lock === "error-load") view = { kind: "alert", text: "读取 Swarm 模式失败：" + errorReason + "。", act: "retry-load", actText: "重试加载" };
+    else if (lock === "loading") view = { kind: "info", text: "正在读取 Swarm 模式与模型清单…" };
     else if (!lock && NO_CAT) {
       view = { kind: "info", text: "模型清单还没生成。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。", act: "retry-catalog", actText: "重试" };
     }
@@ -623,11 +627,11 @@
         b.type = "button";
         b.setAttribute("data-act", "copy");
         b.setAttribute("data-mode", mode);
-        b.setAttribute("data-copy", "weave/" + mode);
+        b.setAttribute("data-copy", "swarm/" + mode);
         b.setAttribute("data-fk", "copy-" + mode);
-        b.setAttribute("aria-label", "复制调用 id weave/" + mode);
+        b.setAttribute("aria-label", "复制调用 id swarm/" + mode);
         var t = el("span", "t");
-        t.appendChild(document.createTextNode("weave/"));
+        t.appendChild(document.createTextNode("swarm/"));
         t.appendChild(document.createElement("wbr"));
         t.appendChild(document.createTextNode(mode));
         b.appendChild(t);
@@ -677,7 +681,7 @@
     return {
       cap: cap,
       main: bad || self ? id : short(id),
-      pv: bad ? "要写成 provider/model 或路由组名" : self ? "不能指向 weave 自身" : prov(id),
+      pv: bad ? "要写成 provider/model 或路由组名" : self ? "不能指向 swarm 自身" : prov(id),
       bad: bad || self,
       label: label + id,
     };
@@ -1121,7 +1125,7 @@
     });
   }
   function copyId(mode) {
-    var id = "weave/" + mode;
+    var id = "swarm/" + mode;
     var s = saved[mode];
     var copiedOk = false;
     if (api && typeof api.copy === "function") {
@@ -1136,7 +1140,7 @@
       copied[mode] = true;
       // An id the client cannot call yet: say so, but keep the copy.
       if (!s.lead || !s.enabled) {
-        statusLine("weave/" + mode + " 还没上线（" + (s.lead ? "已停用" : "未配置") + "）：已复制，但客户端里还调不到它。");
+        statusLine("swarm/" + mode + " 还没上线（" + (s.lead ? "已停用" : "未配置") + "）：已复制，但客户端里还调不到它。");
       }
       paint();
       clearTimeout(copyTimers[mode]);
@@ -1162,9 +1166,9 @@
       selected = false;
     }
     if (selected) {
-      statusLine("无法写入剪贴板，已选中 weave/" + mode + "，按 Ctrl+C（Mac 为 ⌘C）复制");
+      statusLine("无法写入剪贴板，已选中 swarm/" + mode + "，按 Ctrl+C（Mac 为 ⌘C）复制");
     } else {
-      statusLine("无法自动复制 weave/" + mode + "，请手动选中复制");
+      statusLine("无法自动复制 swarm/" + mode + "，请手动选中复制");
     }
   }
 
@@ -1294,7 +1298,7 @@
       var model = id.slice(cut + 1).trim();
       if (!provider || !model) return;
       var seg = provider.toLowerCase();
-      if (seg === "weave" || seg === "fusion") return; // never offer ourselves
+      if (seg === "swarm" || seg === "weave" || seg === "fusion") return; // never offer ourselves
       if (seen[id]) return;
       seen[id] = true;
       out.push({
@@ -1316,7 +1320,7 @@
     var attempt = function (left) {
       return loadScript("./.generated/models.js?t=" + Date.now(), "models.js")
         .then(function () {
-          var rows = window.MAGPIE_FUSION_MODELS;
+          var rows = window.MAGPIE_SWARM_MODELS;
           if (!Array.isArray(rows)) throw new Error("models.js 没有清单");
           CAT = normalizeCatalog(rows);
           BY = {};
@@ -1339,7 +1343,7 @@
       MODES.map(function (m) {
         return loadScript("./.generated/receipt-" + m.id + ".js?t=" + Date.now(), "receipt-" + m.id)
           .then(function () {
-            var data = window["MAGPIE_FUSION_RECEIPT_" + m.id.toUpperCase()];
+            var data = window["MAGPIE_SWARM_RECEIPT_" + m.id.toUpperCase()];
             if (data && typeof data === "object") RECEIPTS[m.id] = data;
           })
           .catch(function () {
@@ -1406,7 +1410,7 @@
   } else {
     Promise.resolve(api.ready).then(
       function () {
-        if (!api.context || !api.context.provider || api.context.provider.id !== "weave") {
+        if (!api.context || !api.context.provider || api.context.provider.id !== "swarm") {
           // The provider-slot panel is drawn into EVERY provider's editor:
           // this gate is the only structural guarantee that the panel never
           // writes another provider's options.
@@ -1417,8 +1421,8 @@
           if (receiptsEl) receiptsEl.hidden = true;
           hintEl.hidden = true;
           var f = el("div", "foreign");
-          f.appendChild(el("p", null, "此面板只管理 Weave 供应商的模式。"));
-          f.appendChild(el("p", "sub", "在 Magpie 里打开「供应商 → Weave」，再配置 Swarm。"));
+          f.appendChild(el("p", null, "此面板只管理 Swarm 供应商的模式。"));
+          f.appendChild(el("p", "sub", "在 Magpie 里打开「供应商 → Swarm」，再配置 Swarm。"));
           app.insertBefore(f, statusEl);
           setReady();
           return;

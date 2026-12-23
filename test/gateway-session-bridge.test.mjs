@@ -298,7 +298,7 @@ test("writeAssistantStream: text + tool_use blocks, stop_reason tool_use", () =>
     model: "auto",
     stream: true,
     texts: ["先读文件"],
-    toolUses: [{ id: "toolu_fusionw_1", name: "Read", input: { path: "a.mjs" } }],
+    toolUses: [{ id: "toolu_swarmw_1", name: "Read", input: { path: "a.mjs" } }],
     usage: { input_tokens: 12, output_tokens: 7 },
   });
   assert.equal(out.stopReason, "tool_use");
@@ -313,7 +313,7 @@ test("writeAssistantStream: text + tool_use blocks, stop_reason tool_use", () =>
   assert.equal(start.data.message.model, "auto");
   assert.equal(start.data.message.usage.input_tokens, 12);
   const toolStart = events[4].data.content_block;
-  assert.deepEqual({ id: toolStart.id, name: toolStart.name, type: toolStart.type }, { id: "toolu_fusionw_1", name: "Read", type: "tool_use" });
+  assert.deepEqual({ id: toolStart.id, name: toolStart.name, type: toolStart.type }, { id: "toolu_swarmw_1", name: "Read", type: "tool_use" });
   assert.deepEqual(JSON.parse(events[5].data.delta.partial_json), { path: "a.mjs" });
   assert.equal(events[7].data.delta.stop_reason, "tool_use");
   assert.equal(events[7].data.usage.output_tokens, 7);
@@ -337,7 +337,7 @@ test("createStreamWriter: the event sequence matches writeAssistantStream exactl
   assert.equal(writer.streamed, false, "nothing has been written before the first delta");
   writer.begin();
   writer.textDelta("先读文件");
-  writer.addToolUse({ id: "toolu_fusionw_1", name: "Read", input: { path: "a.mjs" } });
+  writer.addToolUse({ id: "toolu_swarmw_1", name: "Read", input: { path: "a.mjs" } });
   const out = writer.finish({ usage: { input_tokens: 12, output_tokens: 7 } });
 
   assert.equal(writer.streamed, true);
@@ -358,7 +358,7 @@ test("createStreamWriter: the event sequence matches writeAssistantStream exactl
   assert.equal(events[2].data.delta.type, "text_delta");
   assert.equal(events[2].data.delta.text, "先读文件");
   const toolStart = events[4].data.content_block;
-  assert.deepEqual({ id: toolStart.id, name: toolStart.name, type: toolStart.type }, { id: "toolu_fusionw_1", name: "Read", type: "tool_use" });
+  assert.deepEqual({ id: toolStart.id, name: toolStart.name, type: toolStart.type }, { id: "toolu_swarmw_1", name: "Read", type: "tool_use" });
   assert.deepEqual(JSON.parse(events[5].data.delta.partial_json), { path: "a.mjs" });
   assert.equal(events[7].data.delta.stop_reason, "tool_use");
   assert.equal(events[7].data.usage.output_tokens, 7);
@@ -506,28 +506,28 @@ test("createStreamWriter: a non-stream fail() answers with an error JSON body", 
 
 test("pending ids: lead/worker/verifier/swarm prefixes and register owner sanitizing", () => {
   const bridge = createSessionBridge({ timeoutMs: 0 });
-  assert.match(bridge.nextId("lead"), /^toolu_fusionl_[0-9a-f]+$/);
-  assert.match(bridge.nextId("worker"), /^toolu_fusionw_[0-9a-f]+$/);
-  assert.match(bridge.nextId("verifier"), /^toolu_fusionv_[0-9a-f]+$/);
-  assert.match(bridge.nextId("swarm:alpha"), /^toolu_fusions_[0-9a-f]+$/);
-  assert.match(bridge.nextId("custom-owner"), /^toolu_fusions_[0-9a-f]+$/);
+  assert.match(bridge.nextId("lead"), /^toolu_swarml_[0-9a-f]+$/);
+  assert.match(bridge.nextId("worker"), /^toolu_swarmw_[0-9a-f]+$/);
+  assert.match(bridge.nextId("verifier"), /^toolu_swarmv_[0-9a-f]+$/);
+  assert.match(bridge.nextId("swarm:alpha"), /^toolu_swarms_[0-9a-f]+$/);
+  assert.match(bridge.nextId("custom-owner"), /^toolu_swarms_[0-9a-f]+$/);
 
   const verifier = bridge.register({ owner: "verifier", sessionKey: "s", name: "Bash" });
   assert.equal(verifier.owner, "verifier");
-  assert.match(verifier.id, /^toolu_fusionv_/);
+  assert.match(verifier.id, /^toolu_swarmv_/);
 
   const swarm = bridge.register({ owner: "  swarm:alpha  ", sessionKey: "s", name: "Read" });
   assert.equal(swarm.owner, "swarm:alpha");
-  assert.match(swarm.id, /^toolu_fusions_/);
+  assert.match(swarm.id, /^toolu_swarms_/);
 
   const lead = bridge.register({ owner: " lead ", sessionKey: "s", name: "Grep" });
   assert.equal(lead.owner, "lead");
-  assert.match(lead.id, /^toolu_fusionl_/);
+  assert.match(lead.id, /^toolu_swarml_/);
 
   // Missing or invalid owners fall back to "worker" (and its prefix).
   const missing = bridge.register({ sessionKey: "s", name: "Read" });
   assert.equal(missing.owner, "worker");
-  assert.match(missing.id, /^toolu_fusionw_/);
+  assert.match(missing.id, /^toolu_swarmw_/);
   const invalid = bridge.register({ owner: "BAD OWNER!", sessionKey: "s", name: "Read", id: "fixed-invalid-owner" });
   assert.equal(invalid.owner, "worker");
   assert.equal(invalid.id, "fixed-invalid-owner");
@@ -552,7 +552,7 @@ test("isInjectedToolUseId covers all four internal prefixes", () => {
     assert.equal(isInjectedToolUseId(`${prefix}abc123`), true, prefix);
   }
   assert.equal(isInjectedToolUseId("toolu_01native"), false);
-  assert.equal(isInjectedToolUseId("toolu_fusion_abc"), false);
+  assert.equal(isInjectedToolUseId("toolu_swarm_abc"), false);
   assert.equal(isInjectedToolUseId(""), false);
   assert.equal(isInjectedToolUseId(null), false);
   assert.equal(isInjectedToolUseId(42), false);

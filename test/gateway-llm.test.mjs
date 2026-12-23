@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 import { DEFAULT_LLM_TIMEOUT_MS, callMessages, gatewayErrorResponse, gatewayRetryHints } from "../gateway/llm.mjs";
 
 const ROUTE = { providerId: "p-lead", modelId: "lead-model", baseUrl: "http://127.0.0.1:1/v1", apiKey: "k" };
@@ -138,7 +138,7 @@ test("gatewayRetryHints: parses Retry-After seconds/date, prefers Retry-After-Ms
 });
 
 test("gatewayErrorResponse: keeps a real HTTP status and whitelisted retry headers only", () => {
-  const err = fusionError("llm_upstream_status", "returned 404", {
+  const err = swarmError("llm_upstream_status", "returned 404", {
     status: 404,
     retryHeaders: { "Retry-After": "45", "X-Should-Retry": "false", "set-cookie": "secret=1" },
   });
@@ -146,8 +146,8 @@ test("gatewayErrorResponse: keeps a real HTTP status and whitelisted retry heade
     status: 404,
     headers: { "retry-after": "45", "x-should-retry": "false" },
   });
-  assert.deepEqual(gatewayErrorResponse(fusionError("llm_timeout", "slow")), { status: 502, headers: {} });
-  assert.deepEqual(gatewayErrorResponse(fusionError("llm_upstream_status", "bad", { status: 200 })), { status: 502, headers: {} });
+  assert.deepEqual(gatewayErrorResponse(swarmError("llm_timeout", "slow")), { status: 502, headers: {} });
+  assert.deepEqual(gatewayErrorResponse(swarmError("llm_upstream_status", "bad", { status: 200 })), { status: 502, headers: {} });
 });
 
 test("callMessages non-2xx carries gateway retry hints on the error", async () => {

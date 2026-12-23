@@ -90,7 +90,7 @@ function expectInvalid(input, checks, expectedDetails = {}) {
 }
 
 test("verification constants are exported and frozen", () => {
-  assert.equal(VERIFICATION_SUBMIT_TOOL, "fusion_submit_verification");
+  assert.equal(VERIFICATION_SUBMIT_TOOL, "swarm_submit_verification");
   assert.deepEqual([...VERIFICATION_CHECK_STATUSES], ["passed", "failed", "error", "skipped"]);
   assert.equal(Object.isFrozen(VERIFICATION_CHECK_STATUSES), true);
 });
@@ -252,7 +252,7 @@ test("normalizeVerificationReport: rejects missing/unknown/duplicate ids and bad
 
 // ---- worker loop kit --------------------------------------------------------
 
-test("worker loop defaults: fusion_submit_result validation and rejection message unchanged", async () => {
+test("worker loop defaults: swarm_submit_result validation and rejection message unchanged", async () => {
   const { loop, calls } = makeLoop(
     [
       llmResponse([toolUse(SUBMIT_TOOL, { status: "nope", summary: "x" }, "s1")]),
@@ -266,7 +266,7 @@ test("worker loop defaults: fusion_submit_result validation and rejection messag
   assert.equal(calls.length, 3);
   const rejected = lastUserResults(calls[1])[0];
   assert.equal(rejected.is_error, true);
-  assert.match(rejected.content, /^您的 fusion_submit_result 被拒绝：/);
+  assert.match(rejected.content, /^您的 swarm_submit_result 被拒绝：/);
   // info() keeps every historical key.
   const info = loop.info();
   for (const key of ["steps", "maxSteps", "messages", "aborted", "finished", "route", "tools", "submitTool", "toolCalls"]) {
@@ -365,7 +365,7 @@ test("worker loop: a step mixing internal tools with external tools rejects the 
   // Only read_state: the historical message stays byte-identical.
   const legacy = makeLoop(
     [
-      llmResponse([toolUse("fusion_read_state", {}, "rs1"), toolUse("Read", { path: "a.txt" }, "r1")]),
+      llmResponse([toolUse("swarm_read_state", {}, "rs1"), toolUse("Read", { path: "a.txt" }, "r1")]),
       llmResponse([toolUse("Read", { path: "b.txt" }, "r2")]),
     ],
     { tools: [{ name: "Read" }], readState: () => ({ phase: "WORKER_RUNNING" }) },
@@ -375,7 +375,7 @@ test("worker loop: a step mixing internal tools with external tools rejects the 
   const legacyResults = lastUserResults(legacy.calls[1]);
   assert.equal(
     legacyResults.find((block) => block.tool_use_id === "r1").content,
-    "同一步里不要混用 fusion_read_state 和普通工具；请在下一步单独调用普通工具。",
+    "同一步里不要混用 swarm_read_state 和普通工具；请在下一步单独调用普通工具。",
   );
   assert.deepEqual(JSON.parse(legacyResults.find((block) => block.tool_use_id === "rs1").content), { phase: "WORKER_RUNNING" });
 });
@@ -428,7 +428,7 @@ test("worker loop: requireToolCallBeforeSubmit rejects submits until an external
   const rejected = lastUserResults(calls[1])[0];
   assert.equal(rejected.tool_use_id, "s1");
   assert.equal(rejected.is_error, true);
-  assert.match(rejected.content, /fusion_submit_verification/);
+  assert.match(rejected.content, /swarm_submit_verification/);
   assert.match(rejected.content, /checks/);
 
   loop.ingest([
@@ -487,7 +487,7 @@ test("worker loop: requireToolCallBeforeSubmit ignores internal tool calls (they
   assert.equal(calls.length, 3);
   const rejected = lastUserResults(calls[2]).find((block) => block.tool_use_id === "s1");
   assert.equal(rejected.is_error, true);
-  assert.match(rejected.content, /fusion_submit_verification 被拒绝/);
+  assert.match(rejected.content, /swarm_submit_verification 被拒绝/);
   assert.equal(loop.info().toolCalls, 1);
 });
 
@@ -517,7 +517,7 @@ test("worker loop: an invalid submit answers every tool_use in the same assistan
   const results = lastUserResults(calls[1]);
   assert.deepEqual(results.map((block) => block.tool_use_id), ["s1", "r1"]);
   assert.equal(results.every((block) => block.is_error === true), true);
-  assert.match(results[0].content, /^您的 fusion_submit_result 被拒绝：/);
+  assert.match(results[0].content, /^您的 swarm_submit_result 被拒绝：/);
   assert.match(results[1].content, /其余工具调用未执行/);
 });
 
@@ -543,8 +543,8 @@ test("prompt loader: prompt files carry the key role contracts", () => {
   assert.match(prompts.swarmCoordinator, /swarm_spawn/);
   assert.match(prompts.swarmCoordinator, /swarm_wait/);
   assert.match(prompts.swarmCoordinator, /swarm_finish/);
-  assert.match(prompts.swarmWorker, /fusion_submit_result/);
+  assert.match(prompts.swarmWorker, /swarm_submit_result/);
   assert.match(prompts.swarmWorker, /swarm_post/);
-  assert.match(prompts.swarmVerifier, /fusion_submit_verification/);
+  assert.match(prompts.swarmVerifier, /swarm_submit_verification/);
   assert.match(prompts.swarmVerifier, /needs_human/);
 });

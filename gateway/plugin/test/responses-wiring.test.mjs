@@ -8,10 +8,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import FusionPlugin from "../index.mjs";
+import SwarmPlugin from "../index.mjs";
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-responses-wiring-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-responses-wiring-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -20,7 +20,7 @@ async function makePlugin(t, respond) {
   const dir = tempDir(t);
   const calls = [];
   const closed = [];
-  const plugin = await FusionPlugin(
+  const plugin = await SwarmPlugin(
     {
       magpie: { log() {} },
       modelsCatalogFile: path.join(dir, "models.js"),
@@ -48,7 +48,7 @@ function anthropicMessage(overrides = {}) {
     type: "message",
     role: "assistant",
     model: "swarm",
-    content: [{ type: "text", text: "hello from weave" }],
+    content: [{ type: "text", text: "hello from swarm" }],
     stop_reason: "end_turn",
     usage: { input_tokens: 11, output_tokens: 4, cache_read_input_tokens: 2 },
     ...overrides,
@@ -96,7 +96,7 @@ function parseSse(text) {
   return events;
 }
 
-const RESPONSES_URL = "http://127.0.0.1:1/weave/v1/responses";
+const RESPONSES_URL = "http://127.0.0.1:1/swarm/v1/responses";
 
 test("providerFetch: Responses JSON request normalizes input/tools and returns a Responses body", async (t) => {
   const { fetch, calls } = await makePlugin(t, () => jsonResponse(anthropicMessage()));
@@ -150,7 +150,7 @@ test("providerFetch: Responses JSON request normalizes input/tools and returns a
     id: body.output[0].id,
     status: "completed",
     role: "assistant",
-    content: [{ type: "output_text", text: "hello from weave", annotations: [] }],
+    content: [{ type: "output_text", text: "hello from swarm", annotations: [] }],
   });
   assert.equal(body.usage.input_tokens, 11);
   assert.equal(body.usage.input_tokens_details.cached_tokens, 2);
@@ -176,7 +176,7 @@ test("providerFetch: Responses tool_use output becomes function_call items with 
   );
   const res = await fetch(RESPONSES_URL, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-fusion-client": "codex-like" },
+    headers: { "content-type": "application/json", "x-swarm-client": "codex-like" },
     body: JSON.stringify({
       model: "swarm",
       stream: false,
@@ -290,7 +290,7 @@ test("providerFetch: Responses path is a dialect fallback and explicit headers s
   // An explicit anthropic header overrides the /responses path.
   const res2 = await fetch(RESPONSES_URL, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-fusion-dialect": "anthropic" },
+    headers: { "content-type": "application/json", "x-swarm-dialect": "anthropic" },
     body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(res2.status, 200);
@@ -302,7 +302,7 @@ test("providerFetch: Responses path is a dialect fallback and explicit headers s
 
 test("providerFetch: Responses errors use the Responses envelope and hide internal details", async (t) => {
   const { plugin, fetch } = await makePlugin(t, () => {
-    throw new Error("secret sqlite failure at C:\\secret-data\\gateway-fusion.db");
+    throw new Error("secret sqlite failure at C:\\secret-data\\gateway-swarm.db");
   });
 
   // Malformed JSON on the /responses path (detected before the body parses).
@@ -329,7 +329,7 @@ test("providerFetch: Responses errors use the Responses envelope and hide intern
   const failedText = await failed.text();
   assert.equal(failedText.includes("secret sqlite"), false, "internal error text never reaches the client");
   const failedBody = JSON.parse(failedText);
-  assert.equal(failedBody.error.message, "Weave 插件内部错误");
+  assert.equal(failedBody.error.message, "Swarm 插件内部错误");
   assert.equal(failedBody.error.type, "api_error");
   assert.equal(failedBody.error.param, null);
 

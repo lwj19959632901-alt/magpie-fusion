@@ -37,7 +37,7 @@ function stringifyJsonSafe(value) {
 }
 
 function uniqueId(prefix, seed, used) {
-  const clean = String(seed ?? "").trim() || "fusion";
+  const clean = String(seed ?? "").trim() || "swarm";
   const base = `${prefix}_${clean}`;
   let id = base;
   let suffix = 1;
@@ -103,7 +103,7 @@ function imageBlockFromDataUrl(url) {
   };
 }
 
-// Image URLs. Weave never fetches one: a public http(s) URL is passed on as an
+// Image URLs. Swarm never fetches one: a public http(s) URL is passed on as an
 // Anthropic URL image, and the Magpie gateway's download guard judges the
 // resolved address when it fetches. The checks below refuse early, with an
 // explicit placeholder, what must not be passed on. Their IP ranges mirror
@@ -597,7 +597,7 @@ export function responsesErrorBody(anthropicError) {
   const message =
     error.message !== undefined && error.message !== null
       ? String(error.message)
-      : "Fusion 内部错误";
+      : "Swarm 内部错误";
   const type = String(error.type ?? "api_error");
   const rawCode = error.code;
   const code =
@@ -642,7 +642,7 @@ export function responsesResponseBody(message) {
 
   const status = message?.stop_reason === "max_tokens" ? "incomplete" : "completed";
   return {
-    id: String(message?.id ?? "resp_fusion"),
+    id: String(message?.id ?? "resp_swarm"),
     object: "response",
     created_at: Math.floor(Date.now() / 1000),
     status,
@@ -680,7 +680,7 @@ export function responsesStreamFromAnthropic(source, decoder = new TextDecoder()
       let sequence = 0;
       let terminal = false;
 
-      let responseId = "resp_fusion";
+      let responseId = "resp_swarm";
       let model = "auto";
       const createdAt = Math.floor(Date.now() / 1000);
       let stopReason = null;
@@ -745,7 +745,7 @@ export function responsesStreamFromAnthropic(source, decoder = new TextDecoder()
       const emitFailed = (message) => {
         if (terminal || closed || cancelledByDownstream) return;
         terminal = true;
-        const text = String(message ?? "").trim() || "Fusion 内部错误";
+        const text = String(message ?? "").trim() || "Swarm 内部错误";
         emit("response.failed", {
           response: buildResponse({
             status: "failed",
@@ -1079,7 +1079,7 @@ export function responsesStreamFromAnthropic(source, decoder = new TextDecoder()
                 ? String(err.message)
                 : payload.message !== undefined && payload.message !== null
                   ? String(payload.message)
-                  : "Fusion 内部错误";
+                  : "Swarm 内部错误";
           emitFailed(message);
         }
       };
@@ -1094,7 +1094,7 @@ export function responsesStreamFromAnthropic(source, decoder = new TextDecoder()
             result = await reader.read();
           } catch (err) {
             if (cancelledByDownstream || terminal || closed) return;
-            emitFailed(err instanceof Error ? err.message : String(err ?? "Fusion 内部错误"));
+            emitFailed(err instanceof Error ? err.message : String(err ?? "Swarm 内部错误"));
             return;
           }
           if (result.done) break;
@@ -1126,7 +1126,7 @@ export function responsesStreamFromAnthropic(source, decoder = new TextDecoder()
         emitFailed("Responses 流在 response.completed 之前结束");
       } catch (err) {
         if (cancelledByDownstream || terminal || closed) return;
-        emitFailed(err instanceof Error ? err.message : String(err ?? "Fusion 内部错误"));
+        emitFailed(err instanceof Error ? err.message : String(err ?? "Swarm 内部错误"));
       } finally {
         if (activeReader === reader) activeReader = null;
         try {

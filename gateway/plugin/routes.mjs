@@ -13,8 +13,8 @@
 //
 // Two hard rules live here:
 //   1. 🔴 self-loop sentinel — the provider segment of an outbound model id
-//      (or a bare "weave", or the legacy "fusion") must never mean this plugin.
-//      "weave/auto" would route the request straight back into this plugin (infinite recursion),
+//      (or a bare "swarm", or the legacy "weave"/"fusion") must never mean this plugin.
+//      "swarm/auto" would route the request straight back into this plugin (infinite recursion),
 //      for the Lead and the Worker alike. assertOutboundRoute() re-checks
 //      right before every HTTP write.
 //   2. outbound HTTP uses node:http, never globalThis.fetch: the Magpie host
@@ -24,7 +24,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import http from "node:http";
 
-import { fusionError } from "../../src/paths.mjs";
+import { swarmError } from "../../src/paths.mjs";
 import { callMessages } from "../llm.mjs";
 
 /** The default local Magpie gateway; MAGPIE_ADDR overrides it at runtime. */
@@ -34,10 +34,16 @@ export const MAGPIE_SESSION_HEADER = "x-magpie-session";
 /** Loopback is keyless; Magpie accepts any value, this one is self-describing. */
 export const MAGPIE_API_KEY = "magpie";
 /** The provider segment that means "this plugin". */
-export const WEAVE_PROVIDER_SEGMENT = "weave";
+export const SWARM_PROVIDER_SEGMENT = "swarm";
+/** 0.21-0.26 provider id; still refused as a self-route. */
+export const LEGACY_WEAVE_PROVIDER_SEGMENT = "weave";
 /** Pre-0.21.0 provider id; still refused as a self-route. */
 export const LEGACY_PROVIDER_SEGMENT = "fusion";
-const SELF_PROVIDER_SEGMENTS = Object.freeze([WEAVE_PROVIDER_SEGMENT, LEGACY_PROVIDER_SEGMENT]);
+const SELF_PROVIDER_SEGMENTS = Object.freeze([
+  SWARM_PROVIDER_SEGMENT,
+  LEGACY_WEAVE_PROVIDER_SEGMENT,
+  LEGACY_PROVIDER_SEGMENT,
+]);
 
 /**
  * The local gateway base URL from MAGPIE_ADDR. The host sets it to the
@@ -120,7 +126,7 @@ function withMagpieSessionHeader(init, session) {
 }
 
 /** The exact wording the plan requires in both the Lead and Worker refusals. */
-export const SELF_ROUTE_MESSAGE = "lead/worker 不能指向 weave 自身";
+export const SELF_ROUTE_MESSAGE = "lead/worker 不能指向 swarm 自身";
 
 function nonEmpty(value) {
   return typeof value === "string" && value.trim() !== "";
@@ -137,7 +143,7 @@ function nonEmpty(value) {
 export function splitMagpieModelId(modelId) {
   const raw = nonEmpty(modelId) ? modelId.trim() : "";
   if (!raw) {
-    throw fusionError(
+    throw swarmError(
       "magpie_model_id_required",
       "lead/worker 必须是 Magpie 模型 id（provider/model 或路由组名，如 dumate/kimi-k31）",
       { got: modelId === null ? "null" : typeof modelId },
@@ -148,7 +154,7 @@ export function splitMagpieModelId(modelId) {
   const provider = raw.slice(0, cut).trim();
   const model = raw.slice(cut + 1).trim();
   if (!provider || !model) {
-    throw fusionError(
+    throw swarmError(
       "magpie_model_id_invalid",
       `lead/worker 必须是 provider/model 或路由组名（如 dumate/kimi-k31、opus-anywhere），收到 "${raw}"`,
       { got: raw },
@@ -168,15 +174,15 @@ function stripBareRouteSuffix(raw) {
 
 /**
  * 🔴 The self-loop sentinel. Throws when an outbound model reference names
- * this plugin: provider segment "weave" (or the pre-0.21.0 legacy "fusion")
- * or the bare reference itself (with any :<effort>/[1m] suffix Magpie
- * strips). role is only used to say which route was refused.
+ * this plugin: provider segment "swarm" (or legacy "weave" 0.21-0.26 /
+ * pre-0.21.0 "fusion") or the bare reference itself (with any :<effort>/[1m]
+ * suffix Magpie strips). role is only used to say which route was refused.
  */
-export function assertNotWeaveRoute(modelId, { role = "lead" } = {}) {
+export function assertNotSwarmRoute(modelId, { role = "lead" } = {}) {
   const { provider, fullId } = splitMagpieModelId(modelId);
   const segment = provider || stripBareRouteSuffix(fullId);
   if (SELF_PROVIDER_SEGMENTS.includes(segment.toLowerCase())) {
-    throw fusionError("weave_self_route", `${SELF_ROUTE_MESSAGE}（${role} 路由 ${modelId} 会以 weave/<id> 回到本插件）`, {
+    throw swarmError("swarm_self_route", `${SELF_ROUTE_MESSAGE}（${role} 路由 ${modelId} 会以 swarm/<id> 回到本插件）`, {
       role,
       modelId,
     });
@@ -192,7 +198,7 @@ export function assertNotWeaveRoute(modelId, { role = "lead" } = {}) {
  * name/id, or a bare model id; `providerId` is only the receipt label.
  */
 export function resolveMagpieRoute(modelId, { role = "lead", env = process.env } = {}) {
-  assertNotWeaveRoute(modelId, { role });
+  assertNotSwarmRoute(modelId, { role });
   const { provider, model, fullId } = splitMagpieModelId(modelId);
   return {
     providerId: "magpie",
@@ -214,9 +220,9 @@ export function resolveMagpieRoute(modelId, { role = "lead", env = process.env }
  */
 export function assertOutboundRoute(route, { role } = {}) {
   if (!route || typeof route !== "object") {
-    throw fusionError("magpie_route_required", "出站调用缺少解析后的 magpie 路由", { route: route ?? null });
+    throw swarmError("magpie_route_required", "出站调用缺少解析后的 magpie 路由", { route: route ?? null });
   }
-  return assertNotWeaveRoute(route.modelId, { role: role ?? route.role ?? "lead" });
+  return assertNotSwarmRoute(route.modelId, { role: role ?? route.role ?? "lead" });
 }
 
 /**

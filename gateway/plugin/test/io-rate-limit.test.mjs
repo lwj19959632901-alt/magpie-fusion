@@ -11,13 +11,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import FusionPlugin, { UNKNOWN_REFRESH_MIN_INTERVAL_MS } from "../index.mjs";
+import SwarmPlugin, { UNKNOWN_REFRESH_MIN_INTERVAL_MS } from "../index.mjs";
 
 const LEAD = "opt/lead";
 const WORKER = "opt/worker";
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-io-rate-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-io-rate-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -37,7 +37,7 @@ async function makePlugin(t, { clockRef, live, options }) {
     reads.push(name);
     return live[name];
   };
-  const plugin = await FusionPlugin(
+  const plugin = await SwarmPlugin(
     {
       magpie,
       modelsCatalogFile: path.join(dir, "models.js"),
@@ -53,7 +53,7 @@ async function makePlugin(t, { clockRef, live, options }) {
   t.after(() => plugin.dispose());
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const ask = (model) =>
-    installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
+    installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
       method: "POST",
       body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
     });
@@ -69,11 +69,11 @@ test("unknown-id force refresh is rate-limited; a known id picks an options chan
   // An unknown id performs the forced options reload once, then refuses with
   // the 400 contract: the refusal names the only call id and the configured
   // id, and never builds an engine.
-  const first = await ask("weave/fusion");
+  const first = await ask("swarm/fusion");
   assert.equal(first.status, 400);
   const firstBody = await first.json();
-  assert.equal(firstBody.error.code, "weave_mode_not_configured");
-  assert.match(firstBody.error.message, /Weave 只有 weave\/swarm 一个调用 id/);
+  assert.equal(firstBody.error.code, "swarm_mode_not_configured");
+  assert.match(firstBody.error.message, /Swarm 只有 swarm\/swarm 一个调用 id/);
   assert.match(firstBody.error.message, /已配置的调用 id：swarm/);
   assert.equal(builds.length, 0, "refused ids never build an engine");
   const readsAfterFirst = reads.length;
@@ -82,14 +82,14 @@ test("unknown-id force refresh is rate-limited; a known id picks an options chan
   // reload: each request still does its one signature read, but no extra
   // forced read on top.
   clockRef.value += 100;
-  assert.equal((await ask("weave/fusion")).status, 400);
+  assert.equal((await ask("swarm/fusion")).status, 400);
   assert.equal((await ask("nope")).status, 400);
   assert.equal(reads.length, readsAfterFirst + 2, "only the per-request signature reads inside the window");
 
   // Once the interval elapses, the next unknown id forces one extra reload.
   clockRef.value = 100_000 + UNKNOWN_REFRESH_MIN_INTERVAL_MS;
   const beforeWindowClose = reads.length;
-  assert.equal((await ask("weave/fusion")).status, 400);
+  assert.equal((await ask("swarm/fusion")).status, 400);
   assert.equal(reads.length, beforeWindowClose + 3, "signature read + forced reload (signature + load)");
   assert.equal(builds.length, 0);
 
@@ -106,6 +106,21 @@ test("unknown-id force refresh is rate-limited; a known id picks an options chan
   clockRef.value += 10;
   assert.equal((await ask("swarm")).status, 200);
   assert.equal(builds.length, 1, "a deep-equal options write keeps the engine");
+});
+
+test("mode ids: legacy weave/fusion prefixes and unknown modes refuse as unknown, never unconfigured", async (t) => {
+  const clockRef = { value: 100_000 };
+  const live = { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] };
+  const { builds, ask } = await makePlugin(t, { clockRef, live, options: {} });
+  for (const id of ["weave/fusion", "weave/advisor", "swarm/fusion", "swarm/advisor", "weave/whatever"]) {
+    const res = await ask(id);
+    assert.equal(res.status, 400, id);
+    const body = await res.json();
+    assert.equal(body.error.code, "swarm_mode_not_configured", id);
+    assert.match(body.error.message, /Swarm 只有 swarm\/swarm 一个调用 id/, id);
+    assert.doesNotMatch(body.error.message, /还没有配置|已停用/, id);
+  }
+  assert.equal(builds.length, 0, "refused ids never build an engine");
 });
 
 test("readOptionArray: magpie.option() wins while it returns an array; the factory options are the fallback", async (t) => {

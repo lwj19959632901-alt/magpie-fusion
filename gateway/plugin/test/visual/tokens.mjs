@@ -1,4 +1,4 @@
-// Theme sets for the Weave panel visual harness, mirroring Magpie's host
+// Theme sets for the Swarm panel visual harness, mirroring Magpie's host
 // tokens (yetone/magpie@5674a65). Zero dependencies; used by run.mjs only.
 //
 // Over a wallpaper Magpie paints a veil of color-mix(bg 84%, transparent)
@@ -78,9 +78,9 @@ export function base64UrlEncode(text) {
   return out;
 }
 
-/** #weave-theme fragment builder, mirroring panel.js themeFragment(). */
+/** #swarm-theme fragment builder, mirroring panel.js themeFragment(). */
 export function themeFragment(theme, { copy = true } = {}) {
-  return `#weave-theme=${base64UrlEncode(JSON.stringify({
+  return `#swarm-theme=${base64UrlEncode(JSON.stringify({
     v: 1,
     dark: theme.dark === true,
     wall: typeof theme.wall === "string" && theme.wall ? theme.wall : Boolean(theme.wall),

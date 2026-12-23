@@ -1,5 +1,5 @@
 // gateway/plugin/engine.mjs — the assembly layer between the Magpie plugin
-// surface (index.mjs) and the existing Fusion gateway engine.
+// surface (index.mjs) and the existing Swarm gateway engine.
 //
 // Apache-2.0. Original to this repository.
 //
@@ -14,7 +14,7 @@
 //   b. sessionKey injection — handleTurn now accepts an explicit key (the
 //      plugin's x-magpie-session header, else metadata, else the old digest).
 //   c. independent data directory — the plugin's SQLite file lives under
-//      ~/.magpie-fusion/ (FUSION_MAGPIE_DATA_DIR overrides). The path is
+//      ~/.magpie-swarm/ (SWARM_MAGPIE_DATA_DIR overrides). The path is
 //      computed at call time (ESM hoisting makes a late process.env write
 //      useless).
 //
@@ -37,23 +37,23 @@ import { createStreamWriter, deriveSessionKey } from "../session-bridge.mjs";
 import { createSwarmCoordinator } from "../swarm.mjs";
 import { loadPrompts } from "../prompts.mjs";
 import { createGatewayStore } from "../store.mjs";
-import { DEFAULT_WORKFLOW, WORKFLOWS, fusionDataDir, normalizeWorkflowOptions, resolveLeadTimeoutMs } from "./pairs.mjs";
+import { DEFAULT_WORKFLOW, WORKFLOWS, swarmDataDir, normalizeWorkflowOptions, resolveLeadTimeoutMs } from "./pairs.mjs";
 import { createMagpieCallLlm, resolveMagpieRoute } from "./routes.mjs";
 import { defaultReceiptFile, receiptFilename, writeReceiptForTask } from "./receipts.mjs";
 
 /** The plugin's own data dir; M4 asserts it never equals the legacy one. */
-export const PLUGIN_DATA_DIRNAME = ".magpie-fusion";
-export const PLUGIN_DB_NAME = "gateway-fusion.db";
+export const PLUGIN_DATA_DIRNAME = ".magpie-swarm";
+export const PLUGIN_DB_NAME = "gateway-swarm.db";
 
-/** `${FUSION_MAGPIE_DATA_DIR}` or ~/.magpie-fusion, resolved per call. */
+/** `${SWARM_MAGPIE_DATA_DIR}` or ~/.magpie-swarm, resolved per call. */
 export function pluginDataDir(env = process.env) {
-  const explicit = String(env?.FUSION_MAGPIE_DATA_DIR ?? "").trim();
+  const explicit = String(env?.SWARM_MAGPIE_DATA_DIR ?? "").trim();
   if (explicit) return path.resolve(explicit);
   const home = String(env?.USERPROFILE ?? "").trim() || os.homedir();
-  return fusionDataDir(home);
+  return swarmDataDir(home);
 }
 
-/** The plugin database file; under ~/.magpie-fusion/ unless overridden. */
+/** The plugin database file; under ~/.magpie-swarm/ unless overridden. */
 export function pluginDbFile(env = process.env) {
   return path.join(pluginDataDir(env), PLUGIN_DB_NAME);
 }
@@ -91,7 +91,7 @@ export function headerValue(headers, name) {
 /**
  * Session-key precedence (client-codec P1-5): every session header maps into
  * the shared hdr: space — x-magpie-session first (unchanged), then
- * x-fusion-session, x-session-id, x-client-session — then
+ * x-swarm-session, x-session-id, x-client-session — then
  * metadata.session_id/user_id, the OpenAI `user` field, and the digest of
  * system + first user text. `onSource` (optional) is told which source won.
  */
@@ -109,7 +109,7 @@ export function resolveSessionKey({ headers, body, onSource } = {}) {
 }
 
 /**
- * The Lead-facing client label for this request: the x-fusion-client header
+ * The Lead-facing client label for this request: the x-swarm-client header
  * (a real name, not a bare dialect token), else the pair's clientLabel, else
  * a dialect default ("Anthropic" / "客户端" openai).
  */
@@ -142,7 +142,7 @@ function errorFrame(raw) {
         ? error
         : typeof parsed?.message === "string" && parsed.message
           ? parsed.message
-          : "Weave 插件错误";
+          : "Swarm 插件错误";
   return `event: error\ndata: ${JSON.stringify({ type: "error", error: { type, message } })}\n\n`;
 }
 
@@ -338,7 +338,7 @@ function isPlainObject(value) {
  *                             rewrites it, so index.mjs is the single place pair
  *                             fields become coordinator config; Swarm reads both)
  */
-export function createFusionEngine(options = {}) {
+export function createSwarmEngine(options = {}) {
   const requestedLeads = (Array.isArray(options.leadModels) ? options.leadModels : [])
     .map((id) => String(id ?? "").trim())
     .filter(Boolean);
@@ -349,7 +349,7 @@ export function createFusionEngine(options = {}) {
   const leadModels = [...new Set(requestedLeads)];
   if (!options.leadModel && !leadModels.length) {
     throw new Error(
-      "Weave 插件未配置 Lead：请在 Magpie 的 Weave 面板为该组合选择 Lead 模型（provider/model 全限定 id）",
+      "Swarm 插件未配置 Lead：请在 Magpie 的 Swarm 面板为该组合选择 Lead 模型（provider/model 全限定 id）",
     );
   }
   const primaryLeadModel = leadModels[0] ?? options.leadModel;
@@ -364,7 +364,7 @@ export function createFusionEngine(options = {}) {
         : options.workflow;
   if (!WORKFLOWS.includes(requestedWorkflow)) {
     throw new Error(
-      `Weave 插件 workflow 不合法：${JSON.stringify(options.workflow ?? null)}（只支持 ${WORKFLOWS.join("/")}）`,
+      `Swarm 插件 workflow 不合法：${JSON.stringify(options.workflow ?? null)}（只支持 ${WORKFLOWS.join("/")}）`,
     );
   }
   const workflow = requestedWorkflow;
@@ -492,7 +492,7 @@ export function createFusionEngine(options = {}) {
     };
     const errorBody = (message, type = "api_error") =>
       JSON.stringify({ type: "error", error: { type, message } });
-    const genericErrorMessage = "Weave 插件内部错误";
+    const genericErrorMessage = "Swarm 插件内部错误";
     const abortMessage = "请求已中止";
     /**
      * Latest-run receipt (best effort, after the turn settles): resolve THIS

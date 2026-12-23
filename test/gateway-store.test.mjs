@@ -167,7 +167,7 @@ test("store: a legacy state with 600 appliedEventIds loads and truncates on the 
 // ---- 2. loadState cache validated by seq/state_json -------------------------
 
 test("store: loadState caches by task and re-reads when seq/state_json change externally", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-gateway-cache-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-gateway-cache-"));
   const file = path.join(dir, "gateway.db");
   try {
     const store = createGatewayStore({ file, pruneOnOpen: false });
@@ -308,7 +308,7 @@ test("store: a fresh database has the gateway_tasks(updated_at DESC) index and l
 });
 
 test("store: opening an older database without the index creates it idempotently", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-gateway-index-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-gateway-index-"));
   const file = path.join(dir, "gateway.db");
   try {
     // A database that predates the index: only gateway_tasks with its legacy shape.
@@ -596,7 +596,7 @@ function createOldWorkerCallsDb(file, rows) {
 }
 
 test("store: an old gateway_worker_calls table gains error without losing rows; recording stores it", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-gateway-wcall-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-gateway-wcall-"));
   const file = path.join(dir, "gateway.db");
   try {
     const oldRow = [

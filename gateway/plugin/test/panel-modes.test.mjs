@@ -149,7 +149,7 @@ test("must remarks for 停用/上线/移除 fire on registration changes", async
   applyTo(env, "swarm");
   await settle();
   assert.match(noteTextOf(env, "swarm"), /调用 id 已停用/);
-  assert.match(noteTextOf(env, "swarm"), /weave\/swarm 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。/);
+  assert.match(noteTextOf(env, "swarm"), /swarm\/swarm 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。/);
   clock.value += 1200;
 
   armCell(env, "swarm", "st");
@@ -157,7 +157,7 @@ test("must remarks for 停用/上线/移除 fire on registration changes", async
   applyTo(env, "swarm");
   await settle();
   assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/);
-  assert.match(noteTextOf(env, "swarm"), /weave\/swarm 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。/);
+  assert.match(noteTextOf(env, "swarm"), /swarm\/swarm 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。/);
   clock.value += 1200;
   // (移除 of the only configured mode is refused by the empty-table guard;
   // that refusal is pinned in panel.test.mjs, not here.)
@@ -238,7 +238,7 @@ test("no-catalog: after the retries the typer takes over; bad ids get the red ba
         child.onerror(new Error("404"));
         return;
       }
-      sandbox.MAGPIE_FUSION_MODELS = CATALOG;
+      sandbox.MAGPIE_SWARM_MODELS = CATALOG;
       child.onload();
     },
   });
@@ -266,12 +266,14 @@ test("no-catalog: after the retries the typer takes over; bad ids get the red ba
   assert.equal(applyButtonOf(broken, "swarm").disabled, true);
   assert.equal(applyButtonOf(broken, "swarm").title, "有格子的 id 不是 provider/model 或路由组名");
 
-  click(cellOf(broken, "swarm", "lead").querySelector(".v"));
-  const again = walk(cellOf(broken, "swarm", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
-  again.value = "weave/fusion";
-  fireKey(again, "Enter");
-  assert.match(cellOf(broken, "swarm", "lead").textContent, /不能指向 weave 自身/);
-  assert.equal(applyButtonOf(broken, "swarm").disabled, true);
+  for (const selfRef of ["swarm/fusion", "weave/fusion", "fusion/x", "swarm:high[1m]", "weave", "fusion"]) {
+    click(cellOf(broken, "swarm", "lead").querySelector(".v"));
+    const again = walk(cellOf(broken, "swarm", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+    again.value = selfRef;
+    fireKey(again, "Enter");
+    assert.match(cellOf(broken, "swarm", "lead").textContent, /不能指向 swarm 自身/, selfRef);
+    assert.equal(applyButtonOf(broken, "swarm").disabled, true, selfRef);
+  }
 
   click(cellOf(broken, "swarm", "lead").querySelector(".v"));
   const bare = walk(cellOf(broken, "swarm", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
@@ -338,4 +340,21 @@ test("pointer arming does not move the focus (the mouse clicks for itself)", asy
   pointerOver(cellOf(env, "swarm", "lead").querySelector(".v"));
   assert.equal(roamOf(env).parentNode, cellOf(env, "swarm", "lead"), "armed");
   assert.notEqual(env.activeElement(), roamOf(env), "focus stayed put");
+});
+
+test("catalog: self-loop providers (swarm, legacy weave/fusion) are never offered", async () => {
+  const models = [
+    { id: "dumate/kimi-k31", provider: "dumate", model: "kimi-k31", name: "Kimi K3.1", context: 1_000_000, output: 1_000_000, input: ["text"] },
+    { id: "swarm/auto", provider: "swarm", model: "auto", name: "Swarm", context: 200_000, output: 8_192, input: ["text"] },
+    { id: "weave/auto", provider: "weave", model: "auto", name: "Legacy Weave", context: 200_000, output: 8_192, input: ["text"] },
+    { id: "fusion/auto", provider: "fusion", model: "auto", name: "Legacy Fusion", context: 200_000, output: 8_192, input: ["text"] },
+  ];
+  const env = runPanel({ models, options: { pairs: [] } });
+  await settle();
+  armCell(env, "swarm", "lead");
+  const values = walk(roamOf(env), (n) => n.tagName === "OPTION").map((n) => n.value);
+  assert.ok(values.includes("dumate/kimi-k31"), "real models remain offered");
+  for (const self of ["swarm/auto", "weave/auto", "fusion/auto"]) {
+    assert.equal(values.includes(self), false, self);
+  }
 });

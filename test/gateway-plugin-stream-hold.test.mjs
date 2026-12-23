@@ -5,16 +5,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createFusionEngine } from "../gateway/plugin/engine.mjs";
+import { createSwarmEngine } from "../gateway/plugin/engine.mjs";
 import { createGatewayStore } from "../gateway/store.mjs";
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 
 const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
 
 function engineWith(callLlm) {
   const store = createGatewayStore({ file: ":memory:" });
-  return createFusionEngine({
+  return createSwarmEngine({
     leadModel: LEAD,
     workerModel: WORKER,
     store,
@@ -64,7 +64,7 @@ test("delayed pre-output streaming refusal returns JSON with real status and ret
   const DELAY_MS = 30;
   const engine = engineWith(async () => {
     await new Promise((resolve) => setTimeout(resolve, DELAY_MS));
-    throw fusionError("llm_upstream_status", "dumate/kimi-k31 返回 HTTP 429", {
+    throw swarmError("llm_upstream_status", "dumate/kimi-k31 返回 HTTP 429", {
       status: 429,
       retryAfterMs: 9_000,
       shouldRetry: false,

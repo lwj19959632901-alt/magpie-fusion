@@ -1,4 +1,4 @@
-// Visual harness for the 0.26 Swarm-only Weave panel (zero dependencies, Node 22).
+// Visual harness for the 0.26 Swarm-only panel (zero dependencies, Node 22).
 //
 // Serves the panel + fixtures over ONE loopback static server (no control
 // service any more — the panel talks to the host's native options bridge), and
@@ -202,7 +202,7 @@ function panelChecks(args) {
         fail(`call id cell ${mode} missing`);
         continue;
       }
-      if (t.textContent !== `weave/${mode}`) fail(`call id ${mode} text is "${t.textContent}"`);
+      if (t.textContent !== `swarm/${mode}`) fail(`call id ${mode} text is "${t.textContent}"`);
       const rect = t.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) fail(`call id ${mode} has an empty rect`);
       if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) fail(`call id ${mode} outside the viewport`);
@@ -388,7 +388,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const DEBUG = Boolean(process.env.WEAVE_VISUAL_DEBUG);
+const DEBUG = Boolean(process.env.SWARM_VISUAL_DEBUG);
 const trace = (...args) => {
   if (DEBUG) console.error(`[trace ${new Date().toISOString().slice(11, 19)}]`, ...args);
 };
@@ -477,7 +477,7 @@ async function main() {
   fs.rmSync(OUT_DIR, { recursive: true, force: true });
   fs.mkdirSync(OUT_DIR, { recursive: true });
 
-  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "weave-visual-profile-"));
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-visual-profile-"));
 
   // Mutable per-shot configuration read by the static server.
   const current = { hostConfig: {}, modelsJs: null, receiptsJs: {} };
@@ -602,16 +602,16 @@ async function main() {
     const hostUrl = `http://127.0.0.1:${staticPort}/visual/host.html?w=${shot.width}&gray=${shot.gray ? 1 : 0}`;
 
     // Configure the server for this shot.
-    current.modelsJs = fixture.noCatalog ? null : `window.MAGPIE_FUSION_MODELS = ${JSON.stringify(CATALOG)};\n`;
+    current.modelsJs = fixture.noCatalog ? null : `window.MAGPIE_SWARM_MODELS = ${JSON.stringify(CATALOG)};\n`;
     current.receiptsJs = {};
     for (const [mode, meta] of Object.entries(fixture.receipts ?? {})) {
-      current.receiptsJs[mode] = `window.MAGPIE_FUSION_RECEIPT_${mode.toUpperCase()} = ${JSON.stringify(meta)};\n`;
+      current.receiptsJs[mode] = `window.MAGPIE_SWARM_RECEIPT_${mode.toUpperCase()} = ${JSON.stringify(meta)};\n`;
     }
     // The P7 geometry shot needs a short loading window (600 ms) inside the
     // otherwise-instant m1 fixture.
     const isP7Shot = shot.fixture === "m1" && shot.width === 480 && shot.theme === "light" && !shot.gray;
     current.hostConfig = {
-      provider: fixture.provider ?? { id: "weave", name: "Weave" },
+      provider: fixture.provider ?? { id: "swarm", name: "Swarm" },
       theme: { dark: theme.dark, lang: "zh-CN", tokens: theme.tokens, wall: theme.wall },
       picture: theme.picture,
       veil: theme.veil,
@@ -662,7 +662,7 @@ async function main() {
       });
       let frame;
       if (located.kind === "local") {
-        const world = await browser.send("Page.createIsolatedWorld", { frameId: located.frameId, worldName: "weave-checks" }, pageSessionId);
+        const world = await browser.send("Page.createIsolatedWorld", { frameId: located.frameId, worldName: "swarm-checks" }, pageSessionId);
         frame = { sessionId: pageSessionId, contextId: world.executionContextId };
       } else {
         const attach = await browser.send("Target.attachToTarget", { targetId: located.targetId, flatten: true });
@@ -677,7 +677,7 @@ async function main() {
         await browser.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] }, frame.sessionId);
       }
 
-      const readyExpr = `document.documentElement.getAttribute("data-weave-ready") === "1"`;
+      const readyExpr = `document.documentElement.getAttribute("data-swarm-ready") === "1"`;
       const bannerTextExpr = `(() => { const b = document.getElementById("banner"); return b && !b.hidden ? b.textContent : ""; })()`;
       const statusTextExpr = `(() => { const s = document.getElementById("status"); return s ? s.textContent : ""; })()`;
       // Table-relative geometry: the loading banner above the table is an
@@ -691,7 +691,7 @@ async function main() {
       const syncFrameHeight = async () => {
         const docHeight = await evalCtx(frame, `Math.ceil(document.documentElement.getBoundingClientRect().height)`);
         const rootTree = await browser.send("Page.getFrameTree", {}, pageSessionId);
-        const rootWorld = await browser.send("Page.createIsolatedWorld", { frameId: rootTree.frameTree.frame.id, worldName: "weave-host-sync" }, pageSessionId);
+        const rootWorld = await browser.send("Page.createIsolatedWorld", { frameId: rootTree.frameTree.frame.id, worldName: "swarm-host-sync" }, pageSessionId);
         await evalCtx({ sessionId: pageSessionId, contextId: rootWorld.executionContextId }, `(() => { document.getElementById("frame").style.height = ${JSON.stringify(Math.max(0, Number(docHeight) || 0))} + "px"; return true; })()`);
         await sleep(80);
       };
@@ -759,7 +759,7 @@ async function main() {
         let frameBox = { x: 0, y: 0 };
         {
           const rootTree = await browser.send("Page.getFrameTree", {}, pageSessionId);
-          const rootWorld = await browser.send("Page.createIsolatedWorld", { frameId: rootTree.frameTree.frame.id, worldName: "weave-host" }, pageSessionId);
+          const rootWorld = await browser.send("Page.createIsolatedWorld", { frameId: rootTree.frameTree.frame.id, worldName: "swarm-host" }, pageSessionId);
           frameBox = JSON.parse(await evalCtx({ sessionId: pageSessionId, contextId: rootWorld.executionContextId }, `JSON.stringify((() => { const r = document.getElementById("frame").getBoundingClientRect(); return { x: r.x, y: r.y }; })())`));
         }
         const at = JSON.parse(point);
@@ -949,7 +949,7 @@ async function main() {
   };
 
   try {
-    const only = process.env.WEAVE_VISUAL_ONLY;
+    const only = process.env.SWARM_VISUAL_ONLY;
     for (const shot of shots) {
       const shotName = shot.name ?? `${shot.fixture}-${shot.width}-${shot.theme}`;
       if (only && !shotName.includes(only)) continue;

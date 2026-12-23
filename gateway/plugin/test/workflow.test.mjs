@@ -8,8 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createFusionEngine } from "../engine.mjs";
-import FusionPlugin from "../index.mjs";
+import { createSwarmEngine } from "../engine.mjs";
+import SwarmPlugin from "../index.mjs";
 import { createGatewayStore } from "../../store.mjs";
 import {
   DEFAULT_WORKFLOW,
@@ -29,7 +29,7 @@ const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-workflow-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-workflow-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -121,18 +121,20 @@ test("normalizeWorkflowOptions: known keys only, clamped, invalid logged and dro
 });
 
 test("self-loop sentinel is case-insensitive for pair lead/worker and verifierModel", () => {
-  for (const self of ["Weave/auto", "weave", "fusion", "Weave:high[1m]"]) {
-    assert.match(validatePair({ id: "l", lead: self, worker: WORKER }).error, /lead\/worker 不能指向 weave 自身/, self);
+  for (const self of ["Swarm/auto", "swarm", "weave", "fusion", "Weave:high[1m]", "Swarm:high[1m]"]) {
+    assert.match(validatePair({ id: "l", lead: self, worker: WORKER }).error, /lead\/worker 不能指向 swarm 自身/, self);
   }
-  assert.match(validatePair({ id: "w", lead: LEAD, worker: "WEAVE/auto" }).error, /lead\/worker 不能指向 weave 自身/);
+  assert.match(validatePair({ id: "w", lead: LEAD, worker: "SWARM/auto" }).error, /lead\/worker 不能指向 swarm 自身/);
   assert.match(
-    validatePair({ id: "v", lead: LEAD, worker: WORKER, workflowOptions: { verifierModel: "Weave/auto" } }).error,
-    /verifierModel 不能指向 weave 自身/,
+    validatePair({ id: "v", lead: LEAD, worker: WORKER, workflowOptions: { verifierModel: "Swarm/auto" } }).error,
+    /verifierModel 不能指向 swarm 自身/,
   );
   const lines = [];
   const log = (line) => lines.push(line);
-  const loose = normalizeWorkflowOptions("swarm", { verifierModel: "WEAVE/auto" }, { log });
+  const loose = normalizeWorkflowOptions("swarm", { verifierModel: "SWARM/auto" }, { log });
   assert.equal("verifierModel" in loose, false);
+  const looseLegacy = normalizeWorkflowOptions("swarm", { verifierModel: "WEAVE/auto" }, { log });
+  assert.equal("verifierModel" in looseLegacy, false);
   assert.equal(normalizeWorkflowOptions("swarm", { verifierModel: "Opus anywhere" }).verifierModel, "Opus anywhere");
 });
 
@@ -178,7 +180,7 @@ const PROMPTS = Object.freeze({
 function dispatchHarness(t, overrides = {}) {
   const store = createGatewayStore({ file: ":memory:" });
   let seen = null;
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModel: "dumate/lead",
     workerModel: "workbuddy/worker",
     leadModels: ["dumate/lead", "dumate/fallback"],
@@ -213,8 +215,8 @@ test("engine dispatch: swarm is the default and hands the Swarm coordinator the 
   assert.equal(typeof options.resolveRoute, "function");
   assert.equal(options.resolveRoute("dumate/sub", "swarm-worker").role, "swarm-worker");
   assert.throws(
-    () => options.resolveRoute("weave/auto", "swarm-worker"),
-    (err) => err.code === "weave_self_route" && /weave 自身/.test(err.message),
+    () => options.resolveRoute("swarm/auto", "swarm-worker"),
+    (err) => err.code === "swarm_self_route" && /swarm 自身/.test(err.message),
   );
 });
 
@@ -230,22 +232,22 @@ test("engine dispatch: swarm routes the optional verifier model through the self
   assert.equal(plain.seen().verifierRoute, plain.seen().workerRoute);
   assert.throws(
     () =>
-      createFusionEngine({
+      createSwarmEngine({
         leadModel: "dumate/lead",
-        verifierModel: "weave/auto",
+        verifierModel: "swarm/auto",
         store: createGatewayStore({ file: ":memory:" }),
         prompts: PROMPTS,
         callLlm: async () => ({}),
         log: () => {},
       }),
-    (err) => err.code === "weave_self_route" && /lead\/worker 不能指向 weave 自身/.test(err.message),
+    (err) => err.code === "swarm_self_route" && /lead\/worker 不能指向 swarm 自身/.test(err.message),
   );
 });
 
 test("engine dispatch: an unknown workflow fails loudly instead of silently running swarm", () => {
   assert.throws(
     () =>
-      createFusionEngine({
+      createSwarmEngine({
         leadModel: "dumate/lead",
         workflow: "bogus",
         store: createGatewayStore({ file: ":memory:" }),
@@ -262,7 +264,7 @@ test("engine dispatch: an unknown workflow fails loudly instead of silently runn
 test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel for the single swarm mode", async (t) => {
   const dir = tempDir(t);
   const captured = [];
-  const plugin = await FusionPlugin(
+  const plugin = await SwarmPlugin(
     {
       magpie: {},
       modelsCatalogFile: path.join(dir, "models.js"),
@@ -288,12 +290,12 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel for t
   });
   const config = {};
   await plugin.config(config);
-  const models = config.provider.weave.models;
+  const models = config.provider.swarm.models;
   assert.deepEqual(Object.keys(models), ["swarm"]);
   assert.equal(models.swarm.name, "Swarm · kimi-k31+hy4flash");
 
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
-  const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
+  const res = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),

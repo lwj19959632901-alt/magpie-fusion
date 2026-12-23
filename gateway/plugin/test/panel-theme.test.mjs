@@ -1,5 +1,5 @@
 // Copy plumbing, host-contract statics and motion for the 0.26 Swarm-only
-// Weave panel: the synchronous magpie.copy gesture with its 已复制 hold, the
+// Swarm panel: the synchronous magpie.copy gesture with its 已复制 hold, the
 // warnings for not-yet-live ids, the selection fallback when there is no copy
 // bridge, the zh-CN pin, and the panel.html style contract (host tokens only,
 // no inner scroll, serif only on the mode name, motion ≤ 400 ms with a reduced
@@ -30,10 +30,10 @@ test("copy: magpie.copy runs synchronously in the click handler; the icon become
   const env = runPanel({ models: CATALOG, options: swarmOnly() });
   await settle();
   const btn = copyButtonOf(env, "swarm");
-  assert.equal(btn.getAttribute("data-copy"), "weave/swarm");
-  assert.equal(btn.getAttribute("aria-label"), "复制调用 id weave/swarm");
+  assert.equal(btn.getAttribute("data-copy"), "swarm/swarm");
+  assert.equal(btn.getAttribute("aria-label"), "复制调用 id swarm/swarm");
   click(btn);
-  assert.deepEqual(env.calls.copy, ["weave/swarm"], "magpie.copy was called synchronously inside the click handler");
+  assert.deepEqual(env.calls.copy, ["swarm/swarm"], "magpie.copy was called synchronously inside the click handler");
   assert.match(cellOf(env, "swarm", "id").textContent, /已复制/);
   const ok = walk(cellOf(env, "swarm", "id"), (n) => n.classList && n.classList.contains("ok"))[0];
   assert.equal(ok.getAttribute("role"), "status", "已复制 is its own status element");
@@ -49,13 +49,13 @@ test("copy: an id that is not live yet (未配置 / 已停用) copies with a war
   });
   await settle();
   click(copyButtonOf(off, "swarm"));
-  assert.deepEqual(off.calls.copy, ["weave/swarm"]);
-  assert.equal(off.nodes.get("status").textContent, "weave/swarm 还没上线（已停用）：已复制，但客户端里还调不到它。");
+  assert.deepEqual(off.calls.copy, ["swarm/swarm"]);
+  assert.equal(off.nodes.get("status").textContent, "swarm/swarm 还没上线（已停用）：已复制，但客户端里还调不到它。");
 
   const unconfigured = runPanel({ models: CATALOG, options: { pairs: [] } });
   await settle();
   click(copyButtonOf(unconfigured, "swarm"));
-  assert.equal(unconfigured.nodes.get("status").textContent, "weave/swarm 还没上线（未配置）：已复制，但客户端里还调不到它。");
+  assert.equal(unconfigured.nodes.get("status").textContent, "swarm/swarm 还没上线（未配置）：已复制，但客户端里还调不到它。");
 });
 
 test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fallback", async () => {
@@ -65,7 +65,7 @@ test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fa
   assert.equal(env.selection.ranges.length, 1);
   const t = walk(cellOf(env, "swarm", "id"), (n) => n.classList && n.classList.contains("t"))[0];
   assert.equal(env.selection.ranges[0].node, t, "the call id text is selected");
-  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/swarm，按 Ctrl+C（Mac 为 ⌘C）复制");
+  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 swarm/swarm，按 Ctrl+C（Mac 为 ⌘C）复制");
 });
 
 test("copy: a throwing magpie.copy falls back to selection plus the 无法写入剪贴板 wording", async () => {
@@ -78,7 +78,7 @@ test("copy: a throwing magpie.copy falls back to selection plus the 无法写入
   });
   await settle();
   click(copyButtonOf(env, "swarm"));
-  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/swarm，按 Ctrl+C（Mac 为 ⌘C）复制");
+  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 swarm/swarm，按 Ctrl+C（Mac 为 ⌘C）复制");
   assert.equal(env.selection.ranges.length, 1, "the id is selected for the manual copy");
 });
 

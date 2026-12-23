@@ -11,7 +11,7 @@
 // observation. That is the "会话代理 v1" contract in the port plan.
 //
 // Deliberate v1 simplifications (recorded as deviations):
-//   * `settle` (native-worker.ts:132-166) becomes "a fusion_submit_result ends
+//   * `settle` (native-worker.ts:132-166) becomes "a swarm_submit_result ends
 //     the Worker turn"; an implementation report is never awaited in-process
 //     while a client tool call is outstanding.
 //   * `stop` becomes abort(): the pending map is cleared and the next step()
@@ -20,18 +20,18 @@
 //     in-memory for the life of the gateway process (a restart loses the
 //     suspended Worker, which the session bridge reports as "unknown").
 
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 
 /** DEFAULT_POLICY from coordinator.ts:158-161 (commandMaxSeconds is unused in Stage 2). */
 export const DEFAULT_POLICY = Object.freeze({ maxWorkerSteps: 150, maxReworkRounds: 3, commandMaxSeconds: 600 });
 
 /** The internal tool that concludes a Worker turn (agent-facing name). */
-export const SUBMIT_TOOL = "fusion_submit_result";
+export const SUBMIT_TOOL = "swarm_submit_result";
 /** Worker-side read-only state tool (model-like prompt refers to it). */
-export const READ_STATE_TOOL = "fusion_read_state";
+export const READ_STATE_TOOL = "swarm_read_state";
 
 /** The internal tool that submits a structured verification report (0.14 §A). */
-export const VERIFICATION_SUBMIT_TOOL = "fusion_submit_verification";
+export const VERIFICATION_SUBMIT_TOOL = "swarm_submit_verification";
 /** Statuses a verifier may report for one frozen check (contract §A2). */
 export const VERIFICATION_CHECK_STATUSES = Object.freeze(["passed", "failed", "error", "skipped"]);
 
@@ -120,18 +120,18 @@ function isPlainObject(value) {
 }
 
 /**
- * Resolve the Worker route. `FUSION_GATEWAY_WORKER=provider/model` (split at the
+ * Resolve the Worker route. `SWARM_GATEWAY_WORKER=provider/model` (split at the
  * first "/" so model ids may contain slashes); absent => the Lead route (v1
  * single-model fallback, recorded so the status page can warn about it).
  */
 export function resolveWorkerRoute({ env = process.env, lead } = {}) {
-  const spec = String(env.FUSION_GATEWAY_WORKER ?? "").trim();
+  const spec = String(env.SWARM_GATEWAY_WORKER ?? "").trim();
   if (!spec) return { providerId: lead?.providerId ?? null, modelId: lead?.modelId ?? null, reason: "defaults_to_lead" };
   const cut = spec.indexOf("/");
   const providerId = cut > 0 ? spec.slice(0, cut).trim() : "";
   const modelId = cut > 0 ? spec.slice(cut + 1).trim() : "";
   if (!providerId || !modelId) {
-    throw fusionError("worker_route_invalid", `FUSION_GATEWAY_WORKER 必须是 provider/model，收到 "${spec}"`, { got: spec });
+    throw swarmError("worker_route_invalid", `SWARM_GATEWAY_WORKER 必须是 provider/model，收到 "${spec}"`, { got: spec });
   }
   return { providerId, modelId, reason: null };
 }
@@ -141,7 +141,7 @@ export function resolveWorkerRoute({ env = process.env, lead } = {}) {
  * (Stage 2 default; Stage 3 narrows this). A comma-separated list intersects.
  */
 export function resolveWorkerTools({ env = process.env } = {}) {
-  const raw = String(env.FUSION_GATEWAY_WORKER_TOOLS ?? "").trim();
+  const raw = String(env.SWARM_GATEWAY_WORKER_TOOLS ?? "").trim();
   if (!raw || raw === "*") return null;
   return raw
     .split(",")
@@ -149,34 +149,34 @@ export function resolveWorkerTools({ env = process.env } = {}) {
     .filter(Boolean);
 }
 
-/** Validate + normalize a fusion_submit_result payload. Throws a FusionError. */
+/** Validate + normalize a swarm_submit_result payload. Throws a SwarmError. */
 export function normalizeWorkerReport(input) {
-  if (!isPlainObject(input)) throw fusionError("report_invalid", "fusion_submit_result 需要对象参数");
+  if (!isPlainObject(input)) throw swarmError("report_invalid", "swarm_submit_result 需要对象参数");
   const status = typeof input.status === "string" ? input.status.trim() : "";
   if (!REPORT_STATUSES.includes(status)) {
-    throw fusionError("report_invalid_status", `status 必须是 ${REPORT_STATUSES.join(" / ")}，收到 "${status}"`, { got: status });
+    throw swarmError("report_invalid_status", `status 必须是 ${REPORT_STATUSES.join(" / ")}，收到 "${status}"`, { got: status });
   }
   const summary = typeof input.summary === "string" ? input.summary : "";
-  if (!summary.trim()) throw fusionError("report_invalid_summary", "summary 不能为空");
+  if (!summary.trim()) throw swarmError("report_invalid_summary", "summary 不能为空");
   if (summary.length > MAX_SUMMARY_CHARS) {
-    throw fusionError("report_too_large", `summary 超过 ${MAX_SUMMARY_CHARS} 字符`, { length: summary.length });
+    throw swarmError("report_too_large", `summary 超过 ${MAX_SUMMARY_CHARS} 字符`, { length: summary.length });
   }
   const unresolvedRaw = input.unresolved === undefined ? [] : input.unresolved;
-  if (!Array.isArray(unresolvedRaw)) throw fusionError("report_invalid_unresolved", "unresolved 必须是字符串数组");
+  if (!Array.isArray(unresolvedRaw)) throw swarmError("report_invalid_unresolved", "unresolved 必须是字符串数组");
   const unresolved = unresolvedRaw.filter((item) => typeof item === "string" && item.trim() !== "").map((item) => item.trim());
   if (unresolved.length > MAX_UNRESOLVED) {
-    throw fusionError("report_too_large", `unresolved 超过 ${MAX_UNRESOLVED} 条`, { length: unresolved.length });
+    throw swarmError("report_too_large", `unresolved 超过 ${MAX_UNRESOLVED} 条`, { length: unresolved.length });
   }
   return { summary, status, unresolved };
 }
 
 /**
- * Validate + normalize a fusion_submit_verification payload (contract §A2/A4).
+ * Validate + normalize a swarm_submit_verification payload (contract §A2/A4).
  *
  * `checks` is the frozen work-order check list. The submitted report must cover
  * every frozen check id exactly once (no unknown ids, no duplicates). Returns
  * `{ summary, checks: [{ id, status, exitCode, summary }] }` in frozen check
- * order; throws a FusionError with code `verification_report_invalid` whose
+ * order; throws a SwarmError with code `verification_report_invalid` whose
  * details name the offending ids/fields otherwise.
  */
 export function normalizeVerificationReport(input, checks = []) {
@@ -190,10 +190,10 @@ export function normalizeVerificationReport(input, checks = []) {
   const reject = (message) => {
     const out = {};
     for (const [key, value] of Object.entries(details)) if (value.length) out[key] = value;
-    throw fusionError("verification_report_invalid", message, out);
+    throw swarmError("verification_report_invalid", message, out);
   };
 
-  if (!isPlainObject(input)) reject("fusion_submit_verification 需要对象参数");
+  if (!isPlainObject(input)) reject("swarm_submit_verification 需要对象参数");
 
   const summary = typeof input.summary === "string" ? input.summary.trim() : "";
   if (!summary) details.badSummary.push({ field: "summary", length: 0 });
@@ -247,7 +247,7 @@ export function normalizeVerificationReport(input, checks = []) {
   }
 
   for (const id of frozenIds) if (!seen.has(id)) details.missing.push(id);
-  if (Object.values(details).some((list) => list.length > 0)) reject("fusion_submit_verification 校验失败");
+  if (Object.values(details).some((list) => list.length > 0)) reject("swarm_submit_verification 校验失败");
 
   return {
     summary,
@@ -275,7 +275,7 @@ export function normalizeVerificationReport(input, checks = []) {
  *   thinking         anthropic thinking object passthrough ({type:"enabled"|"disabled"});
  *                    the client slider's low/high/max all arrive as enabled today
  *   onCall           ({step, status, tools, durationMs, usage, error}) => void
- *   readState        () => object (fusion_read_state payload)
+ *   readState        () => object (swarm_read_state payload)
  *   internalToolNames Set of gateway-internal tool names (submit/read_state)
  *   submitTool       name of the internal submit tool (default SUBMIT_TOOL)
  *   normalizeSubmit  (input) => report; throws on invalid input (default normalizeWorkerReport)
@@ -420,7 +420,7 @@ export function createWorkerLoop(options = {}) {
         let rejection = null;
         let report = null;
         if (requireToolCallBeforeSubmit && toolCallsEmitted === 0) {
-          rejection = fusionError(
+          rejection = swarmError(
             "submit_requires_tool_call",
             `尚未通过工具运行任何验收命令；请先运行冻结的 checks，再调用 ${submitTool}`,
           );
@@ -508,7 +508,7 @@ export function createWorkerLoop(options = {}) {
           return {
             kind: "error",
             message: `Worker 连续使用未知工具：${unknown.map((call) => call.name).join(", ")}`,
-            error: fusionError("worker_unknown_tool", "Worker 请求了会话工具面之外的名称"),
+            error: swarmError("worker_unknown_tool", "Worker 请求了会话工具面之外的名称"),
           };
         }
         continue;

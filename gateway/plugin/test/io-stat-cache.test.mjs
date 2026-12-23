@@ -12,7 +12,7 @@ import path from "node:path";
 import { readModelsSnapshotFile } from "../models.mjs";
 
 function tempDir(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fusion-io-stat-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-io-stat-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -32,8 +32,8 @@ function countingFs() {
   return { fsImpl, counts };
 }
 
-const SNAPSHOT_A = 'window.MAGPIE_FUSION_MODELS = [{"id":"p/a","provider":"p","model":"a","name":"a","context":100000,"output":8192,"input":["text"]}];\n';
-const SNAPSHOT_B = 'window.MAGPIE_FUSION_MODELS = [{"id":"p/b","provider":"p","model":"b","name":"b","context":100000,"output":8192,"input":["text"]}];\n';
+const SNAPSHOT_A = 'window.MAGPIE_SWARM_MODELS = [{"id":"p/a","provider":"p","model":"a","name":"a","context":100000,"output":8192,"input":["text"]}];\n';
+const SNAPSHOT_B = 'window.MAGPIE_SWARM_MODELS = [{"id":"p/b","provider":"p","model":"b","name":"b","context":100000,"output":8192,"input":["text"]}];\n';
 
 test("readModelsSnapshotFile: unchanged snapshot is not re-read; changed file is picked up", (t) => {
   const dir = tempDir(t);
@@ -81,7 +81,7 @@ test("readModelsSnapshotFile: missing -> null without reading; creation and garb
   assert.equal(readModelsSnapshotFile(file, { fsImpl })[0].id, "p/a");
   assert.equal(counts.reads, 1);
 
-  fs.writeFileSync(file, "window.MAGPIE_FUSION_MODELS = not json;", "utf8");
+  fs.writeFileSync(file, "window.MAGPIE_SWARM_MODELS = not json;", "utf8");
   assert.equal(readModelsSnapshotFile(file, { fsImpl }), null);
   assert.equal(counts.reads, 2);
   assert.equal(readModelsSnapshotFile(file, { fsImpl }), null);

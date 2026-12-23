@@ -1,4 +1,4 @@
-// gateway/store.mjs — durable task state for the Fusion gateway.
+// gateway/store.mjs — durable task state for the Swarm gateway.
 //
 // Apache-2.0. Two recorded influences, both from dsh-model-fusion 0.2.11
 // (https://github.com/aa2246740/dsh-model-fusion) — see gateway/UPSTREAM.md:
@@ -25,13 +25,13 @@
 // Every write goes through append(): load current state, reduce one event,
 // persist event + state in one transaction. A reducer rejection (bad seq,
 // terminal phase, conflicting work order) aborts the transaction and surfaces
-// as a FusionError with a stable code.
+// as a SwarmError with a stable code.
 
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import { openDb, withTransaction } from "../src/state.mjs";
-import { dataDir, fusionError } from "../src/paths.mjs";
+import { dataDir, swarmError } from "../src/paths.mjs";
 
 export const GATEWAY_SCHEMA_VERSION = 1;
 
@@ -85,7 +85,7 @@ function runningControl(state) {
 }
 
 function eventConflict(message, details) {
-  return fusionError("event_conflict", message, details);
+  return swarmError("event_conflict", message, details);
 }
 
 /**
@@ -202,7 +202,7 @@ export function reduce(state, event) {
       if (current && current.taskId === incoming.taskId && current.id === incoming.id && current.revision === incoming.revision) {
         // Same frozen identity must not silently change content (reducer.ts:305).
         if (JSON.stringify(current) !== JSON.stringify(incoming)) {
-          throw fusionError("work_order_conflict", "same work-order identity cannot change its frozen content", { workOrderId: incoming.id });
+          throw swarmError("work_order_conflict", "same work-order identity cannot change its frozen content", { workOrderId: incoming.id });
         }
         return { ...next, currentWorkOrder: incoming, reservedChild: event.payload.reservedChild, phase: "PLANNING" };
       }
@@ -218,7 +218,7 @@ export function reduce(state, event) {
       const next = need(state, event);
       const order = next.currentWorkOrder;
       if (!order || order.id !== event.payload.workOrderId) {
-        throw fusionError("work_order_conflict", "rework requires the current work order", { workOrderId: event.payload.workOrderId });
+        throw swarmError("work_order_conflict", "rework requires the current work order", { workOrderId: event.payload.workOrderId });
       }
       return {
         ...resetReviewForNewSubject(next),
@@ -231,7 +231,7 @@ export function reduce(state, event) {
       const order = next.currentWorkOrder;
       const paths = Array.isArray(event.payload.allowedPaths) ? event.payload.allowedPaths : [];
       if (!order || order.id !== event.payload.workOrderId || order.allowedPaths.some((p) => !paths.includes(p))) {
-        throw fusionError("work_order_conflict", "scope expansion requires the current work order and keeps every allowed path", {
+        throw swarmError("work_order_conflict", "scope expansion requires the current work order and keeps every allowed path", {
           workOrderId: event.payload.workOrderId,
         });
       }
@@ -250,10 +250,10 @@ export function reduce(state, event) {
       const next = need(state, event);
       const report = event.payload.report;
       if (next.currentWorkOrder && report.workOrderId !== next.currentWorkOrder.id) {
-        throw fusionError("work_order_conflict", "report does not belong to the current work order", { workOrderId: report.workOrderId });
+        throw swarmError("work_order_conflict", "report does not belong to the current work order", { workOrderId: report.workOrderId });
       }
       if (report.revision < (next.revision ?? 1)) {
-        throw fusionError("revision_stale", `report revision ${report.revision} cannot advance task revision ${next.revision}`);
+        throw swarmError("revision_stale", `report revision ${report.revision} cannot advance task revision ${next.revision}`);
       }
       const reset = next.candidateReport ? resetReviewForNewSubject(next) : next;
       return {
@@ -269,7 +269,7 @@ export function reduce(state, event) {
       const next = need(state, event);
       const order = next.currentWorkOrder;
       if (!order || order.id !== event.payload?.workOrderId) {
-        throw fusionError("work_order_conflict", "verification does not belong to the current work order", {
+        throw swarmError("work_order_conflict", "verification does not belong to the current work order", {
           workOrderId: event.payload?.workOrderId,
         });
       }
@@ -317,7 +317,7 @@ export function reduce(state, event) {
     case "task/resumed": {
       const next = need(state, event);
       if (next.control.mode !== "paused") {
-        throw fusionError("control_blocked", "only a paused task can resume", { mode: next.control.mode });
+        throw swarmError("control_blocked", "only a paused task can resume", { mode: next.control.mode });
       }
       return runningControl({ ...next, control: { ...next.control, mode: "running" }, abortReason: undefined });
     }
@@ -327,7 +327,7 @@ export function reduce(state, event) {
         throw eventConflict(`cannot complete from ${next.phase}`, { phase: next.phase });
       }
       if (event.payload.verification === "verified" && next.currentWorkOrder && next.review?.decision !== "accept") {
-        throw fusionError("review_ticket_required", "delegated task cannot complete before an accepting review", {});
+        throw swarmError("review_ticket_required", "delegated task cannot complete before an accepting review", {});
       }
       return {
         ...next,
@@ -487,7 +487,7 @@ function parseJson(raw, fallback = null) {
 
 /**
  * How long a FINISHED task's rows are kept before the prune deletes them.
- * FUSION_RETENTION_DAYS overrides it; "0", a negative number or anything that
+ * SWARM_RETENTION_DAYS overrides it; "0", a negative number or anything that
  * is not a number DISABLES pruning entirely (nothing is ever deleted). An
  * unset variable keeps this default.
  */
@@ -496,14 +496,14 @@ export const DEFAULT_RETENTION_DAYS = 30;
 /**
  * Resolve the retention window in days, or null when pruning is off.
  *
- * FUSION_RETENTION_DAYS is the kill switch: "0", a negative number or anything
+ * SWARM_RETENTION_DAYS is the kill switch: "0", a negative number or anything
  * that is not a number means "never delete". An explicit `days` argument wins
  * over the env (tests need a fixed window); `false` also disables. An unset
  * (or empty) env value keeps the DEFAULT_RETENTION_DAYS window.
  */
 export function resolveRetentionDays({ days, env = process.env } = {}) {
   if (days === undefined || days === null) {
-    const raw = String(env?.FUSION_RETENTION_DAYS ?? "").trim();
+    const raw = String(env?.SWARM_RETENTION_DAYS ?? "").trim();
     if (raw === "") return DEFAULT_RETENTION_DAYS;
     const parsed = Number(raw);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
@@ -515,20 +515,20 @@ export function resolveRetentionDays({ days, env = process.env } = {}) {
 
 /**
  * Open (and migrate) the gateway database. `file` defaults to
- * ~/.magpie-fusion/gateway-fusion.db; env FUSION_GATEWAY_DB overrides
+ * ~/.magpie-swarm/gateway-swarm.db; env SWARM_GATEWAY_DB overrides
  * (tests use ":memory:" or a temp file).
  */
 export function gatewayDbFile(env = process.env) {
-  const explicit = String(env.FUSION_GATEWAY_DB ?? "").trim();
+  const explicit = String(env.SWARM_GATEWAY_DB ?? "").trim();
   if (explicit) return explicit === ":memory:" ? ":memory:" : path.resolve(explicit);
-  return path.join(dataDir(), "gateway-fusion.db");
+  return path.join(dataDir(), "gateway-swarm.db");
 }
 
 export function createGatewayStore(options = {}) {
   const file = options.file ? (options.file === ":memory:" ? ":memory:" : path.resolve(options.file)) : gatewayDbFile(options.env);
   const now = options.now ?? (() => new Date().toISOString());
   // Local-only telemetry (gateway_usage / gateway_worker_calls /
-  // gateway_receipts). The Weave engine passes telemetry:false by default: the
+  // gateway_receipts). The Swarm engine passes telemetry:false by default: the
   // durable task/session tables stay active, but these three tables accept no
   // new rows and read back empty. Direct store callers keep the historical
   // telemetry:true default.
@@ -558,7 +558,7 @@ export function createGatewayStore(options = {}) {
   const versionRow = db.prepare("SELECT value FROM gateway_meta WHERE key = 'schema_version'").get();
   if (versionRow && String(versionRow.value) !== currentVersion) {
     console.warn(
-      `[fusion-gateway] 数据库 ${file} 的 schema_version 是 ${versionRow.value}，本代码为 ${currentVersion}；保留原值，不覆盖`,
+      `[swarm-gateway] 数据库 ${file} 的 schema_version 是 ${versionRow.value}，本代码为 ${currentVersion}；保留原值，不覆盖`,
     );
   }
 
@@ -640,7 +640,7 @@ export function createGatewayStore(options = {}) {
     let stateJson = null;
     const result = withTransaction(db, () => {
       const state = loadState(taskId);
-      if (!state) throw fusionError("task_missing", `task ${taskId} does not exist`, { taskId });
+      if (!state) throw swarmError("task_missing", `task ${taskId} does not exist`, { taskId });
       const event = {
         schemaVersion: GATEWAY_SCHEMA_VERSION,
         id: randomUUID(),
@@ -798,7 +798,7 @@ export function createGatewayStore(options = {}) {
   }
 
   /**
-   * Per-task token usage aggregation for fusion_read_state / diagnostics.
+   * Per-task token usage aggregation for swarm_read_state / diagnostics.
    * Read-side tolerance: a missing task, an empty table or a broken query all
    * return the same all-zero shape instead of throwing.
    */
@@ -887,17 +887,17 @@ export function createGatewayStore(options = {}) {
     const taskId = typeof source.taskId === "string" ? source.taskId.trim() : "";
     const sender = typeof source.sender === "string" ? source.sender.trim() : "";
     const content = typeof source.content === "string" ? source.content : "";
-    if (!taskId) throw fusionError("swarm_post_invalid", "appendSwarmPost requires a non-empty taskId", { field: "taskId" });
-    if (!sender) throw fusionError("swarm_post_invalid", "appendSwarmPost requires a non-empty sender", { field: "sender" });
-    if (!content.trim()) throw fusionError("swarm_post_invalid", "appendSwarmPost requires non-empty content", { field: "content" });
+    if (!taskId) throw swarmError("swarm_post_invalid", "appendSwarmPost requires a non-empty taskId", { field: "taskId" });
+    if (!sender) throw swarmError("swarm_post_invalid", "appendSwarmPost requires a non-empty sender", { field: "sender" });
+    if (!content.trim()) throw swarmError("swarm_post_invalid", "appendSwarmPost requires non-empty content", { field: "content" });
     if (!Array.isArray(source.recipients) || source.recipients.some((item) => typeof item !== "string")) {
-      throw fusionError("swarm_post_invalid", "recipients must be an array of strings", { field: "recipients" });
+      throw swarmError("swarm_post_invalid", "recipients must be an array of strings", { field: "recipients" });
     }
     const recipients = source.recipients.slice();
     let kind = null;
     if (source.kind !== undefined && source.kind !== null) {
       if (typeof source.kind !== "string") {
-        throw fusionError("swarm_post_invalid", "kind must be a string or null", { field: "kind" });
+        throw swarmError("swarm_post_invalid", "kind must be a string or null", { field: "kind" });
       }
       kind = source.kind;
     }
@@ -1114,7 +1114,7 @@ export function createGatewayStore(options = {}) {
       if (days !== null) pruneOldTasks({ olderThanDays: days });
     } catch (err) {
       const log = typeof options.log === "function" ? options.log : (line) => console.warn(line);
-      log(`[fusion-gateway] 保留清理失败（不影响本次请求）：${err?.message ?? err}`);
+      log(`[swarm-gateway] 保留清理失败（不影响本次请求）：${err?.message ?? err}`);
     }
   }
 

@@ -58,7 +58,7 @@ function rng(seed) {
 const pick = (r, list) => list[Math.floor(r() * list.length) % list.length];
 const int = (r, min, max) => min + Math.floor(r() * (max - min + 1));
 
-/** Assert `fn` throws a FusionError with the given stable code. */
+/** Assert `fn` throws a SwarmError with the given stable code. */
 function assertCode(fn, code) {
   let caught = null;
   try {
@@ -224,14 +224,14 @@ test("property: isWriteTool/isShellTool classify MCP aliases by their bare tail"
   }
   assert.equal(isWriteTool("mcp__filesystem__write_file"), true);
   assert.equal(isShellTool("mcp__x__bash"), true);
-  assert.equal(isGatewayInternalTool("mcp__x__fusion_delegate"), true);
+  assert.equal(isGatewayInternalTool("mcp__x__swarm_read_state"), true);
   assert.equal(isWriteTool("Read"), false);
   assert.equal(isWriteTool(""), false);
 });
 
 test("property: the Lead face never contains a write/shell/internal tool, whatever the ceiling", () => {
   const r = rng(12);
-  const NAMES = ["Read", "Grep", "Glob", "Write", "Edit", "Bash", "mcp__fs__write_file", "mcp__s__bash", "fusion_delegate", "WebFetch"];
+  const NAMES = ["Read", "Grep", "Glob", "Write", "Edit", "Bash", "mcp__fs__write_file", "mcp__s__bash", "swarm_submit_result", "WebFetch"];
   for (let i = 0; i < 300; i += 1) {
     const clientTools = NAMES.filter(() => r() < 0.7).map((name) => ({ name, description: name, input_schema: { type: "object" } }));
     const ceiling = r() < 0.5 ? null : NAMES.filter(() => r() < 0.5);
@@ -291,7 +291,7 @@ test("property: codec stop_reason mapping is total and truthful", () => {
   for (const stop of reasons) {
     const message = {
       id: "msg_1",
-      model: "weave/fusion",
+      model: "swarm/swarm",
       stop_reason: stop,
       content: [{ type: "text", text: "hi" }],
       usage: { input_tokens: 3, output_tokens: 2 },
@@ -350,7 +350,7 @@ test("property: the reducer is idempotent by event id, demands seq continuity an
 
 test("property: normalizeWorkflowOptions is idempotent, drops unknown keys and clamps numbers", () => {
   const r = rng(18);
-  const workflows = ["fusion", "swarm", "advisor"];
+  const workflows = ["other", "swarm", "custom"];
   for (let i = 0; i < 200; i += 1) {
     const workflow = pick(r, workflows);
     const raw = {
@@ -359,7 +359,7 @@ test("property: normalizeWorkflowOptions is idempotent, drops unknown keys and c
       verifierMode: pick(r, ["auto", "off", "bogus"]),
       mode: pick(r, ["on_demand", "proactive", "bogus"]),
       reviewEverySteps: int(r, -5, 99),
-      verifierModel: pick(r, ["", "weave/fusion", "p/m", 42]),
+      verifierModel: pick(r, ["", "swarm/swarm", "p/m", 42]),
     };
     const once = normalizeWorkflowOptions(workflow, raw);
     assert.deepEqual(normalizeWorkflowOptions(workflow, once), once, "idempotent");
@@ -375,7 +375,7 @@ test("property: normalizeWorkflowOptions is idempotent, drops unknown keys and c
         assert.ok(spec.values.includes(value), `${key}=${value}`);
       } else {
         assert.equal(typeof value, "string");
-        assert.ok(value.length > 0 && !value.startsWith("weave/"), `${key}=${value}`);
+        assert.ok(value.length > 0 && !value.startsWith("swarm/"), `${key}=${value}`);
       }
     }
   }

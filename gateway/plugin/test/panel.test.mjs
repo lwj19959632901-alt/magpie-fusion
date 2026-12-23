@@ -1,4 +1,4 @@
-// The 0.26 Swarm-only Weave panel: the static shell contract, the startup
+// The 0.26 Swarm-only panel: the static shell contract, the startup
 // scenarios (bridge / handshake / foreign gate / ready signal) and the native
 // options save path (apply -> options.get merge -> options.set), including the
 // 429 and empty-table guards. Drives panel.js against the fake DOM.
@@ -62,14 +62,14 @@ test("loading: the call id is visible on the first frame, everything else is a p
   await settle(6);
   for (const mode of MODES) {
     const t = walk(cellOf(env, mode, "id"), (n) => n.classList && n.classList.contains("t"))[0];
-    assert.equal(t.textContent, `weave/${mode}`, `weave/${mode} is plain text on the first frame`);
+    assert.equal(t.textContent, `swarm/${mode}`, `swarm/${mode} is plain text on the first frame`);
     assert.equal(cellOf(env, mode, "lead").textContent.includes("…"), true, "lead cell is a placeholder");
   }
-  assert.equal(env.nodes.get("banner").textContent, "正在读取 Weave 模式与模型清单…");
-  assert.equal(env.documentElement.getAttribute("data-weave-ready"), null, "loading never sets the ready signal");
+  assert.equal(env.nodes.get("banner").textContent, "正在读取 Swarm 模式与模型清单…");
+  assert.equal(env.documentElement.getAttribute("data-swarm-ready"), null, "loading never sets the ready signal");
   gate.resolve({ pairs: [] });
   await settle();
-  assert.equal(env.documentElement.getAttribute("data-weave-ready"), "1", "the first full paint sets the ready signal");
+  assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1", "the first full paint sets the ready signal");
 });
 
 test("bridge missing: the alert banner says to reopen the page, and the ready signal still lands", async () => {
@@ -79,7 +79,7 @@ test("bridge missing: the alert banner says to reopen the page, and the ready si
   assert.equal(banner.hidden, false);
   assert.equal(banner.getAttribute("role"), "alert");
   assert.equal(banner.textContent, "页面桥接未加载。请在 Magpie 窗口里重新打开本页。");
-  assert.equal(env.documentElement.getAttribute("data-weave-ready"), "1");
+  assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 });
 
 test("handshake failure: 与 Magpie 握手失败 with the reason, ready lands", async () => {
@@ -87,7 +87,7 @@ test("handshake failure: 与 Magpie 握手失败 with the reason, ready lands", 
   await settle();
   assert.equal(env.nodes.get("banner").textContent, "与 Magpie 握手失败：boom");
   assert.equal(env.nodes.get("banner").getAttribute("role"), "alert");
-  assert.equal(env.documentElement.getAttribute("data-weave-ready"), "1");
+  assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 });
 
 test("initial options.get failure: the error banner carries 重试加载 and the retry re-runs the load", async () => {
@@ -98,10 +98,10 @@ test("initial options.get failure: the error banner carries 重试加载 and the
   });
   await settle();
   const banner = env.nodes.get("banner");
-  assert.equal(banner.textContent, "读取 Weave 模式失败：读取被拒。重试加载");
+  assert.equal(banner.textContent, "读取 Swarm 模式失败：读取被拒。重试加载");
   assert.equal(banner.getAttribute("role"), "alert");
   assert.equal(cellOf(env, "swarm", "lead").textContent.includes("不可用"), true, "cells show 不可用");
-  assert.equal(env.documentElement.getAttribute("data-weave-ready"), "1", "a terminal error is still first-paint complete");
+  assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1", "a terminal error is still first-paint complete");
 
   gate.fail = false;
   click(walk(banner, (n) => n.getAttribute && n.getAttribute("data-act") === "retry-load")[0]);
@@ -115,14 +115,14 @@ test("foreign gate: another provider gets two lines and no writable control; opt
   await settle();
   const foreign = walk(env.nodes.app, (n) => n.classList && n.classList.contains("foreign"))[0];
   assert.ok(foreign, "the foreign note exists");
-  assert.equal(foreign.children[0].textContent, "此面板只管理 Weave 供应商的模式。");
-  assert.equal(foreign.children[1].textContent, "在 Magpie 里打开「供应商 → Weave」，再配置 Swarm。");
+  assert.equal(foreign.children[0].textContent, "此面板只管理 Swarm 供应商的模式。");
+  assert.equal(foreign.children[1].textContent, "在 Magpie 里打开「供应商 → Swarm」，再配置 Swarm。");
   const table = walk(env.nodes.app, (n) => n.tagName === "TABLE")[0];
   assert.equal(table.hidden, true, "the ledger is hidden");
   assert.equal(walk(env.nodes.app, (n) => n.tagName === "BUTTON" && !table.contains(n)).length, 0, "no buttons outside the hidden ledger");
   assert.equal(walk(foreign, (n) => n.tagName === "BUTTON" || (n.getAttribute && n.getAttribute("role") === "button")).length, 0, "no writable control in the note");
   assert.equal(env.calls.set.length, 0, "options.set was never reached");
-  assert.equal(env.documentElement.getAttribute("data-weave-ready"), "1");
+  assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 });
 
 // ---- the native save path ---------------------------------------------------
@@ -215,7 +215,7 @@ test("empty config: options.pairs missing/[] renders the unconfigured column + t
     for (const mode of MODES) {
       assert.equal(cellOf(env, mode, "st").textContent, "未配置");
     }
-    assert.equal(env.documentElement.getAttribute("data-weave-ready"), "1");
+    assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 
     armCell(env, "swarm", "lead");
     choose(env, "glm/glm-5.3");
@@ -317,7 +317,7 @@ test("receipts: the best-effort script loads at startup; a snapshot renders one 
     assert.ok(env.scripts.some((src) => src.startsWith(`./.generated/receipt-${mode}.js?t=`)), `${mode} receipt script requested`);
   }
   assert.ok(env.scripts.some((src) => src.startsWith("./.generated/models.js?t=")), "models.js still loads");
-  assert.equal(env.documentElement.getAttribute("data-weave-ready"), "1");
+  assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 });
 
 test("receipts: no snapshots -> the strip stays hidden; a failed check snapshot summarizes the failure", async () => {

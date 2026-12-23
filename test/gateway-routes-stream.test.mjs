@@ -254,13 +254,13 @@ test("createMagpieCallLlm: the sentinel runs before the HTTP write on the stream
   // A self-loop route is refused before the route is even handed to the LLM
   // caller, and again inside the transport wrapper.
   await assert.rejects(
-    callLlm({ route: { providerId: "magpie", modelId: "weave/auto", baseUrl: "http://127.0.0.1:3425", apiKey: MAGPIE_API_KEY, role: "lead" } }),
-    /lead\/worker 不能指向 weave 自身/,
+    callLlm({ route: { providerId: "magpie", modelId: "swarm/auto", baseUrl: "http://127.0.0.1:3425", apiKey: MAGPIE_API_KEY, role: "lead" } }),
+    /lead\/worker 不能指向 swarm 自身/,
   );
-  // The sentinel is case-insensitive: a mixed-case provider segment is still weave itself.
+  // The sentinel is case-insensitive: a mixed-case provider segment is still swarm itself.
   await assert.rejects(
-    callLlm({ route: { providerId: "magpie", modelId: "Weave/auto", baseUrl: "http://127.0.0.1:3425", apiKey: MAGPIE_API_KEY, role: "lead" } }),
-    /lead\/worker 不能指向 weave 自身/,
+    callLlm({ route: { providerId: "magpie", modelId: "Swarm/auto", baseUrl: "http://127.0.0.1:3425", apiKey: MAGPIE_API_KEY, role: "lead" } }),
+    /lead\/worker 不能指向 swarm 自身/,
   );
   assert.deepEqual(writes, [], "no HTTP write for a self-loop route");
 
@@ -270,7 +270,7 @@ test("createMagpieCallLlm: the sentinel runs before the HTTP write on the stream
   const mutable = { ...route };
   const llm = createMagpieCallLlm({
     callMessages: async (request) => {
-      mutable.modelId = "WEAVE/auto";
+      mutable.modelId = "SWARM/auto";
       sentinelRuns += 1;
       await request.fetchImpl("http://127.0.0.1:1/v1/messages", { method: "POST", body: "{}", stream: true });
       return { content: [] };
@@ -280,7 +280,7 @@ test("createMagpieCallLlm: the sentinel runs before the HTTP write on the stream
       return { ok: true, status: 200, text: async () => "", body: null };
     },
   });
-  await assert.rejects(llm({ route: mutable }), /lead\/worker 不能指向 weave 自身/);
+  await assert.rejects(llm({ route: mutable }), /lead\/worker 不能指向 swarm 自身/);
   assert.equal(sentinelRuns, 1, "the caller's own LLM step ran once");
   assert.deepEqual(writes, [], "the sentinel refused the write after the route changed");
 

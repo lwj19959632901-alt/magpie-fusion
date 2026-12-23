@@ -1,4 +1,4 @@
-// SQLite opening and transaction helpers for the Weave gateway.
+// SQLite opening and transaction helpers for the Swarm gateway.
 //
 // Uses node:sqlite (Node >= 22.5) so the plugin has zero third-party deps.
 // The gateway's own tables and reducer live in gateway/store.mjs; this module
@@ -9,12 +9,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { fusionError } from "./paths.mjs";
+import { swarmError } from "./paths.mjs";
 
 /** Open (and create) the database; WAL + a 5 s busy timeout. */
 export function openDb(file) {
   if (typeof file !== "string" || file.trim() === "") {
-    throw fusionError("db_path_required", "openDb requires a database file path");
+    throw swarmError("db_path_required", "openDb requires a database file path");
   }
   const dbFile = file.trim();
   if (dbFile !== ":memory:") fs.mkdirSync(path.dirname(dbFile), { recursive: true });
@@ -35,7 +35,7 @@ const txDepth = new WeakMap();
  */
 export function withTransaction(db, fn) {
   const depth = txDepth.get(db) ?? 0;
-  const savepoint = `fusion_sp_${depth}`;
+  const savepoint = `swarm_sp_${depth}`;
   if (depth === 0) db.exec("BEGIN IMMEDIATE");
   else db.exec(`SAVEPOINT ${savepoint}`);
   txDepth.set(db, depth + 1);

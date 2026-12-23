@@ -4,16 +4,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createFusionEngine } from "../gateway/plugin/engine.mjs";
+import { createSwarmEngine } from "../gateway/plugin/engine.mjs";
 import { createGatewayStore } from "../gateway/store.mjs";
-import { fusionError } from "../src/paths.mjs";
+import { swarmError } from "../src/paths.mjs";
 
 const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
 
 function engineWith(callLlm) {
   const store = createGatewayStore({ file: ":memory:" });
-  const engine = createFusionEngine({
+  const engine = createSwarmEngine({
     leadModel: LEAD,
     workerModel: WORKER,
     store,
@@ -25,7 +25,7 @@ function engineWith(callLlm) {
 
 test("respond surfaces the gateway HTTP status and retry headers on a terminal lead refusal", async () => {
   const refusal = () =>
-    fusionError("llm_upstream_status", "dumate/kimi-k31 返回 HTTP 429", {
+    swarmError("llm_upstream_status", "dumate/kimi-k31 返回 HTTP 429", {
       status: 429,
       retryAfterMs: 45_000,
       shouldRetry: false,
