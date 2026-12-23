@@ -5,6 +5,17 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-23 (0.27.1) note.** Internal hardening of the Swarm engine only:
+> spawn-time `checks` pre-validation, the verifier pass invariant, aggregated
+> `swarm_finish` requirements refusals, additive `swarm_read_state` payload
+> fields with a truthful tool description, lead degraded-response failover
+> (restoring the protection lost with Fusion in 0.26.0), and user-facing
+> truncation wording. The upstream-derived `normalizeChecks` defaults recorded
+> in row 8 are unchanged — malformed entries are now named and refused before
+> normalization instead of silently dropped. No new upstream sources and no
+> attribution changes; the history rows below remain records of the version at
+> the time.
+
 > **2026-12-23 (0.27.0) note.** This release finishes the Fusion/Weave → Swarm
 > naming: error/function/plugin factory symbols (`FusionError`/`fusionError` →
 > `SwarmError`/`swarmError`, `fusionCallerError` → `swarmCallerError`,

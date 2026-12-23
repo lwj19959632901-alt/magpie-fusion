@@ -12,7 +12,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.27.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.27.1` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -245,6 +245,14 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
+Measured for 0.27.1 (2026-12-23): after six fixes/hardenings (spawn checks
+pre-validation, the verifier pass invariant, aggregated finish-requirements
+refusals, the fuller read_state payload with a truthful description, lead
+degraded-response failover, and the truncation-summary wording), all four gates
+are green — engine/workflow layer `304/304` (five new cases over 0.27.0), plugin
+layer `159/159`, visual `40/40` (panel untouched, re-run to confirm),
+`git diff --check` clean.
+
 Measured for 0.27.0 (2026-12-23): after the unified Swarm naming (Fusion/Weave
 leftovers cleaned up), all four gates are green — engine/workflow layer `299/299`, plugin layer `159/159`,
 visual `40/40`, `git diff --check` clean.
@@ -342,6 +350,62 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.27.1 Validation hardening and lead degraded-failover restored (2026-12-23)
+
+- **`swarm_spawn` checks pre-validation (tightening normalizeChecks' effective
+  contract)**: the new-worker path now pre-checks `checks` before
+  `normalizeChecks` — a non-array, a non-object entry, or a `command` that is
+  not a string / empty / whitespace-only is named by worker and entry index
+  (e.g. `checks[1]`) and refused in one atomic aggregation across workers and
+  defect types; malformed entries are no longer silently dropped (a silent drop
+  loses the worker's verification intent). `checks:null`/absent means "not
+  provided" (matching `mode`/`dependsOn`/`workerModel`); the rework branch
+  continues before this point and keeps its frozen checks. `CHECKS_SCHEMA` and
+  `normalizeChecks` themselves are untouched — the schema never declared
+  `command` required/non-empty, so this tightens the effective contract, not
+  the schema. In the same path, a `requirements_invalid` refusal now appends
+  "收到 N 条（，其中一条长 M 字符）" details; the mismatch wording is unchanged.
+- **The verifier pass invariant becomes code**:
+  `normalizeBatchVerificationReport` now enforces that a `verdict:"pass"`
+  requires every frozen check `passed` — any failed/error/skipped check throws
+  `verification_report_invalid`, naming the worker, the check id and the
+  non-passed status. This mechanically enforces the pass rule already declared
+  in `prompts/swarm-verifier.md`; fix/needs_human semantics and the finish
+  override gate are unchanged, and the prompt is untouched.
+- **`swarm_finish` requirements defects aggregated into one refusal**: the
+  frozen list's requirements validation switches from "return on the first
+  defect" to spawn's errors-array pattern (structure/index/out-of-range/
+  duplicate/met/evidence/12-char threshold/non-empty explanation/missing
+  coverage), so one refusal names every defect instead of burning a lead round
+  per defect. All wording fragments are kept verbatim; a structurally valid
+  index counts as covered (invalid evidence does not fabricate a missing
+  index); the thresholds, the placeholder guard and the no-frozen-list legacy
+  branch are untouched.
+- **`swarm_read_state` payload completed, description made truthful**:
+  `stateInfo` adds `reworkRounds` to each worker and a top-level `requirements`
+  (same shape as `swarm_wait`'s summary, `[{index,text}]`, defaulting to `[]`
+  with no session) — a coordinator with compressed context can recover the
+  finish-gate checklist without another wait round. The tool description now
+  enumerates the actual payload (frozen acceptance list, worker
+  state/steps/verification/rework rounds, verifier batches, board progress,
+  usage) instead of promising "work orders, reports, worker calls" that the
+  payload never carried. Purely additive fields; no report/goal/brief full text.
+- **Lead degraded-response failover restored**: `callCoordinatorStep` reuses
+  `llm.mjs`'s existing `response.degraded` flag — a degraded (200-but-empty)
+  answer on a non-last route no longer poisons sticky: it logs a `lead_degraded`
+  receipt and switches to the next route; a healthy success keeps sticky; if the
+  last route is also degraded, the empty answer passes through as-is (never
+  fabricated) with a `to:null` receipt. This restores the protection lost when
+  Fusion was removed in 0.26.0. Error failover, sticky ordering and usage
+  accounting are untouched.
+- **Truncation-summary wording**: the verifier's unsubmitted-report summary
+  "可能被截断：max_tokens" becomes "可能被截断：输出达到长度上限" — the
+  user-facing summary no longer exposes the internal parameter name; the
+  `truncated`/`lastText`/`reason` structured fields and the worker-side log enum
+  are unchanged.
+- **Verification**: see the 0.27.1 measurement under Tests (all four gates green:
+  304/159/40/40).
 
 ### 0.27.0 Unified naming: Fusion/Weave leftovers all become Swarm (2026-12-23)
 

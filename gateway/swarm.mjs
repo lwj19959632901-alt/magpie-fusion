@@ -530,8 +530,8 @@ function findDependencyCycle(graph) {
  * Validate + normalize a verifier batch report against the frozen batch spec
  * `[{name, checks:[{id,...}]}]`. Covers every batch worker exactly once and
  * every frozen check id exactly once, statuses/verdicts valid, failed/error
- * checks carry a non-empty summary. Throws a SwarmError with code
- * verification_report_invalid.
+ * checks carry a non-empty summary, and a pass verdict requires every check
+ * passed. Throws a SwarmError with code verification_report_invalid.
  */
 export function normalizeBatchVerificationReport(input, batchSpec = []) {
   const specList = Array.isArray(batchSpec) ? batchSpec : [];
@@ -594,6 +594,18 @@ export function normalizeBatchVerificationReport(input, batchSpec = []) {
     }
     const missing = frozenIds.filter((id) => !checksById.has(id));
     if (missing.length) reject(`worker "${name}" 缺少 check 结果：${missing.join(", ")}`);
+    // Mechanical invariant behind the verifier prompt's pass rule: a pass
+    // verdict with any non-passed check would mark failed work as verified.
+    if (verdict === "pass") {
+      const notPassed = frozenIds
+        .map((id) => checksById.get(id))
+        .filter((check) => check.status !== "passed");
+      if (notPassed.length) {
+        reject(
+          `worker "${name}" 的 verdict 为 pass，但存在非 passed 的 check：${notPassed.map((check) => `${check.id}=${check.status}`).join(", ")}`,
+        );
+      }
+    }
     seen.set(name, { name, checks: frozenIds.map((id) => checksById.get(id)), verdict, findings });
   }
   const missingWorkers = batchNames.filter((name) => !seen.has(name));
@@ -1257,12 +1269,46 @@ export function createSwarmCoordinator(options = {}) {
         requirements = normalizeRequirements(raw.requirements, { required: false });
         assertRequirementQuotes(requirements, session.texts);
       } catch (err) {
-        errors.push(`worker "${name}" requirements 校验失败：${err?.message ?? err}`);
+        // requirements_invalid carries {count, badLength}; surface them so the
+        // spawner can fix the list. requirements_mismatch ({missing}) keeps its
+        // original wording.
+        const details = err?.details;
+        const detailText =
+          details && typeof details.count === "number"
+            ? `（收到 ${details.count} 条${typeof details.badLength === "number" ? `，其中一条长 ${details.badLength} 字符` : ""}）`
+            : "";
+        errors.push(`worker "${name}" requirements 校验失败：${err?.message ?? err}${detailText}`);
         continue;
       }
       const constraints = Array.isArray(raw.constraints)
         ? raw.constraints.map((item) => String(item ?? "").trim()).filter(Boolean)
         : [];
+      // Name malformed checks entries instead of letting normalizeChecks drop
+      // them silently (the spawner's verification intent would be lost).
+      // null means "absent", like mode/dependsOn/workerModel; the rework branch
+      // above continues before this point and keeps its frozen checks.
+      if (raw.checks !== undefined && raw.checks !== null) {
+        if (!Array.isArray(raw.checks)) {
+          errors.push(`worker "${name}" 的 checks 必须是数组`);
+          continue;
+        }
+        let badCheck = null;
+        for (let checkIndex = 0; checkIndex < raw.checks.length; checkIndex += 1) {
+          const entry = raw.checks[checkIndex];
+          if (!isPlainObject(entry)) {
+            badCheck = `checks[${checkIndex}] 需为含非空 command 的对象`;
+            break;
+          }
+          if (typeof entry.command !== "string" || !entry.command.trim()) {
+            badCheck = `checks[${checkIndex}] 的 command 需为非空字符串`;
+            break;
+          }
+        }
+        if (badCheck) {
+          errors.push(`worker "${name}" 的 ${badCheck}`);
+          continue;
+        }
+      }
       const checks = normalizeChecks(raw.checks);
       const checkIds = new Set();
       let duplicateCheck = null;
@@ -2046,7 +2092,7 @@ export function createSwarmCoordinator(options = {}) {
       const truncated = outcome.truncated === true;
       extra = {
         summary: lastWords
-          ? `验收器结束但未提交结构化验收报告；末段输出（未提交，可能被截断${truncated ? "：max_tokens" : ""}）：${lastWords}`
+          ? `验收器结束但未提交结构化验收报告；末段输出（未提交，可能被截断${truncated ? "：输出达到长度上限" : ""}）：${lastWords}`
           : "验收器结束但未提交结构化验收报告",
         lastText: lastWords,
         truncated,
@@ -2272,27 +2318,37 @@ export function createSwarmCoordinator(options = {}) {
       if (!Array.isArray(input.requirements)) return { isError: true, content: "requirements 必须是数组" };
       const seen = new Set();
       const normalized = [];
+      // Collect every defect (spawn's errors-array pattern) so one refusal
+      // names them all instead of burning a lead round per defect. seen.add
+      // stays before the met/evidence checks: a structurally valid index
+      // counts as covered even when its evidence is invalid.
+      const errors = [];
       for (const [index, verdict] of input.requirements.entries()) {
-        if (!isPlainObject(verdict)) return { isError: true, content: `requirements[${index}] 必须是对象` };
+        if (!isPlainObject(verdict)) {
+          errors.push(`requirements[${index}] 必须是对象`);
+          continue;
+        }
         const requirementIndex = verdict.index;
         if (!Number.isInteger(requirementIndex) || requirementIndex < 1) {
-          return { isError: true, content: `requirements[${index}].index 必须是正整数` };
+          errors.push(`requirements[${index}].index 必须是正整数`);
+          continue;
         }
         if (frozen.length && requirementIndex > frozen.length) {
-          return {
-            isError: true,
-            content: `requirements index ${requirementIndex} 越界：冻结清单共 ${frozen.length} 条（${JSON.stringify(frozenView)}）`,
-          };
+          errors.push(`requirements index ${requirementIndex} 越界：冻结清单共 ${frozen.length} 条（${JSON.stringify(frozenView)}）`);
+          continue;
         }
         if (seen.has(requirementIndex)) {
-          return { isError: true, content: `requirements index ${requirementIndex} 重复` };
+          errors.push(`requirements index ${requirementIndex} 重复`);
+          continue;
         }
         seen.add(requirementIndex);
         if (typeof verdict.met !== "boolean") {
-          return { isError: true, content: `requirements[${index}].met 必须是布尔值` };
+          errors.push(`requirements[${index}].met 必须是布尔值`);
+          continue;
         }
         if (typeof verdict.evidence !== "string") {
-          return { isError: true, content: `requirements[${index}].evidence 必须是字符串` };
+          errors.push(`requirements[${index}].evidence 必须是字符串`);
+          continue;
         }
         const evidence = verdict.evidence.trim();
         // The strict thresholds belong to the frozen task-level list; a
@@ -2300,22 +2356,20 @@ export function createSwarmCoordinator(options = {}) {
         // list keeps the older contract (met=true needs non-empty evidence).
         if (frozen.length) {
           if (verdict.met && evidence.length < 12) {
-            return {
-              isError: true,
-              content: `requirements index ${requirementIndex} 标为 met=true 时需要至少 12 字符的具体 evidence（点名文件/行、命令或测试证据）；证据不足时请标 met=false 并在 evidence 里说明。`,
-            };
+            errors.push(
+              `requirements index ${requirementIndex} 标为 met=true 时需要至少 12 字符的具体 evidence（点名文件/行、命令或测试证据）；证据不足时请标 met=false 并在 evidence 里说明。`,
+            );
+            continue;
           }
           if (!verdict.met && !evidence) {
-            return {
-              isError: true,
-              content: `requirements index ${requirementIndex} 标为 met=false 时需要在 evidence 里给出非空说明。`,
-            };
+            errors.push(`requirements index ${requirementIndex} 标为 met=false 时需要在 evidence 里给出非空说明。`);
+            continue;
           }
         } else if (verdict.met && !evidence) {
-          return {
-            isError: true,
-            content: `requirements index ${requirementIndex} 标为 met=true 时需要非空 evidence（点名文件/行、命令或测试证据）；证据不足时请标 met=false 并说明。`,
-          };
+          errors.push(
+            `requirements index ${requirementIndex} 标为 met=true 时需要非空 evidence（点名文件/行、命令或测试证据）；证据不足时请标 met=false 并说明。`,
+          );
+          continue;
         }
         normalized.push({ index: requirementIndex, met: verdict.met, evidence });
       }
@@ -2323,12 +2377,12 @@ export function createSwarmCoordinator(options = {}) {
         const missing = [];
         for (let i = 1; i <= frozen.length; i += 1) if (!seen.has(i)) missing.push(i);
         if (missing.length) {
-          return {
-            isError: true,
-            content: `requirements 未覆盖冻结清单的全部条目（缺少 index：${missing.join(", ")}）。冻结清单：${JSON.stringify(frozenView)}。请为每个 index 给出 {index, met, evidence}（met=true 需至少 12 字符的具体证据；met=false 需非空说明）。`,
-          };
+          errors.push(
+            `requirements 未覆盖冻结清单的全部条目（缺少 index：${missing.join(", ")}）。冻结清单：${JSON.stringify(frozenView)}。请为每个 index 给出 {index, met, evidence}（met=true 需至少 12 字符的具体证据；met=false 需非空说明）。`,
+          );
         }
       }
+      if (errors.length) return { isError: true, content: `swarm_finish 被拒绝：${errors.join("；")}` };
       requirements = normalized;
     } else if (frozen.length) {
       return {
@@ -2443,6 +2497,27 @@ export function createSwarmCoordinator(options = {}) {
           signal,
           timeoutMs: leadTimeoutMs,
         });
+        if (response.degraded === true) {
+          if (index < ordered.length - 1) {
+            // Answered-but-empty on a non-last route: switch like a soft
+            // failure, but never make the throttled route sticky — every
+            // later coordinator step would re-hit it first.
+            const next = ordered[index + 1];
+            log(`swarm lead degraded ${routeLabel(route)} → ${routeLabel(next)}: answered but empty, switching`);
+            recordReceiptBestEffort(session, "lead_degraded", {
+              from: routeLabel(route),
+              to: routeLabel(next),
+            });
+            continue;
+          }
+          // Last route also degraded: pass the empty answer through as-is
+          // (never fabricate content); sticky names the delivering route.
+          log(`swarm lead degraded ${routeLabel(route)}: last route, passing the empty answer through`);
+          recordReceiptBestEffort(session, "lead_degraded", {
+            from: routeLabel(route),
+            to: null,
+          });
+        }
         session.leadStickyRoute = route;
         return { ...response, route };
       } catch (err) {
@@ -2982,8 +3057,15 @@ export function createSwarmCoordinator(options = {}) {
             verification: worker.verification ?? null,
             needsHuman: worker.needsHuman === true,
             reason: worker.reason ?? null,
+            reworkRounds: worker.reworkRounds ?? 0,
           }))
         : [],
+      // Same shape as waitSummary's frozen list, so a compressed coordinator
+      // can recover the finish gate checklist without another wait round.
+      requirements: (Array.isArray(session?.requirements) ? session.requirements : []).map((text, index) => ({
+        index: index + 1,
+        text,
+      })),
       verifier: {
         active: Boolean(session?.verifier?.loop),
         batch: session?.verifier?.batch ? [...session.verifier.batch] : [],

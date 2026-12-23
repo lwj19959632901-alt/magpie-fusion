@@ -10,7 +10,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.27.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.27.1`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -268,6 +268,11 @@ node --test test/*.test.mjs                         # 引擎/工作流层
 cd gateway/plugin && node --test test/*.test.mjs    # 插件层
 ```
 
+0.27.1 实测（2026-12-23）：六项修复/收紧（spawn checks 前置校验、verifier pass 不变量、
+finish requirements 聚合拒绝、read_state 载荷补全与描述如实、lead 退化 failover、截断摘要
+措辞）后四门禁全绿——引擎/工作流层 `304/304`（较 0.27.0 新增 5 条用例）、插件层 `159/159`、
+视觉 `40/40`（面板无改动，复跑确认）、`git diff --check` 干净。
+
 0.27.0 实测（2026-12-23）：全栈统一命名为 Swarm（清理 Fusion/Weave 残留）后四门禁全绿——引擎/工作流层
 `299/299`、插件层 `159/159`、视觉 `40/40`、`git diff --check` 干净。
 
@@ -335,6 +340,42 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.27.1 校验收紧与 lead 退化 failover 恢复（2026-12-23）
+
+- **`swarm_spawn` checks 前置校验（收紧 normalizeChecks 生效契约）**：新建 worker 路径在
+  `normalizeChecks` 之前预检 `checks`——非数组、条目非对象、`command` 非字符串/空/纯空白
+  均点名 worker 与条目序号（如 `checks[1]`），跨 worker/跨错误类型一次原子聚合拒绝；
+  非法条目不再被静默丢弃（静默丢弃会丢失工人的验收意图）。`checks:null`/缺省视同未提供
+  （与 `mode`/`dependsOn`/`workerModel` 惯例一致）；rework 分支先于校验 continue，冻结
+  checks 不受影响。`CHECKS_SCHEMA` 与 `normalizeChecks` 本身未动——schema 并未把
+  `command` 声明为必填/非空，这是生效契约的收紧而非 schema 强制。同轮 `requirements`
+  校验失败（`requirements_invalid`）文案追加「收到 N 条（，其中一条长 M 字符）」细节，
+  mismatch 原文案不变。
+- **verifier pass 不变量落到代码**：`normalizeBatchVerificationReport` 强制
+  `verdict:"pass"` 时全部冻结 check 必须 `passed`——任一 failed/error/skipped 即抛
+  `verification_report_invalid`，文案点名 worker、check id 与非 passed 状态。把
+  `prompts/swarm-verifier.md` 已声明的 pass 规则变成机械强制；fix/needs_human 语义与
+  finish override 闸门不变，提示词未动。
+- **`swarm_finish` requirements 缺陷一次聚合**：冻结清单的 requirements 校验从「首个
+  缺陷即返回」改为 spawn 范本的 errors 数组逐条收集（结构/index/越界/重复/met/evidence/
+  12 字符阈值/非空说明/覆盖缺失），一次拒绝点名全部缺陷，不再一个缺陷烧一轮 lead。
+  各文案片段逐字保留；结构合法的 index 即计入覆盖（证据非法不产生伪缺失）；门禁阈值、
+  占位符拦截与无冻结清单旧契约分支未动。
+- **`swarm_read_state` 载荷补全、描述如实**：`stateInfo` workers 视图新增 `reworkRounds`，
+  顶层新增 `requirements`（与 `swarm_wait` 摘要同形 `[{index,text}]`，无会话默认 `[]`）——
+  压缩上下文后的协调者不用再来一轮 wait 就能找回 finish 闸门清单。工具描述改为如实枚举
+  载荷（冻结验收清单、worker 状态/步数/验证/返工轮数、验收器批次、看板进度、用量），不再
+  承诺载荷没有的「工单、报告、Worker 调用」。纯增量字段，未加 report/goal/brief 全文。
+- **lead 退化响应 failover 恢复**：`callCoordinatorStep` 复用 `llm.mjs` 现有
+  `response.degraded` 判定——非最后一路退化（200 但空答复）不写 sticky、记 `lead_degraded`
+  回执后切下一路由；健康成功保持 sticky；最后一路也退化则如实透传空响应（不编造内容）并记
+  `to:null` 回执。恢复 0.26.0 移除 Fusion 后丢失的保护：退化路由不再毒化 sticky 让后续
+  每步重撞。错误 failover、sticky 排序与 usage 记账未动。
+- **截断摘要措辞**：verifier 未提交报告的截断摘要「可能被截断：max_tokens」改为「可能被
+  截断：输出达到长度上限」——面向用户的摘要不再暴露内部参数名；`truncated`/`lastText`/
+  `reason` 结构化字段与 worker 侧日志枚举不变。
+- **验证**：见「测试」一节 0.27.1 实测（四门禁全绿 304/159/40/40）。
 
 ### 0.27.0 命名统一：Fusion/Weave 残留全部改为 Swarm（2026-12-23）
 

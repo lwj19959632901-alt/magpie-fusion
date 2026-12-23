@@ -480,20 +480,22 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ `swarm/swarm` 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.27.0）
+## 测试（0.27.1）
 
 ```bash
 # 仓库根：引擎/工作流层
-node --test test/*.test.mjs                        # 299/299 pass
+node --test test/*.test.mjs                        # 304/304 pass
 # 本目录：插件层
 node --test test/*.test.mjs                        # 159/159 pass
 ```
 
-2026-12-23 命名统一（Fusion/Weave→Swarm）后复跑四门禁全绿：引擎/工作流层
-`299/299`、插件层 `159/159`、`git diff --check` 干净；零依赖视觉验收
+2026-12-23 0.27.1 六项修复/收紧（spawn checks 前置校验、verifier pass 不变量、
+finish requirements 聚合拒绝、read_state 载荷补全与描述如实、lead 退化 failover、
+截断摘要措辞）后复跑四门禁全绿：引擎/工作流层 `304/304`（较 0.27.0 新增 5 条用例）、
+插件层 `159/159`、`git diff --check` 干净；零依赖视觉验收
 （`node test/visual/run.mjs`，headless Edge 经 CDP 对 stub Magpie 窗口）`40/40`
-截图干净（单列 Swarm 台账，浅色/深色/亮壁纸/暗壁纸 × 720/480/300 px，加空配置/
-加载中/外来供应商/无目录手填/429 保草稿/已保存/失败回执状态；机器检查无横向滚动、
+截图干净（面板无改动，复跑确认；单列 Swarm 台账，浅色/深色/亮壁纸/暗壁纸 × 720/480/300 px，
+加空配置/加载中/外来供应商/无目录手填/429 保草稿/已保存/失败回执状态；机器检查无横向滚动、
 无裁切文字、调用 id 首帧可见可点、状态不靠颜色区分、对比度、加载与就绪几何一致、
 主题令牌与透明底、衬线只在模式名、reduced motion、键盘焦点环与目标尺寸、全页恰好
 一个原生 `<select>`、worker 跟随显示 〃）。真机冒烟见根 README「测试」一节的
