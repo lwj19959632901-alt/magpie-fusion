@@ -462,7 +462,18 @@ export function runPanel({
       return created;
     },
   };
-  if (clock) sandbox.Date = { now: () => clock.value };
+  if (clock) {
+    // A full Date constructor with `now` overridden: a snapshot's `new Date(iso)`
+    // must still parse (the panel renders receipts under a frozen clock too).
+    const RealDate = Date;
+    const FakeDate = function (value) {
+      return value === undefined ? new RealDate(clock.value) : new RealDate(value);
+    };
+    FakeDate.now = () => clock.value;
+    FakeDate.parse = RealDate.parse;
+    FakeDate.UTC = RealDate.UTC;
+    sandbox.Date = FakeDate;
+  }
   if (bridge) {
     sandbox.magpie = {
       ready,
@@ -563,6 +574,13 @@ export function applyButtonOf(env, mode) {
 }
 export function applyTo(env, mode) {
   click(applyButtonOf(env, mode));
+}
+/** The visible second step of 清空: the confirm / cancel buttons of the arm row. */
+export function confirmClearButtonOf(env, mode) {
+  return walk(env.body, (n) => n.getAttribute && n.getAttribute("data-act") === "confirm-clear" && n.getAttribute("data-mode") === mode)[0] ?? null;
+}
+export function cancelClearButtonOf(env, mode) {
+  return walk(env.body, (n) => n.getAttribute && n.getAttribute("data-act") === "cancel-clear" && n.getAttribute("data-mode") === mode)[0] ?? null;
 }
 export function noteTextOf(env, mode) {
   return cellOf(env, mode, "nt").textContent;

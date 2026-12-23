@@ -22,6 +22,12 @@ import {
 
 const STYLE = /<style>([\s\S]*?)<\/style>/.exec(PANEL_HTML)[1];
 const STYLE_NO_COMMENTS = STYLE.replace(/\/\*[\s\S]*?\*\//g, "");
+
+test("the audited <style> block is the real one (the capture starts at the style element, not inside a comment)", () => {
+  assert.equal((PANEL_HTML.match(/<style>/g) || []).length, 1, "exactly one inline style element");
+  assert.ok(!/<script|<meta|<html/i.test(STYLE), "the captured block holds no markup");
+  assert.ok(STYLE.includes("--magpie-fg,CanvasText"), "the captured block is the host-token sheet");
+});
 const swarmOnly = () => ({ pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] });
 const CALL_ID = "swarm/" + pairComboId(LEAD, WORKER);
 const copyButtonOf = (env, mode) => walk(cellOf(env, mode, "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0] ?? null;
@@ -123,6 +129,13 @@ test("no inner scrolling and no height cap: the panel reports its natural height
   assert.ok(!/overflow\s*:/.test(STYLE.replace(/overflow-wrap/g, "")), "no overflow rules (no inner scrollbars)");
   assert.ok(!/overflow-[xy]\s*:/.test(STYLE), "no overflow-x/y rules");
   assert.ok(!/max-height|min-height:\s*[1-9]\d{2,}px/.test(STYLE), "no height caps");
+});
+
+test("every focusable element has a focus ring rule (the column head included)", () => {
+  assert.match(STYLE, /\.hd:focus-visible\{outline:2px solid var\(--accent\)/, "the .hd column head shows a ring when apply/undo moves focus onto it");
+  for (const cls of ["cid", "apply", "undo", "chip", "addc", "nt-btn", "v"]) {
+    assert.ok(STYLE.includes(`.${cls}:focus-visible`), `.${cls} has a focus ring rule`);
+  }
 });
 
 test("the serif face is only on the mode name", () => {

@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.29.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.30.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -275,6 +275,10 @@ node --test test/*.test.mjs                         # 引擎/工作流层
 cd gateway/plugin && node --test test/*.test.mjs    # 插件层
 ```
 
+0.30.0 实测（2026-12-23）：面板前端重新设计（分区台账视觉重设计 + 写路径加固 + 新增
+panel-parity / panel-write 门禁 + 429 正则收窄与 fmtWhen 修复）后四门禁全绿——引擎/工作流层
+`304/304`、插件层 `191/191`、视觉 `46/46`、`git diff --check` 干净。
+
 0.29.0 实测（2026-12-23）：面板补多组合管理条（组合 chip 切换 / ＋ 新建组合 / 清空移除，
 新增 panel-combos 4 条与 s-multi 视觉 2 张）后四门禁全绿——引擎/工作流层 `304/304`、
 插件层 `163/163`、视觉 `42/42`、`git diff --check` 干净。
@@ -354,6 +358,43 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.30.0 面板前端重新设计：分区台账、写路径加固与机械对拍门禁（2026-12-23）
+
+- **分区台账**：单列台账重组为五个分区——组合管理 / 当前组合 / 选项与状态 /
+  最近一次运行 / 说明，每区带小标题与右侧摘要；台账与回执装进 `.card` 卡片，
+  台账内新增「角色」「选项与状态」两条分区分隔带，状态格补上「状态」小标；
+  说明区用用户语言写清调用 id 派生规则、〃 语义、停用与清空的区别、永不写空表、
+  保存会重载插件。补上 `.hd` 的 `:focus-visible` 焦点环（原先缺），窄屏 <400px
+  与宽屏 ≥600px 两档重排间距与字号。加载态几何与就绪态一致（0 位移），无横向
+  溢出、无裁切，四档主题对比度全过。
+- **清空改为可见确认按钮**：状态下拉仍是三个选项（文案不再改写，第三项恒为
+  「清空（移除这个模式）」）；选「清空」只进入待确认态（不暂存、不出「应用」），
+  台账内出现可见的「确认清空（移除这个模式）」与「取消」两个 24px 按钮，点确认
+  才暂存整列划线，取消或改选其它词即复原。
+- **写路径加固**：「应用」先 `await options.get` 取新鲜快照再重建 `pairs`（不再
+  用加载期快照，不吞宿主并发新增的行）；目标行按保存态派生 id 定位，绝不用跨
+  get 的对象引用；同组合在别处被改或删 → 拒写（不触发 `options.set`）、草稿保留，
+  status 与 banner 都给出「重新加载（会放弃草稿）」入口；其它行（其它 swarm 行与
+  非 swarm 行）原样带过；空表守卫改为「结果 swarm 行数 === 0 即拒」；新建组合走
+  显式 append 分支；`workflowOptions` 整份透传（`verifierMode` / `maxWorkerSteps` /
+  `maxReverify` / `maxReworkRounds` / `maxCoordinatorSteps` 不再被吞）。准入规则
+  前置到面板：派生 id 撞号（含 slug 折叠）、派生 id 超 64 字符、非法 id、自环 →
+  行内备注 + 「应用」置灰 + 不触发 `options.set`。
+- **新增门禁**：`gateway/plugin/test/panel-parity.test.mjs`（10 条）用源码提取面板的
+  派生 id / 自环 / 准入函数与 `pairs.mjs` 对拍，全部 SAME；`gateway/plugin/test/panel-write.test.mjs`
+  （15 条）覆盖写路径（新鲜快照、非编辑行带过、并发改/删拒写与重新加载入口、
+  `workflowOptions` 透传、撞号/超长拦写、外来行在场时最后组合清空仍拒、新建 append、
+  429 文案正反例、冻结时钟回执时间、畸形时间戳、退化行原地修复）。
+- **视觉 42→46 张**：新增 `s-arm`（清空确认行可见）与 `s-conflict`（并发拒写 +
+  重新加载入口）两个夹具共 4 张图；P12 扩到 `role=button` 的 `.v`；新增
+  `IA-SECTIONS` / `ARM-VISIBLE` / `CONFLICT-REFUSED` 断言。
+- **修复与清理**：429 判定收窄为 `/429|once a second|每秒/i`（「at most 4 workers」
+  「too many」不再误报限速）；`fmtWhen` 加 try/catch（宿主无可用 Date 构造器或
+  时间戳畸形时只丢时间，不整块面板挂掉）；复制兜底不再往 `.t` 插 `<wbr>`；删除
+  `gateway/plugin/test/visual/tokens.mjs` 中未被引用的过期死代码
+  `base64UrlEncode` / `themeFragment`。
+- **验证**：门禁 root 304 / plugin 191 / visual 46/46 / diff-check 全绿。
 
 ### 0.29.0 面板多组合管理条 + 对照 Antigravity 官方文档核对（2026-12-23）
 

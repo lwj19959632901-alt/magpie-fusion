@@ -59,9 +59,14 @@ html.gray, html.gray body { filter: grayscale(1); }
     }
     if (data.method === "options.get") {
       // fixture.optionsGetDelayMs: the loading-state fixture holds the reply.
+      // fixture.readIndex / readPairs: the apply-time re-read can answer with
+      // a row the host changed behind the panel's back (the conflict fixture).
       const delayMs = Number(fixture.optionsGetDelayMs) || 0;
-      if (delayMs > 0) setTimeout(() => reply(data.id, JSON.parse(JSON.stringify(options))), delayMs);
-      else reply(data.id, JSON.parse(JSON.stringify(options)));
+      window.__gets = (window.__gets || 0) + 1;
+      const overridden = fixture.readPairs && window.__gets === Number(fixture.readIndex);
+      const snapshot = overridden ? { pairs: fixture.readPairs } : JSON.parse(JSON.stringify(options));
+      if (delayMs > 0) setTimeout(() => reply(data.id, snapshot), delayMs);
+      else reply(data.id, snapshot);
       return;
     }
     if (data.method === "options.set") {

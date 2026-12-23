@@ -5,6 +5,18 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-23 (0.30.0) note.** Panel front-end redesign only: the single-column
+> ledger becomes a sectioned ledger (combo management / current combo / options
+> and state / latest run / help, each with a heading and summary, ledger and
+> receipt in cards, focus rings completed and narrow/wide spacing re-tuned);
+> Clear now uses visible confirm/cancel buttons; the write path awaits a fresh
+> `options.get` snapshot, locates the target row by its saved derived id and
+> refuses concurrent changes; mechanical parity/write gates
+> (`panel-parity.test.mjs`, `panel-write.test.mjs`) were added. This is a panel
+> redesign — no upstream code was copied, no new upstream sources and no
+> attribution changes; the reference rows below remain records of the version
+> at the time.
+
 > **2026-12-23 (0.29.0) note.** Panel-only change (combo-management strip:
 > chips / 新建组合 / 清空). Design cross-checked against Google Antigravity's
 > official Swarm documentation (antigravity.google/docs/swarm) and the Gemini 4

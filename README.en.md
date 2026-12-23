@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.29.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.30.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -257,6 +257,12 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
+Measured for 0.30.0 (2026-12-23): after the panel front-end redesign (sectioned
+ledger visual redesign + hardened write path + the new panel-parity / panel-write
+gates + the 429 regex narrowing and fmtWhen fix), all four gates are green —
+engine/workflow layer `304/304`, plugin `191/191`, visual `46/46`,
+`git diff --check` clean.
+
 Measured for 0.29.0 (2026-12-23): after adding the combo-management strip (combo
 chips / ＋ 新建组合 / Clear removes the current combo; +4 panel-combos cases and
 2 s-multi visual shots), all four gates are green — engine/workflow layer
@@ -372,6 +378,61 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.30.0 Panel front-end redesign: sectioned ledger, hardened write path and mechanical parity/write gates (2026-12-23)
+
+- **Sectioned ledger**: the single-column ledger is reorganised into five
+  sections — combo management / current combo / options and state / latest run
+  / help — each with a small heading and a right-aligned summary; the ledger and
+  the receipt live in `.card` cards, the ledger gains 「角色」 and 「选项与状态」
+  separator rows, and the state cell gains a 「状态」 cap; the help card explains
+  the call-id derivation, the 〃 semantics, disabled vs cleared, the never-write-
+  an-empty-table rule and the reload-on-save behaviour in user language. Focus
+  rings now cover `.hd` too (it was missing); spacing and type size are re-tuned
+  for narrow (<400px) and wide (≥600px) layouts. Loading geometry still matches
+  the ready state (0 shift), no horizontal overflow, no clipped text, all four
+  theme contrast sets pass.
+- **Clear via visible confirm buttons**: the state dropdown keeps its three
+  options unchanged (the third is always 「清空（移除这个模式）」); picking Clear
+  only arms the clear (nothing staged, no Apply), and a visible 「确认清空（移除这个模式）」
+  button plus a 「取消」 button (24px targets) appear in the ledger. Confirming
+  stages the strike-through; cancelling or picking another word restores it.
+- **Hardened write path**: Apply first awaits a fresh `options.get` snapshot and
+  rebuilds `pairs` from it (no longer the load-time snapshot, so concurrent
+  host-added rows are not swallowed); the target row is located by its saved
+  derived id, never by cross-get object identity; if the same combo was changed
+  or removed elsewhere, the write is refused (`options.set` is not called), the
+  draft is kept, and both status and banner offer a "reload (discards the draft)"
+  entry; other rows (other swarm rows and non-swarm rows) are carried through
+  verbatim; the empty-table guard is now "refuse when the result holds zero
+  swarm rows"; a new combo takes an explicit append branch; `workflowOptions` is
+  passed through whole (`verifierMode` / `maxWorkerSteps` / `maxReverify` /
+  `maxReworkRounds` / `maxCoordinatorSteps` are no longer dropped). Admission
+  rules run in the panel: derived-id collisions (including slug folding), ids
+  over 64 chars, invalid ids and self-loops show an inline remark, grey out
+  Apply and never call `options.set`.
+- **New gates**: `gateway/plugin/test/panel-parity.test.mjs` (10 cases) extracts
+  the panel's derivation/self-loop/admission functions from source and compares
+  them with `pairs.mjs` — all SAME; `gateway/plugin/test/panel-write.test.mjs`
+  (15 cases) covers the write path (fresh snapshot, untouched rows carried
+  through, concurrent change/delete refusal with the reload entry,
+  `workflowOptions` pass-through, collision/overlong-id refusals, foreign rows
+  still blocking the last-combo clear, explicit append, 429 wording positive and
+  negative, frozen-clock receipt time, malformed timestamp, degraded-row
+  in-place repair).
+- **Visual 42 → 46 shots**: new `s-arm` (clear confirmation row visible) and
+  `s-conflict` (concurrent-write refusal + reload entry) fixtures, 4 shots; P12
+  extended to `role=button` `.v`; new `IA-SECTIONS` / `ARM-VISIBLE` /
+  `CONFLICT-REFUSED` assertions.
+- **Fixes and cleanup**: the 429 matcher is narrowed to `/429|once a second|每秒/i`
+  ("at most 4 workers" / "too many" no longer report a false rate limit);
+  `fmtWhen` is wrapped in try/catch (a missing Date constructor or malformed
+  timestamp only drops the time instead of taking the panel down); the copy
+  fallback no longer inserts `<wbr>` into `.t`; removed the unreferenced stale
+  dead code `base64UrlEncode` / `themeFragment` from
+  `gateway/plugin/test/visual/tokens.mjs`.
+- **Verification**: gates root 304 / plugin 191 / visual 46/46 / diff-check all
+  green.
 
 ### 0.29.0 Combo-management strip in the panel; Antigravity docs cross-check (2026-12-23)
 

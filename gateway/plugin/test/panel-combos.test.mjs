@@ -15,6 +15,7 @@ import {
   cellOf,
   choose,
   click,
+  confirmClearButtonOf,
   plainClone,
   runPanel,
   settle,
@@ -124,8 +125,7 @@ test("清空 a combo removes only that combo when another remains; the last one 
   await settle();
   armCell(env, "swarm", "st");
   choose(env, "清空");
-  armCell(env, "swarm", "st");
-  choose(env, "清空");
+  click(confirmClearButtonOf(env, "swarm"));
   applyTo(env, "swarm");
   await settle();
   const payload = plainClone(env.calls.set[0]);

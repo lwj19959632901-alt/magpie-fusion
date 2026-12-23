@@ -77,6 +77,16 @@ const FIXTURES = {
   "s-draft": { pairs: M1_PAIRS, drive: "apply-fail", setError: { message: "rate limited: at most once a second (429)" }, ditto: ["swarm"] },
   "s-saved": { pairs: M1_PAIRS, drive: "apply-swarm", ditto: ["swarm"] },
   "s-multi": { pairs: [SWARM_PAIR, { id: "swarm", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }], ditto: [] },
+  // 0.30: the arm step of 清空 (the visible confirm row) and a refused write
+  // (the row moved under the panel: banner + 重新加载).
+  "s-arm": { pairs: M1_PAIRS, drive: "arm-clear", ditto: [] },
+  "s-conflict": {
+    pairs: M1_PAIRS,
+    drive: "apply-conflict",
+    conflictOnGet: 2,
+    conflictPairs: [{ id: "swarm", lead: "dumate/kimi-k31", worker: "glm/glm-5.3" }],
+    ditto: ["swarm"],
+  },
   "s-receipts": {
     pairs: M1_PAIRS,
     ditto: [],
@@ -344,14 +354,28 @@ function panelChecks(args) {
     }
   }
 
-  // P12: every button target is >= 24x24.
+  // P12: every button target is >= 24x24 — including the editable cells,
+  // which are role="button" divs, not <button>s.
   {
     const fail = fails("P12");
-    for (const el of document.querySelectorAll("button")) {
+    for (const el of document.querySelectorAll("button, [role=button]")) {
       if (!visible(el)) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width < 24 || rect.height < 24) fail(`${el.tagName}#${el.id || el.className} is ${Math.round(rect.width)}x${Math.round(rect.height)}`);
     }
+  }
+
+  // IA-SECTIONS: the partitioned ledger — every labelled section is present.
+  // The combo strip is hidden while the panel is still reading (s-loading),
+  // and the whole ledger is hidden for a foreign provider (s-foreign).
+  if (tableShown) {
+    const fail = fails("IA-SECTIONS");
+    const titles = [...document.querySelectorAll(".sec-t")].map((el) => el.textContent.trim());
+    for (const want of ["当前组合", "说明"]) {
+      if (!titles.includes(want)) fail(`the ${want} section is missing (${titles.join(" / ")})`);
+    }
+    if (!args.loading && !titles.includes("组合管理")) fail(`the 组合管理 section is missing (${titles.join(" / ")})`);
+    if (!document.querySelector(".card")) fail("the ledger card is missing");
   }
 
   // ONE-SELECT: exactly one native select exists (the roaming one).
@@ -377,7 +401,7 @@ function panelChecks(args) {
     }
   }
 
-  for (const name of ["P1", "P2", "P3", "P4", "P5", "P8", "P9", "P12", "ONE-SELECT", "DITTO"]) {
+  for (const name of ["P1", "P2", "P3", "P4", "P5", "P8", "P9", "P12", "ONE-SELECT", "DITTO", "IA-SECTIONS"]) {
     if (!out[name]) out[name] = { pass: true, details: [] };
   }
   return out;
@@ -590,7 +614,7 @@ async function main() {
       shots.push({ fixture: "m2", width, theme });
     }
   }
-  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts", "s-multi"]) {
+  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts", "s-multi", "s-arm", "s-conflict"]) {
     for (const theme of ["light", "dark"]) shots.push({ fixture, width: 480, theme });
   }
   shots.push({ fixture: "m1", width: 480, theme: "light", gray: true, name: "m1-480-light-gray" });
@@ -619,6 +643,10 @@ async function main() {
       options: fixture.pairs ? { pairs: fixture.pairs } : {},
       optionsGetDelayMs: isP7Shot ? 600 : (fixture.optionsGetDelayMs ?? 0),
       setError: fixture.setError ?? null,
+      // Answer the panel's apply-time re-read with a row the host already
+      // changed (fixture.conflictOnGet = the read that gets the edited row).
+      readIndex: fixture.conflictOnGet ?? 0,
+      readPairs: fixture.conflictPairs ?? null,
       frameSrc: "/panel.html",
     };
 
@@ -846,6 +874,38 @@ async function main() {
           if (!stillDirty) throw new Error("the 429 dropped the swarm draft");
           record.checks["DRAFT-KEPT"] = { pass: true, details: [] };
         }
+      }
+      if (fixture.drive === "arm-clear") {
+        // The arm step of 清空: the status list stages nothing, the visible
+        // confirm row is the second step.
+        const armed = await evalCtx(frame, `(() => {
+          const td = document.querySelector('td[data-mode="swarm"][data-k="st"]');
+          td.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+          const roam = document.querySelector("select.roam");
+          if (!roam || roam.hidden) return "not armed";
+          roam.value = "清空";
+          roam.dispatchEvent(new Event("change", { bubbles: true }));
+          return document.querySelector('[data-act="confirm-clear"]') ? true : "no confirm button";
+        })()`);
+        if (armed !== true) throw new Error(`the 清空 arm drive failed: ${armed}`);
+        await waitFor(() => evalCtx(frame, `(() => { const b = document.querySelector('[data-act="confirm-clear"]'); return Boolean(b && b.getBoundingClientRect().height > 0); })()`), { label: "the visible confirm row" });
+        record.checks["ARM-VISIBLE"] = { pass: true, details: [] };
+      }
+      if (fixture.drive === "apply-conflict") {
+        // The host edited the same combo between the panel's read and its
+        // write: the panel must refuse and offer a reload, never clobber.
+        for (const k of ["lead", "worker"]) {
+          const result = await evalCtx(frame, chooseExpr("swarm", k, "glm/glm-5.3"));
+          if (result !== true) throw new Error(`swarm ${k} choose failed: ${result}`);
+        }
+        const applied = await evalCtx(frame, applyExpr("swarm"));
+        if (applied !== true) throw new Error(`swarm apply failed: ${applied}`);
+        await waitFor(async () => (await evalCtx(frame, statusTextExpr)).includes("重新加载"), { label: "the conflict refusal" });
+        const stillDirty = await evalCtx(frame, `(() => { const td = document.querySelector('td[data-mode="swarm"][data-k="lead"]'); return td && td.classList.contains("dirty"); })()`);
+        if (!stillDirty) throw new Error("the conflict dropped the swarm draft");
+        const reload = await evalCtx(frame, `(() => { const b = document.querySelector('#banner [data-act="reload"]'); return b ? b.textContent : ""; })()`);
+        record.checks["CONFLICT-REFUSED"] =
+          reload === "重新加载（会放弃草稿）" ? { pass: true, details: [] } : { pass: false, details: [`the banner offers "${reload}"`] };
       }
       if (fixture.drive === "typer-bad") {
         // No catalog: the cell opens a text field; a bad id marks the cell.

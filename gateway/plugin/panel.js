@@ -1,27 +1,30 @@
-// gateway/plugin/panel.js — the Swarm panel (0.26: single-column Swarm ledger).
+// gateway/plugin/panel.js — the Swarm panel (0.30: partitioned ledger sections).
 //
 // Apache-2.0. Original to this repository.
 //
-// Since 0.26.0 the plugin is Swarm-only: one column — call id, the two roles
+// The plugin is Swarm-only: one ledger column — call id, the two roles
 // (协调者 / 工人), the two options (验证者 / 并发工人), the state and the
-// remark. Exactly ONE roaming native <select> covers the cell under the
-// pointer or focus (showPicker() throws in a cross-origin iframe): the
-// user's own click or Alt+Down/F4/Space opens its native list. Classic
-// script (no modules), zero dependencies, no innerHTML anywhere: every cell
-// is (re)built with createElement + textContent and only when its signature
-// changes.
+// remark — grouped into labelled sections (组合管理 / 当前组合 / 选项与状态 /
+// 最近一次运行 / 说明). Exactly ONE roaming native <select> covers the cell
+// under the pointer or focus (showPicker() throws in a cross-origin iframe):
+// the user's own click or Alt+Down/F4/Space opens its native list. Classic
+// script (no modules), zero dependencies, no markup injection anywhere: every
+// cell is (re)built with createElement + textContent and only when its
+// signature changes.
 //
-// options.pairs is the ONLY source of truth (0.23 hard break: the control
-// service, its hot file, revisions/409, the CLI and the legacy option keys
-// are gone). Saving is explicit per column (列头「应用」) through the host's
-// native options.get/options.set: options.set replaces the WHOLE options
-// object, so an apply re-reads first and carries every non-pairs key back
-// verbatim. The panel never writes an empty table (an empty table IS
-// "unconfigured"; park the mode with 停用 instead). Rows the panel does not
-// own (an id that is not a mode name, or whose workflow contradicts the id)
-// are dropped on the next apply — the engine (pairs.mjs
-// strictThreeModeFilter) never served them either, so the two views can
-// never fork.
+// options.pairs is the ONLY source of truth: saving is explicit per column
+// (列头「应用」) through the host's native options.get/options.set.
+// options.set replaces the WHOLE options object, so an apply re-reads first
+// and carries every non-pairs key back verbatim. It also re-locates the row
+// it edits by the DERIVED call id (never by object identity — every get
+// returns a fresh deserialized object), refuses to write when that row was
+// changed or removed elsewhere, and passes every other row through byte for
+// byte (including rows this panel does not own). The panel never writes an
+// empty table (an empty table IS "unconfigured"; park the mode with 停用
+// instead). The admission rules the engine applies (pairs.mjs
+// validatePair / sanitizePairs / strictSwarmFilter) are mirrored by the pure
+// functions below and pinned against the engine by test/panel-parity.test.mjs,
+// so the two views cannot fork.
 //
 // 🔴 Magpie draws a `provider`-slot panel in EVERY provider's editor, while
 // the options written here belong to the Swarm plugin. The startup gate
@@ -49,6 +52,21 @@
   // "same as the cell above".
   var OPT = { swarm: { a: "verifierModel", b: "maxWorkers" } };
   var ROWS = ["id", "lead", "worker", "a", "b", "st"];
+  // The ledger's display order, with the section bands that split it.
+  var ORDER = [
+    { k: "id" },
+    { band: "角色" },
+    { k: "lead" },
+    { k: "worker" },
+    { band: "选项与状态" },
+    { k: "a" },
+    { k: "b" },
+    { k: "st" },
+    { k: "arm" },
+    { k: "nt" },
+  ];
+  /** The engine's PAIR_ID_PATTERN (pairs.mjs): 1-64 of [A-Za-z0-9._+-]. */
+  var ID_PATTERN = /^[A-Za-z0-9._+-]{1,64}$/;
 
   var app = document.getElementById("app");
   var park = document.getElementById("park");
@@ -66,19 +84,21 @@
     return n;
   }
   function short(id) {
-    id = String(id || "");
-    var i = id.indexOf("/");
-    return i >= 0 ? id.slice(i + 1) : id;
+    // mirrors pairs.mjs pairShortName
+    var raw = String(id == null ? "" : id).trim();
+    var i = raw.indexOf("/");
+    return i >= 0 ? raw.slice(i + 1).trim() : raw;
   }
   function prov(id) {
-    id = String(id || "");
-    var i = id.indexOf("/");
-    return i >= 0 ? id.slice(0, i) : "";
+    // mirrors pairs.mjs providerSegment
+    var raw = String(id == null ? "" : id).trim();
+    var i = raw.indexOf("/");
+    return i > 0 ? raw.slice(0, i).trim() : raw;
   }
-  /** 0.28.0: the call id is derived from the model combination (same short
-   *  names and slug rule as pairs.mjs pairComboId). */
+  /** The call id is derived from the model combination (same short names and
+   *  slug rule as pairs.mjs pairComboId). */
   function slug(t) {
-    return String(t || "")
+    return String(t == null ? "" : t)
       .replace(/[^A-Za-z0-9._+-]+/g, "-")
       .replace(/^-+|-+$/g, "");
   }
@@ -94,29 +114,37 @@
   function callIdOfSlot(s) {
     return callIdOf(s && s.lead, s ? effWorker(s) : "");
   }
+  /** A raw options row -> its derived call-id suffix. */
+  function derivedId(row) {
+    return comboOf(row && row.lead, row ? row.worker : "");
+  }
   function fmtCtx(n) {
     if (!n) return "200K";
     if (n >= 1e6) return (n % 1e6 === 0 ? String(n / 1e6) : (n / 1e6).toFixed(1)) + "M";
     return Math.round(n / 1000) + "K";
   }
-  /** provider/model, or a bare routing-group name (no slash). "" is NOT valid. */
+  /** provider/model, or a bare routing-group name (no slash). "" is NOT valid.
+   *  Mirrors pairs.mjs isRoutableModelId (both sides of the FIRST "/" must be
+   *  non-empty after trimming). */
   function validId(v) {
-    v = String(v || "").trim();
-    if (!v) return false;
-    var i = v.indexOf("/");
+    var raw = String(v == null ? "" : v).trim();
+    if (!raw) return false;
+    var i = raw.indexOf("/");
     if (i < 0) return true;
-    return i > 0 && i < v.length - 1;
+    if (i <= 0) return false;
+    return raw.slice(0, i).trim() !== "" && raw.slice(i + 1).trim() !== "";
   }
-  /** A ref that would route back into this plugin. */
+  /** A ref that would route back into this plugin. Mirrors pairs.mjs
+   *  isSwarmSelfRef (bare names carry the :<effort> / [1m] suffix Magpie
+   *  strips before the provider lookup). */
   function selfRef(v) {
-    v = String(v || "").trim().toLowerCase();
-    if (!v) return false;
-    var i = v.indexOf("/");
-    var seg = i < 0 ? v : v.slice(0, i);
-    if (i < 0) {
-      if (seg.slice(-4) === "[1m]") seg = seg.slice(0, -4).trim();
-      seg = seg.replace(/:(none|minimal|low|medium|high|xhigh|max|off)$/, "").trim();
-    }
+    var raw = String(v == null ? "" : v).trim();
+    if (!raw) return false;
+    var lower = raw.toLowerCase();
+    if (lower.indexOf("/") >= 0) return prov(raw).toLowerCase() === "swarm" || prov(raw).toLowerCase() === "weave" || prov(raw).toLowerCase() === "fusion";
+    var seg = lower;
+    if (seg.slice(-4) === "[1m]") seg = seg.slice(0, -4).trim();
+    seg = seg.replace(/:(none|minimal|low|medium|high|xhigh|max|off)$/, "").trim();
     return seg === "swarm" || seg === "weave" || seg === "fusion";
   }
   function specOf(mode, key) {
@@ -139,6 +167,21 @@
   }
   function tong(of) {
     return "同" + (/^[A-Za-z]/.test(of) ? " " : "") + of;
+  }
+  /** Order-independent deep equality (a re-read row may serialize its keys
+   *  in another order without being a different row). */
+  function sameValue(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+    if (Array.isArray(a) !== Array.isArray(b)) return false;
+    var ka = Object.keys(a);
+    var kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (var i = 0; i < ka.length; i += 1) {
+      if (!Object.prototype.hasOwnProperty.call(b, ka[i])) return false;
+      if (!sameValue(a[ka[i]], b[ka[i]])) return false;
+    }
+    return true;
   }
 
   // ---- slots: {lead, worker, enabled, cleared, clearArm, options}; worker "" = 〃 ----
@@ -168,27 +211,57 @@
   }
   /** Slot -> the pair this column writes: ONLY the canonical fields (unknown
    *  fields are dropped, never passed through). worker is written explicitly
-   *  (follow is stored as worker === lead and read back as 〃). */
-  function pairFor(mode, s) {
+   *  (follow is stored as worker === lead and read back as 〃). The stored
+   *  workflowOptions ride along whole: the engine knows keys this panel does
+   *  not edit (verifierMode / maxWorkerSteps / maxReverify / maxReworkRounds /
+   *  maxCoordinatorSteps), and dropping them would silently rewrite a
+   *  configuration the user never touched. */
+  function pairFor(mode, s, raw) {
     if (!s.lead || s.cleared) return null;
     var p = { lead: s.lead, worker: s.worker || s.lead, workflow: mode };
-    var o = { maxWorkers: s.options.maxWorkers };
+    var base = raw && raw.workflowOptions && typeof raw.workflowOptions === "object" && !Array.isArray(raw.workflowOptions) ? raw.workflowOptions : null;
+    var o = Object.assign({}, base);
+    o.maxWorkers = s.options.maxWorkers;
     if (s.options.verifierModel) o.verifierModel = s.options.verifierModel;
+    else delete o.verifierModel;
     if (Object.keys(o).length) p.workflowOptions = o;
     if (!s.enabled) p.enabled = false;
     return p;
   }
-  /** 0.28.0: the call id is derived from the models, so a stored row carries
-   *  no fixed id — the panel and the engine both match rows by workflow. */
+  /** A stored row's workflow: absent/blank means swarm (the engine default). */
   function workflowOf(p) {
     if (!p || typeof p !== "object") return "";
     return typeof p.workflow === "string" && p.workflow.trim() ? p.workflow.trim() : "swarm";
   }
-  function rowForMode(pairs, mode) {
-    for (var i = 0; i < pairs.length; i += 1) {
-      if (workflowOf(pairs[i]) === mode) return pairs[i];
+  /** The engine's per-row admission (pairs.mjs validatePair + the swarm
+   *  workflow rule): what sanitizePairs keeps before it deduplicates. Only an
+   *  admitted row occupies a derived call id — a row the engine would skip
+   *  takes nothing, so a new combo may reuse its id. */
+  function admits(row) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+    var lead = typeof row.lead === "string" ? row.lead.trim() : "";
+    var worker = typeof row.worker === "string" ? row.worker.trim() : "";
+    if (!lead || !worker) return false;
+    if (!validId(lead) || !validId(worker)) return false;
+    if (selfRef(lead) || selfRef(worker)) return false;
+    if (!ID_PATTERN.test(comboOf(lead, worker))) return false;
+    var wf = row.workflow;
+    if (wf !== undefined && wf !== null && !(typeof wf === "string" && wf.trim() === "")) {
+      if (typeof wf !== "string" || wf.trim() !== "swarm") return false;
     }
-    return null;
+    var opts = row.workflowOptions;
+    if (opts !== undefined && opts !== null) {
+      if (typeof opts !== "object" || Array.isArray(opts)) return false;
+      var vm = opts.verifierModel;
+      if (vm !== undefined && vm !== null) {
+        if (typeof vm !== "string") return false;
+        var v = vm.trim();
+        if (v && (!validId(v) || selfRef(v))) return false;
+      }
+    }
+    var en = row.enabled;
+    if (en !== undefined && en !== null && typeof en !== "boolean") return false;
+    return true;
   }
   function registered(s) {
     return !!s.lead && s.enabled && !s.cleared;
@@ -205,17 +278,16 @@
   // ---- state ----
   var saved = {};
   var draft = {};
-  var loaded = {};
   var notes = {};
   var phase = {};
   var copied = {};
   MODES.forEach(function (m) {
     saved[m.id] = emptySlot(m.id);
     draft[m.id] = emptySlot(m.id);
-    loaded[m.id] = null;
   });
   var lock = "loading"; // "loading" | "error-bridge" | "error-ready" | "error-load" | "foreign" | null
   var errorReason = "";
+  var conflict = ""; // a refused write: the row moved under us
   var CAT = [];
   var BY = {};
   var NO_CAT = false;
@@ -225,6 +297,7 @@
   var copyTimers = {};
   var RECEIPTS = {};
   var receiptsEl = null;
+  var helpEl = null;
   var PRE_NOTE = {
     kind: "pre",
     head: "待应用",
@@ -232,9 +305,10 @@
   };
   var combos = [];
   var selIdx = 0;
+  var savedRow = null; // the raw options row the editor column was loaded from
   var combosEl = null;
 
-  // ---- combos (0.29.0): options.pairs may hold several swarm combos ----
+  // ---- combos: options.pairs may hold several swarm combos ----
   /** Every swarm-workflow row in a raw options.pairs list, in order. */
   function swarmRows(pairs) {
     var out = [];
@@ -247,8 +321,8 @@
    *  new combo) into the single editor column. */
   function loadSel(mode) {
     var row = selIdx < combos.length ? combos[selIdx] : null;
+    savedRow = row || null;
     saved[mode] = slotFromPair(row, mode);
-    loaded[mode] = row || null;
     draft[mode] = clone(saved[mode]);
     notes[mode] = null;
     phase[mode] = "";
@@ -264,6 +338,7 @@
       statusLine("当前组合有未应用的改动：先点「应用」或「还原」，再切换组合。");
       return;
     }
+    conflict = "";
     selIdx = idx;
     loadSel(mode);
     paint();
@@ -277,12 +352,13 @@
       return;
     }
     if (selIdx === combos.length) return; // already on the pending new combo
+    conflict = "";
     selIdx = combos.length;
     loadSel(mode);
     paint();
   }
-  /** The combo strip above the ledger: one chip per saved combo (derived call
-   *  id as label, selected = on) plus the pending new combo and ＋ 新建组合. */
+  /** The combo section: one chip per saved combo (derived call id as label,
+   *  selected = on) plus the pending new combo and ＋ 新建组合. */
   function paintCombos() {
     if (!combosEl) return;
     if (lock) {
@@ -293,7 +369,7 @@
     var mode = MODES[0].id;
     var d = draft[mode];
     var newLabel = comboOf(d.lead, effWorker(d)) || "新组合";
-    var sig = selIdx + "|" + newLabel + "|";
+    var sig = selIdx + "|" + newLabel + "|" + combos.length + "|";
     for (var i = 0; i < combos.length; i += 1) {
       var p = combos[i];
       sig += (p.lead || "") + "|" + (p.worker || "") + "|" + (p.enabled === false ? "0" : "1") + ";";
@@ -301,11 +377,15 @@
     if (combosEl._sig === sig) return;
     combosEl._sig = sig;
     combosEl.textContent = "";
-    combosEl.appendChild(el("span", "cl", "组合"));
+    var hd = el("div", "sec-hd");
+    hd.appendChild(el("span", "sec-t", "组合管理"));
+    hd.appendChild(el("span", "sec-x", combos.length ? "共 " + combos.length + " 个组合，点选切换" : "还没有组合"));
+    combosEl.appendChild(hd);
+    var strip = el("div", "combos");
     for (var j = 0; j < combos.length; j += 1) {
-      var p = combos[j];
+      var row = combos[j];
       var on = j === selIdx;
-      var label = comboOf(p.lead, p.worker || p.lead) || "未配置";
+      var label = comboOf(row.lead, row.worker || row.lead) || "未配置";
       var b = el("button", "chip" + (on ? " on" : ""));
       b.type = "button";
       b.setAttribute("data-act", "pick-combo");
@@ -315,7 +395,7 @@
       b.setAttribute("aria-label", "组合 " + label + (on ? "（当前）" : ""));
       b.setAttribute("title", "swarm/" + label);
       b.appendChild(el("span", "ct", label));
-      combosEl.appendChild(b);
+      strip.appendChild(b);
     }
     if (selIdx >= combos.length) {
       var bp = el("button", "chip on");
@@ -326,14 +406,15 @@
       bp.setAttribute("aria-label", "新组合（未应用）");
       bp.setAttribute("title", "新组合：选好协调者与工人后点「应用」");
       bp.appendChild(el("span", "ct", newLabel));
-      combosEl.appendChild(bp);
+      strip.appendChild(bp);
     }
     var add = el("button", "addc", "＋ 新建组合");
     add.type = "button";
     add.setAttribute("data-act", "add-combo");
     add.setAttribute("data-fk", "add-combo");
     add.setAttribute("aria-label", "新建组合");
-    combosEl.appendChild(add);
+    strip.appendChild(add);
+    combosEl.appendChild(strip);
   }
 
   function setReady() {
@@ -399,10 +480,29 @@
   }
   /** must > pre (pending edits) > should > nothing. */
   function noteFor(mode) {
+    var bad = invalidCol(mode);
+    if (bad === "dup-id" || bad === "long-id") return admissionNote(mode, bad);
     var n = notes[mode];
     if (n && n.kind === "must") return n;
     if (dirtyCol(mode)) return PRE_NOTE;
     return n || null;
+  }
+  /** The remark for a draft the engine would refuse to serve. */
+  function admissionNote(mode, bad) {
+    var d = draft[mode];
+    var id = comboOf(d.lead, effWorker(d));
+    if (bad === "long-id") {
+      return {
+        kind: "must",
+        head: "调用 id 太长",
+        text: "swarm/" + id + " 超过 64 个字符：引擎会整行丢弃它，保存了也调不到。请换一个更短的模型名。",
+      };
+    }
+    return {
+      kind: "must",
+      head: "调用 id 撞号",
+      text: "swarm/" + id + " 已被另一个组合占用：引擎只认先保存的那一个，这一条会被静默丢弃。请换一个模型组合。",
+    };
   }
 
   // ---- what changed ----
@@ -437,6 +537,15 @@
       var v = ids[i];
       if (v && (!validId(v) || selfRef(v))) return "bad-id";
     }
+    // The engine derives the call id from the two models and refuses a row
+    // whose id is not 1-64 of [A-Za-z0-9._+-], and deduplicates by that id
+    // (first wins). Both are admission rules, so the panel refuses first.
+    var id = comboOf(d.lead, effWorker(d));
+    if (!ID_PATTERN.test(id)) return "long-id";
+    for (var j = 0; j < combos.length; j += 1) {
+      if (j === selIdx || !admits(combos[j])) continue;
+      if (derivedId(combos[j]) === id) return "dup-id";
+    }
     return "";
   }
   function anySaving() {
@@ -469,7 +578,22 @@
   var cells = {};
   var table;
   var ntRow;
+  var armRow;
   function build() {
+    // 组合管理
+    combosEl = el("section", "sec");
+    combosEl.id = "combos";
+    combosEl.setAttribute("role", "group");
+    combosEl.setAttribute("aria-label", "组合");
+    app.insertBefore(combosEl, hintEl);
+
+    // 当前组合 — the ledger itself, inside a card
+    var ledger = el("section", "sec");
+    var ledgerHd = el("div", "sec-hd");
+    ledgerHd.appendChild(el("span", "sec-t", "当前组合"));
+    ledgerHd.appendChild(el("span", "sec-x", "点格子改这一列，列头「应用」保存"));
+    ledger.appendChild(ledgerHd);
+    var card = el("div", "card");
     table = document.createElement("table");
     table.setAttribute("aria-label", "Swarm 配置");
     var thead = document.createElement("thead");
@@ -486,36 +610,72 @@
     thead.appendChild(htr);
     table.appendChild(thead);
     var tbody = document.createElement("tbody");
-    ROWS.concat(["nt"]).forEach(function (k) {
+    ORDER.forEach(function (spec) {
       var tr = document.createElement("tr");
+      if (spec.band) {
+        // A section band inside the ledger. It carries no data-mode / data-k
+        // on purpose: the harness addresses cells by those two attributes.
+        tr.className = "r-sec";
+        var band = document.createElement("th");
+        band.className = "band";
+        band.appendChild(el("span", "sec-t", spec.band));
+        tr.appendChild(band);
+        tbody.appendChild(tr);
+        return;
+      }
+      var k = spec.k;
       tr.className = "r-" + k;
-      if (k === "nt") tr.hidden = true;
+      if (k === "nt" || k === "arm") tr.hidden = true;
       MODES.forEach(function (m) {
         var td = document.createElement("td");
         td.setAttribute("data-mode", m.id);
         td.setAttribute("data-k", k);
-        if (k === "nt") td.setAttribute("aria-live", "polite");
+        if (k === "nt" || k === "arm") td.setAttribute("aria-live", "polite");
         td.appendChild(el("div", "box"));
         tr.appendChild(td);
         cells[m.id + "." + k] = td;
       });
       tbody.appendChild(tr);
       if (k === "nt") ntRow = tr;
+      if (k === "arm") armRow = tr;
     });
     table.appendChild(tbody);
-    app.insertBefore(table, hintEl);
-    combosEl = el("div", "combos");
-    combosEl.id = "combos";
-    combosEl.setAttribute("role", "group");
-    combosEl.setAttribute("aria-label", "组合");
-    app.insertBefore(combosEl, table);
-    // The latest-run receipt strip sits under the ledger; hidden until one of
-    // the three best-effort `.generated/receipt-<mode>.js` snapshots loads.
-    receiptsEl = el("div", "rcpt");
+    card.appendChild(table);
+    ledger.appendChild(card);
+    app.insertBefore(ledger, hintEl);
+
+    // 最近一次运行 — the best-effort `.generated/receipt-<mode>.js` snapshot
+    receiptsEl = el("section", "sec rcpt");
     receiptsEl.id = "receipts";
     receiptsEl.setAttribute("aria-label", "最近一次运行");
     receiptsEl.hidden = true;
     app.insertBefore(receiptsEl, hintEl);
+
+    // 说明 — the rules the panel enforces, in the user's words
+    helpEl = el("section", "sec");
+    var helpHd = el("div", "sec-hd");
+    helpHd.appendChild(el("span", "sec-t", "说明"));
+    helpEl.appendChild(helpHd);
+    var helpCard = el("div", "card");
+    var help = el("div", "help");
+    var ul = document.createElement("ul");
+    [
+      "调用 id 由模型组合派生：swarm/<协调者短名>+<工人短名>；两个角色用同一个模型时只写一次。",
+      "工人留空（〃）表示跟随协调者，验证者留空表示跟随工人。",
+      "想下线一个组合请选「停用」——配置保留，调用 id 注销；「清空」会真的删掉这一行。",
+      "面板永远不会写出空的组合表：空表等于未配置。",
+      "保存会重载插件，正在运行的请求会完成；模型列表会自动更新，下一条请求生效。",
+    ].forEach(function (line) {
+      var li = document.createElement("li");
+      li.textContent = line;
+      ul.appendChild(li);
+    });
+    help.appendChild(ul);
+    helpCard.appendChild(help);
+    helpEl.appendChild(helpCard);
+    // The unconfigured hint belongs with the ledger it explains, not under the notes.
+    app.insertBefore(helpEl, statusEl);
+
     table.addEventListener("pointerover", onPointerOver);
     table.addEventListener("focusin", onFocusIn);
     app.addEventListener("click", onClick);
@@ -523,7 +683,7 @@
   }
 
   /** Replace a cell's .box content only when the signature moved. render(box)
-   *  builds with createElement/textContent only — no innerHTML, ever. */
+   *  builds with createElement/textContent only. */
   function setBox(cell, cls, sig, render) {
     if (cell.classList.contains("fl")) cls += (cls ? " " : "") + "fl";
     if (cell._cls !== cls) {
@@ -569,6 +729,7 @@
     paintBanner();
     paintCombos();
     var anyNote = false;
+    var anyArm = false;
     MODES.forEach(function (m) {
       paintHead(m.id);
       ROWS.forEach(function (k) {
@@ -577,8 +738,11 @@
       var n = noteFor(m.id);
       if (n) anyNote = true;
       paintNote(m.id, n);
+      if (draft[m.id].clearArm) anyArm = true;
+      paintArm(m.id);
     });
     ntRow.hidden = !anyNote;
+    armRow.hidden = !anyArm;
     paintReceipts();
     var none = !lock && combos.length === 0 && MODES.every(function (m) {
       return !draft[m.id].lead && !saved[m.id].lead;
@@ -596,35 +760,41 @@
   }
 
   function fmtWhen(iso) {
-    var d = new Date(String(iso || ""));
-    if (isNaN(d.getTime())) return "";
-    function p(n) {
-      return (n < 10 ? "0" : "") + n;
+    // Never let a snapshot's timestamp take the panel down: a host without a
+    // usable Date constructor (or a malformed stamp) simply drops the time.
+    try {
+      var d = new Date(String(iso || ""));
+      if (!d || typeof d.getTime !== "function" || isNaN(d.getTime())) return "";
+      function p(n) {
+        return (n < 10 ? "0" : "") + n;
+      }
+      return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+    } catch (err) {
+      return "";
     }
-    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
   }
   /** One user-language line for a receipt snapshot: no internal field names. */
   function receiptSummary(r) {
-    var phase = String((r && r.phase) || "");
-    var phaseWord =
-      phase === "COMPLETED"
+    var phaseWord = String((r && r.phase) || "");
+    var word =
+      phaseWord === "COMPLETED"
         ? "已完成"
-        : phase === "DIRECT"
+        : phaseWord === "DIRECT"
           ? "已答复"
-          : phase === "PAUSED"
+          : phaseWord === "PAUSED"
             ? "已暂停"
-            : phase === "CANCELLED"
+            : phaseWord === "CANCELLED"
               ? "已取消"
-              : phase === "NEEDS_DECISION"
+              : phaseWord === "NEEDS_DECISION"
                 ? "等待人工决定"
-                : phase === "STOPPING"
+                : phaseWord === "STOPPING"
                   ? "正在停止"
                   : "进行中";
-    var parts = [phaseWord];
+    var parts = [word];
     var verification = String((r && r.verification) || "");
     if (verification === "verified") parts.push("自动检查全部通过");
     else if (verification === "failed") parts.push("自动检查有失败项");
-    else if (phase === "COMPLETED") parts.push("未运行或未完成自动检查");
+    else if (phaseWord === "COMPLETED") parts.push("未运行或未完成自动检查");
     var checks = r && r.checks && typeof r.checks === "object" ? r.checks : null;
     var total = checks ? Number(checks.total) || 0 : 0;
     if (total > 0 && (verification === "verified" || verification === "failed")) {
@@ -648,18 +818,27 @@
     });
     if (receiptsEl._sig === sig) return;
     receiptsEl.textContent = "";
-    var any = false;
+    var rows = [];
     MODES.forEach(function (m) {
       var r = RECEIPTS[m.id];
       if (!r || typeof r !== "object") return;
-      any = true;
       var row = el("div", "rcpt-row");
       row.setAttribute("data-mode", m.id);
       row.appendChild(el("span", "rcpt-k", m.name + " 最近一次："));
       row.appendChild(el("span", "rcpt-v", receiptSummary(r)));
-      receiptsEl.appendChild(row);
+      rows.push(row);
     });
-    receiptsEl.hidden = !any;
+    if (rows.length) {
+      var hd = el("div", "sec-hd");
+      hd.appendChild(el("span", "sec-t", "最近一次运行"));
+      receiptsEl.appendChild(hd);
+      var card = el("div", "card");
+      rows.forEach(function (row) {
+        card.appendChild(row);
+      });
+      receiptsEl.appendChild(card);
+    }
+    receiptsEl.hidden = rows.length === 0;
     receiptsEl._sig = sig;
   }
 
@@ -671,6 +850,8 @@
     else if (lock === "loading") view = { kind: "info", text: "正在读取 Swarm 模式与模型清单…" };
     else if (!lock && NO_CAT) {
       view = { kind: "info", text: "模型清单还没生成。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。", act: "retry-catalog", actText: "重试" };
+    } else if (!lock && conflict) {
+      view = { kind: "alert", text: conflict, act: "reload", actText: "重新加载（会放弃草稿）" };
     }
     var sig = view ? view.kind + "|" + view.text + "|" + (view.act || "") : "";
     if (bannerEl._sig !== sig) {
@@ -704,6 +885,8 @@
         var title = "";
         if (bad === "bad-id") title = "有格子的 id 不是 provider/model 或路由组名";
         else if (bad === "empty-lead") title = "应用前要先选 " + m.roles.lead;
+        else if (bad === "long-id") title = "调用 id 超过 64 个字符，引擎会丢弃这一行";
+        else if (bad === "dup-id") title = "调用 id 和另一个组合撞号，引擎只认先保存的那个";
         else if (anySaving() || cooling()) title = "每秒最多保存 1 次";
         acts = "apply:" + (title ? "off:" + title : "on");
       } else if (phase[mode] === "applied") acts = "done";
@@ -762,10 +945,9 @@
         b.setAttribute("data-copy", idText);
         b.setAttribute("data-fk", "copy-" + mode);
         b.setAttribute("aria-label", "复制调用 id " + idText);
-        var t = el("span", "t");
-        t.appendChild(document.createTextNode("swarm/"));
-        t.appendChild(document.createElement("wbr"));
-        t.appendChild(document.createTextNode(idText.slice("swarm/".length)));
+        // One text node on purpose: no zero-width break inside the id, so a
+        // manual selection copies exactly the id.
+        var t = el("span", "t", idText);
         b.appendChild(t);
         if (copied[mode]) {
           var ok = el("span", "ok", "已复制");
@@ -911,7 +1093,7 @@
     if (dirty) cls.push("dirty");
     if (d.clearArm) cur = "清空";
     var label = MODE[mode].name + " 状态：" + cur + (dirty ? "（已改，未应用）" : "");
-    var pv = d.clearArm ? "再选一次「确认清空（移除这个模式）」暂存；选其它词取消。" : null;
+    var pv = d.clearArm ? "还没暂存：点下面的「确认清空」才会移除这一行。" : null;
     var armedHere = armed === cell;
     var sig = [mode, "st", cls.join(","), can ? "1" : "0", armedHere ? "1" : "0", label, pv || ""].join("|");
     setBox(cell, cls.join(" "), sig, function (box) {
@@ -921,6 +1103,7 @@
         v.setAttribute("tabindex", armedHere ? "-1" : "0");
         v.setAttribute("aria-label", label);
       }
+      v.appendChild(el("span", "cap", "状态"));
       v.appendChild(el("span", "m", cur));
       if (pv) v.appendChild(el("span", "pv", pv));
       if (can) {
@@ -929,6 +1112,35 @@
         v.appendChild(chev);
       }
       box.appendChild(v);
+    });
+  }
+
+  /** The visible second step of 清空: a confirm button and a cancel button,
+   *  outside the cell the roaming select covers. */
+  function paintArm(mode) {
+    var cell = cells[mode + ".arm"];
+    var d = draft[mode];
+    var on = !!d.clearArm;
+    setBox(cell, "", mode + "|arm|" + (on ? "1" : "0"), function (box) {
+      if (!on) return;
+      var s = el("span", "nt arm");
+      s.appendChild(el("b", null, "确认清空这个组合？"));
+      s.appendChild(document.createTextNode("点「确认清空」才会暂存：这一行会从组合表里移除，调用 id 注销。选其它状态或点「取消」都不动它。"));
+      var acts = el("span", "nt-acts");
+      var yes = el("button", "nt-btn danger", "确认清空（移除这个模式）");
+      yes.type = "button";
+      yes.setAttribute("data-act", "confirm-clear");
+      yes.setAttribute("data-mode", mode);
+      yes.setAttribute("data-fk", "confirm-clear-" + mode);
+      var no = el("button", "nt-btn", "取消");
+      no.type = "button";
+      no.setAttribute("data-act", "cancel-clear");
+      no.setAttribute("data-mode", mode);
+      no.setAttribute("data-fk", "cancel-clear-" + mode);
+      acts.appendChild(yes);
+      acts.appendChild(no);
+      s.appendChild(acts);
+      box.appendChild(s);
     });
   }
 
@@ -1010,11 +1222,11 @@
     } else if (k === "st") {
       spec = {
         kind: "status",
-        value: d.clearArm ? "" : d.cleared ? "清空" : stateWord(d),
+        value: d.cleared || d.clearArm ? "清空" : stateWord(d),
         items: [
           { v: "在线", t: "在线" },
           { v: "停用", t: "停用（保留配置）" },
-          { v: "清空", t: d.clearArm ? "确认清空（移除这个模式）" : "清空（移除这个模式）" },
+          { v: "清空", t: "清空（移除这个模式）" },
         ],
       };
     } else {
@@ -1066,8 +1278,7 @@
         }
       });
     } else {
-      // The 清空 confirmation renames the third item, so it is part of the cache key.
-      var kindKey = spec.kind + "." + mode + (k === "st" && draft[mode].clearArm ? ".arm" : "");
+      var kindKey = spec.kind + "." + mode;
       if (listKind !== kindKey) {
         roam.textContent = "";
         spec.items.forEach(function (it) {
@@ -1147,14 +1358,10 @@
       }
     } else if (k === "st") {
       if (value === "清空") {
-        if (!saved[mode].lead) {
-          // nothing saved to remove: a no-op, the column stays as it was
-        } else if (d.clearArm) {
-          d.clearArm = false;
-          d.cleared = true; // the second pick of the same item stages 清空
-        } else {
-          d.clearArm = true; // the first pick arms the confirmation, stages nothing
-        }
+        // Step one only: the visible 确认清空 button is the second step.
+        if (d.cleared || d.clearArm) return;
+        if (!saved[mode].lead) return; // nothing saved to remove: a no-op
+        d.clearArm = true; // arms the confirmation, stages nothing
       } else {
         d.clearArm = false;
         d.cleared = false;
@@ -1173,14 +1380,35 @@
       flash(mode, f);
     });
   }
+  function confirmClear(mode) {
+    var d = draft[mode];
+    if (!d.clearArm || !saved[mode].lead) return;
+    d.clearArm = false;
+    d.cleared = true;
+    if (phase[mode] === "applied") phase[mode] = "";
+    paint();
+  }
+  function cancelClear(mode) {
+    var d = draft[mode];
+    if (!d.clearArm) return;
+    d.clearArm = false;
+    paint();
+  }
 
   // ---- apply one column (the ONLY write path) ----
+  function refuse(mode, text, conflictText) {
+    phase[mode] = "";
+    conflict = conflictText || "";
+    statusLine(text);
+    paint();
+  }
   function apply(mode) {
     if (lock || anySaving() || cooling() || !dirtyCol(mode) || invalidCol(mode)) return;
     var before = clone(saved[mode]);
     var after = draft[mode].cleared ? emptySlot(mode) : clone(draft[mode]);
-    var written = pairFor(mode, after);
     var sel = selIdx;
+    var row = savedRow;
+    var rowId = row ? derivedId(row) : "";
     phase[mode] = "saving";
     disarm();
     paint();
@@ -1188,33 +1416,98 @@
     if (hd && (document.activeElement === document.body || !document.activeElement)) hd.focus();
     (async function () {
       var current;
-      var next = combos.slice();
+      var next;
+      var located = -1;
       try {
+        // A fresh snapshot first: the load-time rows are stale by definition
+        // and options.set replaces the WHOLE object, so everything else has
+        // to come from the read we are about to write back.
         current = (await api.options.get()) || {};
-        // 0.29.0: multiple combos live in options.pairs. The editor writes the
-        // combo it is showing (replacing selIdx, appending a new one, or
-        // splicing it out on 清空); the other combos ride along untouched.
-        if (written) {
-          if (sel >= next.length) next.push(written);
-          else next[sel] = written;
-        } else if (sel < next.length) {
-          next.splice(sel, 1);
+        var pairs = Array.isArray(current.pairs) ? current.pairs : [];
+        next = pairs.slice();
+        var swarmAt = [];
+        for (var i = 0; i < next.length; i += 1) {
+          if (workflowOf(next[i]) === "swarm") swarmAt.push(i);
         }
-        if (next.length === 0) {
+        if (rowId) {
+          // Locate the row by the id derived from ITS SAVED models — never by
+          // object identity (every get hands back a new deserialized object).
+          for (var j = 0; j < swarmAt.length; j += 1) {
+            if (derivedId(next[swarmAt[j]]) === rowId) {
+              located = swarmAt[j];
+              break;
+            }
+          }
+          if (located < 0) {
+            // Not found under its saved id. Either the row was removed, or it
+            // was edited into another combination (a model change moves the
+            // derived id). With the same number of swarm rows and a different
+            // id at the edited position it was edited; anything else is a
+            // removal. Both refuse: the wording is all that differs.
+            var sameShape = swarmAt.length === combos.length && sel < swarmAt.length;
+            var moved = sameShape && derivedId(next[swarmAt[sel]]) !== rowId;
+            refuse(
+              mode,
+              moved
+                ? "这个组合在别处被改过了：已拒绝保存，没有覆盖任何改动。请点「重新加载（会放弃草稿）」重新读取最新配置。"
+                : "这个组合在别处被删掉了：已拒绝保存，没有写回任何东西。请点「重新加载（会放弃草稿）」重新读取最新配置。",
+              moved
+                ? "这个组合在别处被改过了，本次保存已拒绝，没有覆盖任何改动。"
+                : "这个组合在别处被删掉了，本次保存已拒绝，没有写回任何东西。"
+            );
+            return;
+          }
+          if (!sameValue(next[located], row)) {
+            refuse(mode, "这个组合在别处被改过了：已拒绝保存，没有覆盖任何改动。请点「重新加载（会放弃草稿）」重新读取最新配置。", "这个组合在别处被改过了，本次保存已拒绝，没有覆盖任何改动。");
+            return;
+          }
+        } else if (row && sel < swarmAt.length && sameValue(next[swarmAt[sel]], row)) {
+          // A stored row the engine already refuses (no lead, a malformed id…)
+          // has no derived id to locate it by: its position plus an exact
+          // content match is the only honest handle, and anything else is a
+          // concurrent change.
+          located = swarmAt[sel];
+        } else if (row) {
+          refuse(mode, "这个组合在别处被改过了：已拒绝保存，没有覆盖任何改动。请点「重新加载（会放弃草稿）」重新读取最新配置。", "这个组合在别处被改过了，本次保存已拒绝，没有覆盖任何改动。");
+          return;
+        }
+        var written = pairFor(mode, after, located >= 0 ? next[located] : null);
+        if (written) {
+          // The engine deduplicates by derived id (first wins) among the rows
+          // it admits: a row that would be silently dropped must never be
+          // written.
+          var wid = derivedId(written);
+          for (var m = 0; m < swarmAt.length; m += 1) {
+            if (swarmAt[m] === located || !admits(next[swarmAt[m]])) continue;
+            if (derivedId(next[swarmAt[m]]) === wid) {
+              refuse(mode, "swarm/" + wid + " 已被另一个组合占用：引擎只认先保存的那一个，本次保存已拒绝。请点「重新加载（会放弃草稿）」重新读取最新配置。", "swarm/" + wid + " 已被另一个组合占用，本次保存已拒绝。");
+              return;
+            }
+          }
+          if (located >= 0) next[located] = written;
+          else next.push(written); // a new combo: the explicit append branch
+        } else if (located >= 0) {
+          next.splice(located, 1);
+        }
+        var swarmCount = 0;
+        for (var n = 0; n < next.length; n += 1) {
+          if (workflowOf(next[n]) === "swarm") swarmCount += 1;
+        }
+        if (swarmCount === 0) {
           // An empty table IS "unconfigured": the panel never saves one.
           phase[mode] = "";
           paint();
           statusLine("这是最后一个组合：清空会把配置表写空（等于未配置），已拒绝。想让它下线请选「停用」——配置保留，调用 id 注销。");
           return;
         }
-        // options.set replaces the WHOLE options object: re-read first and
-        // carry every non-pairs key back verbatim.
+        // options.set replaces the WHOLE options object: carry every non-pairs
+        // key back verbatim.
         await api.options.set(Object.assign({}, current, { pairs: next }));
       } catch (err) {
         phase[mode] = "";
         paint();
         var msg = String((err && err.message) || err || "未知错误");
-        if (/429|too many|once a second|at most|频繁/i.test(msg)) {
+        if (/429|once a second|每秒/i.test(msg)) {
           statusLine("保存太频繁：每秒最多 1 次，请稍后再试。这一列的改动还在。");
         } else {
           statusLine("保存失败：" + msg + "。这一列的改动还在，可再点「应用」。");
@@ -1222,9 +1515,15 @@
         return; // the draft stays as it was; never retried automatically
       }
       cooldownUntil = Date.now() + 1100;
-      combos = next;
-      selIdx = Math.min(sel, combos.length - 1);
-      loaded[mode] = written; // null after a 清空 — the passthrough can never revive it
+      combos = swarmRows(next);
+      var at = -1;
+      for (var q = 0; q < combos.length; q += 1) {
+        if (combos[q] === written) {
+          at = q;
+          break;
+        }
+      }
+      selIdx = at >= 0 ? at : Math.min(sel, Math.max(0, combos.length - 1));
       saved[mode] = after;
       draft[mode] = clone(after);
       if (!written) {
@@ -1232,8 +1531,10 @@
         loadSel(mode);
         notes[mode] = null;
       } else {
+        savedRow = written;
         notes[mode] = mergeNote(notes[mode], noteAfter(mode, before, after));
       }
+      conflict = "";
       phase[mode] = "applied";
       statusLine("已保存，模型列表会自动更新，下一条请求生效。");
       paint();
@@ -1252,6 +1553,7 @@
       return dirtyCell(mode, k);
     });
     draft[mode] = clone(saved[mode]);
+    conflict = "";
     paint();
     var hd = app.querySelector('[data-fk="hd-' + mode + '"]');
     if (hd && (document.activeElement === document.body || !document.activeElement)) hd.focus();
@@ -1338,7 +1640,9 @@
       else if (act === "undo") undo(mode);
       else if (act === "pick-combo") pickCombo(Number(t.getAttribute("data-idx")));
       else if (act === "add-combo") addCombo();
-      else if (act === "retry-load") startLoad();
+      else if (act === "confirm-clear") confirmClear(mode);
+      else if (act === "cancel-clear") cancelClear(mode);
+      else if (act === "retry-load" || act === "reload") startLoad();
       else if (act === "retry-catalog") retryCatalog();
       return;
     }
@@ -1509,6 +1813,7 @@
   function startLoad() {
     lock = "loading";
     NO_CAT = false;
+    conflict = "";
     paint();
     Promise.all([
       loadCatalog().catch(function () {
@@ -1557,6 +1862,7 @@
           table.hidden = true;
           if (combosEl) combosEl.hidden = true;
           if (receiptsEl) receiptsEl.hidden = true;
+          if (helpEl) helpEl.hidden = true;
           hintEl.hidden = true;
           var f = el("div", "foreign");
           f.appendChild(el("p", null, "此面板只管理 Swarm 供应商的模式。"));

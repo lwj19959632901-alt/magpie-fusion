@@ -60,31 +60,3 @@ export const THEME_NAMES = ["light", "dark", "wall-light", "wall-dark"];
 export function backdropOf(theme) {
   return theme.tokens.card;
 }
-
-/** The same pure-JS base64url panel.js uses (kept dependency-free on purpose). */
-export function base64UrlEncode(text) {
-  const binary = unescape(encodeURIComponent(text));
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  let out = "";
-  for (let i = 0; i < binary.length; i += 3) {
-    const a = binary.charCodeAt(i);
-    const b = binary.charCodeAt(i + 1);
-    const c = binary.charCodeAt(i + 2);
-    out += alphabet[a >> 2];
-    out += alphabet[((a & 3) << 4) | (Number.isNaN(b) ? 0 : b >> 4)];
-    if (!Number.isNaN(b)) out += alphabet[((b & 15) << 2) | (Number.isNaN(c) ? 0 : c >> 6)];
-    if (!Number.isNaN(c)) out += alphabet[c & 63];
-  }
-  return out;
-}
-
-/** #swarm-theme fragment builder, mirroring panel.js themeFragment(). */
-export function themeFragment(theme, { copy = true } = {}) {
-  return `#swarm-theme=${base64UrlEncode(JSON.stringify({
-    v: 1,
-    dark: theme.dark === true,
-    wall: typeof theme.wall === "string" && theme.wall ? theme.wall : Boolean(theme.wall),
-    copy,
-    tokens: theme.tokens,
-  }))}`;
-}

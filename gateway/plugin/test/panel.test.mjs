@@ -17,6 +17,7 @@ import {
   cellOf,
   choose,
   click,
+  confirmClearButtonOf,
   deferred,
   headOf,
   noteTextOf,
@@ -253,8 +254,7 @@ test("clearing the last configured mode is refused and never writes []", async (
   await settle();
   armCell(env, "swarm", "st");
   choose(env, "清空");
-  armCell(env, "swarm", "st");
-  choose(env, "清空");
+  click(confirmClearButtonOf(env, "swarm"));
   applyTo(env, "swarm");
   await settle();
   assert.equal(env.calls.set.length, 0, "options.set never fired");

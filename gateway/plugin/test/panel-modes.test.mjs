@@ -13,9 +13,11 @@ import {
   applyButtonOf,
   applyTo,
   armCell,
+  cancelClearButtonOf,
   cellOf,
   choose,
   click,
+  confirmClearButtonOf,
   fireChange,
   fireKey,
   noteTextOf,
@@ -30,9 +32,9 @@ import {
 const swarmOnly = () => ({ pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] });
 const CALL_ID = "swarm/" + pairComboId(LEAD, WORKER);
 
-// ---- 清空: the two-step confirmation ----------------------------------------
+// ---- 清空: arm in the list, confirm with a VISIBLE button -------------------
 
-test("清空 is a same-spot second pick: arm, confirm text, then a staged clear; picking another word cancels", async () => {
+test("清空 arms in the status list and is confirmed by a visible button; the option text never changes", async () => {
   const env = runPanel({ models: CATALOG, options: swarmOnly() });
   await settle();
   armCell(env, "swarm", "st");
@@ -47,16 +49,23 @@ test("清空 is a same-spot second pick: arm, confirm text, then a staged clear;
   choose(env, "清空");
   const st = cellOf(env, "swarm", "st");
   assert.match(st.textContent, /清空/, "the pending word shows");
-  assert.match(st.textContent, /再选一次「确认清空（移除这个模式）」暂存；选其它词取消。/, "the pending explanation shows");
+  assert.match(st.textContent, /还没暂存：点下面的「确认清空」才会移除这一行。/, "the pending explanation shows");
   assert.equal(st.classList.contains("dirty"), false, "nothing is staged yet");
   assert.equal(applyButtonOf(env, "swarm"), null, "no 应用 while only armed");
-  assert.equal(roam.children[2].textContent, "确认清空（移除这个模式）");
+  assert.equal(roam.children[2].textContent, "清空（移除这个模式）", "the option keeps its name: the confirm is a button, not a rename");
 
-  choose(env, "清空");
+  // the confirm row is visible with both buttons
+  const yes = confirmClearButtonOf(env, "swarm");
+  assert.ok(yes, "a visible 确认清空 button");
+  assert.equal(yes.textContent, "确认清空（移除这个模式）");
+  assert.ok(cancelClearButtonOf(env, "swarm"), "a visible 取消 button");
+
+  click(yes);
   assert.equal(cellOf(env, "swarm", "st").classList.contains("dirty"), true, "the state cell carries the dot");
   assert.equal(cellOf(env, "swarm", "lead").classList.contains("off"), true, "the whole column is struck");
   assert.ok(applyButtonOf(env, "swarm"), "应用 appears once staged");
   assert.equal(cellOf(env, "swarm", "lead").classList.contains("ed"), false, "a struck column is not editable…");
+  assert.equal(confirmClearButtonOf(env, "swarm"), null, "the confirm row goes away once staged");
 
   armCell(env, "swarm", "st");
   choose(env, "在线");
@@ -66,7 +75,11 @@ test("清空 is a same-spot second pick: arm, confirm text, then a staged clear;
 
   armCell(env, "swarm", "st");
   choose(env, "清空");
-  assert.match(cellOf(env, "swarm", "st").textContent, /再选一次/, "armed again");
+  assert.match(cellOf(env, "swarm", "st").textContent, /还没暂存/, "armed again");
+  click(cancelClearButtonOf(env, "swarm"));
+  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /还没暂存/, "取消 leaves nothing staged");
+  assert.equal(cellOf(env, "swarm", "st").classList.contains("dirty"), false);
+
   armCell(env, "swarm", "st");
   choose(env, "停用");
   assert.match(cellOf(env, "swarm", "st").textContent, /停用/);
@@ -80,7 +93,8 @@ test("清空 on an unsaved column is a no-op (there is nothing to remove)", asyn
   choose(env, "glm/glm-5.3");
   armCell(env, "swarm", "st");
   choose(env, "清空");
-  assert.ok(!/再选一次/.test(cellOf(env, "swarm", "st").textContent), "no confirmation for an unsaved column");
+  assert.ok(!/还没暂存/.test(cellOf(env, "swarm", "st").textContent), "no confirmation for an unsaved column");
+  assert.equal(confirmClearButtonOf(env, "swarm"), null, "no confirm button for an unsaved column");
   assert.match(cellOf(env, "swarm", "st").textContent, /在线/, "the draft is untouched");
 });
 
