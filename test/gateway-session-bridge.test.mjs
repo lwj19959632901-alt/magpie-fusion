@@ -14,16 +14,12 @@ import {
   createSessionBridge,
   createStreamWriter,
   deriveSessionKey,
-  elideOldToolResults,
   isCancellationResult,
   isInjectedToolUseId,
-  imageStubText,
   lastToolResults,
   messageText,
   sanitizeClientMessages,
-  stripClientImages,
   toolResultBlocks,
-  toolResultElisionPlaceholder,
   toolResultText,
   userTexts,
   writeAssistantStream,
@@ -163,7 +159,7 @@ test("sanitizeClientMessages: copy-on-write reuses references when clean and cop
   assert.equal(dirty[2].content.length, 3, "the input message is never mutated");
 });
 
-// ---- vision passthrough (strip helper) -------------------------------------
+// ---- image blocks & message helpers ---------------------------------------
 
 const IMAGE = (data) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
 
@@ -171,77 +167,7 @@ test("sanitizeClientMessages leaves image blocks untouched (default behavior unc
   const image = IMAGE("AAA=");
   const clean = sanitizeClientMessages([{ role: "user", content: [{ type: "text", text: "看图" }, image] }]);
   assert.equal(clean.length, 1);
-  assert.deepEqual(clean[0].content[1], image, "the image rides the Lead path verbatim");
-});
-
-test("stripClientImages: takes a user message's own images, leaves a stub, returns the blocks verbatim", () => {
-  const a = IMAGE("AAA=");
-  const b = IMAGE("BBB=");
-  const messages = [
-    { role: "user", content: [{ type: "text", text: "这两张图" }, a, { type: "text", text: "有什么区别？" }] },
-    { role: "user", content: [b] },
-    { role: "user", content: [{ type: "text", text: "没有图" }] },
-    { role: "user", content: "纯字符串" },
-  ];
-  const { messages: stripped, images } = stripClientImages(messages);
-  assert.deepEqual(images, [a, b], "stripped blocks in transcript order, source payload unchanged");
-  assert.notEqual(images[0], a, "returned blocks are copies, not the client's objects");
-  // First message: one stub replaces both positions — it sits where the FIRST image was.
-  assert.deepEqual(
-    stripped[0].content.map((block) => block.type),
-    ["text", "text", "text"],
-  );
-  assert.equal(stripped[0].content[0].text, "这两张图");
-  assert.equal(stripped[0].content[1].text, imageStubText(1));
-  assert.equal(stripped[0].content[2].text, "有什么区别？", "text after the picture keeps its order");
-  // A message that held only images is left with the stub alone.
-  assert.equal(stripped[1].content.length, 1);
-  assert.equal(stripped[1].content[0].type, "text");
-  // Untouched messages are the same objects; the input list is not mutated.
-  assert.equal(stripped[2], messages[2]);
-  assert.equal(stripped[3], messages[3]);
-  assert.equal(messages[0].content.length, 3);
-});
-
-test("stripClientImages: several images in one message count once in the stub", () => {
-  const { messages: stripped, images } = stripClientImages([{ role: "user", content: [IMAGE("A="), IMAGE("B="), IMAGE("C=")] }]);
-  assert.equal(images.length, 3);
-  assert.equal(stripped[0].content.length, 1);
-  assert.equal(stripped[0].content[0].text, imageStubText(3));
-  assert.match(imageStubText(3), /^\[图片提示\] 用户本轮附了 3 张图片/);
-});
-
-test("stripClientImages: images inside tool_result blocks and assistant messages pass through untouched", () => {
-  const nested = IMAGE("nested=");
-  const assistantImage = IMAGE("assistant=");
-  const messages = [
-    { role: "assistant", content: [{ type: "text", text: "ok" }, assistantImage] },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_lead_1", content: [{ type: "image", source: nested.source }] }] },
-  ];
-  const { messages: stripped, images } = stripClientImages(messages);
-  assert.deepEqual(images, [], "nothing is forwarded");
-  assert.equal(stripped[0], messages[0], "assistant message untouched");
-  assert.equal(stripped[1], messages[1], "the tool_result observation stays whole for the Lead");
-});
-
-test("stripClientImages: a URL-source image is forwarded unchanged and leaves the stub", () => {
-  const image = { type: "image", source: { type: "url", url: "https://example.com/cat.png" } };
-  const { messages: stripped, images } = stripClientImages([{ role: "user", content: [{ type: "text", text: "看这张" }, image] }]);
-  assert.deepEqual(images, [image], "the URL source rides to the Worker as is");
-  assert.deepEqual(images[0].source, { type: "url", url: "https://example.com/cat.png" });
-  assert.deepEqual(stripped[0].content, [
-    { type: "text", text: "看这张" },
-    { type: "text", text: imageStubText(1) },
-  ]);
-});
-
-test("stripClientImages: no images or non-array input returns the list itself", () => {
-  const list = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
-  const result = stripClientImages(list);
-  assert.equal(result.messages, list, "no copy when nothing is stripped");
-  assert.deepEqual(result.images, []);
-  // A non-array is read as an empty transcript, like sanitizeClientMessages.
-  assert.deepEqual(stripClientImages("nope"), { messages: [], images: [] });
+  assert.deepEqual(clean[0].content[1], image, "the image rides the Coordinator path verbatim");
 });
 
 test("toolResultBlocks/lastToolResults/userTexts read the anthropic shapes", () => {
@@ -574,181 +500,6 @@ test("createStreamWriter: a non-stream fail() answers with an error JSON body", 
   assert.equal(body.type, "error");
   assert.equal(body.error.message, "boom");
   assert.equal(res.ended, true);
-});
-
-// ---- lead context aging (elideOldToolResults, 2026-11-26) -------------------
-
-/**
- * A transcript of `count` assistant(tool_use Read) + user(tool_result) pairs.
- * Each result's content is ~2 KB of ASCII so the byte accounting is exact.
- */
-function agedTranscript(count, { name = () => "Read", isError = () => false } = {}) {
-  const messages = [];
-  for (let index = 0; index < count; index += 1) {
-    messages.push({ role: "assistant", content: [{ type: "tool_use", id: `toolu_age_${index}`, name: name(index), input: { index } }] });
-    messages.push({
-      role: "user",
-      content: [
-        {
-          type: "tool_result",
-          tool_use_id: `toolu_age_${index}`,
-          content: `result ${index}: ${"x".repeat(2000)}`,
-          ...(isError(index) ? { is_error: true } : {}),
-        },
-      ],
-    });
-  }
-  return messages;
-}
-
-test("elideOldToolResults: under budget returns the same array reference; the input is untouched", () => {
-  const messages = agedTranscript(3);
-  const before = JSON.stringify(messages);
-  const result = elideOldToolResults(messages, { budgetBytes: 10_000_000 });
-  assert.equal(result.messages, messages, "under budget the original array comes back by reference");
-  assert.equal(result.elided, 0);
-  assert.equal(result.freedBytes, 0);
-  assert.equal(JSON.stringify(messages), before);
-
-  // No usable budget behaves like the disabled switch, never like zero.
-  const noBudget = elideOldToolResults(messages, {});
-  assert.equal(noBudget.messages, messages);
-  assert.equal(noBudget.elided, 0);
-});
-
-test("elideOldToolResults: oldest first until under budget; the newest keepRecent results never change", () => {
-  const messages = agedTranscript(20);
-  const originalBytes = Buffer.byteLength(JSON.stringify(messages));
-  const budgetBytes = originalBytes - 5_000; // a few 2 KB blocks must go
-  const result = elideOldToolResults(messages, { budgetBytes, keepRecent: 12 });
-  assert.ok(result.elided >= 1);
-  // 20 results - 12 recent = the 8 oldest are the only eligible ones.
-  assert.ok(result.elided <= 8, `never outside the eligible window (elided ${result.elided})`);
-  const originalBlocks = messages.filter((message) => message.role === "user").map((message) => message.content[0]);
-  const elidedBlocks = result.messages.filter((message) => message.role === "user").map((message) => message.content[0]);
-  for (let index = 0; index < result.elided; index += 1) {
-    assert.equal(elidedBlocks[index].content, toolResultElisionPlaceholder(originalBlocks[index].content.length));
-  }
-  for (let index = result.elided; index < 8; index += 1) {
-    assert.match(elidedBlocks[index].content, /^result /, "candidates beyond the budget stay verbatim");
-  }
-  for (let index = 8; index < 20; index += 1) {
-    assert.match(elidedBlocks[index].content, /^result /, "the newest 12 results are untouchable");
-  }
-  assert.equal(result.freedBytes > 0, true);
-  assert.ok(Buffer.byteLength(JSON.stringify(result.messages)) <= budgetBytes, "the elided copy fits the budget");
-  assert.equal(Buffer.byteLength(JSON.stringify(messages)), originalBytes, "the input transcript was not modified");
-});
-
-test("elideOldToolResults: fusion_*, protectedNames and is_error results are never elided", () => {
-  const messages = agedTranscript(20, {
-    name: (index) => (index === 0 ? "fusion_delegate" : index === 1 ? "Bash" : index === 3 ? "fusion_custom_tool" : "Read"),
-    isError: (index) => index === 2,
-  });
-  // Budget 0 forces every eligible candidate; only protection can keep a block.
-  const result = elideOldToolResults(messages, { budgetBytes: 0, keepRecent: 12, protectedNames: ["Bash"] });
-  const blocks = result.messages.filter((message) => message.role === "user").map((message) => message.content[0]);
-  // Eligible window = indices 0..7. 0 (fusion_ prefix), 1 (protectedNames),
-  // 2 (is_error) and 3 (fusion_ prefix) must survive; 4..7 are elided.
-  for (const index of [0, 1, 2, 3]) assert.match(blocks[index].content, /^result /, `index ${index} is protected`);
-  for (const index of [4, 5, 6, 7]) assert.match(blocks[index].content, /^\[已省略的历史工具输出：/);
-  for (let index = 8; index < 20; index += 1) assert.match(blocks[index].content, /^result /);
-  assert.equal(result.elided, 4);
-});
-
-test("elideOldToolResults: string and blocks content both elide; images are replaced whole", () => {
-  const longText = `text: ${"y".repeat(1000)}`;
-  const blockContent = [
-    { type: "text", text: longText, cache_control: { type: "ephemeral" } },
-    { type: "text", text: "second part" },
-  ];
-  const imageContent = [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } }];
-  const messages = [
-    { role: "assistant", content: [{ type: "tool_use", id: "toolu_s", name: "Read", input: {} }] },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_s", content: longText }] },
-    { role: "assistant", content: [{ type: "tool_use", id: "toolu_b", name: "Read", input: {} }] },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_b", content: blockContent, cache_control: { type: "ephemeral" } }] },
-    { role: "assistant", content: [{ type: "tool_use", id: "toolu_i", name: "Read", input: {} }] },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_i", content: imageContent }] },
-  ];
-  const result = elideOldToolResults(messages, { budgetBytes: 0, keepRecent: 0 });
-  assert.equal(result.elided, 3);
-  const [stringBlock, blocksBlock, imageBlock] = result.messages
-    .filter((message) => message.role === "user")
-    .map((message) => message.content[0]);
-  assert.equal(stringBlock.content, toolResultElisionPlaceholder(longText.length));
-  assert.equal(blocksBlock.content, toolResultElisionPlaceholder(JSON.stringify(blockContent).length));
-  assert.equal(imageBlock.content, toolResultElisionPlaceholder(JSON.stringify(imageContent).length));
-  // Every other block field survives (cache_control included); only content changed.
-  assert.deepEqual(blocksBlock.cache_control, { type: "ephemeral" });
-  assert.equal(typeof blocksBlock.content, "string");
-});
-
-test("elideOldToolResults: content not larger than its placeholder is skipped (eliding would grow it)", () => {
-  const messages = [
-    { role: "assistant", content: [{ type: "tool_use", id: "toolu_tiny", name: "Read", input: {} }] },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_tiny", content: "ok" }] },
-  ];
-  const result = elideOldToolResults(messages, { budgetBytes: 0, keepRecent: 0 });
-  assert.equal(result.elided, 0);
-  assert.equal(result.messages, messages);
-  assert.equal(messages[1].content[0].content, "ok");
-});
-
-test("elideOldToolResults: a result with no assistant tool_use name is skipped conservatively", () => {
-  const messages = agedTranscript(20);
-  // Break the id -> name mapping for the oldest result only (a sanitized or
-  // truncated transcript can lose the assistant block that carried the name).
-  messages[0].content[0].id = "toolu_renamed_away";
-  const result = elideOldToolResults(messages, { budgetBytes: 0, keepRecent: 12 });
-  const blocks = result.messages.filter((message) => message.role === "user").map((message) => message.content[0]);
-  assert.match(blocks[0].content, /^result 0:/, "an unclassifiable result is never elided");
-  for (let index = 1; index < 8; index += 1) {
-    assert.match(blocks[index].content, /^\[已省略的历史工具输出：/, `index ${index} is classifiable and elided`);
-  }
-  assert.equal(result.elided, 7);
-});
-
-test("elideOldToolResults: freedBytes matches the actual JSON delta even with escaped content", () => {
-  // Reviewer case: raw UTF-8 lengths under-count JSON's escaping (quotes,
-  // newlines, backslashes), which used to over-elide. Both sides of the
-  // decrement are JSON-encoded now, so before - after == freedBytes exactly.
-  const escaped = 'x"\n\\'.repeat(300);
-  const messages = [];
-  for (let index = 0; index < 20; index += 1) {
-    messages.push({ role: "assistant", content: [{ type: "tool_use", id: `toolu_esc_${index}`, name: "Read", input: {} }] });
-    messages.push({
-      role: "user",
-      content: [{ type: "tool_result", tool_use_id: `toolu_esc_${index}`, content: index < 8 ? escaped : `result ${index}` }],
-    });
-  }
-  const before = Buffer.byteLength(JSON.stringify(messages));
-  const budgetBytes = before - 100;
-  const result = elideOldToolResults(messages, { budgetBytes, keepRecent: 12 });
-  const after = Buffer.byteLength(JSON.stringify(result.messages));
-  assert.equal(result.elided, 1, "one escaped block is enough to cover a 100-byte deficit");
-  assert.equal(before - after, result.freedBytes, "the accounting is exact in JSON bytes");
-  assert.ok(after <= budgetBytes);
-});
-
-test("elideOldToolResults: deterministic, non-mutating, pairing-preserving, other fields kept", () => {
-  const messages = agedTranscript(20);
-  messages[1].content[0].cache_control = { type: "ephemeral" };
-  const snapshot = structuredClone(messages);
-  const first = elideOldToolResults(messages, { budgetBytes: 20_000, keepRecent: 12 });
-  const second = elideOldToolResults(messages, { budgetBytes: 20_000, keepRecent: 12 });
-  assert.deepEqual(messages, snapshot, "the input is never modified");
-  assert.equal(JSON.stringify(first.messages), JSON.stringify(second.messages), "same input, byte-identical output");
-  assert.deepEqual(first.freedBytes, second.freedBytes);
-  // Every tool_use still has exactly one tool_result carrying its id.
-  const toolUseIds = first.messages.flatMap((message) =>
-    Array.isArray(message.content) ? message.content.filter((block) => block.type === "tool_use").map((block) => block.id) : [],
-  );
-  const resultIds = first.messages.flatMap((message) =>
-    Array.isArray(message.content) ? message.content.filter((block) => block.type === "tool_result").map((block) => block.tool_use_id) : [],
-  );
-  assert.deepEqual(resultIds, toolUseIds, "pairing order and ids are intact");
-  assert.deepEqual(first.messages[1].content[0].cache_control, { type: "ephemeral" });
 });
 
 // ---- verifier/swarm owners + multi-owner classification (0.15 shared base) --

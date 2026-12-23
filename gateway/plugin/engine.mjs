@@ -334,11 +334,9 @@ function isPlainObject(value) {
  *   callLlm                   injected LLM caller (tests)
  *   callMessages / fetchImpl  pass-through for routes.createMagpieCallLlm
  *   prompts / log / config    forwarded to createSwarmCoordinator (config carries
- *                             maxLeadSteps, leadTools, workerTools and
- *                             leadCooldownMs — the engine never rewrites it,
- *                             so index.mjs is the single place pair fields become
- *                             coordinator config; Swarm reads leadTools/workerTools,
- *                             the lead budget/cooldown are retained cache-key inputs)
+ *                             leadTools and workerTools — the engine never
+ *                             rewrites it, so index.mjs is the single place pair
+ *                             fields become coordinator config; Swarm reads both)
  */
 export function createFusionEngine(options = {}) {
   const requestedLeads = (Array.isArray(options.leadModels) ? options.leadModels : [])

@@ -12,10 +12,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   DEFAULT_CONTEXT_LIMIT,
-  DEFAULT_LEAD_COOLDOWN_MS,
-  DEFAULT_LEAD_CONTEXT_BUDGET_BYTES,
   DEFAULT_LEAD_TIMEOUT_MS,
-  DEFAULT_MAX_LEAD_STEPS,
   DEFAULT_OUTPUT_LIMIT,
   MAX_CONTEXT_LIMIT,
   MAX_OUTPUT_LIMIT,
@@ -42,13 +39,10 @@ import {
   pairDisplayName,
   resolveContextLimit,
   resolveInputModalities,
-  resolveLeadCooldownMs,
-  resolveLeadContextBudgetBytes,
   resolveLeadRoutes,
   resolveLeadTimeoutMs,
   resolveLeadTools,
   resolveMaxContext,
-  resolveMaxLeadSteps,
   resolveModePair,
   resolveOutputLimit,
   resolvePairWorkerTools,
@@ -559,9 +553,6 @@ test("resolveInputModalities: exactly the Lead's (Coordinator's) catalog input â
 
 test("the strategy resolvers return the built-in constants and ignore 0.22 pair fields", () => {
   assert.equal(DEFAULT_LEAD_TIMEOUT_MS, 180_000);
-  assert.equal(DEFAULT_MAX_LEAD_STEPS, 8);
-  assert.equal(DEFAULT_LEAD_COOLDOWN_MS, 60_000);
-  assert.equal(DEFAULT_LEAD_CONTEXT_BUDGET_BYTES, 1_000_000);
   const legacy = {
     lead: LEAD,
     worker: WORKER,
@@ -574,9 +565,6 @@ test("the strategy resolvers return the built-in constants and ignore 0.22 pair 
     leadFallbacks: ["p/fb"],
   };
   assert.equal(resolveLeadTimeoutMs(legacy), 180_000);
-  assert.equal(resolveMaxLeadSteps(legacy), 8);
-  assert.equal(resolveLeadCooldownMs(legacy), 60_000);
-  assert.equal(resolveLeadContextBudgetBytes(legacy), 1_000_000);
   assert.equal(resolveLeadTools(legacy), null, "no Lead tool ceiling");
   assert.equal(resolvePairWorkerTools(legacy), null, "no Worker tool ceiling");
   assert.deepEqual(resolveLeadRoutes(legacy), [LEAD], "exactly the pair's own lead â€” no fallbacks field anymore");
@@ -591,9 +579,6 @@ test("engineCacheKey: resolved routes + worker + constants + workflow(Options)",
     JSON.stringify([LEAD]),
     WORKER,
     "180000",
-    "8",
-    "60000",
-    "1000000",
     "null",
     "null",
     "swarm",

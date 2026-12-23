@@ -36,7 +36,6 @@ import {
 } from "../gateway/tool-face.mjs";
 import { verifierToolsFor } from "../gateway/swarm.mjs";
 import { normalizeWorkerReport, normalizeVerificationReport } from "../gateway/worker.mjs";
-import { elideOldToolResults } from "../gateway/session-bridge.mjs";
 import { openAiCompletionBody } from "../gateway/client-codec.mjs";
 import { responsesResponseBody } from "../gateway/responses-codec.mjs";
 import { reduce, GATEWAY_SCHEMA_VERSION, APPLIED_EVENT_IDS_LIMIT } from "../gateway/store.mjs";
@@ -303,44 +302,6 @@ test("property: codec stop_reason mapping is total and truthful", () => {
     assert.equal(resp.status, stop === "max_tokens" ? "incomplete" : "completed");
     if (stop === "max_tokens") assert.deepEqual(resp.incomplete_details, { reason: "max_output_tokens" });
     else assert.equal(resp.incomplete_details, null);
-  }
-});
-
-// ---- context elision ------------------------------------------------------
-
-test("property: elideOldToolResults never mutates input, keeps recent/protected/error results, is byte-stable", () => {
-  const r = rng(16);
-  for (let i = 0; i < 120; i += 1) {
-    const count = int(r, 3, 14);
-    const results = Array.from({ length: count }, (_, k) => ({
-      id: `t${k}`,
-      name: pick(r, ["Read", "Grep", "fusion_read_state", "Read"]),
-      error: r() < 0.15,
-      body: randomSentence(r, 5, 30),
-    }));
-    const messages = [];
-    for (const entry of results) {
-      messages.push({ role: "assistant", content: [{ type: "tool_use", id: entry.id, name: entry.name, input: {} }] });
-      messages.push({
-        role: "user",
-        content: [{ type: "tool_result", tool_use_id: entry.id, content: entry.body, ...(entry.error ? { is_error: true } : {}) }],
-      });
-    }
-    const snapshot = JSON.stringify(messages);
-    const budget = int(r, 0, 4000);
-    const keepRecent = int(r, 0, 4);
-    const out = elideOldToolResults(messages, { budgetBytes: budget, keepRecent, protectedNames: [] });
-    assert.equal(JSON.stringify(messages), snapshot, "input must never be mutated");
-    assert.equal(elideOldToolResults(messages, { budgetBytes: budget, keepRecent, protectedNames: [] }).elided, out.elided, "deterministic");
-    const kept = results.slice(Math.max(0, count - keepRecent));
-    const outJson = JSON.stringify(out.messages);
-    for (const entry of kept) {
-      if (entry.error) continue;
-      // The last keepRecent results keep their original content verbatim.
-      assert.ok(outJson.includes(JSON.stringify(entry.body)), `recent ${entry.id} was elided`);
-    }
-    if (out.elided === 0) assert.equal(out.messages, messages);
-    else assert.ok(out.freedBytes > 0);
   }
 });
 

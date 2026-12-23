@@ -11,7 +11,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.26.1` (user-facing name **Weave**; repo/package name
+- Version: `0.26.2` (user-facing name **Weave**; repo/package name
   `magpie-weave`, provider id `weave`, model prefix `weave/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Weave plugin options — the legacy
@@ -195,7 +195,9 @@ example data):
   `auto`, an id/workflow mismatch, an unknown id) is dropped with one log line.
 - The 0.22 per-pair strategy fields (timeouts/steps/cooldown/budget/tools/
   `clientLabel`/`contextLimit`/`outputLimit`/`leadFallbacks`) are built-in
-  constants again; hand-edited ones are ignored.
+  constants again (since 0.26.2 the steps/cooldown/context-budget constants and
+  their Fusion lanes are deleted too — only the 180 s fuse and the no-op tool
+  ceilings remain); hand-edited ones are ignored.
 - A non-empty `workflowOptions.verifierModel` must be a routable model
   ref that does not point at `weave` itself.
 - The workflow and the normalized options are part of the engine cache key,
@@ -236,6 +238,11 @@ HTTP write. Outbound calls follow the host's `MAGPIE_ADDR` (default
 node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
+
+Measured for 0.26.2 (2026-12-23): after removing the Fusion leftover constants
+and dead code, the engine/workflow layer passes `299/299` (14 dead-code tests
+dropped), the plugin layer `157/157`, `git diff --check` clean; the visual
+harness `40/40` screenshots (panel untouched, re-run to confirm).
 
 Measured for 0.26.0 (2026-12-23): after the Swarm-only refactor the
 engine/workflow layer passes `313/313`, the plugin layer `157/157`,
@@ -325,6 +332,33 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.26.2 Cleanup of Fusion leftovers: step-budget/cooldown/context-aging constants and dead code (2026-12-23)
+
+- **Removed the vestigial lead constants**: `pairs.mjs`'s
+  `DEFAULT_MAX_LEAD_STEPS` (8), `DEFAULT_LEAD_COOLDOWN_MS` (60000) and
+  `DEFAULT_LEAD_CONTEXT_BUDGET_BYTES` (1000000) plus the three resolvers
+  `resolveMaxLeadSteps` / `resolveLeadCooldownMs` /
+  `resolveLeadContextBudgetBytes` — they drove the Fusion `driveLead` loop and
+  were never read by Swarm (which uses its own `maxCoordinatorSteps`, default
+  64); after 0.26.0 they only survived as engineCacheKey components. Their
+  three cache-key slots and the `maxLeadSteps`/`leadCooldownMs` keys in the
+  `index.mjs` coordinator config are gone too (`leadTimeoutMs` 180 s fuse and
+  `leadTools`/`workerTools` stay — Swarm reads them).
+- **Removed the now-dead session-bridge code** (called only by tests):
+  `elideOldToolResults` + `toolResultElisionPlaceholder` (the Fusion Lead 1 MB
+  context-aging lane) and `stripClientImages` + `imageStubText` +
+  `IMAGE_STUB_PREFIX` (the Fusion image-forwarding parking/stub). Tests
+  updated: dropped 14 dead-code tests (root 313→299), rewrote the
+  `pairs.test.mjs` strategy-constant and `engineCacheKey` assertions and the
+  `lead-failover.test.mjs` (h)/(i) config assertions
+  (`{leadTools:null, workerTools:null}`).
+- Docs: the plugin README section "Lead fuse, step budget and routing" became
+  "Lead routing and fuse" noting the 0.26.2 deletions; root README / README.en.md
+  update the 0.22 strategy-field note and add the 0.26.2 changelog entry.
+- Verification: all four gates green — root 299 / plugin 157 / visual 40/40 /
+  diff-check; sanitize shows the same 12 pre-existing synthetic-fixture hits,
+  zero new.
 
 ### 0.26.1 Image declaration narrowed to the Coordinator's modality (2026-12-23)
 

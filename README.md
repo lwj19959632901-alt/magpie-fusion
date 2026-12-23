@@ -9,7 +9,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.26.1`（对外名称 **Weave**；仓库/包名 `magpie-weave`、provider id
+- 版本：`0.26.2`（对外名称 **Weave**；仓库/包名 `magpie-weave`、provider id
   `weave`、模型前缀 `weave/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Weave 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下。）
@@ -205,7 +205,9 @@ magpie plugin login weave
   （`swarm`）的行才服务与显示，其余（手改的 `auto`、id/workflow 不符、未知 id）
   被丢弃并记一行日志。
 - 0.22 的组合级策略字段（timeouts/steps/cooldown/budget/tools/`clientLabel`/
-  `contextLimit`/`outputLimit`/`leadFallbacks`）已改回内置常量，手改进来一律忽略。
+  `contextLimit`/`outputLimit`/`leadFallbacks`）已改回内置常量（0.26.2 起
+  steps/cooldown/context-budget 三个常量连同其 Fusion 车道已删除，仅余
+  保险丝 180s 与无工具上限），手改进来一律忽略。
 - `workflowOptions.verifierModel` 若非空必须是可路由模型引用且不能指向 `weave` 自身。
 - 工作流与归一化后的选项进入引擎缓存签名：改动下一条请求即按新配置重建引擎，在途
   请求继续用旧引擎直到响应结束。
@@ -262,6 +264,10 @@ magpie-weave/
 node --test test/*.test.mjs                         # 引擎/工作流层
 cd gateway/plugin && node --test test/*.test.mjs    # 插件层
 ```
+
+0.26.2 实测（2026-12-23）：清理 Fusion 残留常量与死代码后，引擎/工作流层
+`299/299` 通过（删 14 条死代码测试），插件层 `157/157` 通过，`git diff --check`
+干净；零依赖视觉验收 `40/40` 截图干净（面板无改动，复跑确认）。
 
 0.26.0 实测（2026-12-23）：Swarm-only 重构后引擎/工作流层 `313/313` 通过，插件层
 `157/157` 通过，`git diff --check` 干净；零依赖视觉验收（`node gateway/plugin/test/visual/run.mjs`，
@@ -323,6 +329,28 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.26.2 清理 Fusion 残留：步预算/冷却/上下文老化常量与死代码（2026-12-23）
+
+- **删除 vestigial lead 常量**：`pairs.mjs` 的 `DEFAULT_MAX_LEAD_STEPS`(8)、
+  `DEFAULT_LEAD_COOLDOWN_MS`(60000)、`DEFAULT_LEAD_CONTEXT_BUDGET_BYTES`(1000000)
+  与 `resolveMaxLeadSteps` / `resolveLeadCooldownMs` / `resolveLeadContextBudgetBytes`
+  三个解析器——它们原驱 Fusion `driveLead`，Swarm 用自己的 `maxCoordinatorSteps`
+  （默认 64）从未读取，0.26.0 后仅作 engineCacheKey 分量；现连同
+  `engineCacheKey` 的三个槽位、`index.mjs` 传给协调器 config 的
+  `maxLeadSteps`/`leadCooldownMs` 键一并删除（`leadTimeoutMs` 180s 保险丝与
+  `leadTools`/`workerTools` 保留——Swarm 实际使用）。
+- **删除随之失效的 session-bridge 死代码**（只被测试调用）：
+  `elideOldToolResults` + `toolResultElisionPlaceholder`（Fusion Lead 上下文
+  1MB 省略车道）、`stripClientImages` + `imageStubText` + `IMAGE_STUB_PREFIX`
+  （Fusion 图片转发暂存/桩）。改测试：删 14 条死代码测试（root 313→299），
+  `pairs.test.mjs` 策略常量与 `engineCacheKey` 断言、`lead-failover.test.mjs`
+  (h)/(i) config 断言同步（`{leadTools:null, workerTools:null}`）。
+- 文档：插件 README「Lead 保险丝、步预算与路由」改为「Lead 路由与保险丝」并
+  注明 0.26.2 删除项；根 README/README.en.md 更新 0.22 策略字段说明与 0.26.2
+  changelog 条。
+- 验证：四门禁全绿 root 299/plugin 157/visual 40/40/diff-check；脱敏同 12 条
+  预存合成夹具命中、零新增。
 
 ### 0.26.1 图片声明收敛到 Coordinator 模态（2026-12-23）
 

@@ -73,11 +73,9 @@ import {
   normalizePairId,
   resolveContextLimit,
   resolveInputModalities,
-  resolveLeadCooldownMs,
   resolveLeadRoutes,
   resolveLeadTools,
   resolveMaxContext,
-  resolveMaxLeadSteps,
   resolveModePair,
   resolveOutputLimit,
   resolvePairWorkerTools,
@@ -426,16 +424,11 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     const workflowOptions = resolveWorkflowOptions(pair);
     const verifierModel = resolveVerifierModel(pair);
     // The cache signature is the RESOLVED effective lead route list (0.23.0:
-    // exactly the pair's own lead) plus the constant timeout / step budget /
-    // cooldown / tool ceilings and the worker. Reuse the route list cached
-    // for this pairsState: resolving it here would rebuild the list on every
-    // request.
+    // exactly the pair's own lead) plus the constant lead fuse / tool ceilings
+    // and the worker. Reuse the route list cached for this pairsState:
+    // resolving it here would rebuild the list on every request.
     const routeInfo = routeInfoFor(pair);
     const leadModels = routeInfo.routes;
-    const maxLeadSteps = resolveMaxLeadSteps(pair);
-    // The lead route cooldown reaches the coordinator ONLY through config and
-    // enters the cache key, so a live pair edit rebuilds the engine.
-    const leadCooldownMs = resolveLeadCooldownMs(pair);
     // The Lead/Worker tool ceilings (null = no ceiling) enter the cache key
     // through engineCacheKey.
     const leadTools = resolveLeadTools(pair);
@@ -455,15 +448,12 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         verifierModel,
         // config reaches the coordinator ONLY through options.config (engine.mjs
         // forwards it verbatim). leadTools/workerTools (null = no ceiling) narrow
-        // the two client faces and are read by Swarm. maxLeadSteps (built-in 8)
-        // and leadCooldownMs (60 s) are historical Fusion driveLead inputs kept
-        // here as stable engineCacheKey components; Swarm uses maxCoordinatorSteps
-        // and does not read them (removal is a follow-up candidate).
+        // the two client faces and are read by Swarm. (0.26.2 removed the
+        // historical Fusion maxLeadSteps/leadCooldownMs config keys and their
+        // cache-key components — Swarm never read them.)
         config: {
-          maxLeadSteps,
           leadTools,
           workerTools,
-          leadCooldownMs,
         },
         // input.engineOptions: extra createFusionEngine options (tests only);
         // a key it sets overrides the pair-derived value, including config.

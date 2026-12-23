@@ -53,15 +53,6 @@
 // pair's PRIMARY Lead, then the historical defaults 200000/8192 (see
 // resolveContextLimit).
 //
-// Lead step budget / route cooldown / context aging: the built-in constants
-// DEFAULT_MAX_LEAD_STEPS (8), DEFAULT_LEAD_COOLDOWN_MS (60000) and
-// DEFAULT_LEAD_CONTEXT_BUDGET_BYTES (1000000 — a cost cap, not a model window).
-// These drove the Fusion driveLead loop in the removed coordinator.mjs; since
-// 0.26 the Swarm coordinator owns its own step budget (maxCoordinatorSteps) and
-// does not read these three. They are retained as engineCacheKey inputs (so the
-// cache signature stays stable) and are listed here as the single source of the
-// historical defaults. Removing them is a follow-up candidate.
-//
 // Lead/Worker tool ceilings: none (null) — both client tool faces keep their
 // historical shape; the internal tools are appended outside them.
 
@@ -87,22 +78,6 @@ const SELF_PROVIDER_SEGMENTS = Object.freeze([WEAVE_PROVIDER_SEGMENT, LEGACY_PRO
 export const ROUTING_GROUP_PROVIDERS = Object.freeze(["group", "auto"]);
 /** The lead-call fuse: 180 s — 120 s would cut healthy slow reasoners mid-turn. */
 export const DEFAULT_LEAD_TIMEOUT_MS = 180_000;
-/**
- * The historical per-segment Lead step budget. Retained as an engineCacheKey
- * input since 0.26; the Swarm coordinator uses maxCoordinatorSteps instead.
- */
-export const DEFAULT_MAX_LEAD_STEPS = 8;
-/**
- * Lead route cooldown: the historical 60 s bench after a switchable failure.
- * Retained as an engineCacheKey input since 0.26 (Swarm does not read it).
- */
-export const DEFAULT_LEAD_COOLDOWN_MS = 60_000;
-/**
- * Lead context budget: the historical COST cap on the serialized Lead request
- * (not a model window). Retained as an engineCacheKey input since 0.26 (Swarm
- * does not read it).
- */
-export const DEFAULT_LEAD_CONTEXT_BUDGET_BYTES = 1_000_000;
 /** Advertised model limits: the historical AUTO_MODEL values are the defaults. */
 export const DEFAULT_CONTEXT_LIMIT = 200_000;
 export const MIN_CONTEXT_LIMIT = 8_000;
@@ -656,34 +631,6 @@ export function resolveLeadTimeoutMs() {
 }
 
 /**
- * The pair's effective Lead step budget: the constant 8. 🔴 Same value, two
- * layers: coordinator.mjs's clampLeadSteps default is the engine side of this
- * default (the gateway root must not import plugin constants) — change both
- * together.
- */
-export function resolveMaxLeadSteps() {
-  return DEFAULT_MAX_LEAD_STEPS;
-}
-
-/**
- * The pair's effective lead route cooldown: the constant 60 s default.
- * 🔴 Same default, two layers: coordinator.mjs's clampLeadCooldownMs (see the
- * pairs.mjs DEFAULT_LEAD_COOLDOWN_MS comment).
- */
-export function resolveLeadCooldownMs() {
-  return DEFAULT_LEAD_COOLDOWN_MS;
-}
-
-/**
- * The pair's effective Lead context budget: the constant 1 MB default.
- * 🔴 Same default, two layers: coordinator.mjs's clampLeadContextBudgetBytes
- * (see the pairs.mjs DEFAULT_LEAD_CONTEXT_BUDGET_BYTES comment).
- */
-export function resolveLeadContextBudgetBytes() {
-  return DEFAULT_LEAD_CONTEXT_BUDGET_BYTES;
-}
-
-/**
  * The pair's Lead tool ceiling: always null (no ceiling) — 0.23.0 removed the
  * per-pair leadTools field, so the Lead keeps every non-write, non-internal
  * client tool and the five fusion tools are appended outside the face.
@@ -709,14 +656,14 @@ export function resolvePairWorkerTools() {
 
 /**
  * The per-pair engine cache signature: the RESOLVED route list (the pair's
- * own lead) plus the constant timeout / step budget / cooldown / context
- * budget / tool ceilings (and the worker, which is still a construction
- * input), not the explicit pair config. The coordinator reads those from
- * engine construction (config), not per turn. index.mjs keys its engine Map
- * on this string. options.routes accepts a resolveLeadRoutes result already
- * computed by the caller, so a request does not resolve the list twice.
- * (0.26.1: the imageForward flag left the key with the forwarding lane —
- * Swarm behavior no longer depends on it.)
+ * own lead) plus the constant lead fuse / tool ceilings (and the worker, which
+ * is still a construction input), not the explicit pair config. The
+ * coordinator reads those from engine construction (config), not per turn.
+ * index.mjs keys its engine Map on this string. options.routes accepts a
+ * resolveLeadRoutes result already computed by the caller, so a request does
+ * not resolve the list twice. (0.26.1: the imageForward flag left the key;
+ * 0.26.2: the historical Fusion lead step/cooldown/context-budget constants
+ * left the key with their removed Fusion lanes.)
  */
 export function engineCacheKey(pair, { log, routes } = {}) {
   const list = Array.isArray(routes) ? routes : resolveLeadRoutes(pair, { log });
@@ -724,7 +671,7 @@ export function engineCacheKey(pair, { log, routes } = {}) {
   const workerTools = JSON.stringify(resolvePairWorkerTools(pair));
   const workflow = resolveWorkflow(pair);
   const workflowOptions = JSON.stringify(resolveWorkflowOptions(pair));
-  return `${JSON.stringify(list)}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${resolveMaxLeadSteps(pair)}\n${resolveLeadCooldownMs(pair)}\n${resolveLeadContextBudgetBytes(pair)}\n${leadTools}\n${workerTools}\n${workflow}\n${workflowOptions}`;
+  return `${JSON.stringify(list)}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${leadTools}\n${workerTools}\n${workflow}\n${workflowOptions}`;
 }
 
 /**

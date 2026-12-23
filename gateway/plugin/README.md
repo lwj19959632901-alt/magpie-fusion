@@ -227,7 +227,7 @@ JSON textarea**，`pairs` 数组会原文整段显示在里面。要改模式请
 面板（下拉选择、保存校验），不要在这里手编——手编的坏行虽然
 不会 400，但会在面板上挂着行内错误直到修正。
 
-### Lead 保险丝、步预算与路由（内置常量）
+### Lead 路由与保险丝（内置常量）
 
 0.23 起这些编排与成本策略不再是组合字段，而是 `pairs.mjs` 里的内置常量
 （手改进 options 的同名旧字段被忽略，不进引擎缓存签名）；引擎行为与 0.22 的
@@ -238,23 +238,11 @@ JSON textarea**，`pairs` 数组会原文整段显示在里面。要改模式请
 - **保险丝 180s**：lead 单次出站调用的保险丝固定 **180000 ms（3 分钟）**。
   烧断即 abort 出站请求（顺带掐掉 magpie 自身的重试链），按超时处理。
   180 s 是为了避开健康的长思考轮；它不可调，健康慢 lead 不会在回合中途被掐断。
-- **步预算 8**：Lead **单段内部循环的步数预算**固定 **8**。Worker 续推不占
-  预算；Worker 报告落定后重启的 Lead 循环拿全新预算。一段内烧穿（例如编排
-  工具与普通工具混用被拒、每次拒绝吃一步）会暂停本轮并记
-  `task/paused(lead_step_limit)`。
-- **冷却 60s**：lead 路由失败（可切换错误，或 degraded 被切走）后的冷却窗口
-  固定 **60000 ms**。单路由下冷却不改变选路——全部路由（即这一条）都在冷却
-  时按原序照常尝试。
-- **上下文预算 1MB**：发往 Lead 的 **messages 数组**体积上限固定
-  **1000000 字节（不含 system/tools）**。这是**成本上限，不是模型窗口**
-  （两个 lead 实测窗口都是 1M tokens）。超预算时网关从**最旧的 tool_result**
-  开始，把内容换成固定占位符
-  `[已省略的历史工具输出：<n> 字符；如仍需要请重新读取]`，直到请求回到预算内；
-  `fusion_*` 编排结果、`is_error` 结果和**最近 12 条** tool_result 永不省略，
-  消息与 tool_use/tool_result 配对也永不删改。占位符只含该块自身字符数（不含
-  步数等变化量），所以同一块的省略结果是稳定的、可缓存的；省略只发生在
-  **边界之后的历史**，稳定的前缀仍能命中 prompt cache。模型需要细节时可重读。
-  `session.leadMessages` 永远保留全文（只改发给 Lead 的请求副本）。
+
+0.26.2 起 Fusion 时代的**步预算（8）/冷却（60s）/上下文老化（1MB）**常量连同
+实现（`elideOldToolResults`）已删除：Swarm 协调器只用 `maxCoordinatorSteps`
+（默认 64，钳 1–200）作单轮步数上限；不再有 Lead 上下文省略车道（Fusion 的
+`driveLead` 已随 `coordinator.mjs` 在 0.26.0 删除）。
 
 ### 上下文 / 输出上限（目录窗口 → 默认）
 
@@ -309,8 +297,8 @@ Weave 从不下载图片。图片不转给工人。
 - 可切换的错误码：`llm_upstream_status`（HTTP 错）、`llm_upstream_unreachable`
   （连不上）、`llm_upstream_invalid_json`（返回不是 JSON）、`llm_timeout`
   （保险丝烧断）。单路由下没有「下一个路由」可切：错误直接成为终态错误，
-  保留真实上游 HTTP 状态码与重试头（无状态时 502），进入 60s 冷却窗口
-  （单路由冷却不改变选路，下一条请求照常尝试同一条 lead）。
+  保留真实上游 HTTP 状态码与重试头（无状态时 502）。（0.26.2 起没有 lead
+  冷却窗口——那属于已删除的 Fusion 常量；下一条请求照常尝试同一条 lead。）
 - **软限流/退化响应（空 thinking 或无 text 块）**：上游返回 HTTP 200 但
   content 里没有任何可读文本（例如限流时只剩一个空 thinking 块、或 content
   是空数组且 stop_reason 不是 tool_use）时，记 `lead_degraded` 收据；唯一
@@ -323,7 +311,8 @@ Weave 从不下载图片。图片不转给工人。
 单列 Swarm 台账带角色槽、启用开关与「清空此模式」，列头「应用」经原生
 `options.set` 保存，宿主自动重载插件、模型列表自动跟上，**不需要重启
 Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效 lead 路由 +
-保险丝 + 步预算 + leadTools + workerTools + 图片转发开关** 计算（不是显式
+保险丝 + leadTools + workerTools** 计算（不含 0.26.1 删掉的图片转发标志与
+0.26.2 删掉的步预算/冷却/上下文常量；不是显式
 配置），保存后下一个请求即按新签名重建引擎；在途请求沿用旧 engine 直到流
 结束。**只有改插件代码本身才必须重启 Magpie。**
 
@@ -486,16 +475,16 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ `weave/swarm` 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.26.1）
+## 测试（0.26.2）
 
 ```bash
 # 仓库根：引擎/工作流层
-node --test test/*.test.mjs                        # 313/313 pass
+node --test test/*.test.mjs                        # 299/299 pass
 # 本目录：插件层
 node --test test/*.test.mjs                        # 157/157 pass
 ```
 
-2026-12-23 Swarm-only 重构后实测，两项全绿，`git diff --check` 干净；零依赖视觉
+2026-12-23 Swarm-only 重构与清理后实测，两项全绿，`git diff --check` 干净；零依赖视觉
 验收（`node test/visual/run.mjs`，headless Edge 经 CDP 对 stub Magpie 窗口）`40/40`
 截图干净（单列 Swarm 台账，浅色/深色/亮壁纸/暗壁纸 × 720/480/300 px，加空配置/
 加载中/外来供应商/无目录手填/429 保草稿/已保存/失败回执状态；机器检查无横向滚动、

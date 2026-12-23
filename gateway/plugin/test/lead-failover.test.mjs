@@ -195,8 +195,8 @@ test("(h) engineCacheKey: a pairs edit that leaves swarm's row alone never retir
   assert.equal(builds.length, 1, "the first request builds swarm's engine");
   assert.deepEqual(
     builds[0],
-    { maxLeadSteps: 8, leadTools: null, workerTools: null, leadCooldownMs: 60_000 },
-    "the cooldown default and tool ceilings reach the coordinator config (no imageForward since 0.26.1)",
+    { leadTools: null, workerTools: null },
+    "the tool ceilings reach the coordinator config (no imageForward since 0.26.1; no lead step/cooldown since 0.26.2)",
   );
 
   // A pairs edit that leaves swarm's lead/worker alone: an extra hand-edited
@@ -252,7 +252,7 @@ test("(i) the 0.22 strategy fields are ignored: the coordinator config carries t
   assert.equal(builds.length, 1);
   assert.deepEqual(
     builds[0],
-    { maxLeadSteps: 8, leadTools: null, workerTools: null, leadCooldownMs: 60_000 },
+    { leadTools: null, workerTools: null },
     "the legacy fields never reach the coordinator config",
   );
   await plugin.dispose();
