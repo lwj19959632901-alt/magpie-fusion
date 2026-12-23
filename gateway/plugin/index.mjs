@@ -22,13 +22,15 @@
 // the servicePort option and the legacy leadModel/workerModel option keys are
 // all GONE — none of them is read or fallen back to.
 //
-// One fixed mode (0.26.0 — Swarm-only): Swarm serves exactly the call id
-// swarm/swarm — one Coordinator+Worker combo, read from options.pairs by
-// pairs.mjs. Only a mode that is both configured and enabled is registered
-// with Magpie: the registered model map is EXACTLY the enabled modes (ghost
-// ids from earlier edits are dropped), and a request for an unconfigured,
-// disabled or unknown id gets an explicit 400 (code swarm_mode_not_configured,
-// x-should-retry: false) — never a silent fallback to another combo.
+// Swarm-only, multi-combo (0.28.0): every configured Coordinator+Worker
+// combination in options.pairs is served under its own call id
+// `swarm/<combo>` — the combo suffix derives from the model short names
+// (pairComboId in pairs.mjs; e.g. `swarm/kimi-k3+flash`). Only combos that are
+// both configured and enabled are registered with Magpie: the registered
+// model map is EXACTLY the enabled combos (ghost ids from earlier edits are
+// dropped), and a request for an unconfigured, disabled or unknown id gets an
+// explicit 400 (code swarm_mode_not_configured, x-should-retry: false) —
+// never a silent fallback to another combo.
 //
 // Live option reads (2026-12-22): options.set reloads the plugin host, but
 // whether the host editor's own 「保存」 reloads it too is UNMEASURED — so

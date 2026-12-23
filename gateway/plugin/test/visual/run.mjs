@@ -202,7 +202,7 @@ function panelChecks(args) {
         fail(`call id cell ${mode} missing`);
         continue;
       }
-      if (t.textContent !== `swarm/${mode}`) fail(`call id ${mode} text is "${t.textContent}"`);
+      if (!/^swarm\/\S+$/.test(t.textContent)) fail(`call id ${mode} text is "${t.textContent}"`);
       const rect = t.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) fail(`call id ${mode} has an empty rect`);
       if (rect.bottom < 0 || rect.top > window.innerHeight || rect.right < 0 || rect.left > window.innerWidth) fail(`call id ${mode} outside the viewport`);

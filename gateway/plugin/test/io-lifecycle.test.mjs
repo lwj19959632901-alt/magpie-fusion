@@ -12,9 +12,11 @@ import path from "node:path";
 import SwarmPlugin from "../index.mjs";
 import { createSwarmEngine } from "../engine.mjs";
 import { currentMagpieSession } from "../routes.mjs";
+import { pairComboId } from "../pairs.mjs";
 
 const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
+const COMBO = pairComboId(LEAD, WORKER);
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-io-lifecycle-"));
@@ -23,7 +25,7 @@ function tempDir(t) {
 }
 
 function pairsDoc(lead = LEAD, worker = WORKER, extra = []) {
-  return [{ id: "swarm", lead, worker }, ...extra];
+  return [{ lead, worker }, ...extra];
 }
 
 async function makePlugin(t, { createEngine, pairs = pairsDoc(), input = {} } = {}) {
@@ -51,7 +53,7 @@ async function installedFetch(plugin) {
   return installed.fetch;
 }
 
-const ask = (fetchImpl, model = "swarm") =>
+const ask = (fetchImpl, model = COMBO) =>
   fetchImpl("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
@@ -151,15 +153,15 @@ test("dispose: closes retired engines still draining even after a newer generati
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const active = await ask(fetchImpl, "swarm");
+  const active = await ask(fetchImpl, COMBO);
   assert.equal(active.status, 200);
   assert.equal(generation, 1);
 
   // New generation replaces the cache entry while gen 1 is still draining:
-  // the host's options.set lands in the live cell, and swarm is a KNOWN id,
-  // so the next request's signature check refreshes immediately.
+  // the host's options.set lands in the live cell; a new combo id is unknown
+  // to the stale pairsState, so the forced reload refreshes it immediately.
   live.pairs = pairsDoc("p/new-lead", "p/new-worker");
-  const next = await ask(fetchImpl, "swarm");
+  const next = await ask(fetchImpl, "new-lead+new-worker");
   assert.equal(await next.text(), "new");
   assert.equal(generation, 2);
   assert.equal(closes.get(1), 0, "retired gen 1 still owns an active body before dispose");
@@ -196,8 +198,9 @@ test("dispose: cancels the catalog refresher's pending timer", async (t) => {
 test("routing load: reports per-model concurrency percentage while responses are open", async (t) => {
   const reports = [];
   const streams = [];
+  const OTHER = "b-lead+b-worker";
   const { plugin } = await makePlugin(t, {
-    pairs: pairsDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
+    pairs: pairsDoc(LEAD, WORKER, [{ workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
     input: {
       magpie: {
         log() {},
@@ -226,29 +229,29 @@ test("routing load: reports per-model concurrency percentage while responses are
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const first = await ask(fetchImpl, "swarm");
-  const second = await ask(fetchImpl, "swarm");
+  const first = await ask(fetchImpl, COMBO);
+  const second = await ask(fetchImpl, COMBO);
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
   assert.deepEqual(reports, [
-    { provider: "swarm", loads: { swarm: 50 } },
-    { provider: "swarm", loads: { swarm: 100 } },
+    { provider: "swarm", loads: { [COMBO]: 50 } },
+    { provider: "swarm", loads: { [COMBO]: 100 } },
   ]);
 
   streams[0]();
   assert.equal(await first.text(), "ok");
-  assert.deepEqual(reports[2], { provider: "swarm", loads: { swarm: 50 } });
+  assert.deepEqual(reports[2], { provider: "swarm", loads: { [COMBO]: 50 } });
   streams[1]();
   assert.equal(await second.text(), "ok");
-  assert.deepEqual(reports[3], { provider: "swarm", loads: { swarm: 0 } });
+  assert.deepEqual(reports[3], { provider: "swarm", loads: { [COMBO]: 0 } });
 
-  // Another mode reports under its own listed model id.
-  const swarm = await ask(fetchImpl, "swarm");
+  // Another combo reports under its own derived model id.
+  const swarm = await ask(fetchImpl, OTHER);
   assert.equal(swarm.status, 200);
-  assert.deepEqual(reports[4], { provider: "swarm", loads: { swarm: 50 } });
+  assert.deepEqual(reports[4], { provider: "swarm", loads: { [OTHER]: 50 } });
   streams[2]();
   assert.equal(await swarm.text(), "ok");
-  assert.deepEqual(reports[5], { provider: "swarm", loads: { swarm: 0 } });
+  assert.deepEqual(reports[5], { provider: "swarm", loads: { [OTHER]: 0 } });
 });
 
 test("routing load: an engine failure releases the slot and reports idle", async (t) => {
@@ -275,15 +278,15 @@ test("routing load: an engine failure releases the slot and reports idle", async
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const failed = await ask(fetchImpl, "swarm");
+  const failed = await ask(fetchImpl, COMBO);
   assert.equal(failed.status, 500);
-  assert.deepEqual(reports, [{ swarm: 50 }, { swarm: 0 }]);
+  assert.deepEqual(reports, [{ [COMBO]: 50 }, { [COMBO]: 0 }]);
 
   fail = false;
-  const served = await ask(fetchImpl, "swarm");
+  const served = await ask(fetchImpl, COMBO);
   assert.equal(served.status, 200);
   assert.equal(await served.text(), "ok");
-  assert.deepEqual(reports.slice(2), [{ swarm: 50 }, { swarm: 0 }]);
+  assert.deepEqual(reports.slice(2), [{ [COMBO]: 50 }, { [COMBO]: 0 }]);
 });
 
 test("routing load: a throwing magpie.load does not break requests and logs once", async (t) => {
@@ -311,7 +314,7 @@ test("routing load: a throwing magpie.load does not break requests and logs once
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const res = await ask(fetchImpl, "swarm");
+  const res = await ask(fetchImpl, COMBO);
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "ok");
   assert.equal(calls, 2, "acquire and release both attempted the report");
@@ -338,12 +341,12 @@ test("routing session: the incoming x-magpie-session reaches engine.respond asyn
   const withSession = await fetchImpl("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "sess-plugin-1" },
-    body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: COMBO, stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(withSession.status, 200);
   await withSession.text();
 
-  const withoutSession = await ask(fetchImpl, "swarm");
+  const withoutSession = await ask(fetchImpl, COMBO);
   assert.equal(withoutSession.status, 200);
   await withoutSession.text();
   assert.deepEqual(seen, [

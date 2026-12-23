@@ -1,9 +1,11 @@
 # Swarm (magpie-swarm)
 
 **Swarm** publishes **the Swarm multi-model workflow** as a **Magpie provider
-plugin**: it serves exactly one fixed call id, `swarm/swarm` (provider `swarm` +
-the single workflow `swarm`), one Coordinator+Worker combo — the mode is the
-identity. It is a port of Google
+plugin**: a call id is derived from its model combination — `swarm/<combo>`
+(provider `swarm` + the single workflow `swarm`), e.g. `swarm/kimi-k3+flash`
+(display name `Swarm · kimi-k3+flash`): the call id itself tells you which models
+answer. Several combos of different models can coexist, each with its own call
+id. It is a port of Google
 Antigravity's swarm mode: a Coordinator splits the work across named Workers
 that run in parallel over a shared board, then an independent Verifier checks
 the result. A request enters Magpie, the plugin orchestrates in-process, uses
@@ -12,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.27.1` (user-facing name **Swarm**; repo/package name
+- Version: `0.28.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -26,9 +28,9 @@ Messages response itself.
 
 ## Beginner's guide (start here)
 
-**What is Swarm?** It is a Magpie provider plugin. Once installed and configured, your client's model list gains one name you can pick like any other model:
+**What is Swarm?** It is a Magpie provider plugin. Once installed and configured, your client's model list gains a name you can pick like any other model, shaped as:
 
-- `swarm/swarm`
+- `swarm/<model combo>`, e.g. `swarm/kimi-k3+flash` (display name `Swarm · kimi-k3+flash`) — the call id is derived from the Coordinator/Worker short names you configure in the panel
 
 It is not a new AI model; it is a **multi-model workflow** — the **Swarm** workflow, a port of Google Antigravity's swarm mode. Picking it makes a group of models work together. Which two models back it is up to you in the Swarm panel in Magpie.
 
@@ -47,7 +49,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 ### Should I use it? (30-second decision)
 
 1. Just a question / a one-line edit / one tightly coupled task → **no Swarm needed**; pick a plain model.
-2. Work that splits into independent pieces and needs parallel execution + independent verification → `swarm/swarm`.
+2. Work that splits into independent pieces and needs parallel execution + independent verification → `swarm/<model combo>` (e.g. `swarm/kimi-k3+flash`).
 3. Not sure the task splits → start with a plain model; switch to Swarm once you confirm it breaks into non-overlapping subtasks.
 
 ### How to call it (5 steps)
@@ -58,7 +60,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 2. **Sign in once**: `magpie plugin login swarm`, or in the Magpie UI open Swarm → "Local Swarm (no key needed)".
 3. **Restart Magpie once** (first install only).
 4. **Configure Swarm**: open the Swarm panel in Magpie (the provider editor). There is a single Swarm column: pick a Coordinator (Lead slot) and a Worker model (they may be the same; shown as 〃 = follow), tune `maxWorkers` and the other options as needed, then click "Apply" in the column header. **Only configured and enabled modes register in the model list.**
-5. **Call it**: pick `swarm/swarm` in your client's model selector and chat as usual — or call the Magpie API directly with `model` set to `swarm/swarm`:
+5. **Call it**: pick `swarm/<model combo>` in your client's model selector (the call id derives from the Coordinator/Worker short names, e.g. `swarm/kimi-k3+flash`, display name `Swarm · kimi-k3+flash`) and chat as usual — or call the Magpie API directly with `model` set to that call id:
    - Anthropic Messages: `POST http://127.0.0.1:3425/v1/messages`
    - OpenAI Chat compatible: `POST http://127.0.0.1:3425/v1/chat/completions`
    - OpenAI Responses: `POST http://127.0.0.1:3425/v1/responses`
@@ -69,11 +71,11 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 
 ### FAQ (for newcomers)
 
-**Q: Is this a new model?** No. It is a fixed call id of a workflow. The actual models are the Coordinator / Worker you assign to Swarm in the Swarm panel.
+**Q: Is this a new model?** No. It is a Swarm call id, derived from the Coordinator / Worker short names you configure in the Swarm panel (e.g. `swarm/kimi-k3+flash`) — the call id names the model combo.
 
-**Q: Why don't I see `swarm/swarm` in the model list?** Only configured and enabled modes register. Open the Swarm panel, pick a Coordinator and Worker for Swarm, then click "Apply".
+**Q: Why don't I see `swarm/<model combo>` in the model list?** The call id is computed from the combo: open the Swarm panel, pick a Coordinator and Worker, then click "Apply" — that combo's call id (display name `Swarm · short names`) registers in the model list.
 
-**Q: I picked `swarm/swarm` and got a 400 (`swarm_mode_not_configured`)?** The mode is not configured or is disabled — configure and enable it in the panel. Swarm accepts only `swarm/swarm`; the old `weave/fusion`, `weave/advisor` and custom ids are gone.
+**Q: My call got a 400 (`swarm_mode_not_configured`)?** That call id is not a configured and enabled combo (since 0.28.0 the old fixed `swarm/swarm` id is retired too). The error lists the currently configured call ids — pick one of them, or check in the panel that the combo is configured and enabled.
 
 **Q: Can Coordinator and Worker be the same model?** Yes — the Worker then follows the Coordinator (shown as 〃 in the panel).
 
@@ -83,7 +85,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 
 **Q: Which clients and protocols are supported?** Any client connected to Magpie. Native support: Anthropic Messages (default), OpenAI Chat Completions compatible, and OpenAI Responses (`/v1/responses`). File/shell tools are executed by your client's native tools; the Swarm plugin never runs commands itself.
 
-**Q: Do images work?** Whether `swarm/swarm` accepts images now depends entirely on the **Coordinator** you configured for Swarm in the panel (since 0.26.1). Public http(s) image URLs and base64 `data:` images reach the Coordinator; local/private/reserved addresses become placeholder text and are not forwarded. A text-only Coordinator makes `swarm/swarm` declare text-only too — Magpie then rejects images at the gateway, so do not send images to a text-only model. Images are never forwarded to workers.
+**Q: Do images work?** Whether a call id accepts images depends entirely on the **Coordinator** you configured for that combo in the panel (since 0.26.1). Public http(s) image URLs and base64 `data:` images reach the Coordinator; local/private/reserved addresses become placeholder text and are not forwarded. A text-only Coordinator makes that call id declare text-only too — Magpie then rejects images at the gateway, so do not send images to a text-only model. Images are never forwarded to workers.
 
 **Q: Where is the configuration stored?** Only in Magpie's Swarm plugin option `options.pairs` (since 0.23.0). The old `~/.magpie-fusion/pairs.json` and old option keys are never read — re-pick the combo in the panel once after upgrading.
 
@@ -156,8 +158,8 @@ magpie plugin login swarm
 
 After installing, once Swarm is configured and enabled in the Swarm
 panel, `curl http://127.0.0.1:3425/v1/models | grep swarm` should
-list `"id":"swarm/swarm"` (only this one call id exists; only configured and
-enabled modes register). Full documentation (Chinese) lives in
+list `"id":"swarm/<model combo>"` (e.g. `swarm/kimi-k3+flash`; only configured and
+enabled combos register; the call id is derived from the model combo's short names). Full documentation (Chinese) lives in
 [README.md](README.md) and [gateway/plugin/README.md](gateway/plugin/README.md).
 
 ## Configuration (options)
@@ -173,13 +175,13 @@ model references accept qualified `provider/model` ids, routing-group refs
 names/ids accepted by Magpie's `GroupFor` (e.g. `opus-anywhere`), reused as
 the two model slots per mode.
 
-The canonical shape the panel writes (`id` always equals its mode; synthetic
-example data):
+The canonical shape the panel writes (the call id is not stored — it is derived
+from the lead/worker short names; synthetic example data):
 
 ```json
 {
   "pairs": [
-    { "id": "swarm", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash",
+    { "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash",
       "workflowOptions": { "maxWorkers": 3, "verifierModel": "dumate/kimi-k31" } }
   ]
 }
@@ -187,16 +189,17 @@ example data):
 
 | field | meaning |
 | --- | --- |
-| `id` | always the mode name (`swarm`); not user-editable |
+| `id` | retired: since 0.28.0 the call id is derived from `lead`/`worker` short names (e.g. `dumate/kimi-k31` + `workbuddy/hy4flash` → `kimi-k31+hy4flash`); an `id` on an options row is ignored |
 | `lead` | the Coordinator model (required, non-empty) |
 | `worker` | the default named-worker model (required, non-empty; equal to `lead` means "follow", shown as 〃 in the panel) |
 | `enabled` | written only as `false`; absent means enabled |
 | `workflow` | the mode; absent/empty means `swarm`, omitted when it equals the default |
 | `workflowOptions` | Swarm's known keys, clamped, unknown keys dropped and logged; see the Swarm table |
 
-- Engine and panel share one admission rule (`strictSwarmFilter`): only rows
-  with `id === workflow` (`swarm`) serve and show; anything else (a hand-edited
-  `auto`, an id/workflow mismatch, an unknown id) is dropped with one log line.
+- Engine and panel share one admission rule (`strictSwarmFilter`): a row
+  serves and shows when its `workflow` is `swarm` (absent counts as `swarm`);
+  several combos can coexist, deduplicated by their derived call id (first
+  wins). Rows with another workflow are dropped with one log line.
 - The 0.22 per-pair strategy fields (timeouts/steps/cooldown/budget/tools/
   `clientLabel`/`contextLimit`/`outputLimit`/`leadFallbacks`) are built-in
   constants again (since 0.26.2 the steps/cooldown/context-budget constants and
@@ -207,9 +210,11 @@ example data):
   segments are refused too).
 - The workflow and the normalized options are part of the engine cache key,
   so a change takes effect on the next request while in-flight requests drain
-  on the old engine. Model display names use the workflow prefix
-  (`Swarm · lead+worker`, collapsing to `Swarm · lead` when both roles are the
-  same model); only configured and enabled modes register models.
+  on the old engine. Call id = `swarm/` + the combo short name: the `lead` and
+  `worker` short names (the part after `provider/`) joined by `+`, collapsing
+  to the lead alone when both roles are the same model — e.g. `kiro/kimi-k3` +
+  `qwenwork/flash` → call id `swarm/kimi-k3+flash`, display name
+  `Swarm · kimi-k3+flash`; only configured and enabled combos register models.
 
 **Usage (the Swarm panel, provider editor)**: the single-column Swarm ledger —
 click a cell to pick a model (one roaming native `<select>` for the whole page;
@@ -218,9 +223,11 @@ you can type a `provider/model` or group name), "Apply" in the column head
 saves it (the save reloads the plugin and the model list automatically and
 in-flight requests finish; "Revert" drops the draft), click the call id to copy
 it, pick "Disabled" in the state row to unregister the call id while keeping the
-combo, and "Clear" (a two-step confirm) removes the mode — clearing the last
-configured mode is refused with an explanation. An empty table means
-unconfigured and the panel never saves one.
+combo, and "Clear" (a two-step confirm) removes the combo — clearing the last
+configured combo is refused with an explanation. The panel edits the first
+swarm combo; other combo rows kept in options.pairs ride along untouched on
+save (maintain several combos via `magpie plugin options magpie-swarm`). An
+empty table means unconfigured and the panel never saves one.
 
 **Pairing advice** (the role slots are the cost-routing knobs: the worker slot
 saves the most with a faster, cheaper model): Swarm = a Coordinator good at
@@ -244,6 +251,11 @@ HTTP write. Outbound calls follow the host's `MAGPIE_ADDR` (default
 node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
+
+Measured for 0.28.0 (2026-12-23): after deriving the call id from the model
+combination and allowing several combos side by side, all four gates are green —
+engine/workflow layer `304/304`, plugin `159/159`, visual `40/40`,
+`git diff --check` clean.
 
 Measured for 0.27.1 (2026-12-23): after six fixes/hardenings (spawn checks
 pre-validation, the verifier pass invariant, aggregated finish-requirements
@@ -350,6 +362,27 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.28.0 Call id derived from the model combination; multiple combos coexist (2026-12-23)
+
+- **Call id derived from the model combination**: no longer a fixed
+  `swarm/swarm` — each combo's call id is `swarm/<combo>`, the `lead` and
+  `worker` short names joined by `+` (lead alone when both roles are the same
+  model), matching the display name's suffix (e.g. `kiro/kimi-k3` +
+  `qwenwork/flash` → `swarm/kimi-k3+flash`, `Swarm · kimi-k3+flash`). An `id`
+  field on an options row is retired and ignored; the old `swarm/swarm` call
+  now gets a 400 `swarm_mode_not_configured` listing the configured ids.
+- **Multiple combos coexist**: `options.pairs` may hold any number of combos,
+  each with its own call id, its own registered model and its own engine
+  cache; `strictSwarmFilter` relaxed from "id must be swarm" to "workflow
+  must be swarm", deduplicating equal derived ids (first wins).
+- **Panel**: the call-id cell shows/copies the derived id of the draft combo
+  (`swarm/…` while unconfigured); Apply writes the first combo and keeps
+  other rows untouched; clearing the current combo is allowed while others
+  remain.
+- **Verification**: two combos register and route independently; the old
+  `swarm` id returns 400; gates root 304 / plugin 159 / visual 40/40 /
+  diff-check all green.
 
 ### 0.27.1 Validation hardening and lead degraded-failover restored (2026-12-23)
 

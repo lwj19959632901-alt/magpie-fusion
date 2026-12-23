@@ -47,8 +47,8 @@ function assertValidIcon(icon) {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.27.1");
-  assert.equal(rootManifest.version, "0.27.1");
+  assert.equal(manifest.version, "0.28.0");
+  assert.equal(rootManifest.version, "0.28.0");
   assert.equal(manifest.name, "magpie-swarm");
   assert.equal(
     manifest.description,
@@ -178,7 +178,7 @@ test("plugin fetch without any configured mode refuses with the 400 contract ins
   const body = await res.json();
   assert.equal(body.type, "error");
   assert.equal(body.error.code, "swarm_mode_not_configured");
-  assert.match(body.error.message, /swarm 模式还没有配置/);
+  assert.match(body.error.message, /Swarm 还没有配置任何组合/);
   assert.match(body.error.message, /已配置的调用 id：无/);
 
   const badJson = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {

@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { pairComboId } from "../pairs.mjs";
 import {
   CATALOG,
   LEAD,
@@ -27,6 +28,7 @@ import {
 } from "./fake-dom.mjs";
 
 const swarmOnly = () => ({ pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] });
+const CALL_ID = "swarm/" + pairComboId(LEAD, WORKER);
 
 // ---- 清空: the two-step confirmation ----------------------------------------
 
@@ -149,7 +151,10 @@ test("must remarks for 停用/上线/移除 fire on registration changes", async
   applyTo(env, "swarm");
   await settle();
   assert.match(noteTextOf(env, "swarm"), /调用 id 已停用/);
-  assert.match(noteTextOf(env, "swarm"), /swarm\/swarm 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。/);
+  assert.ok(
+    noteTextOf(env, "swarm").includes(CALL_ID + " 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。"),
+    "the remark names the derived call id",
+  );
   clock.value += 1200;
 
   armCell(env, "swarm", "st");
@@ -157,7 +162,10 @@ test("must remarks for 停用/上线/移除 fire on registration changes", async
   applyTo(env, "swarm");
   await settle();
   assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/);
-  assert.match(noteTextOf(env, "swarm"), /swarm\/swarm 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。/);
+  assert.ok(
+    noteTextOf(env, "swarm").includes(CALL_ID + " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。"),
+    "the remark names the derived call id",
+  );
   clock.value += 1200;
   // (移除 of the only configured mode is refused by the empty-table guard;
   // that refusal is pinned in panel.test.mjs, not here.)

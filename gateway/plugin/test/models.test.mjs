@@ -30,7 +30,7 @@ import {
   splitModelId,
   writeModelsFile,
 } from "../models.mjs";
-import { resolveInputModalities } from "../pairs.mjs";
+import { pairComboId, resolveInputModalities } from "../pairs.mjs";
 
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -948,13 +948,14 @@ describe("config() model declarations", () => {
         modelsCatalog: false,
         modelsCatalogFile: path.join(dir, "models.js"),
       },
-      { pairs: [{ id: "swarm", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
+      { pairs: [{ lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
     );
     const config = {};
     await plugin.config(config);
     const models = config.provider.swarm.models;
-    assert.deepEqual(Object.keys(models), ["swarm"], "the configured swarm mode registers");
-    const swarm = models.swarm;
+    const combo = pairComboId("dumate/kimi-k31", "workbuddy/hy4flash");
+    assert.deepEqual(Object.keys(models), [combo], "the configured combo registers under its derived call id");
+    const swarm = models[combo];
     assert.equal(swarm.reasoning, true);
     assert.deepEqual(swarm.variants, { max: {} });
   });

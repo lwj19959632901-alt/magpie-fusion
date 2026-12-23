@@ -2,8 +2,8 @@
 
 > 第一次用？先看根目录 [README.md](../../README.md) 的「新手入门」：Swarm 是什么、怎么调用、常见问题与术语。本文件是插件层技术说明。
 
-把 **Swarm（蜂群）工作流**挂到 Magpie 上，只有一个固定调用 id `swarm/swarm`（provider `swarm` + 唯一工作流 `swarm`）：
-一组 Coordinator+Worker 组合，模式即身份（`id` 恒等于 `workflow`，用户不能改 id）。
+把 **Swarm（蜂群）工作流**挂到 Magpie 上：调用 id 由模型组合派生（provider `swarm` + 唯一工作流 `swarm`），形如 `swarm/<模型组合短名>`（例：`swarm/kimi-k3+flash`）。
+一组 Coordinator+Worker 组合对应一个调用 id；多个不同模型组合可并存，各自一个调用 id（0.28.0 起 `id` 字段废弃、由模型短名自动派生）。
 它是 Google Antigravity 蜂群模式的移植。请求进入 Magpie 后，插件在本进程内完成编排：
 拆片、命名工人并行、共享看板、独立验收；工具调用以 `tool_use` 注入客户端，由客户端
 原生执行后以 `tool_result` 续请求，最后自己产出 Anthropic Messages 响应。插件不会
@@ -44,7 +44,7 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 `magpie plugin add <仓库根目录或本目录路径>` 原地运行。
 
 配置并启用后，`curl http://127.0.0.1:3425/v1/models | grep swarm` 应出现
-`"id":"swarm/swarm"`（只有这一个调用 id，只有已配置且已启用的模式才注册）。
+`"id":"swarm/<模型组合>"`（如 `swarm/kimi-k3+flash`；只有已配置且已启用的组合才注册，调用 id 由模型组合短名自动派生）。
 
 > **代码布局依赖（必读）**：`gateway/plugin` 目录**不自包含**。`index.mjs` /
 > `engine.mjs` / `routes.mjs` 用相对路径复用仓库里的 `gateway/*.mjs` 与
@@ -151,19 +151,19 @@ Worker 两路、verifier，构造时与每次出站 HTTP 前各断言一次）�
 
 ## 切换大脑 / 执行者
 
-「一个模式 = 一个固定调用 id」：`swarm/swarm` 对应一组 Coordinator+Worker 组合。
+「一个组合 = 一个调用 id」：`swarm/<模型组合短名>`（如 `swarm/kimi-k3+flash`）对应一组 Coordinator+Worker 组合。
 组合在**供应商编辑页的 Swarm 面板**里改（单列 Swarm 台账就是该模式的编辑器：
 两个角色槽 + 条件字段 + 启用开关 + 「清空此模式」+ 列头「应用」，见下文
 「组合列表管理器」）。
 
 组合表只存在 Swarm 插件选项 `options.pairs` 里（0.23 起唯一事实源，无文件、
-无 CLI），规范形状（`id` 恒等于 `workflow`，只承认一条 swarm 行；
-`workflowOptions` 与 `enabled` 可选，`enabled` 只在停用时写 `false`）：
+无 CLI），规范形状（0.28.0 起 `id` 废弃——调用 id 由 `lead`/`worker` 的模型短名自动派生；
+多条 swarm 组合可并存；`workflowOptions` 与 `enabled` 可选，`enabled` 只在停用时写 `false`）：
 
 ```json
 {
   "pairs": [
-    { "id": "swarm", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash",
+    { "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash",
       "workflowOptions": { "maxWorkers": 2, "verifierModel": "dumate/kimi-k31" } }
   ]
 }
@@ -173,9 +173,9 @@ Worker 两路、verifier，构造时与每次出站 HTTP 前各断言一次）�
 
 `lead`/`worker` 必须是可路由模型引用形式的非空 id；provider 段是
 `swarm`（或旧 `weave`、`fusion`）的条目会被跳过（自环拒绝）。读取走严格 Swarm 过滤
-（`strictSwarmFilter`）：id 是 `swarm` 且 `workflow` 缺省或等于 id 的行才被承认，
-`id: "auto"` 等任意 id、id/workflow 不符的行一律记日志丢弃（与面板同一条承认
-规则），绝不改名注册。`options.pairs` 为空（或未设置）时组合表为空：不注册模型，
+（`strictSwarmFilter`）：`workflow` 为 `swarm`（缺省按 `swarm`）的组合行才被承认，
+多条组合并存、同派生调用 id 去重（首个生效）；workflow 非 swarm 的行记日志丢弃
+（与面板同一条承认规则），绝不改名注册。`options.pairs` 为空（或未设置）时组合表为空：不注册模型，
 对模式 id 的请求按 400 契约拒绝，文案指向断代（配置在 Swarm 插件选项里，旧
 pairs.json 与旧选项键不再读取）。
 
@@ -270,7 +270,7 @@ Magpie 里 `swarm/<id>` 模型条目的 `limit`：客户端按声明的上下文
 
 ### 输入模态与图片
 
-`swarm/swarm` 声明的 `modalities.input` 严格等于 **Coordinator（Lead 槽）在目录
+每个组合的调用 id 声明的 `modalities.input` 严格等于 **Coordinator（Lead 槽）在目录
 快照里的输入模态**（`pairs.mjs` 的 `resolveInputModalities`；目录里查不到时为
 `["text"]`）。客户端内容全部流向 Coordinator，且 Swarm 没有 Lead→Worker 图片
 转发车道（Fusion 的 `parkedImages` / `fusion_delegate` 逻辑随 `coordinator.mjs`
@@ -278,10 +278,10 @@ Magpie 里 `swarm/<id>` 模型条目的 `limit`：客户端按声明的上下文
 撑宽声明——0.26.0 期间遗留的旧 `resolveImageForward`（Coordinator 纯文本 + 工人
 收图 ⇒ 声明追加 `image`）已在 0.26.1 删除，声明与运行时能力重新一致。
 
-🔴 **Coordinator 纯文本 ⇒ `swarm/swarm` 纯文本**：Magpie 在网关层按声明的
+🔴 **Coordinator 纯文本 ⇒ 调用 id 纯文本**：Magpie 在网关层按声明的
 `modalities.input` 拒图，客户端不会给纯文本 Coordinator 发图。客户端配置里
-`swarm/swarm` 规则的 `supportsImage` 是**按配对成立的事实**，不是常量。换组合后
-核对：`magpie provider refresh swarm` 后看 `/v1/models` 里 `swarm/swarm` 的
+该规则的 `supportsImage` 是**按配对成立的事实**，不是常量。换组合后
+核对：`magpie provider refresh swarm` 后看 `/v1/models` 里对应 `swarm/<模型组合>` 的
 `modalities.input`，再同步规则。
 
 **旧快照的保守退化**：没有目录快照、或快照是旧格式（条目里没有 `input` 数组）时
@@ -330,7 +330,7 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
 依赖、无构建、无内联脚本），0.26 起是一张**单列 Swarm 台账**：
 
 - **一列就是 Swarm 模式**：Swarm 列恒显（含未配置态），行自上而下为：列头
-  （模式名 + 「应用」按钮）、调用 id（`swarm/swarm`，首帧可见、点击复制）、
+  （模式名 + 「应用」按钮）、调用 id（`swarm/<模型组合>`，首帧可见、点击复制）、
   两个角色槽（协调者 / 工人）、两个条件字段槽（验证者 + 并发工人）、
   状态（在线 / 停用 / 未配置 / 草稿，外加加载中与错误两个瞬态）与一行备注。
   行内 label 与控件一一对应（a11y）。
@@ -477,10 +477,10 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   Coordinator 路径，工人经 `swarm_spawn` 只收文字简报；Coordinator 工具返回的
   `tool_result` 里若带图片，仍走原有续轮路径（`buildToolResultBlocks` →
   `toolResultText` 拍平成文本）。0.26.1 起声明只反映 Coordinator 自身模态
-  （纯文本 Coordinator ⇒ `swarm/swarm` 纯文本），旧的 `resolveImageForward`
+  （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.27.1）
+## 测试（0.28.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -488,6 +488,10 @@ node --test test/*.test.mjs                        # 304/304 pass
 # 本目录：插件层
 node --test test/*.test.mjs                        # 159/159 pass
 ```
+
+2026-12-23 0.28.0 调用 id 改为模型组合派生 + 多组合并存后复跑四门禁全绿：
+引擎/工作流层 `304/304`、插件层 `159/159`、`git diff --check` 干净；零依赖视觉验收
+`40/40` 截图干净（调用 id 格改显派生 id，未配置时显示 `swarm/…`）。
 
 2026-12-23 0.27.1 六项修复/收紧（spawn checks 前置校验、verifier pass 不变量、
 finish requirements 聚合拒绝、read_state 载荷补全与描述如实、lead 退化 failover、
@@ -504,23 +508,23 @@ finish requirements 聚合拒绝、read_state 载荷补全与描述如实、lead
 ## 冒烟（M3）
 
 ```bash
-# 流式一次纯文本（swarm/swarm 须已配置且已启用）
+# 流式一次纯文本（model 换成已配置且启用的调用 id，如 swarm/kimi-k3+flash）
 curl -N http://127.0.0.1:3425/v1/messages \
   -H 'content-type: application/json' \
   -H 'x-magpie-session: smoke-1' \
-  -d '{"model":"swarm/swarm","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"你好"}]}'
+  -d '{"model":"swarm/kimi-k3+flash","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"你好"}]}'
 
 # 原生 OpenAI Responses（模型声明 also 后）
-curl -s http://127.0.0.1:3425/v1/models | grep -A3 'swarm/swarm'
+curl -s http://127.0.0.1:3425/v1/models | grep -A3 'swarm/kimi-k3+flash'
 curl -s http://127.0.0.1:3425/v1/responses \
   -H 'content-type: application/json' \
-  -d '{"model":"swarm/swarm","stream":false,"input":[{"role":"user","content":[{"type":"input_text","text":"你好"}]}]}'
+  -d '{"model":"swarm/kimi-k3+flash","stream":false,"input":[{"role":"user","content":[{"type":"input_text","text":"你好"}]}]}'
 ```
 
 首个输出到达后响应提交，首包为 `event: ping`，随后是
 `message_start` → `content_block_*` → `message_delta` → `message_stop`。
 首个输出前若上游拒绝，得到的是带真实状态码与重试头的 JSON 错误响应。
-`/v1/models` 的 `swarm/swarm.native_endpoints` 包含 `/v1/responses` 时，Responses 返回插件原生事件流
+`/v1/models` 里该调用 id 的 `native_endpoints` 包含 `/v1/responses` 时，Responses 返回插件原生事件流
 （`response.created` → `response.output_item.*` → `response.completed`）与原生顶层
 响应 id（`msg_swarm_*`；message item id 形如 `msg_msg_swarm_*`）。多文本块合并为
 同一 message item 的多个 `output_text` content part，`output_item.done` 在回合结束

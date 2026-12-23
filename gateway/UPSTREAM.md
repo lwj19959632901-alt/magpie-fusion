@@ -5,6 +5,13 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-23 (0.28.0) note.** Plugin call-id scheme only: the Swarm call id
+> is now derived from the model combination (`swarm/<lead>+<worker>`, e.g.
+> `swarm/kimi-k3+flash`) and several combos may coexist in `options.pairs`;
+> the fixed `swarm/swarm` id and the stored `id` field are retired. Engine,
+> tools, prompts and the upstream-derived rows below are unchanged — no new
+> upstream sources and no attribution changes.
+
 > **2026-12-23 (0.27.1) note.** Internal hardening of the Swarm engine only:
 > spawn-time `checks` pre-validation, the verifier pass invariant, aggregated
 > `swarm_finish` requirements refusals, additive `swarm_read_state` payload

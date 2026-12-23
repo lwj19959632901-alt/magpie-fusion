@@ -62,7 +62,7 @@ test("loading: the call id is visible on the first frame, everything else is a p
   await settle(6);
   for (const mode of MODES) {
     const t = walk(cellOf(env, mode, "id"), (n) => n.classList && n.classList.contains("t"))[0];
-    assert.equal(t.textContent, `swarm/${mode}`, `swarm/${mode} is plain text on the first frame`);
+    assert.equal(t.textContent, "swarm/…", "the call id cell is visible on the first frame (combo not read yet)");
     assert.equal(cellOf(env, mode, "lead").textContent.includes("…"), true, "lead cell is a placeholder");
   }
   assert.equal(env.nodes.get("banner").textContent, "正在读取 Swarm 模式与模型清单…");
@@ -147,16 +147,16 @@ test("apply: options.set gets {...current, pairs}, non-pairs keys preserved, can
   assert.equal(env.calls.set.length, 1);
   const payload = plainClone(env.calls.set[0]);
   assert.deepEqual(payload.keep, { nested: "preserve-me" }, "non-pairs keys ride back verbatim");
-  assert.deepEqual(payload.pairs.map((p) => p.id), ["swarm"], "the auto row is dropped, never served");
+  assert.equal(payload.pairs.length, 2, "the edited combo plus the untouched other row");
   // The applied column is normalized to the canonical fields: worker explicit
-  // (follow), no unknown fields, no name.
+  // (follow), no unknown fields, no name, no id (derived from the models).
   assert.deepEqual(payload.pairs[0], {
-    id: "swarm",
     lead: LEAD,
     worker: "glm/glm-5.3",
     workflow: "swarm",
     workflowOptions: { maxWorkers: 3 },
   });
+  assert.deepEqual(payload.pairs[1], { id: "auto", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }, "other rows ride along untouched");
   assert.equal(env.nodes.get("status").textContent, "已保存，模型列表会自动更新，下一条请求生效。");
   assert.ok(!/重新获取模型/.test(PANEL_JS), "the panel never asks for a manual model refresh");
 });
@@ -222,7 +222,7 @@ test("empty config: options.pairs missing/[] renders the unconfigured column + t
     applyTo(env, "swarm");
     await settle();
     const payload = plainClone(env.calls.set[0]);
-    assert.deepEqual(payload.pairs, [{ id: "swarm", lead: "glm/glm-5.3", worker: "glm/glm-5.3", workflow: "swarm", workflowOptions: { maxWorkers: 3 } }]);
+    assert.deepEqual(payload.pairs, [{ lead: "glm/glm-5.3", worker: "glm/glm-5.3", workflow: "swarm", workflowOptions: { maxWorkers: 3 } }]);
     assert.ok(payload.pairs.length > 0, "never writes an empty table");
   }
 });
@@ -270,9 +270,8 @@ test("options.pairs rows that fail the admission rule are invisible to the panel
     models: CATALOG,
     options: {
       pairs: [
-        { id: "auto", lead: LEAD, worker: WORKER }, // legacy id
-        { id: "fusion", lead: LEAD, worker: WORKER }, // removed mode
-        { id: "advisor", workflow: "swarm", lead: LEAD, worker: WORKER }, // workflow contradicts the id
+        { id: "advisor", workflow: "advisor", lead: LEAD, worker: WORKER }, // workflow must be swarm
+        { id: "fusion", workflow: "fusion", lead: LEAD, worker: WORKER },
       ],
     },
   });

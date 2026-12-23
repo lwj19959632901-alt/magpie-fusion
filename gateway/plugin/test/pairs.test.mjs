@@ -68,29 +68,33 @@ function collectLog() {
 
 // ---- validatePair ----------------------------------------------------------
 
-test("validatePair: a minimal swarm row normalizes to id/name/lead/worker only", () => {
-  const { pair, error } = validatePair({ id: "swarm", lead: LEAD, worker: WORKER });
+test("validatePair: a minimal swarm row derives the call id from the model combination", () => {
+  const { pair, error } = validatePair({ lead: LEAD, worker: WORKER });
   assert.equal(error, undefined);
-  assert.deepEqual(pair, { id: "swarm", name: "Swarm · kimi-k31+hy4flash", lead: LEAD, worker: WORKER });
-  const explicit = validatePair({ id: "swarm", lead: LEAD, worker: WORKER, workflow: "swarm" }).pair;
+  assert.deepEqual(pair, { id: "kimi-k31+hy4flash", name: "Swarm · kimi-k31+hy4flash", lead: LEAD, worker: WORKER });
+  const explicit = validatePair({ lead: LEAD, worker: WORKER, workflow: "swarm" }).pair;
   assert.equal(explicit.name, "Swarm · kimi-k31+hy4flash");
-  const named = validatePair({ id: "swarm", lead: LEAD, worker: WORKER, name: "My Combo" }).pair;
+  const named = validatePair({ lead: LEAD, worker: WORKER, name: "My Combo" }).pair;
   assert.equal(named.name, "Swarm · kimi-k31+hy4flash");
+  // 0.28.0: a raw id on an options row is ignored — the id is always derived.
+  const legacy = validatePair({ id: "swarm", lead: LEAD, worker: WORKER }).pair;
+  assert.equal(legacy.id, "kimi-k31+hy4flash");
+  const same = validatePair({ lead: LEAD, worker: LEAD }).pair;
+  assert.equal(same.id, "kimi-k31", "same-model collapses the +worker part");
 });
 
-test("validatePair: bad shapes refuse — non-object, bad id, empty or malformed lead/worker", () => {
+test("validatePair: bad shapes refuse — non-object, empty or malformed lead/worker, underivable id", () => {
   for (const raw of [null, undefined, 42, "x", []]) {
     assert.match(validatePair(raw).error, /条目必须是对象/);
   }
-  for (const id of ["", "has space", "slash/id", "x".repeat(41), 42]) {
-    assert.match(validatePair({ id, lead: LEAD, worker: WORKER }).error, /id 不合法/, String(id));
-  }
-  assert.match(validatePair({ id: "t", lead: "", worker: WORKER }).error, /t: lead 必须是非空模型 id/);
-  assert.match(validatePair({ id: "t", lead: LEAD, worker: "  " }).error, /t: worker 必须是非空模型 id/);
-  assert.match(validatePair({ id: "t", lead: "dumate/", worker: WORKER }).error, /t: lead dumate\/ 不是 provider\/model 或路由组名形式/);
-  assert.match(validatePair({ id: "t", lead: LEAD, worker: "/x" }).error, /t: worker \/x 不是 provider\/model 或路由组名形式/);
-  assert.ok(validatePair({ id: "t", lead: "opus-anywhere", worker: "Opus anywhere" }).pair);
-  assert.ok(validatePair({ id: "t", lead: "group/team-pool", worker: "auto/glm-5.3" }).pair);
+  assert.match(validatePair({ lead: "", worker: WORKER }).error, /lead 必须是非空模型 id/);
+  assert.match(validatePair({ lead: LEAD, worker: "  " }).error, /worker 必须是非空模型 id/);
+  assert.match(validatePair({ lead: "dumate/", worker: WORKER }).error, /lead dumate\/ 不是 provider\/model 或路由组名形式/);
+  assert.match(validatePair({ lead: LEAD, worker: "/x" }).error, /worker \/x 不是 provider\/model 或路由组名形式/);
+  assert.equal(validatePair({ lead: "p/a b", worker: WORKER }).pair.id, "a-b+hy4flash", "invalid chars collapse to -");
+  assert.match(validatePair({ lead: "p/" + "x".repeat(40), worker: "p/" + "y".repeat(30) }).error, /不能作为调用 id/, "an over-long combo breaks the derived id");
+  assert.ok(validatePair({ lead: "opus-anywhere", worker: "Opus anywhere" }).pair);
+  assert.ok(validatePair({ lead: "group/team-pool", worker: "auto/glm-5.3" }).pair);
 });
 
 test("validatePair: swarm self-loops refuse (swarm and the legacy weave/fusion provider segments)", () => {
@@ -115,17 +119,17 @@ test("validatePair: swarm self-loops refuse (swarm and the legacy weave/fusion p
 });
 
 test("validatePair: workflow must be swarm when present", () => {
-  assert.match(validatePair({ id: "t", lead: LEAD, worker: WORKER, workflow: "bogus" }).error, /t: workflow 必须是 swarm/);
-  assert.match(validatePair({ id: "t", lead: LEAD, worker: WORKER, workflow: 42 }).error, /t: workflow 必须是/);
-  assert.equal(validatePair({ id: "t", lead: LEAD, worker: WORKER, workflow: "  " }).pair.workflow, undefined);
+  assert.match(validatePair({ lead: LEAD, worker: WORKER, workflow: "bogus" }).error, /workflow 必须是 swarm/);
+  assert.match(validatePair({ lead: LEAD, worker: WORKER, workflow: 42 }).error, /workflow 必须是/);
+  assert.equal(validatePair({ lead: LEAD, worker: WORKER, workflow: "  " }).pair.workflow, undefined);
 });
 
 test("validatePair: enabled is a strict boolean; only false is carried", () => {
-  const off = validatePair({ id: "t", lead: LEAD, worker: WORKER, enabled: false }).pair;
+  const off = validatePair({ lead: LEAD, worker: WORKER, enabled: false }).pair;
   assert.equal(off.enabled, false);
-  const on = validatePair({ id: "t", lead: LEAD, worker: WORKER, enabled: true }).pair;
+  const on = validatePair({ lead: LEAD, worker: WORKER, enabled: true }).pair;
   assert.equal("enabled" in on, false, "enabled is the default shape");
-  assert.match(validatePair({ id: "t", lead: LEAD, worker: WORKER, enabled: "yes" }).error, /t: enabled 必须是 true 或 false/);
+  assert.match(validatePair({ lead: LEAD, worker: WORKER, enabled: "yes" }).error, /enabled 必须是 true 或 false/);
 });
 
 test("validatePair: the 0.22 strategy fields are ignored, never carried into the pair", () => {
@@ -151,47 +155,47 @@ test("validatePair: the 0.22 strategy fields are ignored, never carried into the
 
 // ---- sanitizePairs / validatePairEntries --------------------------------------
 
-test("sanitizePairs: bad entries are skipped+logged, duplicate ids keep the first", () => {
+test("sanitizePairs: bad entries are skipped+logged, duplicate combos keep the first", () => {
   const [lines, log] = collectLog();
   const pairs = sanitizePairs(
     [
-      { id: "swarm", lead: LEAD, worker: WORKER },
+      { lead: LEAD, worker: WORKER },
       "bad",
-      { id: "swarm", lead: "p/other", worker: WORKER },
-      { id: "my-combo", lead: LEAD, worker: WORKER },
+      { lead: LEAD, worker: WORKER },
+      { lead: "p/other", worker: WORKER },
     ],
     { log },
   );
   assert.deepEqual(pairs.map((pair) => [pair.id, pair.lead]), [
-    ["swarm", LEAD],
-    ["my-combo", LEAD],
+    ["kimi-k31+hy4flash", LEAD],
+    ["other+hy4flash", "p/other"],
   ]);
   assert.ok(lines.some((line) => /跳过一条：条目必须是对象/.test(line)));
-  assert.ok(lines.some((line) => /跳过重复 id swarm（首个生效）/.test(line)));
+  assert.ok(lines.some((line) => /跳过重复 id .+（首个生效）/.test(line)));
   assert.deepEqual(sanitizePairs("nope"), [], "a non-array sanitizes to empty");
 });
 
-test("validatePairEntries: strict — one bad row or a duplicate id fails the whole list", () => {
+test("validatePairEntries: strict — one bad row or a duplicate combo id fails the whole list", () => {
   assert.deepEqual(validatePairEntries("nope"), { pairs: [], error: "pairs 必须是数组" });
   const good = validatePairEntries([
-    { id: "swarm", lead: LEAD, worker: WORKER },
-    { id: "my-combo", lead: LEAD, worker: WORKER },
+    { lead: LEAD, worker: WORKER },
+    { lead: "p/other", worker: WORKER },
   ]);
   assert.equal(good.error, "");
-  assert.deepEqual(good.pairs.map((pair) => pair.id), ["swarm", "my-combo"], "lenient about ids — the admission rule is strictSwarmFilter's job");
-  assert.match(validatePairEntries([{ id: "swarm", lead: LEAD, worker: WORKER }, "bad"]).error, /条目必须是对象/);
+  assert.deepEqual(good.pairs.map((pair) => pair.id), ["kimi-k31+hy4flash", "other+hy4flash"]);
+  assert.match(validatePairEntries([{ lead: LEAD, worker: WORKER }, "bad"]).error, /条目必须是对象/);
   assert.match(
     validatePairEntries([
-      { id: "swarm", lead: LEAD, worker: WORKER },
-      { id: "swarm", lead: "p/other", worker: WORKER },
+      { lead: LEAD, worker: WORKER },
+      { lead: LEAD, worker: WORKER },
     ]).error,
-    /重复 id swarm/,
+    /重复 id .+/,
   );
 });
 
 // ---- strictSwarmFilter: the ONE admission rule -----------------------------
 
-test("strictSwarmFilter: a row serves only when its id IS swarm and its workflow agrees", () => {
+test("strictSwarmFilter: every swarm-workflow row is admitted; other workflows are dropped", () => {
   const [lines, log] = collectLog();
   const rows = [
     { id: "advisor", lead: LEAD, worker: WORKER, workflow: "advisor" },
@@ -202,28 +206,24 @@ test("strictSwarmFilter: a row serves only when its id IS swarm and its workflow
     { id: "swarm", lead: LEAD, worker: WORKER }, // workflow defaults to swarm — admitted
   ];
   const kept = strictSwarmFilter(rows, { log });
-  assert.deepEqual(kept.map((pair) => pair.id), ["swarm"], "only swarm survives, first wins");
-  assert.equal(lines.filter((line) => /丢弃组合/.test(line)).length, 4, "advisor, auto, fusion and the custom id are dropped");
-  assert.ok(lines.some((line) => /丢弃组合 auto（0\.26 起只服务 swarm 一个模式/.test(line)));
+  assert.equal(kept.length, 5, "every swarm/default-workflow row survives; only the advisor workflow is dropped");
+  assert.equal(lines.filter((line) => /丢弃组合/.test(line)).length, 1);
+  assert.ok(lines.some((line) => /丢弃组合 advisor（workflow 必须是 swarm）/.test(line)));
 });
 
-test("admission rule: the engine keeps exactly the rows where id === resolveWorkflow(row) === swarm", () => {
-  const rows = [];
-  for (const id of ["swarm", "fusion", "advisor", "auto", "my-combo"]) {
+test("admission rule: strictSwarmFilter admits exactly the swarm-workflow rows; multiple combos coexist", () => {
+  for (const id of ["swarm", "any-combo", "kimi-k3+flash"]) {
     for (const workflow of [undefined, "swarm", "fusion"]) {
-      rows.push({ id, lead: LEAD, worker: WORKER, ...(workflow ? { workflow } : {}) });
+      const row = { id, lead: LEAD, worker: WORKER, ...(workflow ? { workflow } : {}) };
+      const admitted = !workflow || workflow === "swarm";
+      assert.equal(strictSwarmFilter([row]).length === 1, admitted, `${id}/${workflow ?? "(default)"}`);
     }
   }
-  for (const row of rows) {
-    const admitted = WORKFLOWS.includes(row.id) && row.id === resolveWorkflow(row);
-    assert.equal(strictSwarmFilter([row]).length === 1, admitted, `${row.id}/${row.workflow ?? "(default)"}`);
-  }
-  const panelSource = fs.readFileSync(path.join(PLUGIN_DIR, "panel.js"), "utf8");
-  const rowForMode = /function rowForMode\(pairs, mode\) \{([\s\S]*?)\n  \}/.exec(panelSource);
-  assert.ok(rowForMode, "panel.js has rowForMode");
-  assert.match(rowForMode[1], /p\.id !== mode/, "the id must BE the mode");
-  assert.match(rowForMode[1], /"swarm"/, "an absent workflow is swarm");
-  assert.match(rowForMode[1], /wf === mode/, "the workflow must agree with the id");
+  const two = [
+    { id: "a", lead: LEAD, worker: WORKER },
+    { id: "b", lead: "p/other", worker: WORKER },
+  ];
+  assert.deepEqual(strictSwarmFilter(two).map((pair) => pair.id), ["a", "b"], "no one-combo ceiling any more");
 });
 
 // ---- loadPairs: options are the only source of truth ----------------------------
@@ -232,28 +232,27 @@ test("loadPairs: a missing, non-array or empty options.pairs means unconfigured 
   for (const pairs of [undefined, null, "nope", 42, {}]) {
     const [lines, log] = collectLog();
     assert.deepEqual(loadPairs({ pairs, log }), { pairs: [] });
-    assert.deepEqual(lines, ["pairs: options 中没有组合；swarm/swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
+    assert.deepEqual(lines, ["pairs: options 中没有组合；Swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
   }
   const [lines, log] = collectLog();
   assert.deepEqual(loadPairs({ pairs: [], log }), { pairs: [] });
-  assert.deepEqual(lines, ["pairs: options 中没有组合；swarm/swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
+  assert.deepEqual(lines, ["pairs: options 中没有组合；Swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
 });
 
 test("loadPairs: sanitize + strict filter; garbage never throws; disabled rows load but do not serve", () => {
   const [lines, log] = collectLog();
   const { pairs } = loadPairs({
     pairs: [
-      { id: "fusion", lead: LEAD, worker: WORKER },
-      { id: "auto", lead: LEAD, worker: WORKER },
+      { lead: LEAD, worker: WORKER },
+      { lead: "p/other", worker: WORKER },
       null,
-      { id: "swarm", lead: LEAD, worker: WORKER, workflow: "swarm", enabled: false },
+      { lead: "p/disabled", worker: WORKER, workflow: "swarm", enabled: false },
     ],
     log,
   });
-  assert.deepEqual(pairs.map((pair) => pair.id), ["swarm"]);
-  assert.equal(pairs[0].enabled, false, "a disabled row loads (the panel shows it struck-through)");
-  assert.deepEqual(servedPairs(pairs).map((pair) => pair.id), [], "…but only enabled rows serve");
-  assert.ok(lines.some((line) => /丢弃组合 auto/.test(line)));
+  assert.deepEqual(pairs.map((pair) => pair.id), ["kimi-k31+hy4flash", "other+hy4flash", "disabled+hy4flash"]);
+  assert.equal(pairs[2].enabled, false, "a disabled row loads (the panel shows it struck-through)");
+  assert.deepEqual(servedPairs(pairs).map((pair) => pair.id), ["kimi-k31+hy4flash", "other+hy4flash"], "…but only enabled rows serve");
   assert.ok(lines.some((line) => /跳过一条：条目必须是对象/.test(line)));
   assert.deepEqual(loadPairs({ pairs: [null, 42, "x", []] }).pairs, [], "all-garbage loads as unconfigured");
 });
@@ -281,43 +280,48 @@ test("resolveModePair: an exact enabled hit wins, with one swarm/ (or legacy wea
 });
 
 test("resolveModePair: disabled, unconfigured and unknown are three distinct refusals", () => {
-  const disabledRows = [{ id: "swarm", lead: LEAD, worker: WORKER, enabled: false }];
-  const disabled = resolveModePair(disabledRows, "swarm/swarm");
+  const combo = "kimi-k31+hy4flash";
+  const disabledRows = [{ id: combo, lead: LEAD, worker: WORKER, enabled: false }];
+  const disabled = resolveModePair(disabledRows, "swarm/" + combo);
   assert.equal(disabled.pair, null);
   assert.equal(disabled.error.code, MODE_ERROR_CODE);
   assert.equal(disabled.error.modeErrorKind, "disabled");
   assert.equal(
     disabled.error.message,
-    "Swarm 的 swarm 模式已停用（调用 id swarm/swarm）。已配置的调用 id：无。请在 Swarm 面板启用后再试。",
+    `Swarm 组合 ${combo} 已停用（调用 id swarm/${combo}）。已配置的调用 id：无。请在 Swarm 面板启用后再试。`,
   );
 
-  const unconfigured = resolveModePair([], "swarm");
+  const unconfigured = resolveModePair([], "swarm/" + combo);
   assert.equal(unconfigured.error.modeErrorKind, "unconfigured");
-  assert.match(unconfigured.error.message, /swarm 模式还没有配置/);
+  assert.match(unconfigured.error.message, /Swarm 还没有配置任何组合/);
   assert.match(unconfigured.error.message, /已配置的调用 id：无/);
 
-  const unknown = resolveModePair([{ id: "swarm", lead: LEAD, worker: WORKER }], "swarm/auto");
+  const rows = [{ id: combo, lead: LEAD, worker: WORKER }];
+  const unknown = resolveModePair(rows, "swarm/auto");
   assert.equal(unknown.error.modeErrorKind, "unknown", "the retired auto id refuses as unknown");
   assert.equal(
     unknown.error.message,
-    "Swarm 只有 swarm/swarm 一个调用 id，请求里的 id 不是它。已配置的调用 id：swarm。",
+    `Swarm 没有这个调用 id 对应的组合。已配置的调用 id：${combo}。调用 id 由组合的模型短名自动组成（如 swarm/kimi-k3+flash）。`,
   );
+  assert.equal(unknown.error.message.includes("auto"), false, "the raw requested id is never echoed");
   for (const retired of ["weave/fusion", "weave/advisor", "swarm/fusion", "swarm/advisor", "swarm/whatever"]) {
-    const res = resolveModePair([{ id: "swarm", lead: LEAD, worker: WORKER }], retired);
+    const res = resolveModePair(rows, retired);
     assert.equal(res.error.modeErrorKind, "unknown", retired);
     assert.equal(res.error.code, "swarm_mode_not_configured", retired);
   }
 });
 
-test("resolveModePair: the configured list names enabled ids only, 无 when none; non-array input is all-unconfigured", () => {
-  const none = resolveModePair([], "swarm");
+test("resolveModePair: the configured list names enabled ids only, 无 when none; non-array input is unconfigured", () => {
+  const combo = "kimi-k31+hy4flash";
+  const none = resolveModePair([], "swarm/" + combo);
   assert.equal(none.error.modeErrorKind, "unconfigured");
   assert.match(none.error.message, /已配置的调用 id：无。/);
-  const off = resolveModePair([{ id: "swarm", lead: LEAD, worker: WORKER, enabled: false }], "swarm");
+  const off = resolveModePair([{ id: combo, lead: LEAD, worker: WORKER, enabled: false }], "swarm/" + combo);
+  assert.equal(off.error.modeErrorKind, "disabled");
   assert.match(off.error.message, /已配置的调用 id：无。/);
   for (const bad of [undefined, null, "nope"]) {
-    assert.equal(resolveModePair(bad, "swarm").error.modeErrorKind, "unconfigured");
-    assert.equal(resolveModePair(bad, "swarm/whatever").error.modeErrorKind, "unknown");
+    assert.equal(resolveModePair(bad, "swarm/" + combo).error.modeErrorKind, "unconfigured");
+    assert.equal(resolveModePair(bad, "swarm/whatever").error.modeErrorKind, "unconfigured");
   }
   assert.equal(MODE_ERROR_CODE, "swarm_mode_not_configured");
 });

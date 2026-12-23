@@ -18,6 +18,7 @@ import {
   engineCacheKey,
   normalizeWorkflow,
   normalizeWorkflowOptions,
+  pairComboId,
   pairDisplayName,
   resolveVerifierModel,
   resolveWorkflow,
@@ -27,6 +28,7 @@ import {
 
 const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
+const COMBO = pairComboId(LEAD, WORKER);
 
 function tempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-workflow-"));
@@ -59,7 +61,7 @@ test("workflow: default swarm, enum values, invalid falls back with a log", () =
 test("validatePair: swarm is the default shape; workflowOptions validated and emitted", () => {
   const plain = validatePair({ id: "ok", lead: LEAD, worker: WORKER });
   assert.equal(plain.error, undefined);
-  assert.deepEqual(plain.pair, { id: "ok", name: "Swarm · kimi-k31+hy4flash", lead: LEAD, worker: WORKER });
+  assert.deepEqual(plain.pair, { id: COMBO, name: "Swarm · kimi-k31+hy4flash", lead: LEAD, worker: WORKER });
   assert.equal("workflow" in plain.pair, false, "the default workflow is never written");
   assert.equal("workflowOptions" in plain.pair, false);
 
@@ -68,7 +70,7 @@ test("validatePair: swarm is the default shape; workflowOptions validated and em
   assert.deepEqual(swarm.pair.workflowOptions, { maxWorkers: 4, verifierModel: "dumate/kimi-k31" });
 
   const invalid = validatePair({ id: "bad", lead: LEAD, worker: WORKER, workflow: "swarm2" });
-  assert.match(invalid.error, /bad: workflow 必须是 swarm/);
+  assert.match(invalid.error, /workflow 必须是 swarm/);
   const empty = validatePair({ id: "ok", lead: LEAD, worker: WORKER, workflow: "  " });
   assert.equal(empty.error, undefined);
   assert.equal("workflow" in empty.pair, false);
@@ -281,7 +283,7 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel for t
     },
     {
       pairs: [
-        { id: "swarm", lead: LEAD, worker: WORKER, workflowOptions: { maxWorkers: 2, verifierModel: "dumate/verifier" } },
+        { lead: LEAD, worker: WORKER, workflowOptions: { maxWorkers: 2, verifierModel: "dumate/verifier" } },
       ],
     },
   );
@@ -291,14 +293,14 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel for t
   const config = {};
   await plugin.config(config);
   const models = config.provider.swarm.models;
-  assert.deepEqual(Object.keys(models), ["swarm"]);
-  assert.equal(models.swarm.name, "Swarm · kimi-k31+hy4flash");
+  assert.deepEqual(Object.keys(models), [COMBO]);
+  assert.equal(models[COMBO].name, "Swarm · kimi-k31+hy4flash");
 
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const res = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: COMBO, stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(res.status, 200);
   assert.equal(captured.length, 1, "one engine build for the single mode");

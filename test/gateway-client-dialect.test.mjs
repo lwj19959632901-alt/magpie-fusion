@@ -670,14 +670,14 @@ test("plugin surface: an openai request round-trips chat.completion through prov
       modelsCatalogFile: path.join(dir, "models.js"),
       createEngine: (options) => createSwarmEngine({ ...options, store: memoryStore(), callLlm: llm }),
     },
-    { pairs: [{ id: "swarm", lead: "x/a", worker: "x/w", workflow: "swarm" }] },
+    { pairs: [{ lead: "x/a", worker: "x/w", workflow: "swarm" }] },
   );
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const res = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-swarm-session": "oa-surf-1", "x-swarm-client": "acme-ide" },
     body: JSON.stringify({
-      model: "swarm",
+      model: "a+w",
       stream: false,
       max_completion_tokens: 64,
       user: "tenant-42",
@@ -697,7 +697,7 @@ test("plugin surface: an openai request round-trips chat.completion through prov
   const res2 = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "anthropic-surf-1" },
-    body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "a+w", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   const body2 = await res2.json();
   assert.equal(body2.type, "message", "anthropic requests keep the anthropic shape through the same code path");

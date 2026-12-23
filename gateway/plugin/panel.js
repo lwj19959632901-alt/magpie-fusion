@@ -75,6 +75,25 @@
     var i = id.indexOf("/");
     return i >= 0 ? id.slice(0, i) : "";
   }
+  /** 0.28.0: the call id is derived from the model combination (same short
+   *  names and slug rule as pairs.mjs pairComboId). */
+  function slug(t) {
+    return String(t || "")
+      .replace(/[^A-Za-z0-9._+-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+  }
+  function comboOf(lead, worker) {
+    var l = slug(short(lead));
+    var w = slug(short(worker));
+    if (!l) return "";
+    return w && w !== l ? l + "+" + w : l;
+  }
+  function callIdOf(lead, worker) {
+    return "swarm/" + (comboOf(lead, worker) || "…");
+  }
+  function callIdOfSlot(s) {
+    return callIdOf(s && s.lead, s ? effWorker(s) : "");
+  }
   function fmtCtx(n) {
     if (!n) return "200K";
     if (n >= 1e6) return (n % 1e6 === 0 ? String(n / 1e6) : (n / 1e6).toFixed(1)) + "M";
@@ -152,21 +171,22 @@
    *  (follow is stored as worker === lead and read back as 〃). */
   function pairFor(mode, s) {
     if (!s.lead || s.cleared) return null;
-    var p = { id: mode, lead: s.lead, worker: s.worker || s.lead, workflow: mode };
+    var p = { lead: s.lead, worker: s.worker || s.lead, workflow: mode };
     var o = { maxWorkers: s.options.maxWorkers };
     if (s.options.verifierModel) o.verifierModel = s.options.verifierModel;
     if (Object.keys(o).length) p.workflowOptions = o;
     if (!s.enabled) p.enabled = false;
     return p;
   }
-  /** The one admission rule the panel and the engine (pairs.mjs) share: the
-   *  id IS the mode ("swarm") and its workflow (swarm when absent) agrees. */
+  /** 0.28.0: the call id is derived from the models, so a stored row carries
+   *  no fixed id — the panel and the engine both match rows by workflow. */
+  function workflowOf(p) {
+    if (!p || typeof p !== "object") return "";
+    return typeof p.workflow === "string" && p.workflow.trim() ? p.workflow.trim() : "swarm";
+  }
   function rowForMode(pairs, mode) {
     for (var i = 0; i < pairs.length; i += 1) {
-      var p = pairs[i];
-      if (!p || p.id !== mode) continue;
-      var wf = typeof p.workflow === "string" && p.workflow.trim() ? p.workflow.trim() : "swarm";
-      if (wf === mode) return p;
+      if (workflowOf(pairs[i]) === mode) return pairs[i];
     }
     return null;
   }
@@ -237,15 +257,15 @@
         return {
           kind: "must",
           head: "调用 id 刚注册",
-          text: "swarm/" + mode + " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。",
+          text: callIdOfSlot(after) + " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。",
         };
       }
       return {
         kind: "must",
         head: after.lead ? "调用 id 已停用" : "调用 id 已移除",
         text: after.lead
-          ? "swarm/" + mode + " 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。"
-          : "swarm/" + mode + " 的配置已删除。模型列表会自动更新；在那之前调用会收到明确的报错。",
+          ? callIdOfSlot(after) + " 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。"
+          : callIdOfSlot(before) + " 的配置已删除。模型列表会自动更新；在那之前调用会收到明确的报错。",
       };
     }
     if (!ra) return null;
@@ -622,18 +642,19 @@
     var cls = [];
     if ((d.lead || saved[mode].lead) && (!d.enabled || d.cleared) && k !== "st") cls.push("off");
     if (k === "id") {
-      setBox(cell, cls.join(" "), mode + "|id|" + (copied[mode] ? "1" : "0") + "|" + cls.join(","), function (box) {
+      var idText = callIdOf(d.lead, effWorker(d));
+      setBox(cell, cls.join(" "), mode + "|id|" + idText + "|" + (copied[mode] ? "1" : "0") + "|" + cls.join(","), function (box) {
         var b = el("button", "cid");
         b.type = "button";
         b.setAttribute("data-act", "copy");
         b.setAttribute("data-mode", mode);
-        b.setAttribute("data-copy", "swarm/" + mode);
+        b.setAttribute("data-copy", idText);
         b.setAttribute("data-fk", "copy-" + mode);
-        b.setAttribute("aria-label", "复制调用 id swarm/" + mode);
+        b.setAttribute("aria-label", "复制调用 id " + idText);
         var t = el("span", "t");
         t.appendChild(document.createTextNode("swarm/"));
         t.appendChild(document.createElement("wbr"));
-        t.appendChild(document.createTextNode(mode));
+        t.appendChild(document.createTextNode(idText.slice("swarm/".length)));
         b.appendChild(t);
         if (copied[mode]) {
           var ok = el("span", "ok", "已复制");
@@ -1059,12 +1080,19 @@
       try {
         current = (await api.options.get()) || {};
         fresh = Array.isArray(current.pairs) ? current.pairs : [];
-        // The other two columns ride along at their freshest known values:
-        // the just-re-read options first, the local loaded row otherwise.
-        // Draft edits of other columns are NOT written out by this apply.
-        var pairs = MODES.map(function (m) {
-          return m.id === mode ? written : rowForMode(fresh, m.id) || loaded[m.id] || null;
-        }).filter(Boolean);
+        // 0.28.0: the panel edits ONE combo (the first swarm row); every other
+        // row in the freshly-read options rides along untouched.
+        var mine = -1;
+        for (var fi = 0; fi < fresh.length; fi += 1) {
+          if (workflowOf(fresh[fi]) === mode) {
+            mine = fi;
+            break;
+          }
+        }
+        var others = fresh.filter(function (_p, idx) {
+          return idx !== mine;
+        });
+        var pairs = (written ? [written] : []).concat(others);
         if (pairs.length === 0) {
           // An empty table IS "unconfigured": the panel never saves one.
           phase[mode] = "";
@@ -1125,7 +1153,8 @@
     });
   }
   function copyId(mode) {
-    var id = "swarm/" + mode;
+    var d = draft[mode];
+    var id = callIdOf(d.lead, effWorker(d));
     var s = saved[mode];
     var copiedOk = false;
     if (api && typeof api.copy === "function") {
@@ -1140,7 +1169,7 @@
       copied[mode] = true;
       // An id the client cannot call yet: say so, but keep the copy.
       if (!s.lead || !s.enabled) {
-        statusLine("swarm/" + mode + " 还没上线（" + (s.lead ? "已停用" : "未配置") + "）：已复制，但客户端里还调不到它。");
+        statusLine(id + " 还没上线（" + (s.lead ? "已停用" : "未配置") + "）：已复制，但客户端里还调不到它。");
       }
       paint();
       clearTimeout(copyTimers[mode]);
@@ -1166,9 +1195,9 @@
       selected = false;
     }
     if (selected) {
-      statusLine("无法写入剪贴板，已选中 swarm/" + mode + "，按 Ctrl+C（Mac 为 ⌘C）复制");
+      statusLine("无法写入剪贴板，已选中 " + id + "，按 Ctrl+C（Mac 为 ⌘C）复制");
     } else {
-      statusLine("无法自动复制 swarm/" + mode + "，请手动选中复制");
+      statusLine("无法自动复制 " + id + "，请手动选中复制");
     }
   }
 

@@ -78,7 +78,7 @@ test("contract: an unknown id refuses in every dialect and never echoes the raw 
   const refusals = await refuseInAllDialects(fetch, rawId);
   for (const [dialect, refusal] of Object.entries(refusals)) {
     const message = assertContract(refusal, dialect);
-    assert.match(message, /不是它/, dialect);
+    assert.match(message, /没有这个调用 id 对应的组合/, dialect);
     assert.equal(message.includes(rawId), false, `${dialect}: the raw requested id is never echoed`);
     assert.equal(JSON.stringify(refusal.body).includes(rawId), false, `${dialect}: nowhere in the body either`);
   }
@@ -92,16 +92,16 @@ test("contract: an unconfigured mode and a disabled mode refuse in every dialect
   const unconfigured = await refuseInAllDialects(empty.fetch, "swarm");
   for (const [dialect, refusal] of Object.entries(unconfigured)) {
     const message = assertContract(refusal, dialect);
-    assert.match(message, /swarm 模式还没有配置（调用 id swarm\/swarm）/, dialect);
+    assert.match(message, /Swarm 还没有配置任何组合/, dialect);
     assert.match(message, /已配置的调用 id：无/, dialect);
     assert.match(message, /旧 pairs\.json 与旧选项键不再读取/, dialect);
   }
 
   const { fetch } = await makePlugin(t, DISABLED_PAIRS);
-  const disabled = await refuseInAllDialects(fetch, "swarm");
+  const disabled = await refuseInAllDialects(fetch, "swarm/b+w");
   for (const [dialect, refusal] of Object.entries(disabled)) {
     const message = assertContract(refusal, dialect);
-    assert.match(message, /swarm 模式已停用（调用 id swarm\/swarm）/, dialect);
+    assert.match(message, /Swarm 组合 b\+w 已停用（调用 id swarm\/b\+w）/, dialect);
     assert.match(message, /已配置的调用 id：无/, dialect);
   }
 });
@@ -166,7 +166,7 @@ test("word-list guard: no refusal body variant matches Magpie's failover/bench w
   const variants = {
     unknown: await refuseInAllDialects(disabledPlugin.fetch, "voyager-7"),
     unconfigured: await refuseInAllDialects(emptyPlugin.fetch, "swarm"),
-    disabled: await refuseInAllDialects(disabledPlugin.fetch, "swarm"),
+    disabled: await refuseInAllDialects(disabledPlugin.fetch, "swarm/b+w"),
   };
 
   const lists = MAGPIE_WORD_LISTS.map(([name, source, pattern]) => ({

@@ -185,13 +185,14 @@ async function cacheKeyPlugin(t, { pairs, catalog }) {
 const snapshotWith = (entries) =>
   `window.MAGPIE_SWARM_MODELS = ${JSON.stringify(entries.map(([id, input]) => ({ id, provider: id.split("/")[0], model: id.split("/")[1], name: id, context: 200_000, output: 8_192, input })))};\n`;
 
-const KEYED_PAIRS = [{ id: "swarm", lead: "x/text-lead", worker: "x/vision-worker" }];
+const KEYED_ID = "text-lead+vision-worker";
+const KEYED_PAIRS = [{ lead: "x/text-lead", worker: "x/vision-worker" }];
 
 test("(h) engineCacheKey: a pairs edit that leaves swarm's row alone never retires the engine", async (t) => {
   const catalog = snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text", "image"]]]);
   const { plugin, builds, ask, editPairs } = await cacheKeyPlugin(t, { pairs: KEYED_PAIRS, catalog });
 
-  assert.equal((await ask("key-h-1", "swarm")).status, 200);
+  assert.equal((await ask("key-h-1", KEYED_ID)).status, 200);
   assert.equal(builds.length, 1, "the first request builds swarm's engine");
   assert.deepEqual(
     builds[0],
@@ -199,14 +200,14 @@ test("(h) engineCacheKey: a pairs edit that leaves swarm's row alone never retir
     "the tool ceilings reach the coordinator config (no imageForward since 0.26.1; no lead step/cooldown since 0.26.2)",
   );
 
-  // A pairs edit that leaves swarm's lead/worker alone: an extra hand-edited
-  // row the admission rule drops.
+  // A pairs edit that leaves this combo alone: an extra combo row (its own
+  // derived id) the engine map never touches.
   await editPairs([...KEYED_PAIRS, { id: "extra", lead: "x/text-lead", worker: "x/text-lead" }]);
-  assert.equal((await ask("key-h-2", "swarm")).status, 200);
+  assert.equal((await ask("key-h-2", KEYED_ID)).status, 200);
   assert.equal(builds.length, 1, "no rebuild: the effective key did not change");
 
   await plugin.config({});
-  assert.equal((await ask("key-h-4", "swarm")).status, 200);
+  assert.equal((await ask("key-h-4", KEYED_ID)).status, 200);
   assert.equal(builds.length, 1, "config() must not retire it either");
 
   await plugin.dispose();
@@ -215,17 +216,17 @@ test("(h) engineCacheKey: a pairs edit that leaves swarm's row alone never retir
 test("(h) engineCacheKey: a catalog modality flip no longer rebuilds the engine (no forwarding flag since 0.26.1)", async (t) => {
   const { plugin, builds, ask, catalogFile } = await cacheKeyPlugin(t, { pairs: KEYED_PAIRS, catalog: null });
 
-  assert.equal((await ask("key-h-flip-1", "swarm")).status, 200);
+  assert.equal((await ask("key-h-flip-1", KEYED_ID)).status, 200);
   assert.equal(builds.length, 1);
 
   // The flip changes the DECLARED modalities (provider.models) but not the
   // engine: Swarm behavior never depended on the worker's modality, and the
   // forwarding flag is gone from the cache key.
   fs.writeFileSync(catalogFile, snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text", "image"]]]), "utf8");
-  assert.equal((await ask("key-h-flip-2", "swarm")).status, 200);
+  assert.equal((await ask("key-h-flip-2", KEYED_ID)).status, 200);
   assert.equal(builds.length, 1, "the catalog flip does not rebuild the engine");
 
-  assert.equal((await ask("key-h-flip-3", "swarm")).status, 200);
+  assert.equal((await ask("key-h-flip-3", KEYED_ID)).status, 200);
   assert.equal(builds.length, 1);
 
   await plugin.dispose();
@@ -235,7 +236,6 @@ test("(i) the 0.22 strategy fields are ignored: the coordinator config carries t
   const { plugin, builds, ask } = await cacheKeyPlugin(t, {
     pairs: [
       {
-        id: "swarm",
         lead: "x/text-lead",
         worker: "x/vision-worker",
         leadContextBudgetBytes: 0,
@@ -248,7 +248,7 @@ test("(i) the 0.22 strategy fields are ignored: the coordinator config carries t
     ],
     catalog: null,
   });
-  assert.equal((await ask("aging-config-1", "swarm")).status, 200);
+  assert.equal((await ask("aging-config-1", KEYED_ID)).status, 200);
   assert.equal(builds.length, 1);
   assert.deepEqual(
     builds[0],

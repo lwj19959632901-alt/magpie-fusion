@@ -1,4 +1,5 @@
-// gateway/plugin/pairs.mjs — the single Swarm mode, one Coordinator+Worker combo.
+// gateway/plugin/pairs.mjs — Swarm combos: each Coordinator+Worker combination
+// is its own call id.
 //
 // Apache-2.0. Original to this repository.
 //
@@ -11,18 +12,23 @@
 // are all GONE — none of them is read, written or fallen back to (verified at
 // the break: no user configuration needed preserving).
 //
-// Swarm serves exactly one call id — swarm/swarm — and the model id IS the
-// workflow name (users cannot edit ids). Only a mode that is both configured
-// (has a lead) and enabled is registered with Magpie and served; a request for
-// an unconfigured, disabled or unknown id gets an explicit error, never a
-// fallback to another combo (see resolveModePair).
+// 0.28.0: a combo's call id IS its model combination — `swarm/kimi-k3+flash`
+// (the same short names the display name "Swarm · kimi-k3+flash" uses; a
+// lone lead when both roles are the same model). Several combos can be
+// configured at once in options.pairs and each gets its own call id, so
+// `swarm/<lead>+<worker>` tells you which models answer. A raw `id` field
+// in an options row is ignored (the id is always derived from lead/worker).
+// Only a combo that is both configured (has a lead) and enabled is
+// registered with Magpie and served; a request for an unconfigured, disabled
+// or unknown id gets an explicit error, never a fallback to another combo
+// (see resolveModePair).
 //
 // The engine and the panel share ONE admission rule (strictSwarmFilter):
-// a row serves only when its id IS its workflow (swarm, the workflow
-// defaulting to swarm when absent). A hand-edited options.pairs row
-// like { id: "auto", ... } is dropped with one log line here and is simply
-// not shown by the panel — it can never be renamed into service behind the
-// panel's back.
+// a row serves only when its workflow is swarm (the workflow defaulting to
+// swarm when absent); every validated swarm row is admitted, deduplicated by
+// its derived id (first wins). A hand-edited options.pairs row with another
+// workflow is dropped with one log line here and is simply not shown by the
+// panel — it can never be renamed into service behind the panel's back.
 //
 // Pair fields (0.23.0): id, lead, worker, enabled, workflow, workflowOptions.
 // The per-pair strategy overrides of 0.22 (leadFallbacks, leadTimeoutMs,
@@ -66,10 +72,11 @@ export function swarmDataDir(home) {
 }
 
 /**
- * Lenient id shape for reading option rows. Writes from the panel are
- * stricter: the id must equal its workflow name.
+ * Shape of a derived call-id suffix (0.28.0: the model combination). `+`
+ * joins the two short names; the pattern also admits the historical plain
+ * ids, so it stays a superset of what the panel can write.
  */
-export const PAIR_ID_PATTERN = /^[A-Za-z0-9._-]{1,40}$/;
+export const PAIR_ID_PATTERN = /^[A-Za-z0-9._+-]{1,64}$/;
 export const SWARM_PROVIDER_SEGMENT = "swarm";
 /** 0.21-0.26 provider id; still refused as a self-route so old configs cannot loop. */
 export const LEGACY_WEAVE_PROVIDER_SEGMENT = "weave";
@@ -437,31 +444,33 @@ export function resolveInputModalities(pair, { catalog } = {}) {
 }
 
 /**
- * Validate one raw pair entry (0.23.0 field set: id/lead/worker/workflow/
- * workflowOptions/enabled). lead and worker must be routable model refs:
+ * Validate one raw pair entry (fields: lead, worker, workflow,
+ * workflowOptions, enabled). lead and worker must be routable model refs:
  * provider/model, a routing-group ref, or a bare group name/id (an empty or
- * malformed slash id would crash engine construction). Strategy fields from
- * 0.22 (leadFallbacks, timeouts, budgets, tool ceilings, clientLabel,
- * contextLimit/outputLimit) are no longer pair fields: they are ignored here
- * and never carried into the normalized output. The display name is always
- * computed from the mode and the two models. Returns { pair } on success or
- * { error } with a human-readable reason.
+ * malformed slash id would crash engine construction). 0.28.0: the call id
+ * is DERIVED from the model combination (pairComboId) — a raw `id` field on
+ * an options row is ignored. The display name is always computed from the
+ * mode and the two models. Strategy fields from 0.22 (leadFallbacks,
+ * timeouts, budgets, tool ceilings, clientLabel, contextLimit/outputLimit)
+ * are no longer pair fields: they are ignored here and never carried into
+ * the normalized output. Returns { pair } on success or { error } with a
+ * human-readable reason.
  */
 export function validatePair(raw, { log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: "条目必须是对象" };
-  const id = typeof raw.id === "string" ? raw.id.trim() : "";
-  if (!PAIR_ID_PATTERN.test(id)) {
-    return { error: `id 不合法（${JSON.stringify(raw.id ?? null)}），只允许 1-40 个 [A-Za-z0-9._-]` };
-  }
   const lead = typeof raw.lead === "string" ? raw.lead.trim() : "";
   const worker = typeof raw.worker === "string" ? raw.worker.trim() : "";
-  if (!lead) return { error: `${id}: lead 必须是非空模型 id` };
-  if (!worker) return { error: `${id}: worker 必须是非空模型 id` };
-  if (!isRoutableModelId(lead)) return { error: `${id}: lead ${lead} 不是 provider/model 或路由组名形式（如 dumate/kimi-k31、opus-anywhere）` };
-  if (!isRoutableModelId(worker)) return { error: `${id}: worker ${worker} 不是 provider/model 或路由组名形式（如 workbuddy/hy4flash、opus-anywhere）` };
+  if (!lead) return { error: "lead 必须是非空模型 id" };
+  if (!worker) return { error: `${lead} 的 worker 必须是非空模型 id` };
+  if (!isRoutableModelId(lead)) return { error: `lead ${lead} 不是 provider/model 或路由组名形式（如 dumate/kimi-k31、opus-anywhere）` };
+  if (!isRoutableModelId(worker)) return { error: `worker ${worker} 不是 provider/model 或路由组名形式（如 workbuddy/hy4flash、opus-anywhere）` };
   if (isSwarmSelfRef(lead) || isSwarmSelfRef(worker)) {
-    return { error: `${id}: lead/worker 不能指向 swarm 自身` };
+    return { error: `${lead}+${worker}: lead/worker 不能指向 swarm 自身` };
+  }
+  const id = pairComboId(lead, worker);
+  if (!PAIR_ID_PATTERN.test(id)) {
+    return { error: `模型组合 ${JSON.stringify(id)} 不能作为调用 id（只允许 1-64 个 [A-Za-z0-9._+-]）` };
   }
   let workflow = DEFAULT_WORKFLOW;
   if (raw.workflow !== undefined && raw.workflow !== null && !(typeof raw.workflow === "string" && raw.workflow.trim() === "")) {
@@ -549,26 +558,25 @@ export function validatePairEntries(rawList, { log } = {}) {
 }
 
 /**
- * The ONE admission rule engine and panel share: a row serves only when its
- * id IS its workflow — id === "swarm" and the workflow (defaulting to swarm
- * when absent) equals the id. Every other validated row (a legacy fusion or
- * advisor id, an id naming another mode than its workflow, any custom id) is
- * dropped with one log line; a hand-edited options.pairs can never be renamed
- * into service behind the panel's back. Entries must already have passed
- * validatePair (sanitizePairs), which also deduplicates ids (first wins).
+ * The ONE admission rule engine and panel share (0.28.0): every validated
+ * row whose workflow is swarm is served — any number of combos can coexist,
+ * each identified by its derived call id (pairComboId). A row with another
+ * workflow is dropped with one log line; entries must already have passed
+ * validatePair (sanitizePairs), which also deduplicates derived ids (first
+ * wins).
  */
 export function strictSwarmFilter(entries, { log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
-  const kept = new Map();
+  const kept = [];
   for (const pair of Array.isArray(entries) ? entries : []) {
-    const workflow = resolveWorkflow(pair);
-    if (!WORKFLOWS.includes(pair.id) || pair.id !== workflow) {
-      emit(`pairs: 丢弃组合 ${pair.id}（0.26 起只服务 swarm 一个模式：id 必须是 swarm 且等于它的 workflow）`);
+    const raw = typeof pair?.workflow === "string" ? pair.workflow.trim() : "";
+    if (raw && !WORKFLOWS.includes(raw)) {
+      emit(`pairs: 丢弃组合 ${pair.id}（workflow 必须是 swarm）`);
       continue;
     }
-    kept.set(pair.id, pair);
+    kept.push(pair);
   }
-  return WORKFLOWS.filter((mode) => kept.has(mode)).map((mode) => kept.get(mode));
+  return kept;
 }
 
 /** The pair's enabled state: absent means enabled (only `false` is written). */
@@ -597,13 +605,13 @@ export function servedPairs(pairs) {
 export function loadPairs({ pairs, log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   if (!Array.isArray(pairs)) {
-    emit("pairs: options 中没有组合；swarm/swarm 未配置（0.23 起旧 pairs.json 不再读取）");
+    emit("pairs: options 中没有组合；Swarm 未配置（0.23 起旧 pairs.json 不再读取）");
     return { pairs: [] };
   }
   const sanitized = sanitizePairs(pairs, { log: emit });
   const filtered = strictSwarmFilter(sanitized, { log: emit });
   if (filtered.length === 0 && sanitized.length === 0 && pairs.length === 0) {
-    emit("pairs: options 中没有组合；swarm/swarm 未配置（0.23 起旧 pairs.json 不再读取）");
+    emit("pairs: options 中没有组合；Swarm 未配置（0.23 起旧 pairs.json 不再读取）");
   }
   return { pairs: filtered };
 }
@@ -619,16 +627,34 @@ export function resolveLeadRoutes(pair) {
   return ownLead ? [ownLead] : [];
 }
 
+/** Sanitized short name for a call id: invalid characters collapse to "-". */
+function comboSlugPart(modelId) {
+  return pairShortName(modelId)
+    .replace(/[^A-Za-z0-9._+-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * The call-id suffix for one model combination (0.28.0): the same short
+ * names the display name uses — "kimi-k3+flash", or just the lead's short
+ * name when both roles are the same model. The id is derived, never stored.
+ */
+export function pairComboId(lead, worker) {
+  const leadName = comboSlugPart(lead);
+  const workerName = comboSlugPart(worker);
+  if (!leadName) return "";
+  return workerName && workerName !== leadName ? `${leadName}+${workerName}` : leadName;
+}
+
 /**
  * The display name both roles: "Swarm · k3+hy4flash". When both roles are the
  * same model the second part adds nothing, so it collapses to "Swarm · k3".
  */
 export function pairDisplayName(lead, worker, workflow = DEFAULT_WORKFLOW) {
-  const leadName = pairShortName(lead);
-  const workerName = pairShortName(worker);
-  if (!leadName) return "";
+  const combo = pairComboId(lead, worker);
+  if (!combo) return "";
   const prefix = WORKFLOW_DISPLAY_NAMES[WORKFLOWS.includes(workflow) ? workflow : DEFAULT_WORKFLOW];
-  return workerName && workerName !== leadName ? `${prefix} · ${leadName}+${workerName}` : `${prefix} · ${leadName}`;
+  return `${prefix} · ${combo}`;
 }
 
 /** The pair's effective lead fuse: the constant 180 s default (0.23.0). */
@@ -698,9 +724,11 @@ function modeError(kind, message) {
 
 /**
  * The pair for a requested call id — ENABLED pairs only, no fallback to
- * another combo (0.22.0). resolution: an exact enabled hit wins; otherwise the
- * refusal is `unknown` (not one of the three mode ids), `disabled` (the mode's
- * row exists with enabled:false) or `unconfigured` (a mode id with no row).
+ * another combo (0.22.0). 0.28.0: the id is the combo's derived suffix
+ * (pairComboId), e.g. `kimi-k3+flash` for call id `swarm/kimi-k3+flash`.
+ * resolution: an exact enabled hit wins; otherwise the refusal is `disabled`
+ * (the row exists with enabled:false), `unconfigured` (no pairs configured at
+ * all) or `unknown` (a call id that is not a configured combo).
  * Returns { pair, error: null } on a hit, else { pair: null, error }.
  */
 export function resolveModePair(pairs, requestedId) {
@@ -710,22 +738,23 @@ export function resolveModePair(pairs, requestedId) {
   const enabled = servedPairs(pairs);
   const hit = enabled.find((pair) => pair.id === wanted);
   if (hit) return { pair: hit, error: null };
-  if (WORKFLOWS.includes(wanted)) {
-    const row = (Array.isArray(pairs) ? pairs : []).find((pair) => pair && pair.id === wanted);
-    if (row) {
-      return {
-        pair: null,
-        error: modeError(
-          "disabled",
-          `Swarm 的 ${wanted} 模式已停用（调用 id swarm/${wanted}）。已配置的调用 id：${configured}。请在 Swarm 面板启用后再试。`,
-        ),
-      };
-    }
+  const list = Array.isArray(pairs) ? pairs : [];
+  const row = list.find((pair) => pair && pair.id === wanted);
+  if (row) {
+    return {
+      pair: null,
+      error: modeError(
+        "disabled",
+        `Swarm 组合 ${wanted} 已停用（调用 id swarm/${wanted}）。已配置的调用 id：${configured}。请在 Swarm 面板启用后再试。`,
+      ),
+    };
+  }
+  if (list.length === 0) {
     return {
       pair: null,
       error: modeError(
         "unconfigured",
-        `Swarm 的 ${wanted} 模式还没有配置（调用 id swarm/${wanted}）。已配置的调用 id：${configured}。请在 Swarm 面板配置后再试；0.23 起配置只保存在 Magpie 的 Swarm 插件选项里，旧 pairs.json 与旧选项键不再读取。`,
+        `Swarm 还没有配置任何组合。已配置的调用 id：${configured}。请在 Swarm 面板配置后再试；0.23 起配置只保存在 Magpie 的 Swarm 插件选项里，旧 pairs.json 与旧选项键不再读取。`,
       ),
     };
   }
@@ -733,7 +762,7 @@ export function resolveModePair(pairs, requestedId) {
     pair: null,
     error: modeError(
       "unknown",
-      `Swarm 只有 swarm/swarm 一个调用 id，请求里的 id 不是它。已配置的调用 id：${configured}。`,
+      `Swarm 没有这个调用 id 对应的组合。已配置的调用 id：${configured}。调用 id 由组合的模型短名自动组成（如 swarm/kimi-k3+flash）。`,
     ),
   };
 }
