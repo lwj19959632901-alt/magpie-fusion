@@ -151,7 +151,7 @@ test("respond(stream:true) surfaces a pre-stream LLM failure as a JSON error Res
     assert.match(response.headers.get("content-type"), /application\/json/);
     const body = await response.json();
     assert.equal(body.type, "error");
-    assert.match(body.error.message, /Fusion lead 调用失败.*upstream refused/);
+    assert.match(body.error.message, /Swarm coordinator 调用失败.*upstream refused/);
   } finally {
     engine.close();
   }
@@ -184,8 +184,10 @@ test("an orphaned tool_result degrades into a fresh turn instead of refusing the
     // The recovery hint rides the Lead path: appended AFTER the orphaned
     // tool_result inside the last surviving user message.
     const request = llm.calls[0];
-    const lastUser = request.messages[request.messages.length - 1];
-    assert.equal(lastUser.role, "user");
+    // request.messages is the live session array: later assistant appends
+    // mutate it, so pick the last USER message rather than the tail.
+    const lastUser = [...request.messages].reverse().find((message) => message.role === "user");
+    assert.ok(lastUser, "a user message reaches the coordinator");
     const toolResultIndex = lastUser.content.findIndex((block) => block.type === "tool_result");
     const hintIndex = lastUser.content.findIndex((block) => block.type === "text" && /上一回合的执行状态已丢失/.test(block.text ?? ""));
     assert.ok(toolResultIndex >= 0, "the orphaned tool_result survives into the Lead history");
@@ -256,56 +258,6 @@ test("a partial tool_result batch still refuses with the waiting 400", async () 
     engine.close();
   }
 });
-
-test("mixed-owner tool_result ids degrade like other orphans and drop the residual pending", async () => {
-  const lines = [];
-  const llm = textLlm("混属降级");
-  const engine = engineWith(llm, { log: (line) => lines.push(line) });
-  try {
-    // One lead-owned and one worker-owned id: classify reports unknown with
-    // reason mixed-owners, which degrades through the same fresh-turn tail.
-    const bridge = engine.coordinator.bridge;
-    bridge.register({ id: "toolu_mix_lead", owner: "lead", sessionKey: "mixed-1", name: "Read" });
-    bridge.register({ id: "toolu_mix_worker", owner: "worker", sessionKey: "mixed-1", name: "Glob" });
-    const response = await engine.respond({
-      body: {
-        model: "auto",
-        stream: false,
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "tool_result", tool_use_id: "toolu_mix_lead", content: "x" },
-              { type: "tool_result", tool_use_id: "toolu_mix_worker", content: "y" },
-            ],
-          },
-        ],
-      },
-      sessionKey: "mixed-1",
-    });
-    assert.equal(response.status, 200);
-    const message = await response.json();
-    assert.deepEqual(message.content, [{ type: "text", text: "混属降级" }]);
-    const degrade = lines.find((line) => /orphaned tool_result/.test(line));
-    assert.ok(degrade, "the degrade logs the mixed batch");
-    assert.match(degrade, /\(mixed-owners\)/);
-    // The fresh-turn tail's abortSession dropped the residual pending entries.
-    assert.equal(bridge.forSession("mixed-1").length, 0);
-    // The recovery hint lands after BOTH tool_result blocks of that message.
-    const request = llm.calls[0];
-    const lastUser = request.messages[request.messages.length - 1];
-    assert.deepEqual(
-      lastUser.content.map((block) => block.type),
-      ["tool_result", "tool_result", "text"],
-      "the hint is appended after the surviving tool_result blocks",
-    );
-    assert.match(lastUser.content[2].text, /上一回合的执行状态已丢失/);
-  } finally {
-    engine.close();
-  }
-});
-
-// ---- 🔴 self-loop sentinel ------------------------------------------------
 
 test("self-loop: leadModel weave/auto is refused at construction", () => {
   assert.throws(

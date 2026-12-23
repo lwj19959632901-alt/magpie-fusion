@@ -1,24 +1,20 @@
-// gateway/coordinator.mjs tool-face alias test: gateway-internal fusion tools
-// must be excluded from the Lead/Worker faces under BOTH names a client can send —
-// the bare tool name and the MCP alias (mcp__<server>__<name>). An exact-name
-// check alone leaks an aliased fusion tool into the
-// faces and shadows the gateway's own delegation flow (E17 v4 §i). Also covers
-// the pair ceilings (leadTools §j / workerTools §k): they only REMOVE client
-// tools — writes stay out of the Lead face, and fusion internals stay out of
-// both whatever the ceiling lists.
+// gateway/tool-face.mjs tool-face alias test: gateway-internal fusion tools
+// (the wire names stay fusion_*) must be excluded from the Lead/Worker faces
+// under BOTH names a client can send — the bare tool name and the MCP alias
+// (mcp__<server>__<name>). Also covers the pair ceilings (leadTools /
+// workerTools): they only REMOVE client tools — writes stay out of the Lead
+// face, and the internal names stay out of both whatever the ceiling lists.
 import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  VERIFICATION_TOOL_DEFINITION,
   isGatewayInternalTool,
   isShellTool,
   isWriteTool,
   leadToolsFor,
-  verifierFace,
-  verifierToolsFor,
   workerToolsFor,
-} from "../gateway/coordinator.mjs";
+} from "../gateway/tool-face.mjs";
+import { verifierToolsFor } from "../gateway/swarm.mjs";
 
 const MIXED_TOOLS = [
   { name: "fusion_delegate", description: "bare internal name", input_schema: { type: "object", properties: {} } },
@@ -214,22 +210,6 @@ test("verifierToolsFor: shell-only client face, intersected with workerTools cei
   const [bash] = verifierToolsFor(CLIENT, ["Bash"]);
   assert.equal(bash.description, "run bash");
   assert.deepEqual(bash.input_schema, { type: "object", properties: {} });
-});
-
-test("verifierFace: shell tools + fusion_submit_verification + read_state only (no read/write/edit)", () => {
-  const shell = [{ name: "Bash", description: "run", input_schema: { type: "object", properties: {} } }];
-  const face = verifierFace(shell);
-  assert.deepEqual(face.map((tool) => tool.name), ["Bash", "fusion_submit_verification", "fusion_read_state"]);
-  assert.equal(face[1], VERIFICATION_TOOL_DEFINITION);
-  for (const forbidden of ["Read", "Edit", "Write", "Grep", "Glob"]) {
-    assert.equal(face.some((tool) => tool.name === forbidden), false, `${forbidden} must not reach the verifier`);
-  }
-  const schema = VERIFICATION_TOOL_DEFINITION.input_schema;
-  assert.equal(schema.type, "object");
-  assert.ok(schema.properties.summary);
-  assert.equal(schema.properties.checks.type, "array");
-  assert.deepEqual(schema.properties.checks.items.properties.status.enum, ["passed", "failed", "error", "skipped"]);
-  assert.equal(face[2].name, "fusion_read_state");
 });
 
 test("MCP file-write aliases are write tools: excluded from the Lead face, kept for workers, caught by the path gate", () => {

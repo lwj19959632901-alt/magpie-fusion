@@ -1,4 +1,4 @@
-// Visual harness for the 0.23 Weave mode panel (zero dependencies, Node 22).
+// Visual harness for the 0.26 Swarm-only Weave panel (zero dependencies, Node 22).
 //
 // Serves the panel + fixtures over ONE loopback static server (no control
 // service any more — the panel talks to the host's native options bridge), and
@@ -7,16 +7,16 @@
 // (hello / options.get / options.set / text.copy / size / theme pushes).
 // PNGs + report.json land in out/ (gitignored).
 //
-// Fixtures: m1 (fusion + disabled advisor, plus latest-run receipt snapshots
-// served from .generated/receipt-<mode>.js), m2 (long ids, no receipts ->
+// Fixtures: m1 (the single Swarm column, plus a latest-run receipt snapshot
+// served from .generated/receipt-swarm.js), m2 (long ids, no receipts ->
 // strip hidden), empty, loading (options.get held), foreign (another
 // provider's editor), nocatalog (no .generated/models.js -> the typer path),
 // draft (options.set 429 keeps the draft), saved (a successful apply),
-// s-receipts (all three receipt rows: failed checks, cancelled, verified).
+// s-receipts (a failed-checks receipt: needs-decision, many rework rounds).
 // Checks: P1 no h-scroll, P2 no clipped
 // text, P3 call ids first-frame visible, P4 states not color-only, P5
 // contrast, P6 m2 height at 300px, P7 loading==ready geometry, P8 host theme,
-// P9 serif only on the three mode names, P10 reduced motion, P11 keyboard
+// P9 serif only on the mode name, P10 reduced motion, P11 keyboard
 // flow, P12 24px targets — plus "exactly one native select" and the 〃 worker
 // follow glyph.
 //
@@ -51,14 +51,13 @@ const CATALOG = [
   { id: "glm/glm-5.3", provider: "glm", model: "glm-5.3", name: "GLM 5.3", context: 131_072, output: 32_768, input: ["text"] },
   { id: "group/opus-anywhere", provider: "group", model: "opus-anywhere", name: "Opus Anywhere", context: 0, output: 0, input: ["text"] },
 ];
-const FUSION_PAIR = { id: "fusion", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" };
-const ADVISOR_OFF = { id: "advisor", workflow: "advisor", lead: "dumate/kimi-k3", worker: "dumate/kimi-k3", enabled: false, workflowOptions: { mode: "proactive", reviewEverySteps: 10 } };
-const ADVISOR_LONG = { id: "advisor", workflow: "advisor", lead: "verylongprovidername/some-extremely-long-model-identifier", worker: "verylongprovidername/some-extremely-long-model-identifier", workflowOptions: { mode: "proactive", reviewEverySteps: 10 } };
-const M1_PAIRS = [FUSION_PAIR, ADVISOR_OFF];
+const SWARM_PAIR = { id: "swarm", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" };
+const SWARM_LONG = { id: "swarm", lead: "verylongprovidername/some-extremely-long-model-identifier", worker: "verylongprovidername/some-extremely-long-model-identifier" };
+const M1_PAIRS = [SWARM_PAIR];
 const M1_RECEIPTS = {
-  fusion: {
+  swarm: {
     schemaVersion: 1,
-    mode: "fusion",
+    mode: "swarm",
     phase: "COMPLETED",
     verification: "verified",
     checks: { total: 2, passed: 2, failed: 0 },
@@ -66,59 +65,29 @@ const M1_RECEIPTS = {
     reworkRounds: 0,
     updatedAt: "2026-12-23T00:15:00.000Z",
   },
-  swarm: {
-    schemaVersion: 1,
-    mode: "swarm",
-    phase: "PAUSED",
-    verification: "unverified",
-    checks: { total: 0, passed: 0, failed: 0 },
-    review: "rework",
-    reworkRounds: 2,
-    updatedAt: "2026-12-22T08:05:00.000Z",
-  },
 };
 
 const FIXTURES = {
-  m1: { pairs: M1_PAIRS, drive: "draft-swarm", ditto: ["advisor"], receipts: M1_RECEIPTS },
-  m2: { pairs: [ADVISOR_LONG], ditto: ["advisor"] },
+  m1: { pairs: M1_PAIRS, drive: "draft-swarm", ditto: ["swarm"], receipts: M1_RECEIPTS },
+  m2: { pairs: [SWARM_LONG], ditto: ["swarm"] },
   empty: { pairs: null }, // no pairs key at all: the unconfigured hint
   "s-loading": { pairs: M1_PAIRS, optionsGetDelayMs: 3_600_000 },
   "s-foreign": { pairs: M1_PAIRS, provider: { id: "dumate", name: "DuMate" } },
-  "s-nocatalog": { pairs: M1_PAIRS, noCatalog: true, drive: "typer-bad", ditto: ["advisor"] },
-  "s-draft": { pairs: M1_PAIRS, drive: "apply-fail", setError: { message: "rate limited: at most once a second (429)" }, ditto: ["advisor"] },
-  "s-saved": { pairs: M1_PAIRS, drive: "apply-swarm", ditto: ["advisor", "swarm"] },
+  "s-nocatalog": { pairs: M1_PAIRS, noCatalog: true, drive: "typer-bad", ditto: [] },
+  "s-draft": { pairs: M1_PAIRS, drive: "apply-fail", setError: { message: "rate limited: at most once a second (429)" }, ditto: ["swarm"] },
+  "s-saved": { pairs: M1_PAIRS, drive: "apply-swarm", ditto: ["swarm"] },
   "s-receipts": {
     pairs: M1_PAIRS,
-    ditto: ["advisor"],
+    ditto: [],
     receipts: {
-      fusion: {
+      swarm: {
         schemaVersion: 1,
-        mode: "fusion",
+        mode: "swarm",
         phase: "COMPLETED",
         verification: "failed",
         checks: { total: 3, passed: 2, failed: 1 },
         review: "needs-decision",
         reworkRounds: 12,
-        updatedAt: "2026-12-23T00:15:00.000Z",
-      },
-      swarm: {
-        schemaVersion: 1,
-        mode: "swarm",
-        phase: "CANCELLED",
-        verification: "unverified",
-        checks: { total: 0, passed: 0, failed: 0 },
-        review: null,
-        reworkRounds: 0,
-        updatedAt: "2026-12-22T08:05:00.000Z",
-      },
-      advisor: {
-        schemaVersion: 1,
-        mode: "advisor",
-        phase: "COMPLETED",
-        verification: "verified",
-        checks: { total: 2, passed: 2, failed: 0 },
-        review: "accept",
-        reworkRounds: 0,
         updatedAt: "2026-12-23T00:15:00.000Z",
       },
     },
@@ -225,7 +194,7 @@ function panelChecks(args) {
   // button the pointer can hit). The foreign state hides the table by design.
   if (tableShown) {
     const fail = fails("P3");
-    for (const mode of ["fusion", "swarm", "advisor"]) {
+    for (const mode of ["swarm"]) {
       const td = cell(mode, "id");
       const btn = td && td.querySelector("button.cid");
       const t = btn && btn.querySelector(".t");
@@ -252,7 +221,7 @@ function panelChecks(args) {
     const fail = fails("P4");
     const words = ["在线", "停用", "未配置", "清空"];
     if (!args.loading) {
-      for (const mode of ["fusion", "swarm", "advisor"]) {
+      for (const mode of ["swarm"]) {
         const td = cell(mode, "st");
         if (!td || !visible(td)) continue;
         const text = td.textContent.trim();
@@ -338,7 +307,7 @@ function panelChecks(args) {
     }
   }
 
-  // P9: serif only on the three mode names.
+  // P9: serif only on the mode name.
   {
     const fail = fails("P9");
     const serif = /iowan|palatino|georgia/i;
@@ -349,7 +318,7 @@ function panelChecks(args) {
     }
     if (tableShown) {
       const names = document.querySelectorAll(".nm");
-      if (names.length !== 3) fail(`${names.length} .nm elements`);
+      if (names.length !== 1) fail(`${names.length} .nm elements`);
       for (const el of names) if (!serif.test(getComputedStyle(el).fontFamily)) fail("a mode name is not serif");
     }
   }
@@ -528,7 +497,7 @@ async function main() {
       if (current.modelsJs === null) return send(404, "no catalog");
       return send(200, current.modelsJs, "application/javascript; charset=utf-8");
     }
-    const receiptMatch = /^\/\.generated\/receipt-(fusion|swarm|advisor)\.js$/.exec(url.pathname);
+    const receiptMatch = /^\/\.generated\/receipt-(swarm)\.js$/.exec(url.pathname);
     if (receiptMatch) {
       const body = current.receiptsJs[receiptMatch[1]];
       if (!body) return send(404, "no receipt");
@@ -784,7 +753,7 @@ async function main() {
         return JSON.parse(await evalCtx(frame, focusExpr));
       };
       const p11Phase1 = async () => {
-        // Click a neutral spot (the Fusion mode name: focuses the column head,
+        // Click a neutral spot (the Swarm mode name: focuses the column head,
         // a real DOM position) so the first Tab starts at the ledger's top.
         const point = await evalCtx(frame, `JSON.stringify((() => { const r = document.querySelector('.nm').getBoundingClientRect(); return { x: r.left + 4, y: r.top + 4 }; })())`);
         let frameBox = { x: 0, y: 0 };
@@ -911,11 +880,11 @@ async function main() {
         return diffs;
       };
       if (loadingRects && isP7Shot) {
-        const diffs = loadingRects.heads.length === 3 ? rectDiffs(loadingRects, readyRects) : ["loading skeleton had < 3 heads"];
+        const diffs = loadingRects.heads.length === 1 ? rectDiffs(loadingRects, readyRects) : ["loading skeleton had < 1 head"];
         record.checks["P7-loading"] = { pass: diffs.length === 0, details: diffs };
       }
       if (shot.reduced && loadingRects) {
-        const diffs = loadingRects.heads.length === 3 ? rectDiffs(loadingRects, readyRects) : ["first paint had < 3 heads"];
+        const diffs = loadingRects.heads.length === 1 ? rectDiffs(loadingRects, readyRects) : ["first paint had < 1 head"];
         record.checks["P10-rects"] = { pass: diffs.length === 0, details: diffs };
       }
 

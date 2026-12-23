@@ -1,7 +1,7 @@
 {
   "name": "magpie-weave",
-  "version": "0.25.1",
-  "description": "Weave: Fusion, Swarm and Advisor workflows as a Magpie provider plugin — one model id per preset pair, all routed through the local Magpie gateway",
+  "version": "0.26.0",
+  "description": "Weave: a Swarm workflow as a Magpie provider plugin — a Coordinator splits work across named Workers with a shared board and independent verification, all routed through the local Magpie gateway",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -19,11 +19,10 @@
   "keywords": [
     "magpie",
     "magpie-plugin",
-    "fusion",
-    "anthropic",
-    "lead-worker",
     "swarm",
-    "advisor",
+    "coordinator",
+    "multi-agent",
+    "anthropic",
     "workflow"
   ],
   "license": "Apache-2.0",

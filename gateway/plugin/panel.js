@@ -1,12 +1,12 @@
-// gateway/plugin/panel.js — the Weave mode panel (0.23): the ditto-ledger.
+// gateway/plugin/panel.js — the Weave panel (0.26: single-column Swarm ledger).
 //
 // Apache-2.0. Original to this repository.
 //
-// One three-column ledger — a column per fixed mode (Fusion / Swarm /
-// Advisor), rows for the call id, the two roles, the two options, the state
-// and the column remark. Exactly ONE roaming native <select> covers the cell
-// under the pointer or focus (showPicker() throws in a cross-origin iframe):
-// the user's own click or Alt+Down/F4/Space opens its native list. Classic
+// Since 0.26.0 Weave is Swarm-only: one column — call id, the two roles
+// (协调者 / 工人), the two options (验证者 / 并发工人), the state and the
+// remark. Exactly ONE roaming native <select> covers the cell under the
+// pointer or focus (showPicker() throws in a cross-origin iframe): the
+// user's own click or Alt+Down/F4/Space opens its native list. Classic
 // script (no modules), zero dependencies, no innerHTML anywhere: every cell
 // is (re)built with createElement + textContent and only when its signature
 // changes.
@@ -31,7 +31,6 @@
   "use strict";
 
   var MODES = [
-    { id: "fusion", name: "Fusion", roles: { lead: "Lead", worker: "Sidekick" }, options: [] },
     {
       id: "swarm",
       name: "Swarm",
@@ -41,32 +40,14 @@
         { key: "maxWorkers", label: "并发工人", kind: "int", min: 1, max: 4, default: 3 },
       ],
     },
-    {
-      id: "advisor",
-      name: "Advisor",
-      roles: { lead: "主模型", worker: "顾问" },
-      options: [
-        {
-          key: "mode",
-          label: "审阅方式",
-          kind: "enum",
-          values: [
-            { value: "on_demand", label: "按需咨询" },
-            { value: "proactive", label: "定期审阅" },
-          ],
-          default: "on_demand",
-        },
-        { key: "reviewEverySteps", label: "每隔几步", kind: "int", min: 1, max: 50, default: 10 },
-      ],
-    },
   ];
   var MODE = {};
   MODES.forEach(function (m) {
     MODE[m.id] = m;
   });
-  // The two option rows, per mode. Swarm's 验证者 sits right under 工人 so
-  // its 〃 literally means "same as the cell above".
-  var OPT = { fusion: { a: null, b: null }, swarm: { a: "verifierModel", b: "maxWorkers" }, advisor: { a: "mode", b: "reviewEverySteps" } };
+  // The two option rows: 验证者 sits right under 工人 so its 〃 literally means
+  // "same as the cell above".
+  var OPT = { swarm: { a: "verifierModel", b: "maxWorkers" } };
   var ROWS = ["id", "lead", "worker", "a", "b", "st"];
 
   var app = document.getElementById("app");
@@ -167,28 +148,20 @@
    *  (follow is stored as worker === lead and read back as 〃). */
   function pairFor(mode, s) {
     if (!s.lead || s.cleared) return null;
-    var p = { id: mode, lead: s.lead, worker: s.worker || s.lead };
-    if (mode !== "fusion") p.workflow = mode;
-    var o = {};
-    if (mode === "swarm") {
-      o.maxWorkers = s.options.maxWorkers;
-      if (s.options.verifierModel) o.verifierModel = s.options.verifierModel;
-    }
-    if (mode === "advisor") {
-      o.mode = s.options.mode;
-      if (s.options.mode === "proactive") o.reviewEverySteps = s.options.reviewEverySteps;
-    }
+    var p = { id: mode, lead: s.lead, worker: s.worker || s.lead, workflow: mode };
+    var o = { maxWorkers: s.options.maxWorkers };
+    if (s.options.verifierModel) o.verifierModel = s.options.verifierModel;
     if (Object.keys(o).length) p.workflowOptions = o;
     if (!s.enabled) p.enabled = false;
     return p;
   }
   /** The one admission rule the panel and the engine (pairs.mjs) share: the
-   *  id IS the mode and its workflow (fusion when absent) agrees. */
+   *  id IS the mode ("swarm") and its workflow (swarm when absent) agrees. */
   function rowForMode(pairs, mode) {
     for (var i = 0; i < pairs.length; i += 1) {
       var p = pairs[i];
       if (!p || p.id !== mode) continue;
-      var wf = typeof p.workflow === "string" && p.workflow.trim() ? p.workflow.trim() : "fusion";
+      var wf = typeof p.workflow === "string" && p.workflow.trim() ? p.workflow.trim() : "swarm";
       if (wf === mode) return p;
     }
     return null;
@@ -304,9 +277,6 @@
   }
 
   // ---- what changed ----
-  function optApplies(mode, key, s) {
-    return key !== "reviewEverySteps" || s.options.mode === "proactive";
-  }
   function dirtyCell(mode, k) {
     var d = draft[mode];
     var s = saved[mode];
@@ -321,7 +291,6 @@
     if (k === "worker") return d.worker !== s.worker;
     var key = keyOf(mode, k);
     if (!key) return false;
-    if (!optApplies(mode, key, d) && !optApplies(mode, key, s)) return false;
     return String(d.options[key]) !== String(s.options[key]);
   }
   function dirtyCol(mode) {
@@ -362,7 +331,7 @@
     if (k === "worker") return true;
     if (k === "a" || k === "b") {
       var key = keyOf(mode, k);
-      return !!key && optApplies(mode, key, d);
+      return !!key;
     }
     return false;
   }
@@ -373,7 +342,7 @@
   var ntRow;
   function build() {
     table = document.createElement("table");
-    table.setAttribute("aria-label", "Weave 三个模式对照");
+    table.setAttribute("aria-label", "Weave Swarm 配置");
     var thead = document.createElement("thead");
     var htr = document.createElement("tr");
     MODES.forEach(function (m) {
@@ -480,7 +449,7 @@
       return !draft[m.id].lead && !saved[m.id].lead;
     });
     hintEl.hidden = !none;
-    if (none) hintEl.textContent = "三个模式都还没配置。点任一列的「选模型」，再点列头的「应用」。";
+    if (none) hintEl.textContent = "Swarm 还没配置。点「选模型」选好协调者与工人，再点列头的「应用」。";
     if (fk && (!document.activeElement || document.activeElement === document.body)) {
       var again = app.querySelector('[data-fk="' + fk + '"]');
       if (again) again.focus();
@@ -759,19 +728,6 @@
     } else if (key === "maxWorkers") {
       view = { cap: cap, main: String(d.options.maxWorkers), pv: "每个工人一路独立 token 开销" };
       label += d.options.maxWorkers + "，每个工人一路独立 token 开销";
-    } else if (key === "mode") {
-      var mt = d.options.mode === "proactive" ? "定期审阅" : "按需咨询";
-      var mpv = d.options.mode === "proactive" ? "每 " + d.options.reviewEverySteps + " 步多一次顾问调用" : null;
-      view = { cap: cap, main: mt, pv: mpv };
-      label += mt + (mpv ? "，" + mpv : "");
-    } else if (key === "reviewEverySteps") {
-      if (d.options.mode === "proactive") {
-        view = { cap: cap, main: String(d.options.reviewEverySteps), pv: "每 " + d.options.reviewEverySteps + " 步多一次顾问调用" };
-        label += "每 " + d.options.reviewEverySteps + " 步多一次顾问调用";
-      } else {
-        view = { cap: cap, main: "—", mainCls: "na", pv: "选「定期审阅」才用" };
-        label += "选定期审阅才用";
-      }
     }
     if (bad) cls.push("bad");
     if (dirty) label += "（已改，未应用）";
@@ -934,7 +890,7 @@
         });
       } else {
         for (var n = o.min; n <= o.max; n += 1) {
-          items.push({ v: String(n), t: (key === "reviewEverySteps" ? "每 " + n + " 步" : n + " 个") + (n === o.default ? "（默认）" : "") });
+          items.push({ v: String(n), t: n + " 个" + (n === o.default ? "（默认）" : "") });
         }
       }
       spec = { kind: key, value: String(d.options[key]), items: items };
@@ -1462,7 +1418,7 @@
           hintEl.hidden = true;
           var f = el("div", "foreign");
           f.appendChild(el("p", null, "此面板只管理 Weave 供应商的模式。"));
-          f.appendChild(el("p", "sub", "在 Magpie 里打开「供应商 → Weave」，再配置 Fusion、Swarm 和 Advisor。"));
+          f.appendChild(el("p", "sub", "在 Magpie 里打开「供应商 → Weave」，再配置 Swarm。"));
           app.insertBefore(f, statusEl);
           setReady();
           return;

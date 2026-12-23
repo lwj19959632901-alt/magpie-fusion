@@ -1,9 +1,10 @@
-// Options re-read semantics (0.23.0, native options): an unknown call id
-// forces a live options reload, rate-limited to UNKNOWN_REFRESH_MIN_INTERVAL_MS
-// so repeated bad ids cannot amplify IO; a KNOWN id's request compares the
-// options signature and picks a change up immediately. readOptionArray prefers
-// magpie.option() (the host's live option store) and falls back to the factory
-// options argument when the host has no option hook.
+// Options re-read semantics (0.23.0, native options; Swarm-only since 0.26.0):
+// an unknown call id forces a live options reload, rate-limited to
+// UNKNOWN_REFRESH_MIN_INTERVAL_MS so repeated bad ids cannot amplify IO; a
+// KNOWN id's request compares the options signature and picks a change up
+// immediately. readOptionArray prefers magpie.option() (the host's live option
+// store) and falls back to the factory options argument when the host has no
+// option hook.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -30,8 +31,12 @@ function tempDir(t) {
 async function makePlugin(t, { clockRef, live, options }) {
   const dir = tempDir(t);
   const builds = [];
+  const reads = [];
   const magpie = { log() {} };
-  if (live) magpie.option = (_provider, name) => live[name];
+  if (live) magpie.option = (_provider, name) => {
+    reads.push(name);
+    return live[name];
+  };
   const plugin = await FusionPlugin(
     {
       magpie,
@@ -52,85 +57,72 @@ async function makePlugin(t, { clockRef, live, options }) {
       method: "POST",
       body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
     });
-  return { plugin, builds, ask };
+  return { plugin, builds, ask, reads };
 }
 
 test("unknown-id force refresh is rate-limited; a known id picks an options change up immediately", async (t) => {
   assert.ok(UNKNOWN_REFRESH_MIN_INTERVAL_MS >= 500 && UNKNOWN_REFRESH_MIN_INTERVAL_MS <= 1000);
   const clockRef = { value: 100_000 };
-  const live = { pairs: [{ id: "fusion", lead: LEAD, worker: WORKER }] };
-  const { builds, ask } = await makePlugin(t, { clockRef, live, options: {} });
+  const live = { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] };
+  const { builds, ask, reads } = await makePlugin(t, { clockRef, live, options: {} });
 
-  // First unknown id performs the forced options reload once, then refuses
-  // with the 400 contract: an unconfigured mode lists the configured ids.
-  const first = await ask("swarm");
+  // An unknown id performs the forced options reload once, then refuses with
+  // the 400 contract: the refusal names the only call id and the configured
+  // id, and never builds an engine.
+  const first = await ask("weave/fusion");
   assert.equal(first.status, 400);
   const firstBody = await first.json();
   assert.equal(firstBody.error.code, "weave_mode_not_configured");
-  assert.match(firstBody.error.message, /swarm 模式还没有配置/);
-  assert.match(firstBody.error.message, /已配置的调用 id：fusion/);
+  assert.match(firstBody.error.message, /Weave 只有 weave\/swarm 一个调用 id/);
+  assert.match(firstBody.error.message, /已配置的调用 id：swarm/);
+  assert.equal(builds.length, 0, "refused ids never build an engine");
+  const readsAfterFirst = reads.length;
 
-  // The saved options change (the host's options.set lands in the live cell):
-  // inside the window the forced refresh is skipped, so the now-configured
-  // swarm mode still refuses.
-  live.pairs = [
-    { id: "fusion", lead: LEAD, worker: WORKER },
-    { id: "swarm", workflow: "swarm", lead: "p/lead-two", worker: "p/worker" },
-  ];
+  // Inside the window repeated unknown ids do NOT force another options
+  // reload: each request still does its one signature read, but no extra
+  // forced read on top.
   clockRef.value += 100;
-  assert.equal((await ask("swarm")).status, 400);
-  assert.equal((await ask("swarm")).status, 400);
-  assert.equal(builds.length, 0, "refused ids never build an engine, refreshed or not");
+  assert.equal((await ask("weave/fusion")).status, 400);
+  assert.equal((await ask("nope")).status, 400);
+  assert.equal(reads.length, readsAfterFirst + 2, "only the per-request signature reads inside the window");
 
-  // Just before the window closes the guard still holds.
-  clockRef.value = 100_000 + UNKNOWN_REFRESH_MIN_INTERVAL_MS - 1;
-  assert.equal((await ask("swarm")).status, 400);
+  // Once the interval elapses, the next unknown id forces one extra reload.
+  clockRef.value = 100_000 + UNKNOWN_REFRESH_MIN_INTERVAL_MS;
+  const beforeWindowClose = reads.length;
+  assert.equal((await ask("weave/fusion")).status, 400);
+  assert.equal(reads.length, beforeWindowClose + 3, "signature read + forced reload (signature + load)");
   assert.equal(builds.length, 0);
 
-  // Once the interval elapses, the next unknown id forces a reload and the
-  // saved options are picked up: swarm now serves.
-  clockRef.value = 100_000 + UNKNOWN_REFRESH_MIN_INTERVAL_MS;
+  // A KNOWN id compares the options signature per request: an options.set is
+  // picked up immediately (new lead -> new engine).
+  live.pairs = [{ id: "swarm", lead: "p/lead-two", worker: "p/worker" }];
+  clockRef.value += 10;
   assert.equal((await ask("swarm")).status, 200);
   assert.deepEqual(builds, [["p/lead-two"]]);
 
-  // A KNOWN id compares the options signature per request: another options.set
-  // inside a fresh window is picked up immediately (new lead -> new engine).
-  live.pairs = [
-    { id: "fusion", lead: LEAD, worker: WORKER },
-    { id: "swarm", workflow: "swarm", lead: "p/lead-three", worker: "p/worker" },
-  ];
-  clockRef.value += 10;
-  assert.equal((await ask("swarm")).status, 200);
-  assert.equal(builds.length, 2, "the known-id signature check refreshed at the next request");
-  assert.deepEqual(builds[1], ["p/lead-three"]);
-
   // The signature is structural, not referential: a deep-equal re-save (same
   // JSON, new array) does not rebuild the engine.
-  live.pairs = [
-    { id: "fusion", lead: LEAD, worker: WORKER },
-    { id: "swarm", workflow: "swarm", lead: "p/lead-three", worker: "p/worker" },
-  ];
+  live.pairs = [{ id: "swarm", lead: "p/lead-two", worker: "p/worker" }];
   clockRef.value += 10;
   assert.equal((await ask("swarm")).status, 200);
-  assert.equal(builds.length, 2, "a deep-equal options write keeps the engine");
+  assert.equal(builds.length, 1, "a deep-equal options write keeps the engine");
 });
 
 test("readOptionArray: magpie.option() wins while it returns an array; the factory options are the fallback", async (t) => {
   const clockRef = { value: 100_000 };
   const live = { pairs: [{ id: "swarm", workflow: "swarm", lead: "p/live-lead", worker: "p/worker" }] };
-  const options = { pairs: [{ id: "fusion", lead: LEAD, worker: WORKER }] };
+  const options = { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] };
   const { builds, ask } = await makePlugin(t, { clockRef, live, options });
 
-  // The live cell wins over the factory options: swarm serves, fusion refuses.
+  // The live cell wins over the factory options.
   assert.equal((await ask("swarm")).status, 200);
   assert.deepEqual(builds, [["p/live-lead"]]);
-  const fusion = await ask("fusion");
-  assert.equal(fusion.status, 400, "the factory fallback is shadowed by the live array");
 
   // A host without a live array for the key (option() returns something else)
   // falls back to the factory options at the next refresh.
   delete live.pairs;
   clockRef.value += UNKNOWN_REFRESH_MIN_INTERVAL_MS;
-  assert.equal((await ask("fusion")).status, 200, "no live array -> the factory options serve");
+  assert.equal((await ask("nope")).status, 400); // unknown id forces the refresh
+  assert.equal((await ask("swarm")).status, 200, "no live array -> the factory options serve");
   assert.deepEqual(builds.at(-1), [LEAD]);
 });

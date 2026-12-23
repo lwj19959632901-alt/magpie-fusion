@@ -17,7 +17,7 @@ export const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.ur
 export const PANEL_HTML = fs.readFileSync(path.join(PLUGIN_DIR, "panel.html"), "utf8");
 export const PANEL_JS = fs.readFileSync(path.join(PLUGIN_DIR, "panel.js"), "utf8");
 
-const MODES = ["fusion", "swarm", "advisor"];
+const MODES = ["swarm"];
 
 // ---- minimal selector engine: tag, .class, [attr], [attr="value"], descendant space ----
 function parseSelector(selector) {

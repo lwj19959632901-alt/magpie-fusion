@@ -614,76 +614,6 @@ test("clientLabelFor: responses uses the openai default and ignores the bare dia
   assert.equal(clientLabelFor({ pair: { clientLabel: "acme" }, dialect: "responses" }), "acme");
 });
 
-test("leadSystemBase: the no-arg default bytes are unchanged; other labels substitute", () => {
-  const engine = engineWith(textLlm());
-  try {
-    const coordinator = engine.coordinator;
-    const base = coordinator.leadSystemBase();
-    assert.ok(
-      base.endsWith(
-        "\n\n---\n\n## 本网关的工具面（由 Anthropic 网关强制执行）\n" +
-          `- 你的工具里没有 Edit / Write / Bash 一类写工具；工作区改动只能通过 fusion_delegate 交给 Worker。\n` +
-          `- 你还有 fusion_submit_result（仅 takeover 后）、fusion_read_state、fusion_takeover、fusion_finish_direct。\n` +
-          `- Worker 的工具调用会以本会话的 tool_use 出现，由 Anthropic 的原生权限面执行；用户拒绝时你会看到拒绝结果。\n` +
-          `- 工单冻结的验收命令（checks）在 Worker 提交 completed 报告后，由全新上下文的独立验收器通过客户端 shell 工具执行（Anthropic 的原生权限与拒绝仍然生效）；accept 会如实记录当前 verification（verified / failed / unverified）。验收失败（failed）时 accept 需传有实质理由的 verificationOverride，且仍记为 failed。这些是给你看的内部记录：最终答复里用用户的语言说明验证做到哪一步（如「已人工核对、未运行自动测试」），不要复述内部记录的名称或字段。\n` +
-          `- Worker 路由：magpie/workbuddy/hy4flash。状态见 magpie 网关的 Weave 插件（任务记录与运行日志在 magpie 日志里）。\n`,
-      ),
-      "leadSystemBase() reproduces the default string byte-for-byte",
-    );
-    assert.equal(coordinator.leadSystemBase("Anthropic"), base, "an explicit Anthropic label is identical to the default");
-    const dsh = coordinator.leadSystemBase("dsh");
-    assert.match(dsh, /由 dsh 网关强制执行/);
-    assert.match(dsh, /由 dsh 的原生权限面执行/);
-    assert.equal(dsh.includes("ZCode"), false, "no ZCode literal survives for a foreign harness");
-    assert.match(dsh, /magpie 网关的 Weave 插件/, "the magpie host reference stays literal");
-  } finally {
-    engine.close();
-  }
-});
-
-// ---- engine-level round trips ------------------------------------------------------
-
-test("engine level: an openai parallel tool round resumes the lead without the waiting 400", async () => {
-  const llm = textLlm("合并后的回答");
-  const engine = engineWith(llm);
-  try {
-    // Seed two lead-owned pending ids the way a first turn emitted them, then
-    // answer with TWO OpenAI tool messages — the merged batch must classify as
-    // 'lead', not 'waiting' (P1-2) and not 'unknown'.
-    const bridge = engine.coordinator.bridge;
-    bridge.register({ id: "call_a", owner: "lead", sessionKey: "oa-1", name: "Read" });
-    bridge.register({ id: "call_b", owner: "lead", sessionKey: "oa-1", name: "Glob" });
-    const response = await respondAs(engine, {
-      sessionKey: "oa-1",
-      clientLabel: "acme-ide",
-      body: {
-        model: "auto",
-        stream: false,
-        messages: [
-          { role: "assistant", content: null, tool_calls: [
-            { id: "call_a", function: { name: "Read", arguments: "{}" } },
-            { id: "call_b", function: { name: "Glob", arguments: "{}" } },
-          ] },
-          { role: "tool", tool_call_id: "call_a", content: "a" },
-          { role: "tool", tool_call_id: "call_b", content: "b" },
-        ],
-      },
-    });
-    assert.equal(response.status, 200, "the merged parallel batch is a complete lead continuation");
-    const request = llm.calls[0];
-    const lastUser = request.messages[request.messages.length - 1];
-    assert.deepEqual(
-      lastUser.content.filter((block) => block.type === "tool_result").map((block) => block.tool_use_id),
-      ["call_a", "call_b"],
-      "both results reach the Lead in one user message, ids verbatim",
-    );
-    assert.match(request.system, /由 acme-ide 网关强制执行/, "the client label reaches the Lead system prompt");
-    assert.equal(bridge.forSession("oa-1").length, 0, "the pending entries were consumed by take()");
-  } finally {
-    engine.close();
-  }
-});
-
 test("engine level: anthropic invariance — an anthropic request keeps the exact response shape and system prompt", async () => {
   const llm = textLlm("identical");
   const engine = engineWith(llm);
@@ -740,14 +670,14 @@ test("plugin surface: an openai request round-trips chat.completion through prov
       modelsCatalogFile: path.join(dir, "models.js"),
       createEngine: (options) => createFusionEngine({ ...options, store: memoryStore(), callLlm: llm }),
     },
-    { pairs: [{ id: "fusion", lead: "x/a", worker: "x/w" }] },
+    { pairs: [{ id: "swarm", lead: "x/a", worker: "x/w", workflow: "swarm" }] },
   );
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-fusion-session": "oa-surf-1", "x-fusion-client": "acme-ide" },
     body: JSON.stringify({
-      model: "fusion",
+      model: "swarm",
       stream: false,
       max_completion_tokens: 64,
       user: "tenant-42",
@@ -767,7 +697,7 @@ test("plugin surface: an openai request round-trips chat.completion through prov
   const res2 = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "anthropic-surf-1" },
-    body: JSON.stringify({ model: "fusion", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   const body2 = await res2.json();
   assert.equal(body2.type, "message", "anthropic requests keep the anthropic shape through the same code path");

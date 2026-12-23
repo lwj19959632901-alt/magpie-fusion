@@ -23,7 +23,7 @@ function tempDir(t) {
 }
 
 function pairsDoc(lead = LEAD, worker = WORKER, extra = []) {
-  return [{ id: "fusion", lead, worker }, ...extra];
+  return [{ id: "swarm", lead, worker }, ...extra];
 }
 
 async function makePlugin(t, { createEngine, pairs = pairsDoc(), input = {} } = {}) {
@@ -51,7 +51,7 @@ async function installedFetch(plugin) {
   return installed.fetch;
 }
 
-const ask = (fetchImpl, model = "fusion") =>
+const ask = (fetchImpl, model = "swarm") =>
   fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "hi" }] }),
@@ -67,7 +67,7 @@ test("engine.close(): a throwing coordinator.close still closes the store and su
     workerModel: WORKER,
     store,
     callLlm: async () => ({ content: [] }),
-    coordinatorFactory: () => ({
+    swarmFactory: () => ({
       close() {
         throw new Error("coordinator boom");
       },
@@ -94,7 +94,7 @@ test("engine.close(): both halves are attempted even when both throw; the first 
     workerModel: WORKER,
     store,
     callLlm: async () => ({ content: [] }),
-    coordinatorFactory: () => ({
+    swarmFactory: () => ({
       close() {
         coordinatorClosed += 1;
         throw new Error("coordinator boom");
@@ -116,7 +116,7 @@ test("engine.close(): healthy coordinator reaches store.close()", () => {
     workerModel: WORKER,
     store,
     callLlm: async () => ({ content: [] }),
-    coordinatorFactory: () => ({
+    swarmFactory: () => ({
       close() {
         coordinatorClosed += 1;
       },
@@ -128,58 +128,6 @@ test("engine.close(): healthy coordinator reaches store.close()", () => {
 });
 
 // ---- plugin.dispose() engine cleanup --------------------------------------
-
-test("dispose: closes every cached engine once, in parallel-safe order, and is idempotent", async (t) => {
-  const closes = new Map();
-  const { plugin } = await makePlugin(t, {
-    pairs: pairsDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
-    createEngine(options) {
-      const id = options.leadModels[0];
-      closes.set(id, 0);
-      return {
-        respond: async () => new Response("ok"),
-        close() {
-          closes.set(id, (closes.get(id) ?? 0) + 1);
-        },
-      };
-    },
-  });
-  const fetchImpl = await installedFetch(plugin);
-  assert.equal((await ask(fetchImpl, "fusion")).status, 200);
-  assert.equal((await ask(fetchImpl, "swarm")).status, 200);
-  assert.equal(closes.size, 2);
-  assert.deepEqual([...closes.values()], [0, 0]);
-
-  await plugin.dispose();
-  assert.deepEqual([...closes.values()], [1, 1], "each cached engine closed exactly once");
-  await plugin.dispose();
-  await plugin.dispose();
-  assert.deepEqual([...closes.values()], [1, 1], "repeated dispose does not close engines again");
-});
-
-test("dispose: one engine.close() throwing does not prevent the others from closing", async (t) => {
-  const closed = [];
-  const { plugin } = await makePlugin(t, {
-    pairs: pairsDoc(LEAD, WORKER, [{ id: "swarm", workflow: "swarm", lead: "p/b-lead", worker: "p/b-worker" }]),
-    createEngine(options) {
-      const id = options.leadModels[0];
-      return {
-        respond: async () => new Response("ok"),
-        close() {
-          closed.push(id);
-          if (id === LEAD) throw new Error("fusion close boom");
-        },
-      };
-    },
-  });
-  const fetchImpl = await installedFetch(plugin);
-  assert.equal((await ask(fetchImpl, "fusion")).status, 200);
-  assert.equal((await ask(fetchImpl, "swarm")).status, 200);
-  await plugin.dispose();
-  assert.deepEqual(closed.sort(), [LEAD, "p/b-lead"].sort(), "both engines were attempted");
-  await plugin.dispose();
-  assert.equal(closed.length, 2, "second dispose is a no-op");
-});
 
 test("dispose: closes retired engines still draining even after a newer generation replaced the cache entry", async (t) => {
   const closes = new Map();
@@ -203,7 +151,7 @@ test("dispose: closes retired engines still draining even after a newer generati
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const active = await ask(fetchImpl, "fusion");
+  const active = await ask(fetchImpl, "swarm");
   assert.equal(active.status, 200);
   assert.equal(generation, 1);
 
@@ -211,7 +159,7 @@ test("dispose: closes retired engines still draining even after a newer generati
   // the host's options.set lands in the live cell, and fusion is a KNOWN id,
   // so the next request's signature check refreshes immediately.
   live.pairs = pairsDoc("p/new-lead", "p/new-worker");
-  const next = await ask(fetchImpl, "fusion");
+  const next = await ask(fetchImpl, "swarm");
   assert.equal(await next.text(), "new");
   assert.equal(generation, 2);
   assert.equal(closes.get(1), 0, "retired gen 1 still owns an active body before dispose");
@@ -278,21 +226,21 @@ test("routing load: reports per-model concurrency percentage while responses are
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const first = await ask(fetchImpl, "fusion");
-  const second = await ask(fetchImpl, "fusion");
+  const first = await ask(fetchImpl, "swarm");
+  const second = await ask(fetchImpl, "swarm");
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
   assert.deepEqual(reports, [
-    { provider: "weave", loads: { fusion: 50 } },
-    { provider: "weave", loads: { fusion: 100 } },
+    { provider: "weave", loads: { swarm: 50 } },
+    { provider: "weave", loads: { swarm: 100 } },
   ]);
 
   streams[0]();
   assert.equal(await first.text(), "ok");
-  assert.deepEqual(reports[2], { provider: "weave", loads: { fusion: 50 } });
+  assert.deepEqual(reports[2], { provider: "weave", loads: { swarm: 50 } });
   streams[1]();
   assert.equal(await second.text(), "ok");
-  assert.deepEqual(reports[3], { provider: "weave", loads: { fusion: 0 } });
+  assert.deepEqual(reports[3], { provider: "weave", loads: { swarm: 0 } });
 
   // Another mode reports under its own listed model id.
   const swarm = await ask(fetchImpl, "swarm");
@@ -327,15 +275,15 @@ test("routing load: an engine failure releases the slot and reports idle", async
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const failed = await ask(fetchImpl, "fusion");
+  const failed = await ask(fetchImpl, "swarm");
   assert.equal(failed.status, 500);
-  assert.deepEqual(reports, [{ fusion: 50 }, { fusion: 0 }]);
+  assert.deepEqual(reports, [{ swarm: 50 }, { swarm: 0 }]);
 
   fail = false;
-  const served = await ask(fetchImpl, "fusion");
+  const served = await ask(fetchImpl, "swarm");
   assert.equal(served.status, 200);
   assert.equal(await served.text(), "ok");
-  assert.deepEqual(reports.slice(2), [{ fusion: 50 }, { fusion: 0 }]);
+  assert.deepEqual(reports.slice(2), [{ swarm: 50 }, { swarm: 0 }]);
 });
 
 test("routing load: a throwing magpie.load does not break requests and logs once", async (t) => {
@@ -363,7 +311,7 @@ test("routing load: a throwing magpie.load does not break requests and logs once
     },
   });
   const fetchImpl = await installedFetch(plugin);
-  const res = await ask(fetchImpl, "fusion");
+  const res = await ask(fetchImpl, "swarm");
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "ok");
   assert.equal(calls, 2, "acquire and release both attempted the report");
@@ -390,12 +338,12 @@ test("routing session: the incoming x-magpie-session reaches engine.respond asyn
   const withSession = await fetchImpl("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "sess-plugin-1" },
-    body: JSON.stringify({ model: "fusion", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(withSession.status, 200);
   await withSession.text();
 
-  const withoutSession = await ask(fetchImpl, "fusion");
+  const withoutSession = await ask(fetchImpl, "swarm");
   assert.equal(withoutSession.status, 200);
   await withoutSession.text();
   assert.deepEqual(seen, [

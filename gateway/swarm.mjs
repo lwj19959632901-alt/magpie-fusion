@@ -47,9 +47,9 @@ import { fusionError } from "../src/paths.mjs";
 import { callMessages, gatewayErrorResponse } from "./llm.mjs";
 import { loadPrompts } from "./prompts.mjs";
 import {
-  FUSION_TOOLS,
   FUSION_TOOL_NAMES,
   FUSION_TOOL_READ_STATE,
+  READ_STATE_TOOL_DEF,
   assertRequirementQuotes,
   isShellTool,
   isWriteTool,
@@ -57,7 +57,7 @@ import {
   normalizeChecks,
   normalizeRequirements,
   workerToolsFor,
-} from "./coordinator.mjs";
+} from "./tool-face.mjs";
 import {
   allowedPathsOverlap,
   extractWritePaths,
@@ -269,8 +269,6 @@ const SWARM_FINISH_TOOL_DEF = {
     required: ["summary"],
   },
 };
-
-const READ_STATE_TOOL_DEF = FUSION_TOOLS.find((tool) => tool.name === FUSION_TOOL_READ_STATE);
 
 /** The seven internal tools appended to the coordinator's read-only face. */
 export const SWARM_COORDINATOR_TOOLS = Object.freeze([

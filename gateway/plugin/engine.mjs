@@ -24,28 +24,20 @@
 // 600000 ms fuse.
 //
 // Lead failover (2026-11-18): the engine takes the whole effective lead route
-// list (the pair's own lead first, then its fallbacks — pairs.mjs
-// resolveLeadRoutes) plus the per-pair leadTimeoutMs fuse, and hands both to
-// createCoordinator. driveLead walks the list on switchable upstream errors;
-// a client abort never switches. Worker calls keep the single-route behavior.
+// list (pairs.mjs resolveLeadRoutes) plus the per-pair leadTimeoutMs fuse, and
+// hands both to createSwarmCoordinator, which walks the list on switchable
+// upstream errors; a client abort never switches. Worker calls keep the
+// single-route behavior.
 
 import os from "node:os";
 import path from "node:path";
 
 import { SESSION_HEADERS, clientLabelFor } from "../client-codec.mjs";
-import { createAdvisorCoordinator } from "../advisor.mjs";
-import { createCoordinator } from "../coordinator.mjs";
 import { createStreamWriter, deriveSessionKey } from "../session-bridge.mjs";
 import { createSwarmCoordinator } from "../swarm.mjs";
 import { loadPrompts } from "../prompts.mjs";
 import { createGatewayStore } from "../store.mjs";
-import {
-  DEFAULT_WORKFLOW,
-  WORKFLOWS,
-  fusionDataDir,
-  normalizeWorkflowOptions,
-  resolveLeadTimeoutMs,
-} from "./pairs.mjs";
+import { DEFAULT_WORKFLOW, WORKFLOWS, fusionDataDir, normalizeWorkflowOptions, resolveLeadTimeoutMs } from "./pairs.mjs";
 import { createMagpieCallLlm, resolveMagpieRoute } from "./routes.mjs";
 import { defaultReceiptFile, receiptFilename, writeReceiptForTask } from "./receipts.mjs";
 
@@ -341,11 +333,12 @@ function isPlainObject(value) {
  *   store                     injected gateway store (tests)
  *   callLlm                   injected LLM caller (tests)
  *   callMessages / fetchImpl  pass-through for routes.createMagpieCallLlm
- *   prompts / log / config    forwarded to createCoordinator (config carries
- *                             maxLeadSteps, leadTools, workerTools, imageForward,
- *                             leadCooldownMs and leadContextBudgetBytes — the
- *                             engine never rewrites it, so index.mjs is the
- *                             single place pair fields become coordinator config)
+ *   prompts / log / config    forwarded to createSwarmCoordinator (config carries
+ *                             maxLeadSteps, leadTools, workerTools, imageForward
+ *                             and leadCooldownMs — the engine never rewrites it,
+ *                             so index.mjs is the single place pair fields become
+ *                             coordinator config; Swarm reads leadTools/workerTools,
+ *                             the lead budget/cooldown are retained cache-key inputs)
  */
 export function createFusionEngine(options = {}) {
   const requestedLeads = (Array.isArray(options.leadModels) ? options.leadModels : [])
@@ -362,10 +355,9 @@ export function createFusionEngine(options = {}) {
     );
   }
   const primaryLeadModel = leadModels[0] ?? options.leadModel;
-  // 0.15 workflow selection: Fusion (Lead + Worker), Swarm (Coordinator +
-  // named workers) or Advisor (Main + tool-less advisor). The slot mapping is
-  // shared across workflows: lead slot -> Lead / Coordinator / Main, worker
-  // slot -> Worker / default Swarm worker / Advisor.
+  // 0.26.0: Swarm-only. The lead slot is the Coordinator, the worker slot is
+  // the default Worker model. The workflow field stays in options.pairs as the
+  // mode identity ("swarm").
   const requestedWorkflow =
     options.workflow === undefined || options.workflow === null
       ? DEFAULT_WORKFLOW
@@ -387,12 +379,8 @@ export function createFusionEngine(options = {}) {
     resolveMagpieRoute(modelId, { role: "lead" }),
   );
   const leadTimeoutMs = resolveLeadTimeoutMs();
-  const workerRole = workflow === "advisor" ? "advisor" : "worker";
-  const workerRoute = resolveMagpieRoute(options.workerModel ?? primaryLeadModel, { role: workerRole });
-  // Fusion and swarm both accept an independent verifier model (0.23.3);
-  // advisor has no verifier lane at all.
-  const verifierModelId =
-    workflow === "advisor" ? "" : String(options.verifierModel ?? workflowOptions.verifierModel ?? "").trim();
+  const workerRoute = resolveMagpieRoute(options.workerModel ?? primaryLeadModel, { role: "worker" });
+  const verifierModelId = String(options.verifierModel ?? workflowOptions.verifierModel ?? "").trim();
   const verifierRoute = verifierModelId
     ? resolveMagpieRoute(verifierModelId, { role: "verifier" })
     : workerRoute;
@@ -431,17 +419,8 @@ export function createFusionEngine(options = {}) {
     return defaultReceiptFile(mode);
   };
 
-  // Factory seams are internal test hooks; production dispatches on workflow
-  // to the real coordinator (fusion -> createCoordinator, advisor ->
-  // createAdvisorCoordinator, swarm -> createSwarmCoordinator). All three
-  // receive the same public option surface, including the self-loop-checked
-  // routes and resolveRoute for per-worker model overrides.
-  const makeCoordinator =
-    workflow === "advisor"
-      ? options.advisorFactory ?? createAdvisorCoordinator
-      : workflow === "swarm"
-        ? options.swarmFactory ?? createSwarmCoordinator
-        : options.coordinatorFactory ?? createCoordinator;
+  // Swarm-only since 0.26.0. options.swarmFactory stays as the internal test seam.
+  const makeCoordinator = options.swarmFactory ?? createSwarmCoordinator;
   const coordinator = makeCoordinator({
     store,
     leadRoute,

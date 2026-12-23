@@ -1,17 +1,11 @@
 // gateway/prompts.mjs — loader + digest for the gateway prompt set.
 //
-// Apache-2.0. The Fusion prompts (model-lead.md, model-worker.md, compact.md)
-// are Chinese rewrites of dsh-model-fusion 0.2.11 prompts (see
-// gateway/UPSTREAM.md); model-verifier.md, the Advisor prompts and the Swarm
-// prompts are original to 0.15.0 (Weave). DSH host wording was removed: there
-// is no DSH read-only sandbox, no native evidence tool and no plugin-side
-// command execution in the gateway, so the prompts describe what this gateway
-// actually enforces instead of what the DSH host enforced.
+// Apache-2.0. Since 0.26.0 (Swarm-only) the set is the three Swarm prompts:
+// swarm-coordinator.md, swarm-worker.md, swarm-verifier.md.
 //
-// The digest block is adapted from src/prompts.ts (~28 lines) + the
-// profile/resolve.ts:71 promptDigests contract: a pair profile freezes the
-// prompt text it ran with, so a prompt edit never silently changes an accepted
-// task's semantics. Same shape: sha256 of the exact file bytes.
+// The digest block follows the promptDigests contract: a task's profile
+// freezes the prompt text it ran with, so a prompt edit never silently changes
+// an accepted task's semantics. Same shape: sha256 of the exact file bytes.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -31,20 +25,14 @@ export function sha256Hex(text) {
 }
 
 const PROMPT_FILES = Object.freeze({
-  lead: "model-lead.md",
-  worker: "model-worker.md",
-  verifier: "model-verifier.md",
-  compact: "compact.md",
-  advisorMain: "advisor-main.md",
-  advisor: "advisor-advisor.md",
   swarmCoordinator: "swarm-coordinator.md",
   swarmWorker: "swarm-worker.md",
   swarmVerifier: "swarm-verifier.md",
 });
 
 /**
- * Load the nine prompts + their digests. Throws when a file is missing or
- * empty: a gateway that silently runs with an empty Lead prompt would delegate
+ * Load the three Swarm prompts + their digests. Throws when a file is missing
+ * or empty: a gateway that silently runs with an empty prompt would coordinate
  * without a role contract, which is worse than refusing to start.
  */
 export function loadPrompts(options = {}) {

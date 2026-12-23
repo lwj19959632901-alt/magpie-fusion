@@ -35,7 +35,7 @@ async function makePlugin(t, respond) {
         },
       }),
     },
-    { pairs: [{ id: "fusion", lead: "x/a", worker: "x/w" }] },
+    { pairs: [{ id: "swarm", lead: "x/a", worker: "x/w", workflow: "swarm" }] },
   );
   t.after(() => plugin.dispose());
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
@@ -47,7 +47,7 @@ function anthropicMessage(overrides = {}) {
     id: "msg_fake",
     type: "message",
     role: "assistant",
-    model: "fusion",
+    model: "swarm",
     content: [{ type: "text", text: "hello from weave" }],
     stop_reason: "end_turn",
     usage: { input_tokens: 11, output_tokens: 4, cache_read_input_tokens: 2 },
@@ -101,7 +101,7 @@ const RESPONSES_URL = "http://127.0.0.1:1/weave/v1/responses";
 test("providerFetch: Responses JSON request normalizes input/tools and returns a Responses body", async (t) => {
   const { fetch, calls } = await makePlugin(t, () => jsonResponse(anthropicMessage()));
   const requestBody = {
-    model: "fusion",
+    model: "swarm",
     stream: false,
     instructions: "be brief",
     input: [
@@ -178,7 +178,7 @@ test("providerFetch: Responses tool_use output becomes function_call items with 
     method: "POST",
     headers: { "content-type": "application/json", "x-fusion-client": "codex-like" },
     body: JSON.stringify({
-      model: "fusion",
+      model: "swarm",
       stream: false,
       input: [
         { type: "function_call", call_id: "call_a", name: "Read", arguments: "{\"file_path\":\"a.txt\"}" },
@@ -211,7 +211,7 @@ test("providerFetch: Responses streaming turns Anthropic SSE into Responses even
           id: "msg_stream",
           type: "message",
           role: "assistant",
-          model: "fusion",
+          model: "swarm",
           content: [],
           stop_reason: null,
           usage: { input_tokens: 9, output_tokens: 0 },
@@ -228,7 +228,7 @@ test("providerFetch: Responses streaming turns Anthropic SSE into Responses even
   const res = await fetch(RESPONSES_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model: "fusion", stream: true, input: "say hello" }),
+    body: JSON.stringify({ model: "swarm", stream: true, input: "say hello" }),
   });
   assert.equal(res.status, 200);
   assert.match(res.headers.get("content-type"), /text\/event-stream/);
@@ -278,7 +278,7 @@ test("providerFetch: Responses path is a dialect fallback and explicit headers s
   const res = await fetch(RESPONSES_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model: "fusion", stream: false }),
+    body: JSON.stringify({ model: "swarm", stream: false }),
   });
   assert.equal(res.status, 200);
   const body = await res.json();
@@ -291,7 +291,7 @@ test("providerFetch: Responses path is a dialect fallback and explicit headers s
   const res2 = await fetch(RESPONSES_URL, {
     method: "POST",
     headers: { "content-type": "application/json", "x-fusion-dialect": "anthropic" },
-    body: JSON.stringify({ model: "fusion", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "swarm", stream: false, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(res2.status, 200);
   assert.equal(calls[1].dialect, "anthropic");
@@ -323,7 +323,7 @@ test("providerFetch: Responses errors use the Responses envelope and hide intern
   const failed = await fetch(RESPONSES_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model: "fusion", stream: false, input: "boom" }),
+    body: JSON.stringify({ model: "swarm", stream: false, input: "boom" }),
   });
   assert.equal(failed.status, 500);
   const failedText = await failed.text();
@@ -339,7 +339,7 @@ test("providerFetch: Responses errors use the Responses envelope and hide intern
   const aborted = await fetch(RESPONSES_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model: "fusion", stream: false, input: "x" }),
+    body: JSON.stringify({ model: "swarm", stream: false, input: "x" }),
     signal: controller.signal,
   });
   assert.equal(aborted.status, 499);
@@ -351,7 +351,7 @@ test("providerFetch: Responses errors use the Responses envelope and hide intern
   const disposed = await fetch(RESPONSES_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model: "fusion", stream: false, input: "x" }),
+    body: JSON.stringify({ model: "swarm", stream: false, input: "x" }),
   });
   assert.equal(disposed.status, 503);
   const disposedBody = await disposed.json();

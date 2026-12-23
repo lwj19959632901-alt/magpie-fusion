@@ -150,8 +150,8 @@ export function toolResultElisionPlaceholder(chars) {
  * reference when nothing was elided (elided 0), otherwise a new array whose
  * untouched messages keep their identity.
  *
- * 🔴 This module must not import coordinator.mjs (protectedNames is passed by
- * the caller): coordinator imports this file, and a cycle would break both.
+ * 🔴 This module must not import swarm.mjs (protectedNames is passed by
+ * the caller): the coordinator imports this file, and a cycle would break both.
  */
 export function elideOldToolResults(messages, { budgetBytes, keepRecent = 12, protectedNames = [] } = {}) {
   const list = Array.isArray(messages) ? messages : [];

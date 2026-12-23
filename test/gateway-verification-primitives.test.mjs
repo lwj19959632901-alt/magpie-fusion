@@ -1,6 +1,6 @@
 // gateway primitives (0.14 §A4 + 0.15 shared base): verification report
 // normalization, generic worker loop kit (custom submit/internal handlers/
-// requireToolCallBeforeSubmit), and the 9-key prompt loader.
+// requireToolCallBeforeSubmit), and the 3-key Swarm prompt loader.
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
@@ -521,25 +521,14 @@ test("worker loop: an invalid submit answers every tool_use in the same assistan
   assert.match(results[1].content, /其余工具调用未执行/);
 });
 
-// ---- prompt loader (9 keys) --------------------------------------------------
+// ---- prompt loader (3 keys, Swarm only) --------------------------------------
 
-test("prompt loader: exposes all nine prompt texts, digests and files", () => {
+test("prompt loader: exposes the three Swarm prompt texts, digests and files", () => {
   const prompts = loadPrompts();
-  const expected = [
-    "advisor",
-    "advisorMain",
-    "compact",
-    "lead",
-    "swarmCoordinator",
-    "swarmVerifier",
-    "swarmWorker",
-    "verifier",
-    "worker",
-  ];
+  const expected = ["swarmCoordinator", "swarmVerifier", "swarmWorker"];
   assert.deepEqual(Object.keys(prompts.digests).sort(), expected);
   assert.deepEqual(Object.keys(prompts).filter((key) => !["digests", "files", "dir"].includes(key)).sort(), expected);
   assert.deepEqual(Object.keys(prompts.files).sort(), expected);
-  // Top-level spread keeps historical access (`prompts.lead`, `prompts.worker`, ...).
   for (const role of expected) {
     assert.equal(typeof prompts[role], "string");
     assert.ok(prompts[role].trim().length > 0);
@@ -551,18 +540,6 @@ test("prompt loader: exposes all nine prompt texts, digests and files", () => {
 
 test("prompt loader: prompt files carry the key role contracts", () => {
   const prompts = loadPrompts();
-  assert.match(prompts.verifier, /fusion_submit_verification/);
-  assert.match(prompts.verifier, /passed/);
-  assert.match(prompts.verifier, /skipped/);
-  assert.match(prompts.lead, /verificationReport/);
-  assert.match(prompts.lead, /verificationOverride/);
-  assert.match(prompts.lead, /verified/);
-  assert.match(prompts.worker, /独立/);
-  assert.match(prompts.advisor, /NO_CONCERNS/);
-  assert.match(prompts.advisor, /提示注入/);
-  assert.match(prompts.advisor, /需求核对/);
-  assert.match(prompts.advisorMain, /fusion_consult_advisor/);
-  assert.match(prompts.advisorMain, /动手前/);
   assert.match(prompts.swarmCoordinator, /swarm_spawn/);
   assert.match(prompts.swarmCoordinator, /swarm_wait/);
   assert.match(prompts.swarmCoordinator, /swarm_finish/);

@@ -1,4 +1,4 @@
-// gateway/plugin/index.mjs — the Magpie plugin surface for the Fusion engine.
+// gateway/plugin/index.mjs — the Magpie plugin surface for the Weave Swarm engine.
 //
 // Apache-2.0. Original to this repository.
 //
@@ -6,7 +6,7 @@
 // magpie-community auth providers): config() registers one provider, auth
 // declares a keyless api method and a loader whose custom fetch() becomes the
 // provider transport. Requests arrive as Anthropic Messages (npm:
-// "@ai-sdk/anthropic"), are executed in-process by the existing Fusion engine
+// "@ai-sdk/anthropic"), are executed in-process by the Weave Swarm engine
 // (gateway/plugin/engine.mjs), and the response is produced by this plugin:
 // the provider's `api` is an unreachable sentinel and nothing ever connects to
 // it.
@@ -22,14 +22,13 @@
 // the servicePort option and the legacy leadModel/workerModel option keys are
 // all GONE — none of them is read or fallen back to.
 //
-// Three fixed modes: Weave serves exactly the three call ids weave/fusion,
-// weave/swarm, weave/advisor — one Lead+Worker combo per mode, read from
-// options.pairs by pairs.mjs. Only a mode that is both configured and enabled
-// is registered with Magpie: the registered model map is EXACTLY the enabled
-// modes (ghost ids from earlier edits are dropped), and a request for an
-// unconfigured, disabled or unknown id gets an explicit 400 (code
-// weave_mode_not_configured, x-should-retry: false) — never a silent fallback
-// to another combo.
+// One fixed mode (0.26.0 — Swarm-only): Weave serves exactly the call id
+// weave/swarm — one Coordinator+Worker combo, read from options.pairs by
+// pairs.mjs. Only a mode that is both configured and enabled is registered
+// with Magpie: the registered model map is EXACTLY the enabled modes (ghost
+// ids from earlier edits are dropped), and a request for an unconfigured,
+// disabled or unknown id gets an explicit 400 (code weave_mode_not_configured,
+// x-should-retry: false) — never a silent fallback to another combo.
 //
 // Live option reads (2026-12-22): options.set reloads the plugin host, but
 // whether the host editor's own 「保存」 reloads it too is UNMEASURED — so
@@ -55,7 +54,7 @@
 //
 // Vision passthrough ("retina", 2026-11-25): when a pair's Lead is text-only
 // and its Worker takes images, image blocks are forwarded from the Lead path to
-// the Worker (coordinator.mjs strips + parks them, the Worker's first message
+// the Worker (swarm.mjs strips + parks them, the Worker's first message
 // carries them). The flag comes from the catalog snapshot's modality fields
 // (models.mjs) and is OFF without one. See pairs.mjs resolveImageForward.
 
@@ -125,7 +124,7 @@ export const SENTINEL_BASE_URL = "http://127.0.0.1:1/weave";
 export const UNKNOWN_REFRESH_MIN_INTERVAL_MS = 500;
 
 export const AUTO_MODEL = Object.freeze({
-  name: "Fusion (Lead+Worker)",
+  name: "Swarm (Coordinator+Workers)",
   limit: { context: DEFAULT_CONTEXT_LIMIT, output: DEFAULT_OUTPUT_LIMIT },
   tool_call: true,
   reasoning: true,
@@ -447,15 +446,13 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     // to the 400 mode refusal).
     const id = pair.id;
     const workerModel = pair?.worker || pair.lead;
-    // Workflow switching (0.15): every pair row picks one of fusion/swarm/
-    // advisor plus its normalized options. workflowOptions (and the Swarm
-    // verifier model) enter engineCacheKey through pairs.mjs, so changing a
-    // row's workflow or options retires the cached engine after in-flight
-    // requests drain.
+    // 0.26.0: Swarm-only. The pair row carries the workflow identity plus its
+    // normalized options; workflowOptions (and the verifier model) enter
+    // engineCacheKey through pairs.mjs, so a pair edit retires the cached
+    // engine after in-flight requests drain.
     const workflow = resolveWorkflow(pair);
     const workflowOptions = resolveWorkflowOptions(pair);
-    const verifierModel = workflow === "advisor" ? "" : resolveVerifierModel(pair);
-    const configuredMaxVerifierSteps = workflowOptions.maxVerifierSteps;
+    const verifierModel = resolveVerifierModel(pair);
     // The cache signature is the RESOLVED effective lead route list (0.23.0:
     // exactly the pair's own lead) plus the constant timeout / step budget /
     // cooldown / tool ceilings and the worker. Reuse the route list cached
@@ -471,10 +468,12 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     // through engineCacheKey.
     const leadTools = resolveLeadTools(pair);
     const workerTools = resolvePairWorkerTools(pair);
-    // Image forwarding ("retina"): the pair's Lead is text-only and its Worker
-    // takes images, so the coordinator strips image blocks off the Lead path
-    // and hands them to the Worker. Taken from the same route cache entry
-    // retireReplacedEngines uses, so both cache-key call sites agree.
+    // Image-forwarding flag ("retina"): true when the pair's Lead is text-only
+    // and its Worker takes images. Since 0.26 it only augments the declared
+    // modalities and the cache key — the Fusion Lead->Worker parking lane was
+    // removed with coordinator.mjs and Swarm does not relay pixels to workers.
+    // Taken from the same route cache entry retireReplacedEngines uses, so both
+    // cache-key call sites agree.
     const imageForward = routeInfo.imageForward;
     const key = engineCacheKey(pair, { routes: leadModels, imageForward });
     let record = engines.get(id);
@@ -489,27 +488,18 @@ export const FusionPlugin = async (input = {}, options = {}) => {
         workflow,
         workflowOptions,
         verifierModel,
-        // The step budget reaches the coordinator ONLY through options.config
-        // (engine.mjs forwards config verbatim and reads nothing else — a flat
-        // maxLeadSteps key would have no consumer anywhere in this repo).
-        // Default 8 pairs with coordinator.mjs's own clampLeadSteps default
-        // (see pairs.mjs DEFAULT_MAX_LEAD_STEPS for the cross-layer note).
-        // leadTools/workerTools (null = no ceiling) narrow the two client
-        // faces; the coordinator appends the five fusion tools outside both.
-        // leadCooldownMs benches a lead route that just failed switchably, so
-        // a fresh turn does not re-pay it.
-        // maxVerifierSteps is forwarded only when the pair's fusion
-        // workflowOptions configured it, keeping the default config shape
-        // byte-identical to 0.13.
+        // config reaches the coordinator ONLY through options.config (engine.mjs
+        // forwards it verbatim). leadTools/workerTools (null = no ceiling) narrow
+        // the two client faces and are read by Swarm. maxLeadSteps (built-in 8)
+        // and leadCooldownMs (60 s) are historical Fusion driveLead inputs kept
+        // here as stable engineCacheKey components; Swarm uses maxCoordinatorSteps
+        // and does not read them (removal is a follow-up candidate).
         config: {
           maxLeadSteps,
           leadTools,
           workerTools,
           imageForward,
           leadCooldownMs,
-          ...(workflow === "fusion" && configuredMaxVerifierSteps !== undefined
-            ? { maxVerifierSteps: configuredMaxVerifierSteps }
-            : {}),
         },
         // input.engineOptions: extra createFusionEngine options (tests only);
         // a key it sets overrides the pair-derived value, including config.

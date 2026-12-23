@@ -945,14 +945,14 @@ describe("config() model declarations", () => {
         modelsCatalog: false,
         modelsCatalogFile: path.join(dir, "models.js"),
       },
-      { pairs: [{ id: "fusion", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
+      { pairs: [{ id: "swarm", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
     );
     const config = {};
     await plugin.config(config);
     const models = config.provider.weave.models;
-    assert.deepEqual(Object.keys(models), ["fusion"], "the configured fusion mode registers");
-    const fusion = models.fusion;
-    assert.equal(fusion.reasoning, true);
-    assert.deepEqual(fusion.variants, { max: {} });
+    assert.deepEqual(Object.keys(models), ["swarm"], "the configured swarm mode registers");
+    const swarm = models.swarm;
+    assert.equal(swarm.reasoning, true);
+    assert.deepEqual(swarm.variants, { max: {} });
   });
 });

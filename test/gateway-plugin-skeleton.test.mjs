@@ -47,8 +47,8 @@ function assertValidIcon(icon) {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.25.1");
-  assert.equal(rootManifest.version, "0.25.1");
+  assert.equal(manifest.version, "0.26.0");
+  assert.equal(rootManifest.version, "0.26.0");
   assert.equal(manifest.name, "magpie-weave");
   assert.equal(manifest.type, "module");
   assert.equal(manifest.main, "./index.mjs");
@@ -100,7 +100,7 @@ test("plugin config registers weave without injecting a default auto model", asy
   assert.equal(provider.models.auto, undefined);
 
   // The explicit-pair model template keeps its frozen shape.
-  assert.equal(AUTO_MODEL.name, "Fusion (Lead+Worker)");
+  assert.equal(AUTO_MODEL.name, "Swarm (Coordinator+Workers)");
   assert.deepEqual(AUTO_MODEL.limit, { context: 200000, output: 8192 });
   assert.equal(AUTO_MODEL.tool_call, true);
   assert.equal(AUTO_MODEL.reasoning, true);
@@ -164,14 +164,14 @@ test("plugin fetch without any configured mode refuses with the 400 contract ins
   const res = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {
     method: "POST",
     headers: { "content-type": "application/json", "x-magpie-session": "s1" },
-    body: JSON.stringify({ model: "fusion", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    body: JSON.stringify({ model: "swarm", stream: true, messages: [{ role: "user", content: "hi" }] }),
   });
   assert.equal(res.status, 400);
   assert.equal(res.headers.get("x-should-retry"), "false");
   const body = await res.json();
   assert.equal(body.type, "error");
   assert.equal(body.error.code, "weave_mode_not_configured");
-  assert.match(body.error.message, /fusion 模式还没有配置/);
+  assert.match(body.error.message, /swarm 模式还没有配置/);
   assert.match(body.error.message, /已配置的调用 id：无/);
 
   const badJson = await installed.fetch("http://127.0.0.1:1/weave/v1/messages", {

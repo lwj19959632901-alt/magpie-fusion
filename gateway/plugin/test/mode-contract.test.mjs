@@ -19,24 +19,21 @@ import assert from "node:assert/strict";
 import FusionPlugin from "../index.mjs";
 import { MODE_ERROR_CODE } from "../pairs.mjs";
 
-async function makePlugin(t) {
+async function makePlugin(t, pairs) {
   const plugin = await FusionPlugin(
     {
       magpie: { log() {} },
       modelsCatalog: false,
       createEngine: () => ({ respond: async () => new Response("ok"), close() {} }),
     },
-    {
-      pairs: [
-        { id: "fusion", lead: "x/a", worker: "x/w" },
-        { id: "swarm", workflow: "swarm", lead: "x/b", worker: "x/w", enabled: false },
-      ],
-    },
+    { pairs },
   );
   t.after(() => plugin.dispose());
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   return { fetch: installed.fetch };
 }
+
+const DISABLED_PAIRS = [{ id: "swarm", lead: "x/b", worker: "x/w", enabled: false }];
 
 /** One refusal in each dialect: { dialect -> { status, headers, body } }. */
 async function refuseInAllDialects(fetch, model) {
@@ -76,12 +73,12 @@ function assertContract(refusal, label) {
 }
 
 test("contract: an unknown id refuses in every dialect and never echoes the raw requested id", async (t) => {
-  const { fetch } = await makePlugin(t);
+  const { fetch } = await makePlugin(t, DISABLED_PAIRS);
   const rawId = "voyager-7";
   const refusals = await refuseInAllDialects(fetch, rawId);
   for (const [dialect, refusal] of Object.entries(refusals)) {
     const message = assertContract(refusal, dialect);
-    assert.match(message, /不是其中之一/, dialect);
+    assert.match(message, /不是它/, dialect);
     assert.equal(message.includes(rawId), false, `${dialect}: the raw requested id is never echoed`);
     assert.equal(JSON.stringify(refusal.body).includes(rawId), false, `${dialect}: nowhere in the body either`);
   }
@@ -91,21 +88,21 @@ test("contract: an unknown id refuses in every dialect and never echoes the raw 
 });
 
 test("contract: an unconfigured mode and a disabled mode refuse in every dialect", async (t) => {
-  const { fetch } = await makePlugin(t);
-
-  const unconfigured = await refuseInAllDialects(fetch, "advisor");
+  const empty = await makePlugin(t, []);
+  const unconfigured = await refuseInAllDialects(empty.fetch, "swarm");
   for (const [dialect, refusal] of Object.entries(unconfigured)) {
     const message = assertContract(refusal, dialect);
-    assert.match(message, /advisor 模式还没有配置（调用 id weave\/advisor）/, dialect);
-    assert.match(message, /已配置的调用 id：fusion/, dialect);
+    assert.match(message, /swarm 模式还没有配置（调用 id weave\/swarm）/, dialect);
+    assert.match(message, /已配置的调用 id：无/, dialect);
     assert.match(message, /旧 pairs\.json 与旧选项键不再读取/, dialect);
   }
 
+  const { fetch } = await makePlugin(t, DISABLED_PAIRS);
   const disabled = await refuseInAllDialects(fetch, "swarm");
   for (const [dialect, refusal] of Object.entries(disabled)) {
     const message = assertContract(refusal, dialect);
     assert.match(message, /swarm 模式已停用（调用 id weave\/swarm）/, dialect);
-    assert.match(message, /已配置的调用 id：fusion/, dialect);
+    assert.match(message, /已配置的调用 id：无/, dialect);
   }
 });
 
@@ -164,11 +161,12 @@ const MAGPIE_WORD_LISTS = [
 ];
 
 test("word-list guard: no refusal body variant matches Magpie's failover/bench word lists", async (t) => {
-  const { fetch } = await makePlugin(t);
+  const disabledPlugin = await makePlugin(t, DISABLED_PAIRS);
+  const emptyPlugin = await makePlugin(t, []);
   const variants = {
-    unknown: await refuseInAllDialects(fetch, "voyager-7"),
-    unconfigured: await refuseInAllDialects(fetch, "advisor"),
-    disabled: await refuseInAllDialects(fetch, "swarm"),
+    unknown: await refuseInAllDialects(disabledPlugin.fetch, "voyager-7"),
+    unconfigured: await refuseInAllDialects(emptyPlugin.fetch, "swarm"),
+    disabled: await refuseInAllDialects(disabledPlugin.fetch, "swarm"),
   };
 
   const lists = MAGPIE_WORD_LISTS.map(([name, source, pattern]) => ({

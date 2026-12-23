@@ -1,18 +1,19 @@
 # Weave (magpie-weave)
 
-**Weave** publishes **three multi-model workflows — Fusion, Swarm and Advisor** —
-as a **Magpie provider plugin**: it serves exactly three fixed call ids,
-`weave/fusion`, `weave/swarm` and `weave/advisor`, one Lead+Worker combo per
-mode — the mode is the identity. A request
-enters Magpie, the plugin orchestrates in-process (planning, delegation, shared
-board, independent verification, tool-less advisor review), uses the client's
-native tools for file/shell execution, and produces the Anthropic Messages
-response itself.
+**Weave** publishes **the Swarm multi-model workflow** as a **Magpie provider
+plugin**: it serves exactly one fixed call id, `weave/swarm`, one
+Coordinator+Worker combo — the mode is the identity. It is a port of Google
+Antigravity's swarm mode: a Coordinator splits the work across named Workers
+that run in parallel over a shared board, then an independent Verifier checks
+the result. A request enters Magpie, the plugin orchestrates in-process, uses
+the client's native tools for file/shell execution, and produces the Anthropic
+Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.25.1` (user-facing name **Weave**; repo/package name
-  `magpie-weave`, provider id `weave`, model prefix `weave/*`; since 0.23.0
+- Version: `0.26.0` (user-facing name **Weave**; repo/package name
+  `magpie-weave`, provider id `weave`, model prefix `weave/*`; since 0.26.0
+  only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Weave plugin options — the legacy
   `~/.magpie-fusion/pairs.json` and the legacy option keys are never read, see
   the severance below.)
@@ -21,41 +22,29 @@ response itself.
 
 ## Beginner's guide (start here)
 
-**What is Weave?** It is a Magpie provider plugin. Once installed and configured, your client's model list gains three names you can pick like any other model:
+**What is Weave?** It is a Magpie provider plugin. Once installed and configured, your client's model list gains one name you can pick like any other model:
 
-- `weave/fusion`
 - `weave/swarm`
-- `weave/advisor`
 
-They are not three new AI models; they are three **multi-model workflows**. Picking one tells Weave how to make models work together. Which two models each mode uses is up to you in the Weave panel in Magpie.
+It is not a new AI model; it is a **multi-model workflow** — **Swarm**, a port of Google Antigravity's swarm mode. Picking it tells Weave to make a group of models work together. Which two models back it is up to you in the Weave panel in Magpie.
 
-### What is the difference between the three modes?
+> Since 0.26.0 Weave keeps only the Swarm mode. The earlier Fusion (strong Lead + cheap Worker) and Advisor (working model + tool-less consultant) were removed — doing one thing well is simpler and more reliable than maintaining three orchestrators. The old call ids `weave/fusion` and `weave/advisor` now get an explicit 400.
 
-| | `weave/fusion` | `weave/swarm` | `weave/advisor` |
-| --- | --- | --- | --- |
-| In one line | A strong model plans and reviews; a cheaper model does the work | Split the work into pieces, run them in parallel, verify independently | The main model does the work; a tool-less advisor reviews |
-| The two slots in the panel | Lead (plan/review, read-only) + Worker (executes) | Coordinator (read-only) + default Worker model (named workers) | Main (does the work) + Advisor (consultant, no tools) |
-| Who edits files / runs commands | Worker | the named Workers (parallel, separate contexts) | Main itself |
-| Who checks the result | Lead accepts; an optional Verifier runs the frozen checks | Coordinator judges; an independent Verifier checks each worker automatically | Advisor only gives advice from the transcript |
-| Good for | One coding task: fix a bug, add a feature, refactor, write tests — strong model guards, cheap model works | Work that splits into independent parts (multiple files/modules) run in parallel and verified | Doing the work yourself while keeping a "second opinion": designs, writing, long tasks |
-| Avoid when | Pure Q&A, one-line edits (a plain model is faster and cheaper) | Short or tightly coupled tasks (the splitting overhead does not pay off) | Simple tasks that need no second opinion |
-| Extra models called | Lead + Worker (+ Verifier) | Coordinator + every Worker + Verifier | Main (+ Advisor per review) |
+### What Swarm does (in plain words)
 
-### What each mode does (in plain words)
+Three kinds of role hand off in one conversation:
 
-**Fusion — the strong Lead directs, the Worker acts.** Two models hand off in one conversation: the **Lead** (the panel's Lead slot) is read-only — it understands the request, splits it, delegates a work order to the Worker and finally accepts or rejects; the **Worker** (the Worker slot) calls your client's native tools (read/write files, run commands), does the work and submits a report. When a work order carries verification commands, an independent **Verifier** model runs them and reports `verified` / `failed` / `unverified` back to the Lead. **This is the most common mode — try it first.**
+- **Coordinator (the panel's Lead slot)**: read-only, never edits files directly. It understands the request, splits it into **named workers**, coordinates them over a **shared board**, and owns the final verdict.
+- **Worker (the Worker slot is the default worker model)**: calls your client's native tools (read/write files, run commands). Each worker has its own context and writable paths (`allowedPaths`); up to `maxWorkers` run at once, on non-overlapping pieces.
+- **Verifier (independent)**: when a worker finishes, an independent model runs the frozen verification commands and returns **pass / fix / needs_human**; a "fix" automatically reworks the worker (up to `maxReverify` times), and exhaustion or "needs_human" hands it to you.
 
-**Swarm — the Coordinator splits the work, named Workers run in parallel, a verifier checks them.** The **Coordinator** (the Lead slot) is read-only: it splits the task into named workers, coordinates them over a shared board and makes the final verdict. Every **Worker** has its own context and writable paths (`allowedPaths`), up to `maxWorkers` run at once, and when a worker finishes an independent **Verifier** checks it (pass / fix / needs_human; automatic rework when needed). Good for several unrelated pieces that can be done at the same time.
+Good for several unrelated pieces that can be done at the same time (multiple files/modules). **Do not force it onto short or tightly coupled tasks** — the splitting, board and arbitration overhead does not pay off there; a plain model is faster and cheaper.
 
-**Advisor — the Main model works, a tool-less advisor reviews.** **Main** (the Lead slot) owns every client tool (writes and shell included) and does the work itself; **Advisor** (the Worker slot) has no tools at all — it reads the conversation snapshot and returns text advice, stays silent by default (`NO_CONCERNS`), and never fails the turn on timeout or unavailability (fail-open). Two ways to use it: `on_demand` (default — Main consults the advisor when it needs to) and `proactive` (an automatic review every N steps plus a final review before delivery).
+### Should I use it? (30-second decision)
 
-### Which one should I pick? (30-second decision)
-
-1. Just a question / a one-line edit → **no Weave needed**; pick a plain model.
-2. A coding task where a strong model should guard but not write → `weave/fusion`.
-3. Work that splits into independent pieces and needs independent verification → `weave/swarm`.
-4. You want the current model to do the work with a second opinion around → `weave/advisor` (turn on `proactive` for automatic reviews).
-5. Not sure → start with `weave/fusion`.
+1. Just a question / a one-line edit / one tightly coupled task → **no Weave needed**; pick a plain model.
+2. Work that splits into independent pieces and needs parallel execution + independent verification → `weave/swarm`.
+3. Not sure the task splits → start with a plain model; switch to Swarm once you confirm it breaks into non-overlapping subtasks.
 
 ### How to call it (5 steps)
 
@@ -64,38 +53,35 @@ They are not three new AI models; they are three **multi-model workflows**. Pick
 1. **Install (once)**: `magpie plugin add github:lwj19959632901-alt/magpie-weave`
 2. **Sign in once**: `magpie plugin login weave`, or in the Magpie UI open Weave → "Local Weave (no key needed)".
 3. **Restart Magpie once** (first install only).
-4. **Configure a mode**: open the Weave panel in Magpie (the provider editor). The three columns are Fusion / Swarm / Advisor: pick a Lead and a Worker model in the column you want (they may be the same; shown as 〃 = follow), then click "Apply" in that column's header. **Only configured and enabled modes register in the model list.**
-   - Note: in the `advisor` column, the **Lead slot is the working model (Main)** and the **Worker slot is the tool-less Advisor**.
-5. **Call it**: pick `weave/fusion`, `weave/swarm` or `weave/advisor` in your client's model selector and chat as usual — or call the Magpie API directly with `model` set to one of the three ids:
+4. **Configure Swarm**: open the Weave panel in Magpie (the provider editor). There is a single Swarm column: pick a Coordinator (Lead slot) and a Worker model (they may be the same; shown as 〃 = follow), tune `maxWorkers` and the other options as needed, then click "Apply" in the column header. **Only configured and enabled modes register in the model list.**
+5. **Call it**: pick `weave/swarm` in your client's model selector and chat as usual — or call the Magpie API directly with `model` set to `weave/swarm`:
    - Anthropic Messages: `POST http://127.0.0.1:3425/v1/messages`
    - OpenAI Chat compatible: `POST http://127.0.0.1:3425/v1/chat/completions`
    - OpenAI Responses: `POST http://127.0.0.1:3425/v1/responses`
 
    Check registration with `curl http://127.0.0.1:3425/v1/models | grep weave`.
 
-> Editing a mode needs no restart: clicking "Apply" reloads the plugin and refreshes the model list automatically; an in-flight request finishes on the old config and the next one uses the new one.
+> Editing the config needs no restart: clicking "Apply" reloads the plugin and refreshes the model list automatically; an in-flight request finishes on the old config and the next one uses the new one.
 
 ### FAQ (for newcomers)
 
-**Q: Are these three new models?** No. They are three fixed call ids of workflows. The actual models are the Lead / Worker pairs you assign per mode in the Weave panel.
+**Q: Is this a new model?** No. It is a fixed call id of a workflow. The actual models are the Coordinator / Worker you assign to Swarm in the Weave panel.
 
-**Q: Why don't I see `weave/fusion` in the model list?** Only configured and enabled modes register. Open the Weave panel and pick a Lead and Worker in that column, then click "Apply".
+**Q: Why don't I see `weave/swarm` in the model list?** Only configured and enabled modes register. Open the Weave panel, pick a Coordinator and Worker for Swarm, then click "Apply".
 
-**Q: I picked `weave/fusion` and got a 400 (`weave_mode_not_configured`)?** The mode is not configured or is disabled — configure and enable it in the panel. Weave accepts only the three fixed call ids; old custom ids are gone.
+**Q: I picked `weave/swarm` and got a 400 (`weave_mode_not_configured`)?** The mode is not configured or is disabled — configure and enable it in the panel. Weave accepts only `weave/swarm`; the old `weave/fusion`, `weave/advisor` and custom ids are gone.
 
-**Q: Can Lead and Worker be the same model?** Yes — the Worker then follows the Lead (shown as 〃 in the panel).
+**Q: Can Coordinator and Worker be the same model?** Yes — the Worker then follows the Coordinator (shown as 〃 in the panel).
 
-**Q: Can all three modes be enabled at once?** Yes, they are independent. "Disabled" in the state row keeps the config and unregisters the call id; "Clear" (two-step confirm) removes the mode's config.
-
-**Q: Is it slower or more expensive than a plain model?** Yes — a Weave turn calls several models (see the table above). To save cost: put stronger models in the thinking slots (Lead / Coordinator / Advisor) and a faster, cheaper model in the Worker slot; skip Swarm for short tasks.
+**Q: Is it slower or more expensive than a plain model?** Yes — a Swarm turn calls the Coordinator + every Worker + the Verifier. To save cost: put a strong model good at splitting and judging in the Coordinator slot and a faster, cheaper model in the Worker slot; give the verifier a different model than the workers so it stays adversarial. Skip Swarm for short tasks.
 
 **Q: Does Weave send my data anywhere else?** No. The plugin itself makes no outbound calls and has no telemetry; model calls go through your local Magpie gateway to the models you chose in the panel. Local state (tasks, events, board) lives in local SQLite (`~/.magpie-fusion/`).
 
 **Q: Which clients and protocols are supported?** Any client connected to Magpie. Native support: Anthropic Messages (default), OpenAI Chat Completions compatible, and OpenAI Responses (`/v1/responses`). File/shell tools are executed by your client's native tools; the Weave plugin never runs commands itself.
 
-**Q: Do images work?** Yes — public http(s) image URLs and base64 `data:` images reach the Lead; local/private/reserved addresses become placeholder text and are not forwarded. Whether a model accepts images also depends on the input modalities Magpie declares for it.
+**Q: Do images work?** Yes — public http(s) image URLs and base64 `data:` images reach the Coordinator; local/private/reserved addresses become placeholder text and are not forwarded. Whether a model accepts images also depends on the input modalities Magpie declares for it.
 
-**Q: Where is the configuration stored?** Only in Magpie's Weave plugin option `options.pairs` (since 0.23.0). The old `~/.magpie-fusion/pairs.json` and old option keys are never read — re-pick the combos in the panel once after upgrading.
+**Q: Where is the configuration stored?** Only in Magpie's Weave plugin option `options.pairs` (since 0.23.0). The old `~/.magpie-fusion/pairs.json` and old option keys are never read — re-pick the combo in the panel once after upgrading.
 
 **Q: What do the words in the panel mean?** See the glossary below.
 
@@ -103,52 +89,35 @@ They are not three new AI models; they are three **multi-model workflows**. Pick
 
 | Term | Meaning |
 | --- | --- |
-| Lead | The panel's Lead slot: planner/reviewer (Fusion's Lead, Swarm's Coordinator and Advisor's Main all go here) |
-| Worker | The panel's Worker slot: executor (Fusion's Worker, Swarm's default worker model, Advisor's advisor model) |
-| Coordinator | Swarm's Lead: splits the task, coordinates the board, owns the verdict |
-| Main | Advisor's working model (the Lead slot) |
-| Advisor | Advisor's tool-less consultant (the Worker slot) |
-| Verifier | Independent verifier: shell tools only, runs the frozen verification commands (fusion/swarm optional `verifierModel`, defaults to the Worker route) |
-| work order | The formal task brief from the Lead to the Worker (goal, allowed paths, verification commands, ...) |
+| Coordinator | The panel's Lead slot: splits the task, coordinates the board, owns the verdict (read-only) |
+| Worker | The panel's Worker slot: the default worker model that actually executes (named workers each get an isolated context) |
+| Verifier | Independent verifier: shell tools only, runs the frozen verification commands (optional `verifierModel`, defaults to the Worker route) |
+| shared board | The board where the Coordinator and workers post messages and read progress (`swarm_post` / `swarm_read`) |
+| work order | The formal task brief from the Coordinator to a Worker (goal, allowed paths, verification commands, ...) |
 | allowedPaths | Paths the Worker may write; out-of-scope writes are rejected at runtime, and repeated violations pause the task |
-| frozen checks | Verification commands fixed at delegation time; the Worker cannot change them; the verifier runs them as-is |
-| verification result | `verified` / `failed` / `unverified`, recorded by the Verifier and the Lead |
+| frozen checks | Verification commands fixed when the worker is spawned; the Worker cannot change them; the verifier runs them as-is |
+| verification result | `pass` / `fix` / `needs_human`, recorded by the Verifier |
 | routing group | A Magpie model-group reference (`group/<id>`, `auto/<model>` or a group name) usable in the Lead/Worker slots — keep weave itself out of groups you use as routes |
 
-## Workflows (technical details)
+## The Swarm workflow (technical details)
 
 | workflow | `lead` slot | `worker` slot | extra model | `workflowOptions` |
 | --- | --- | --- | --- | --- |
-| `fusion` (default) | **Lead**: strong model, read-only planning/delegation/review | **Worker**: persistent executor, submits reports | optional `verifierModel` (defaults to the Worker route, shell-only tool face; a strong verifier model is recommended) | `maxVerifierSteps` (default 12, clamp 1–64), `verifierModel` |
-| `swarm` | **Coordinator**: read-only planner, splitter, board moderator, verdict owner | **Default Worker model** for named workers with isolated contexts and `allowedPaths` | optional `verifierModel` (defaults to the Worker route) | `maxWorkers` 3, `verifierMode` `auto\|off`, `maxWorkerSteps` 60, `maxReverify` 2, `maxReworkRounds` 3, `maxCoordinatorSteps` 64 |
-| `advisor` | **Main**: owns all client tools (writes and shell included), does the work and delivers | **Advisor**: **tool-less**, reads a transcript snapshot and returns text advice | — | `mode` `on_demand\|proactive`, `reviewEverySteps` 10, and more (see below) |
+| `swarm` (only) | **Coordinator**: read-only planner, splitter, board moderator, verdict owner | **Default Worker model** for named workers with isolated contexts and `allowedPaths` | optional `verifierModel` (defaults to the Worker route, shell-only tool face; a different model than the workers is recommended to stay adversarial) | `maxWorkers` 3 (clamp 1–4), `verifierMode` `auto\|off`, `maxWorkerSteps` 60 (clamp 1–150), `maxReverify` 2 (clamp 0–5), `maxReworkRounds` 3 (clamp 0–10), `maxCoordinatorSteps` 64 (clamp 1–200), `verifierModel` |
 
-- **Fusion**: keeps the five-tool Lead face (write tools excluded in code).
-  0.15 adds a **fresh-context verifier lane** (on a completed `implement` report
-  with non-empty frozen `checks`, a shell-only verifier executes the checks
-  through client tools and submits `fusion_submit_verification`; Lead accepts
-  read `verified`/`failed`/`unverified`, and a `failed` accept needs a
-  substantive override while the recorded state stays `failed`) and a
-  **delegation loop breaker** (3rd identical normalized digest warns, 5th is
-  refused with zero side effects; reset only on a new user turn). Since 0.23.3
-  a non-empty `allowedPaths` list on an `implement` order is enforced at
-  runtime: out-of-scope write calls reject the whole step (the error result
-  feeds the Worker loop), three consecutive rejections fuse the delegation with
-  `task/paused(path_gate_violation)`; an empty list sets no gate, and
-  `explore`/`text` orders get write tools stripped from the Worker face at
-  construction. Parameter-level check, not an OS sandbox (same semantics as the
-  Swarm path gate): shell commands and diff-style patches (apply_patch/patch)
-  have no statically extractable path, so they are not blocked but leave an
-  `out_of_scope_shell_warning` / `unguarded_write_warning` receipt and log
-  line; native client permissions remain the real boundary.
-  Since 0.24.0 the Worker brief also carries the Lead's pre-delegation exploration trace (narration, read-only client tool calls and their results; 12000-byte budget keeping the newest; re-sent when a rework rebuilds the Worker; no section when there was no exploration).
-- **Swarm**: Coordinator (`swarm_spawn`/`swarm_wait`/`swarm_post`/`swarm_read`/
+A port of Antigravity's `/swarm` Coordinator / named-worker / shared-board /
+independent-verification semantics into a provider plugin, using the client
+tool face in place of its worktree/subprocess capabilities:
+
+- Coordinator (`swarm_spawn`/`swarm_wait`/`swarm_post`/`swarm_read`/
   `swarm_verify`/`swarm_finish`/`fusion_read_state` + read-only client tools)
   spawns named workers with frozen briefs, `allowedPaths`, `checks` and
   `dependsOn` DAG validation; waves run up to `maxWorkers` concurrently with a
-  path gate rejecting out-of-scope writes (shell and path-less diff writes only
-  warn via `out_of_scope_shell_warning` / `unguarded_write_warning`, leaving
-  native client permissions as the boundary); workers share a board persisted in
+  path gate rejecting out-of-scope writes (three consecutive rejections fuse the
+  task with `task/paused(path_gate_violation)`; an empty list sets no gate; shell
+  and path-less diff writes only warn via `out_of_scope_shell_warning` /
+  `unguarded_write_warning`, leaving native client permissions as the boundary;
+  parameter-level check, not an OS sandbox); workers share a board persisted in
   SQLite; an independent batch verifier runs frozen checks through shell-only
   tools and returns `pass`/`fix`/`needs_human` per worker (automatic rework up
   to `maxReverify`); worker `requirements` are deduplicated in first-appearance
@@ -160,17 +129,10 @@ They are not three new AI models; they are three **multi-model workflows**. Pick
   needs a non-empty explanation; missing/out-of-range indices are rejected with
   the frozen list echoed back). With no frozen requirement, `requirements`
   stays optional.
-- **Advisor**: Main keeps every native client tool (writes and shell included).
-  `on_demand` (default) adds a no-argument internal tool
-  `fusion_consult_advisor`; calls are intercepted, a transcript snapshot is sent
-  to the tool-less Advisor, and its advice returns as an internal `tool_result`.
-  `proactive` hides the tool and instead triggers a mid-run review every
-  `reviewEverySteps` Main steps (parallel tool calls count as one) plus a final
-  delivery review; delivery is buffered so an unreviewed final answer is never
-  streamed early, and concerns are injected as `<advisor-review>` until
-  `maxDeliveryReviews` is reached. Advisor calls send no tools, default to
-  silent `NO_CONCERNS`, fail open on timeout/unavailable, truncate oversized
-  snapshots/advice, and record usage in the separate `advisor` bucket.
+- The shared coordinator machinery lives in `gateway/shared.mjs` and the tool-face
+  classification in `gateway/tool-face.mjs`: `isShellTool`/`isWriteTool` strip the
+  `mcp__<server>__` prefix before classifying, so MCP file-write tools are excluded
+  from the Lead face and checked by the implement path gate too.
 
 ## Install (Magpie plugin)
 
@@ -188,10 +150,10 @@ magpie plugin login weave
 # 3. Restart Magpie once; mode edits after that need no restart
 ```
 
-After installing, once at least one mode is configured and enabled in the Weave
+After installing, once Swarm is configured and enabled in the Weave
 panel, `curl http://127.0.0.1:3425/v1/models | grep weave` should
-list the corresponding fixed call ids such as `"id":"weave/fusion"` (only the
-three mode ids exist; only configured and enabled modes register). Full documentation (Chinese) lives in
+list `"id":"weave/swarm"` (only this one call id exists; only configured and
+enabled modes register). Full documentation (Chinese) lives in
 [README.md](README.md) and [gateway/plugin/README.md](gateway/plugin/README.md).
 
 ## Configuration (options)
@@ -207,74 +169,64 @@ model references accept qualified `provider/model` ids, routing-group refs
 names/ids accepted by Magpie's `GroupFor` (e.g. `opus-anywhere`), reused as
 the two model slots per mode.
 
-The canonical shape the panel writes (`id` always equals its mode, fixed
-order; synthetic example data):
+The canonical shape the panel writes (`id` always equals its mode; synthetic
+example data):
 
 ```json
 {
   "pairs": [
-    { "id": "fusion", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash" },
     { "id": "swarm", "lead": "dumate/kimi-k31", "worker": "workbuddy/hy4flash",
-      "workflow": "swarm",
-      "workflowOptions": { "maxWorkers": 3, "verifierModel": "dumate/kimi-k31" } },
-    { "id": "advisor", "lead": "workbuddy/hy4flash", "worker": "dumate/kimi-k31",
-      "workflow": "advisor",
-      "workflowOptions": { "mode": "proactive", "reviewEverySteps": 10 },
-      "enabled": false }
+      "workflowOptions": { "maxWorkers": 3, "verifierModel": "dumate/kimi-k31" } }
   ]
 }
 ```
 
 | field | meaning |
 | --- | --- |
-| `id` | always the mode name (`fusion`/`swarm`/`advisor`); not user-editable |
-| `lead` | the Lead / Coordinator / Main model (required, non-empty) |
-| `worker` | the Worker / default named-worker / Advisor model (required, non-empty; equal to `lead` means "follow", shown as 〃 in the panel) |
+| `id` | always the mode name (`swarm`); not user-editable |
+| `lead` | the Coordinator model (required, non-empty) |
+| `worker` | the default named-worker model (required, non-empty; equal to `lead` means "follow", shown as 〃 in the panel) |
 | `enabled` | written only as `false`; absent means enabled |
-| `workflow` | the mode; absent/empty means `fusion`, only non-fusion rows write it |
-| `workflowOptions` | per-workflow known keys, clamped, unknown keys dropped and logged; see the Workflows table |
+| `workflow` | the mode; absent/empty means `swarm`, omitted when it equals the default |
+| `workflowOptions` | Swarm's known keys, clamped, unknown keys dropped and logged; see the Swarm table |
 
-- Engine and panel share one admission rule: only rows with `id === workflow`
-  serve and show; anything else (a hand-edited `auto`, an id/workflow
-  mismatch, an unknown id) is dropped with one log line.
+- Engine and panel share one admission rule (`strictSwarmFilter`): only rows
+  with `id === workflow` (`swarm`) serve and show; anything else (a hand-edited
+  `auto`, an id/workflow mismatch, an unknown id) is dropped with one log line.
 - The 0.22 per-pair strategy fields (timeouts/steps/cooldown/budget/tools/
   `clientLabel`/`contextLimit`/`outputLimit`/`leadFallbacks`) are built-in
   constants again; hand-edited ones are ignored.
-- A non-empty fusion/swarm `workflowOptions.verifierModel` must be a routable model
+- A non-empty `workflowOptions.verifierModel` must be a routable model
   ref that does not point at `weave` itself.
 - The workflow and the normalized options are part of the engine cache key,
   so a change takes effect on the next request while in-flight requests drain
   on the old engine. Model display names use the workflow prefix
-  (`Fusion · ...`, `Swarm · ...`, `Advisor · ...`); only configured and
-  enabled modes register models.
+  (`Swarm · lead+worker`, collapsing to `Swarm · lead` when both roles are the
+  same model); only configured and enabled modes register models.
 
-**Usage (the Weave panel, provider editor)**: the three-column ledger — click
-a cell to pick a model (one roaming native `<select>` for the whole page;
+**Usage (the Weave panel, provider editor)**: the single-column Swarm ledger —
+click a cell to pick a model (one roaming native `<select>` for the whole page;
 when the model catalog is not generated yet the cell becomes a text field so
-you can type a `provider/model` or group name), "Apply" in a column head
-saves that column (the save reloads the plugin and the model list
-automatically and in-flight requests finish; "Revert" drops the draft),
-click a call id to copy it, pick "Disabled" in the state row to unregister a
-call id while keeping the combo, and "Clear" (a two-step confirm) removes the
-mode — clearing the last configured mode is refused with an explanation. An
-empty table means unconfigured and the panel never saves one.
+you can type a `provider/model` or group name), "Apply" in the column head
+saves it (the save reloads the plugin and the model list automatically and
+in-flight requests finish; "Revert" drops the draft), click the call id to copy
+it, pick "Disabled" in the state row to unregister the call id while keeping the
+combo, and "Clear" (a two-step confirm) removes the mode — clearing the last
+configured mode is refused with an explanation. An empty table means
+unconfigured and the panel never saves one.
 
-**Pairing advice** (the role slots are the cost-routing knobs: the worker and
-advisor slots save the most with a faster, cheaper model): Fusion = a strong
-Lead with a much cheaper Worker; Swarm = a Coordinator good at splitting and
-judging plus workers that execute slices independently (give the verifier a
-different model than the workers so it stays adversarial — it follows the
-Worker route by default, and a model verifying its own output tends to let
-its own mistakes pass; a stronger model is a good pick); Advisor = a fast
-Main doing the work plus a strong tool-less Advisor reviewing it (the two can
-swap price/capability, depending on who should act and who should judge).
-Short tasks and tightly coupled coding do not need a Swarm: the splitting,
-board and arbitration overhead does not pay for itself there — Fusion or
-Advisor is enough.
+**Pairing advice** (the role slots are the cost-routing knobs: the worker slot
+saves the most with a faster, cheaper model): Swarm = a Coordinator good at
+splitting and judging plus workers that execute slices independently (give the
+verifier a different model than the workers so it stays adversarial — it follows
+the Worker route by default, and a model verifying its own output tends to let
+its own mistakes pass; a stronger model is a good pick). Short tasks and tightly
+coupled coding do not need a Swarm: the splitting, board and arbitration overhead
+does not pay for itself there — a plain model is enough.
 
 The self-loop sentinel refuses `weave/...`, bare `weave`, legacy `fusion/...`
 and bare `fusion` (including `:<effort>`/`[1m]` suffixes) for `lead`/`worker`
-and a fusion/swarm `verifierModel`, both at construction and before every outbound
+and `verifierModel`, both at construction and before every outbound
 HTTP write. Outbound calls follow the host's `MAGPIE_ADDR` (default
 `http://127.0.0.1:3425`) over `node:http`.
 
@@ -284,6 +236,19 @@ HTTP write. Outbound calls follow the host's `MAGPIE_ADDR` (default
 node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
+
+Measured for 0.26.0 (2026-12-23): after the Swarm-only refactor the
+engine/workflow layer passes `313/313`, the plugin layer `157/157`,
+`git diff --check` clean; the zero-dependency visual harness
+(`node gateway/plugin/test/visual/run.mjs`, headless Edge over CDP against a
+stub Magpie window) passes `40/40` screenshots of the single Swarm column across
+light/dark/wall-light/wall-dark at 720/480/300 px plus seven states
+(empty/loading/foreign-provider/no-catalog-typer/429-keeps-draft/saved/failed-receipt),
+with machine checks for no horizontal scroll, no clipped text, the call id
+visible and clickable on the first frame, states distinguishable without color,
+contrast, loading-vs-ready geometry, theme tokens with a transparent ground,
+serif only on the mode name, reduced motion, keyboard focus rings and target
+sizes, exactly one native `<select>` in the page, and the 〃 worker-follow glyph.
 
 Measured for 0.23.0 (2026-12-22): engine/workflow layer `421/421` pass,
 plugin layer `159/159` pass, `git diff --check` clean; the zero-dependency
@@ -360,6 +325,37 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.26.0 Swarm only: Fusion and Advisor removed (2026-12-23)
+
+- **Severance by subtraction**: Weave now serves a single call id `weave/swarm`,
+  positioned as a port of Google Antigravity's swarm mode. Removed the Fusion
+  orchestration core `gateway/coordinator.mjs` (3,439 lines) and the Advisor
+  workflow `gateway/advisor.mjs` (1,302 lines), six Fusion/Advisor prompts
+  (model-lead/worker/verifier, compact, advisor-main/advisor) and ten root test
+  files. The old call ids `weave/fusion`, `weave/advisor` and any custom id get an
+  explicit 400 (`weave_mode_not_configured`, `x-should-retry: false`) — no silent
+  fallback.
+- **Shared machinery extracted to `gateway/tool-face.mjs` (188 lines)**: the parts
+  of coordinator.mjs that Swarm reuses — tool-face classification
+  (`isShellTool`/`isWriteTool`, MCP-alias tolerant), internal tool definitions,
+  Lead/Worker/verifier tool-face construction and verbatim-requirement validation —
+  became their own module; the Swarm coordinator imports it. `gateway/shared.mjs`
+  keeps the shared coordinator machinery. Only three prompts remain
+  (swarm-coordinator/worker/verifier).
+- **Config/panel/docs converged to one mode**: `pairs.mjs` `WORKFLOWS=["swarm"]`,
+  the admission rule renamed `strictSwarmFilter`; the panel rewritten as a
+  single-column Swarm ledger; `receipts.mjs` records swarm only; model display name
+  `Swarm · lead+worker`; both `package.json` files and all three READMEs rewritten
+  Swarm-only (beginner's guide / technical details / glossary). The data directory
+  `~/.magpie-fusion/`, the `FUSION_*` env vars, the internal `fusion_*` tool names
+  and the `MAGPIE_FUSION_*` generated globals are protocol/data names and stay.
+- **Size**: engine source (`gateway/`+`src/`, excluding tests) 17,333 → 12,711
+  lines (−27%); whole-repo diff 50 files +843/−17,329. Tests converged accordingly:
+  engine/workflow layer 313, plugin layer 157, visual 40/40, all green (see Tests).
+  The literal "delete half the codebase" was not reached at the source level
+  (−27%), but the product went from three orchestrators to one — a real drop in
+  complexity and maintenance surface.
 
 ### 0.25.1 Simplification, fix and property tests (2026-12-23)
 

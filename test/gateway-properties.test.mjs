@@ -28,18 +28,14 @@ import {
   normalizeRequirements,
   assertRequirementQuotes,
   normalizeChecks,
-  delegateDigest,
-  renderLeadExploration,
-  assembleBrief,
   isWriteTool,
   isShellTool,
   isGatewayInternalTool,
   leadToolsFor,
   workerToolsFor,
-  verifierToolsFor,
-} from "../gateway/coordinator.mjs";
+} from "../gateway/tool-face.mjs";
+import { verifierToolsFor } from "../gateway/swarm.mjs";
 import { normalizeWorkerReport, normalizeVerificationReport } from "../gateway/worker.mjs";
-import { isNoConcerns } from "../gateway/advisor.mjs";
 import { elideOldToolResults } from "../gateway/session-bridge.mjs";
 import { openAiCompletionBody } from "../gateway/client-codec.mjs";
 import { responsesResponseBody } from "../gateway/responses-codec.mjs";
@@ -198,34 +194,6 @@ test("property: requirement quotes are verbatim modulo whitespace, and normalize
   }
 });
 
-test("property: delegateDigest is deterministic, whitespace-insensitive and ignores unknown keys", () => {
-  const r = rng(7);
-  for (let i = 0; i < 200; i += 1) {
-    const base = {
-      mode: pick(r, ["implement", "explore", "text", "bogus"]),
-      goal: randomSentence(r),
-      brief: randomSentence(r),
-      constraints: [randomSentence(r), randomSentence(r)],
-      requirements: [randomSentence(r)],
-      allowedPaths: [randomSentence(r)],
-      checks: [{ command: randomSentence(r), kind: pick(r, ["test", "static-check"]) }],
-    };
-    const noisy = {
-      ...base,
-      goal: `  ${base.goal.replace(/ /g, "   ")}  `,
-      brief: base.brief.replace(/ /g, "\t"),
-      constraints: base.constraints.map((c) => ` ${c} `),
-      checks: base.checks.map((c) => ({ ...c, command: ` ${c.command} ` })),
-      block: "ignored",
-      unknown: { deep: 1 },
-    };
-    const d = delegateDigest(base);
-    assert.match(d, /^[0-9a-f]{16}$/);
-    assert.equal(delegateDigest(noisy), d);
-    assert.equal(delegateDigest({ mode: "bogus", ...base, mode: "bogus" }), delegateDigest({ ...base, mode: "implement" }));
-  }
-});
-
 test("property: normalizeChecks is idempotent, fills ids in order and keeps timeouts only when finite", () => {
   const r = rng(8);
   for (let i = 0; i < 150; i += 1) {
@@ -244,67 +212,6 @@ test("property: normalizeChecks is idempotent, fills ids in order and keeps time
     }
   }
 });
-
-test("property: assembleBrief is deterministic and only includes sections that have content", () => {
-  const r = rng(9);
-  for (let i = 0; i < 100; i += 1) {
-    const order = { mode: pick(r, ["implement", "explore", "text"]), id: `wo_${hex(r, 6)}`, checks: [] };
-    const texts = [randomSentence(r)];
-    const brief = randomSentence(r);
-    const single = assembleBrief({ order, brief, texts });
-    assert.ok(single.includes(brief));
-    assert.ok(single.includes("Original user request"));
-    assert.ok(!single.includes("Lead exploration trail"));
-    assert.ok(!single.includes("Hard requirements"));
-    const withTrace = assembleBrief({ order, brief, texts, exploration: "Lead: looked" });
-    assert.ok(withTrace.includes("Lead exploration trail"));
-    assert.ok(withTrace.includes("Lead: looked"));
-    assert.ok(withTrace.indexOf("Original user request") < withTrace.indexOf("Lead exploration trail"));
-    assert.ok(withTrace.indexOf("Lead exploration trail") < withTrace.indexOf("Current stage brief"));
-  }
-});
-
-test("property: renderLeadExploration is deterministic, excludes internal traffic, keeps the newest under budget", () => {
-  const r = rng(10);
-  for (let i = 0; i < 120; i += 1) {
-    const id = `t_${hex(r, 4)}`;
-    const messages = [
-      { role: "user", content: [{ type: "text", text: randomSentence(r) }] },
-      {
-        role: "assistant",
-        content: [
-          { type: "text", text: randomSentence(r) },
-          { type: "tool_use", id, name: pick(r, ["Read", "Grep", "Glob"]), input: { path: randomPath(r) } },
-          { type: "tool_use", id: `i_${hex(r, 4)}`, name: "fusion_delegate", input: {} },
-        ],
-      },
-      {
-        role: "user",
-        content: [
-          { type: "tool_result", tool_use_id: id, content: randomSentence(r, 5, 40) },
-          { type: "tool_result", tool_use_id: `i_${hex(r, 4)}`, content: "internal result" },
-          { type: "text", text: "user words are not exploration" },
-        ],
-      },
-    ];
-    const out = renderLeadExploration(messages);
-    assert.equal(renderLeadExploration(messages), out);
-    assert.ok(!out.includes("internal result"), "internal traffic must not render");
-    assert.ok(!out.includes("fusion_delegate"), "internal call must not render");
-    assert.ok(!out.includes("user words are not exploration"), "user text never enters the trace");
-    assert.ok(out.includes("Lead: "));
-    const budget = 80;
-    const small = renderLeadExploration(messages, { budgetBytes: budget });
-    if (small !== "" && Buffer.byteLength(out) > budget) {
-      if (Buffer.byteLength(small) > budget) assert.ok(small.includes("（更早的探索轨迹已省略"), "over-budget traces are marked");
-      assert.ok(small.includes("Lead") || small.includes("→"), "the newest line survives");
-    }
-    if (small !== "") assert.equal(renderLeadExploration(messages, { budgetBytes: budget }), small);
-    assert.equal(renderLeadExploration([]), "");
-  }
-});
-
-// ---- tool faces (0.25.0 MCP alias + path gate) ---------------------------
 
 test("property: isWriteTool/isShellTool classify MCP aliases by their bare tail", () => {
   const r = rng(11);
@@ -379,20 +286,6 @@ test("property: normalizeVerificationReport covers frozen ids exactly and is ide
     assertCode(() => normalizeVerificationReport({ summary: "x", checks: input.checks.slice(1) }, checks), "verification_report_invalid");
   }
 });
-
-test("property: isNoConcerns stays silent only when the tail after NO_CONCERNS is substantively empty", () => {
-  assert.equal(isNoConcerns("NO_CONCERNS"), true);
-  assert.equal(isNoConcerns("no_concerns\n"), true);
-  const r = rng(15);
-  for (let i = 0; i < 100; i += 1) {
-    const tail = Array.from({ length: int(r, 6, 10) }, () => pick(r, ["alpha", "beta", "问题", "测试没跑", "结构"])).join(" ");
-    assert.ok(tail.length > 12);
-    assert.equal(isNoConcerns(`NO_CONCERNS\n${tail}`), false, tail);
-    assert.equal(isNoConcerns(`NO_CONCERNS\n${tail.slice(0, 8)}`), true, tail.slice(0, 8));
-  }
-});
-
-// ---- codecs: stop_reason mapping (0.25.0 truncation passthrough) ---------
 
 test("property: codec stop_reason mapping is total and truthful", () => {
   const reasons = ["end_turn", "tool_use", "max_tokens", "stop_sequence", undefined, "weird"];

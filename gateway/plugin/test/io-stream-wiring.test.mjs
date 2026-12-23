@@ -21,7 +21,7 @@ test("createFusionEngine: passes streamWriter === createStreamWriter to the coor
     workerModel: WORKER,
     store: fakeStore(),
     callLlm: async () => ({ content: [] }),
-    coordinatorFactory(options) {
+    swarmFactory(options) {
       received = options;
       return { handleTurn: async () => {}, abortSession() {}, close() {} };
     },
@@ -44,7 +44,7 @@ test("respond(): passes streamDeltas true only when parsed.stream === true", asy
     workerModel: WORKER,
     store: fakeStore(),
     callLlm: async () => ({ content: [] }),
-    coordinatorFactory: () => ({
+    swarmFactory: () => ({
       handleTurn: async (args) => {
         calls.push(args);
         return { status: 200 };

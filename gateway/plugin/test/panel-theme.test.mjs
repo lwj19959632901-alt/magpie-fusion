@@ -1,11 +1,9 @@
-// Copy plumbing, host-contract statics and motion for the 0.23 Weave panel:
-// the synchronous magpie.copy gesture with its 已复制 hold, the warnings for
-// not-yet-live ids, the selection fallback when there is no copy bridge, the
-// zh-CN pin, and the panel.html style contract (host tokens only, no inner
-// scroll, serif only on the three mode names, motion ≤ 400 ms with a reduced
+// Copy plumbing, host-contract statics and motion for the 0.26 Swarm-only
+// Weave panel: the synchronous magpie.copy gesture with its 已复制 hold, the
+// warnings for not-yet-live ids, the selection fallback when there is no copy
+// bridge, the zh-CN pin, and the panel.html style contract (host tokens only,
+// no inner scroll, serif only on the mode name, motion ≤ 400 ms with a reduced
 // rule). Runs panel.js against the fake DOM.
-//
-// Run with: node --test test/*.test.mjs (from gateway/plugin).
 import test from "node:test";
 import assert from "node:assert/strict";
 
@@ -23,43 +21,45 @@ import {
 
 const STYLE = /<style>([\s\S]*?)<\/style>/.exec(PANEL_HTML)[1];
 const STYLE_NO_COMMENTS = STYLE.replace(/\/\*[\s\S]*?\*\//g, "");
-const fusionOnly = () => ({ pairs: [{ id: "fusion", lead: LEAD, worker: WORKER }] });
+const swarmOnly = () => ({ pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] });
 const copyButtonOf = (env, mode) => walk(cellOf(env, mode, "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0] ?? null;
 
 // ---- copy --------------------------------------------------------------------
 
 test("copy: magpie.copy runs synchronously in the click handler; the icon becomes 已复制 for 1.6 s", async () => {
-  const env = runPanel({ models: CATALOG, options: fusionOnly() });
+  const env = runPanel({ models: CATALOG, options: swarmOnly() });
   await settle();
-  const btn = copyButtonOf(env, "fusion");
-  assert.equal(btn.getAttribute("data-copy"), "weave/fusion");
-  assert.equal(btn.getAttribute("aria-label"), "复制调用 id weave/fusion");
+  const btn = copyButtonOf(env, "swarm");
+  assert.equal(btn.getAttribute("data-copy"), "weave/swarm");
+  assert.equal(btn.getAttribute("aria-label"), "复制调用 id weave/swarm");
   click(btn);
-  // Synchronous: the host copy already ran and the cell already flipped.
-  assert.deepEqual(env.calls.copy, ["weave/fusion"], "magpie.copy was called synchronously inside the click handler");
-  assert.match(cellOf(env, "fusion", "id").textContent, /已复制/);
-  const ok = walk(cellOf(env, "fusion", "id"), (n) => n.classList && n.classList.contains("ok"))[0];
+  assert.deepEqual(env.calls.copy, ["weave/swarm"], "magpie.copy was called synchronously inside the click handler");
+  assert.match(cellOf(env, "swarm", "id").textContent, /已复制/);
+  const ok = walk(cellOf(env, "swarm", "id"), (n) => n.classList && n.classList.contains("ok"))[0];
   assert.equal(ok.getAttribute("role"), "status", "已复制 is its own status element");
   assert.equal(env.nodes.get("status").textContent, "", "a live id copies without any warning");
   await settle(); // the 1.6 s hold fires on the fake timers
-  assert.ok(!/已复制/.test(cellOf(env, "fusion", "id").textContent), "the icon is back");
+  assert.ok(!/已复制/.test(cellOf(env, "swarm", "id").textContent), "the icon is back");
 });
 
 test("copy: an id that is not live yet (未配置 / 已停用) copies with a warning in the status line", async () => {
-  const env = runPanel({
+  const off = runPanel({
     models: CATALOG,
-    options: { pairs: [{ id: "fusion", lead: LEAD, worker: WORKER, enabled: false }] },
+    options: { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER, enabled: false }] },
   });
   await settle();
-  click(copyButtonOf(env, "advisor"));
-  assert.deepEqual(env.calls.copy, ["weave/advisor"]);
-  assert.equal(env.nodes.get("status").textContent, "weave/advisor 还没上线（未配置）：已复制，但客户端里还调不到它。");
-  click(copyButtonOf(env, "fusion"));
-  assert.equal(env.nodes.get("status").textContent, "weave/fusion 还没上线（已停用）：已复制，但客户端里还调不到它。");
+  click(copyButtonOf(off, "swarm"));
+  assert.deepEqual(off.calls.copy, ["weave/swarm"]);
+  assert.equal(off.nodes.get("status").textContent, "weave/swarm 还没上线（已停用）：已复制，但客户端里还调不到它。");
+
+  const unconfigured = runPanel({ models: CATALOG, options: { pairs: [] } });
+  await settle();
+  click(copyButtonOf(unconfigured, "swarm"));
+  assert.equal(unconfigured.nodes.get("status").textContent, "weave/swarm 还没上线（未配置）：已复制，但客户端里还调不到它。");
 });
 
 test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fallback", async () => {
-  const env = runPanel({ models: CATALOG, options: fusionOnly(), copy: false });
+  const env = runPanel({ models: CATALOG, options: swarmOnly(), copy: false });
   await settle();
   click(copyButtonOf(env, "swarm"));
   assert.equal(env.selection.ranges.length, 1);
@@ -71,23 +71,23 @@ test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fa
 test("copy: a throwing magpie.copy falls back to selection plus the 无法写入剪贴板 wording", async () => {
   const env = runPanel({
     models: CATALOG,
-    options: fusionOnly(),
+    options: swarmOnly(),
     copy: () => {
       throw new Error("denied");
     },
   });
   await settle();
-  click(copyButtonOf(env, "fusion"));
-  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/fusion，按 Ctrl+C（Mac 为 ⌘C）复制");
+  click(copyButtonOf(env, "swarm"));
+  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 weave/swarm，按 Ctrl+C（Mac 为 ⌘C）复制");
   assert.equal(env.selection.ranges.length, 1, "the id is selected for the manual copy");
 });
 
 // ---- the zh-CN pin -------------------------------------------------------------
 
 test("after the host rewrites <html lang>, the panel root still says zh-CN", async () => {
-  const env = runPanel({ models: CATALOG, options: fusionOnly() });
+  const env = runPanel({ models: CATALOG, options: swarmOnly() });
   await settle();
-  env.documentElement.setAttribute("lang", "en"); // what the bridge does on a language change
+  env.documentElement.setAttribute("lang", "en");
   assert.equal(env.nodes.app.getAttribute("lang"), "zh-CN");
 });
 
@@ -95,28 +95,21 @@ test("after the host rewrites <html lang>, the panel root still says zh-CN", asy
 
 test("colors come from Magpie tokens only (system colors and hex only as var() fallbacks)", () => {
   assert.ok(!/#[0-9a-fA-F]{3,8}\b/.test(STYLE_NO_COMMENTS), "no hex literals in the panel style (comments aside)");
-  // Every color-bearing declaration is a var() (system colors allowed only as
-  // its fallback), currentColor, transparent or none.
   const colorDecls = [...STYLE_NO_COMMENTS.matchAll(/(?:^|[;{])\s*(color|background(?:-color)?|border(?:-left)?-color|outline-color|box-shadow|text-decoration-color)\s*:\s*([^;}]+)/g)];
   assert.ok(colorDecls.length > 10, "there are color declarations to audit");
   for (const [, prop, value] of colorDecls) {
     const clean = value.trim();
-    if (/\bvar\(/.test(clean)) continue; // a token (fallbacks live inside var())
+    if (/\bvar\(/.test(clean)) continue;
     if (/^(transparent|none|currentColor|inherit)\b/.test(clean)) continue;
     if (prop === "box-shadow" && /^inset 3px 0 0 var\(/.test(clean)) continue;
     assert.fail(`${prop}: ${clean} is not a Magpie token`);
   }
-  // System colors appear only inside var() as fallbacks: an open var( with no
-  // closing paren between it and the color (covers var(--token,Color) and
-  // nested var(--a,var(--b,Color))).
   for (const m of STYLE_NO_COMMENTS.matchAll(/CanvasText|GrayText|Highlight(Text)?|Field/g)) {
     const before = STYLE_NO_COMMENTS.slice(0, m.index);
     assert.ok(/var\([^)]*$/.test(before), `${m[0]} outside a var() fallback`);
   }
-  // The token fallbacks exist for a bare-bones host.
   assert.ok(/--magpie-muted,GrayText/.test(STYLE));
   assert.ok(/--magpie-fg,CanvasText/.test(STYLE));
-  // Wallpaper and dark adjustments are gated behind @supports color-mix.
   assert.ok(/@supports \(color:color-mix/.test(STYLE));
   assert.ok(/html\[data-magpie-wall\]\{--rule:color-mix/.test(STYLE), "the wallpaper line token is raised");
   assert.ok(/html\[data-theme=dark\]\{--tint:color-mix/.test(STYLE), "the dark tint is raised");
@@ -130,7 +123,7 @@ test("no inner scrolling and no height cap: the panel reports its natural height
   assert.ok(!/max-height|min-height:\s*[1-9]\d{2,}px/.test(STYLE), "no height caps");
 });
 
-test("the serif face is only on the three mode names", () => {
+test("the serif face is only on the mode name", () => {
   assert.ok(/\.nm\{font-family:var\(--serif\)/.test(STYLE));
   assert.equal((STYLE.match(/var\(--serif\)/g) || []).length, 1, "--serif is referenced exactly once");
 });
@@ -145,15 +138,12 @@ test("every animation is ≤ 400 ms and reduced-motion zeroes them all", () => {
 });
 
 test("the host contract statics: one roaming select at build, dot/dot-free states are not color-only", async () => {
-  const env = runPanel({ models: CATALOG, options: fusionOnly() });
+  const env = runPanel({ models: CATALOG, options: swarmOnly() });
   await settle();
-  // Exactly ONE select exists in the whole panel (the roaming one, parked).
   const selects = walk(env.body, (n) => n.tagName === "SELECT");
   assert.equal(selects.length, 1, "exactly one native select");
   assert.equal(selects[0].parentNode, env.nodes.park, "parked until armed");
-  // State is carried by words and shapes, never color alone: the state words,
-  // the dot is a ::after disc (CSS), the strike is a text-decoration.
   assert.match(STYLE, /\.dirty \.m::after\{content:""/, "the dirty dot is a drawn disc");
   assert.ok(/\.off \.m[^,]*,[^ ]* \.t\{text-decoration:line-through/.test(STYLE) || /\.off \.m/.test(STYLE), "the strike is text-decoration");
-  assert.match(cellOf(env, "fusion", "st").textContent, /在线/, "the state is a word");
+  assert.match(cellOf(env, "swarm", "st").textContent, /在线/, "the state is a word");
 });

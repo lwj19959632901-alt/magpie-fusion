@@ -1,7 +1,7 @@
 {
   "name": "magpie-weave",
-  "version": "0.25.1",
-  "description": "Weave: Fusion, Swarm and Advisor workflows as a Magpie provider plugin — one model id per preset pair, all routed through the local Magpie gateway",
+  "version": "0.26.0",
+  "description": "Weave: a Swarm workflow as a Magpie provider plugin — a Coordinator splits work across named Workers with a shared board and independent verification, all routed through the local Magpie gateway",
   "type": "module",
   "main": "gateway/plugin/index.mjs",
   "exports": "./gateway/plugin/index.mjs",
@@ -13,11 +13,10 @@
   "keywords": [
     "magpie",
     "magpie-plugin",
-    "fusion",
-    "lead-worker",
-    "anthropic",
     "swarm",
-    "advisor",
+    "coordinator",
+    "multi-agent",
+    "anthropic",
     "workflow"
   ],
   "files": [
@@ -35,8 +34,8 @@
     "name": "Weave",
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxMTE4MjciLz48ZyBmaWxsPSJub25lIiBzdHJva2U9IiNmOWZhZmIiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIj48cGF0aCBkPSJNMTYgMjJDMTYgMTIgMzIgMTIgMzIgMzJDMzIgNTIgNDggNTIgNDggNDIiLz48cGF0aCBkPSJNNDggMjJDNDggMTIgMzIgMTIgMzIgMzJDMzIgNTIgMTYgNTIgMTYgNDIiLz48L2c+PC9zdmc+",
     "summary": {
-      "en": "Three workflows in one Magpie provider: Fusion (frontier Lead plans and reviews, cheaper Worker executes), Swarm (Coordinator splits work across named workers with a shared board and independent verification) and Advisor (Main model works while a tool-less advisor reviews on demand or proactively).",
-      "zh": "一个 Magpie 供应商内置三种工作流：Fusion（强 Lead 规划验收、便宜 Worker 执行）、Swarm（协调者拆片给命名工人并通过共享看板与独立验收协作）、Advisor（主模型干活，无工具顾问按需或定期审阅）。"
+      "en": "A Swarm workflow in one Magpie provider: a Coordinator splits work across named Workers that collaborate through a shared board, then an independent Verifier checks the result (pass / fix / needs-human). A port of Google Antigravity's swarm mode.",
+      "zh": "一个 Magpie 供应商内置 Swarm 工作流：协调者把任务拆给命名工人，工人通过共享看板协作，再由独立验收者检查结果（通过 / 返工 / 需人工）。移植自 Google Antigravity 的蜂群模式。"
     },
     "maxConcurrency": 2,
     "panels": [

@@ -30,8 +30,8 @@ import { fileURLToPath } from "node:url";
 
 import { GENERATED_DIRNAME } from "./models.mjs";
 
-/** The three fixed modes, in panel column order. */
-export const RECEIPT_MODES = Object.freeze(["fusion", "swarm", "advisor"]);
+/** The only mode since 0.26.0 (Swarm-only). */
+export const RECEIPT_MODES = Object.freeze(["swarm"]);
 
 /** File name for one mode: receipt-<mode>.js. */
 export function receiptFilename(mode) {

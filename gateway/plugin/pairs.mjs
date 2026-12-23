@@ -1,4 +1,4 @@
-// gateway/plugin/pairs.mjs — three fixed modes, one Lead+Worker combo each.
+// gateway/plugin/pairs.mjs — the single Swarm mode, one Coordinator+Worker combo.
 //
 // Apache-2.0. Original to this repository.
 //
@@ -11,16 +11,15 @@
 // are all GONE — none of them is read, written or fallen back to (verified at
 // the break: no user configuration needed preserving).
 //
-// Weave serves exactly three call ids — weave/fusion, weave/swarm,
-// weave/advisor — one combo per workflow, and the model id IS the workflow
-// name (users cannot edit ids). Only a mode that is both configured (has a
-// lead) and enabled is registered with Magpie and served; a request for an
-// unconfigured, disabled or unknown id gets an explicit error, never a
+// Weave serves exactly one call id — weave/swarm — and the model id IS the
+// workflow name (users cannot edit ids). Only a mode that is both configured
+// (has a lead) and enabled is registered with Magpie and served; a request for
+// an unconfigured, disabled or unknown id gets an explicit error, never a
 // fallback to another combo (see resolveModePair).
 //
-// The engine and the panel share ONE admission rule (strictThreeModeFilter):
-// a row serves only when its id IS its workflow (fusion/swarm/advisor, the
-// workflow defaulting to fusion when absent). A hand-edited options.pairs row
+// The engine and the panel share ONE admission rule (strictSwarmFilter):
+// a row serves only when its id IS its workflow (swarm, the workflow
+// defaulting to swarm when absent). A hand-edited options.pairs row
 // like { id: "auto", ... } is dropped with one log line here and is simply
 // not shown by the panel — it can never be renamed into service behind the
 // panel's back.
@@ -54,25 +53,17 @@
 // pair's PRIMARY Lead, then the historical defaults 200000/8192 (see
 // resolveContextLimit).
 //
-// Lead step budget: the per-segment Lead loop budget driveLead burns in
-// coordinator.mjs is the constant DEFAULT_MAX_LEAD_STEPS (8). 🔴 Same value,
-// TWO layers: this constant and coordinator.mjs's clampLeadSteps default (the
-// gateway root must not import plugin constants) — change both together.
-//
-// Lead route cooldown (Stage 2 cost guardrail): how long a lead route that
-// just failed switchably is benched before the next turn may dial it again —
-// the constant DEFAULT_LEAD_COOLDOWN_MS (60000). 🔴 Same default, TWO layers:
-// coordinator.mjs's clampLeadCooldownMs. The resolved value enters
-// engineCacheKey, because the coordinator reads it at construction.
-//
-// Lead context aging (Stage 3): the byte cap for the serialized Lead request
-// is the constant DEFAULT_LEAD_CONTEXT_BUDGET_BYTES (1000000 — a cost cap,
-// not a model window). Over budget the coordinator replaces the OLDEST
-// tool_result contents with a stable placeholder. 🔴 Same default, TWO
-// layers: coordinator.mjs's clampLeadContextBudgetBytes.
+// Lead step budget / route cooldown / context aging: the built-in constants
+// DEFAULT_MAX_LEAD_STEPS (8), DEFAULT_LEAD_COOLDOWN_MS (60000) and
+// DEFAULT_LEAD_CONTEXT_BUDGET_BYTES (1000000 — a cost cap, not a model window).
+// These drove the Fusion driveLead loop in the removed coordinator.mjs; since
+// 0.26 the Swarm coordinator owns its own step budget (maxCoordinatorSteps) and
+// does not read these three. They are retained as engineCacheKey inputs (so the
+// cache signature stays stable) and are listed here as the single source of the
+// historical defaults. Removing them is a follow-up candidate.
 //
 // Lead/Worker tool ceilings: none (null) — both client tool faces keep their
-// historical shape; the fusion tools are appended outside them.
+// historical shape; the internal tools are appended outside them.
 
 import os from "node:os";
 import path from "node:path";
@@ -97,24 +88,19 @@ export const ROUTING_GROUP_PROVIDERS = Object.freeze(["group", "auto"]);
 /** The lead-call fuse: 180 s — 120 s would cut healthy slow reasoners mid-turn. */
 export const DEFAULT_LEAD_TIMEOUT_MS = 180_000;
 /**
- * The per-segment Lead step budget. 🔴 Same value, TWO layers: this constant
- * and coordinator.mjs's clampLeadSteps default (the gateway root must not
- * import plugin constants). Change both together.
+ * The historical per-segment Lead step budget. Retained as an engineCacheKey
+ * input since 0.26; the Swarm coordinator uses maxCoordinatorSteps instead.
  */
 export const DEFAULT_MAX_LEAD_STEPS = 8;
 /**
- * Lead route cooldown: the 60 s bench after a switchable failure. 🔴 Same
- * default, TWO layers: this constant and coordinator.mjs's clampLeadCooldownMs
- * default (the gateway root must not import plugin constants). Change both
- * together.
+ * Lead route cooldown: the historical 60 s bench after a switchable failure.
+ * Retained as an engineCacheKey input since 0.26 (Swarm does not read it).
  */
 export const DEFAULT_LEAD_COOLDOWN_MS = 60_000;
 /**
- * Lead context budget (Stage 3): a COST cap on the serialized Lead request
- * (not a model window — both supported Leads advertise 1M tokens). 🔴 Same
- * default, TWO layers: this constant and coordinator.mjs's
- * clampLeadContextBudgetBytes default (the gateway root must not import
- * plugin constants). Change both together.
+ * Lead context budget: the historical COST cap on the serialized Lead request
+ * (not a model window). Retained as an engineCacheKey input since 0.26 (Swarm
+ * does not read it).
  */
 export const DEFAULT_LEAD_CONTEXT_BUDGET_BYTES = 1_000_000;
 /** Advertised model limits: the historical AUTO_MODEL values are the defaults. */
@@ -125,21 +111,16 @@ export const DEFAULT_OUTPUT_LIMIT = 8_192;
 export const MIN_OUTPUT_LIMIT = 256;
 export const MAX_OUTPUT_LIMIT = 65_536;
 
-// Workflows (0.15): one pair row selects Fusion, Swarm or Advisor. Existing
-// rows without a workflow field are Fusion and byte-compatible with 0.13.
-export const WORKFLOWS = Object.freeze(["fusion", "swarm", "advisor"]);
-export const DEFAULT_WORKFLOW = "fusion";
-export const WORKFLOW_DISPLAY_NAMES = Object.freeze({ fusion: "Fusion", swarm: "Swarm", advisor: "Advisor" });
+// Workflows (0.26.0): Swarm-only. A pair row's id is "swarm" and its workflow
+// is "swarm" (or absent, which defaults to it).
+export const WORKFLOWS = Object.freeze(["swarm"]);
+export const DEFAULT_WORKFLOW = "swarm";
+export const WORKFLOW_DISPLAY_NAMES = Object.freeze({ swarm: "Swarm" });
 
-// Small per-workflow option schema. Each coordinator also has its own clamp;
+// Small per-workflow option schema. The coordinator also has its own clamp;
 // these ranges document the public configuration surface and let validation
-// report clamping. Unknown keys are ignored (and logged) so an option added
-// for another workflow never leaks into the wrong coordinator.
+// report clamping. Unknown keys are ignored (and logged).
 export const WORKFLOW_OPTION_SPECS = Object.freeze({
-  fusion: Object.freeze({
-    maxVerifierSteps: Object.freeze({ kind: "int", min: 1, max: 64 }),
-    verifierModel: Object.freeze({ kind: "model" }),
-  }),
   swarm: Object.freeze({
     maxWorkers: Object.freeze({ kind: "int", min: 1, max: 4 }),
     verifierMode: Object.freeze({ kind: "enum", values: Object.freeze(["auto", "off"]) }),
@@ -148,17 +129,6 @@ export const WORKFLOW_OPTION_SPECS = Object.freeze({
     maxReverify: Object.freeze({ kind: "int", min: 0, max: 5 }),
     maxReworkRounds: Object.freeze({ kind: "int", min: 0, max: 10 }),
     maxCoordinatorSteps: Object.freeze({ kind: "int", min: 1, max: 200 }),
-  }),
-  advisor: Object.freeze({
-    mode: Object.freeze({ kind: "enum", values: Object.freeze(["on_demand", "proactive"]) }),
-    reviewEverySteps: Object.freeze({ kind: "int", min: 1, max: 50 }),
-    autoOnFailures: Object.freeze({ kind: "int", min: 0, max: 10 }),
-    maxConsultations: Object.freeze({ kind: "int", min: 0, max: 999 }),
-    advisorTimeoutMs: Object.freeze({ kind: "int", min: 10000, max: 600000 }),
-    maxAdviceChars: Object.freeze({ kind: "int", min: 500, max: 20000 }),
-    maxSnapshotChars: Object.freeze({ kind: "int", min: 20000, max: 500000 }),
-    maxDeliveryReviews: Object.freeze({ kind: "int", min: 0, max: 5 }),
-    maxMainSteps: Object.freeze({ kind: "int", min: 1, max: 200 }),
   }),
 });
 
@@ -289,8 +259,8 @@ export function normalizeOutputLimit(value) {
 }
 
 /**
- * Normalize a workflow name. Missing/empty resolves to fusion; anything else
- * that is not an enum member also falls back to fusion with a log line (used
+ * Normalize a workflow name. Missing/empty resolves to swarm; anything else
+ * that is not an enum member also falls back to swarm with a log line (used
  * by lenient paths like resolveWorkflow on hand-built pairs).
  */
 export function normalizeWorkflow(raw, { log } = {}) {
@@ -367,7 +337,7 @@ export function normalizeWorkflowOptions(workflow, raw, { log } = {}) {
   return out;
 }
 
-/** Effective workflow for a pair (invalid or absent -> fusion). */
+/** Effective workflow for a pair (invalid or absent -> swarm). */
 export function resolveWorkflow(pair) {
   const raw = typeof pair?.workflow === "string" ? pair.workflow.trim() : "";
   return WORKFLOWS.includes(raw) ? raw : DEFAULT_WORKFLOW;
@@ -380,13 +350,9 @@ export function resolveWorkflowOptions(pair) {
 
 /**
  * The optional verifier model override (a routable model ref), trimmed, or ""
- * (fall back to the pair's worker route). Fusion and swarm both accept the
- * option (normalizeWorkflowOptions drops it for other workflows and for
- * non-swarm/fusion pairs).
+ * (fall back to the pair's worker route).
  */
 export function resolveVerifierModel(pair) {
-  const workflow = resolveWorkflow(pair);
-  if (workflow !== "swarm" && workflow !== "fusion") return "";
   const options = resolveWorkflowOptions(pair);
   return typeof options.verifierModel === "string" ? options.verifierModel : "";
 }
@@ -553,7 +519,7 @@ export function validatePair(raw, { log } = {}) {
     if (typeof raw.workflowOptions !== "object" || Array.isArray(raw.workflowOptions)) {
       return { error: `${id}: workflowOptions 必须是对象` };
     }
-    if ((workflow === "swarm" || workflow === "fusion") && raw.workflowOptions.verifierModel !== undefined && raw.workflowOptions.verifierModel !== null) {
+    if (raw.workflowOptions.verifierModel !== undefined && raw.workflowOptions.verifierModel !== null) {
       const rawVerifier = raw.workflowOptions.verifierModel;
       if (typeof rawVerifier !== "string") {
         return { error: `${id}: workflowOptions.verifierModel 必须是 provider/model 或路由组名字符串` };
@@ -623,22 +589,21 @@ export function validatePairEntries(rawList, { log } = {}) {
 }
 
 /**
- * The ONE admission rule engine and panel share (0.23.0): a row serves only
- * when its id IS its workflow — id ∈ fusion/swarm/advisor and the workflow
- * (defaulting to fusion when absent) equals the id. Every other validated row
- * (a legacy "auto", an id naming another mode than its workflow, any custom
- * id) is dropped with one log line; a hand-edited options.pairs can never be
- * renamed into service behind the panel's back. Output keeps the fixed mode
- * order fusion, swarm, advisor; entries must already have passed validatePair
- * (sanitizePairs), which also deduplicates ids (first wins).
+ * The ONE admission rule engine and panel share: a row serves only when its
+ * id IS its workflow — id === "swarm" and the workflow (defaulting to swarm
+ * when absent) equals the id. Every other validated row (a legacy fusion or
+ * advisor id, an id naming another mode than its workflow, any custom id) is
+ * dropped with one log line; a hand-edited options.pairs can never be renamed
+ * into service behind the panel's back. Entries must already have passed
+ * validatePair (sanitizePairs), which also deduplicates ids (first wins).
  */
-export function strictThreeModeFilter(entries, { log } = {}) {
+export function strictSwarmFilter(entries, { log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   const kept = new Map();
   for (const pair of Array.isArray(entries) ? entries : []) {
     const workflow = resolveWorkflow(pair);
     if (!WORKFLOWS.includes(pair.id) || pair.id !== workflow) {
-      emit(`pairs: 丢弃组合 ${pair.id}（0.23 只服务三个固定模式：id 必须是 fusion/swarm/advisor 且等于它的 workflow）`);
+      emit(`pairs: 丢弃组合 ${pair.id}（0.26 起只服务 swarm 一个模式：id 必须是 swarm 且等于它的 workflow）`);
       continue;
     }
     kept.set(pair.id, pair);
@@ -672,13 +637,13 @@ export function servedPairs(pairs) {
 export function loadPairs({ pairs, log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   if (!Array.isArray(pairs)) {
-    emit("pairs: options 中没有组合；三个调用 id 均未配置（0.23 起旧 pairs.json 不再读取）");
+    emit("pairs: options 中没有组合；weave/swarm 未配置（0.23 起旧 pairs.json 不再读取）");
     return { pairs: [] };
   }
   const sanitized = sanitizePairs(pairs, { log: emit });
-  const filtered = strictThreeModeFilter(sanitized, { log: emit });
+  const filtered = strictSwarmFilter(sanitized, { log: emit });
   if (filtered.length === 0 && sanitized.length === 0 && pairs.length === 0) {
-    emit("pairs: options 中没有组合；三个调用 id 均未配置（0.23 起旧 pairs.json 不再读取）");
+    emit("pairs: options 中没有组合；weave/swarm 未配置（0.23 起旧 pairs.json 不再读取）");
   }
   return { pairs: filtered };
 }
@@ -695,8 +660,8 @@ export function resolveLeadRoutes(pair) {
 }
 
 /**
- * The display name both roles: "Fusion · k3+hy4flash". When both roles are the
- * same model the second part adds nothing, so it collapses to "Fusion · k3".
+ * The display name both roles: "Swarm · k3+hy4flash". When both roles are the
+ * same model the second part adds nothing, so it collapses to "Swarm · k3".
  */
 export function pairDisplayName(lead, worker, workflow = DEFAULT_WORKFLOW) {
   const leadName = pairShortName(lead);
@@ -841,7 +806,7 @@ export function resolveModePair(pairs, requestedId) {
     pair: null,
     error: modeError(
       "unknown",
-      `Weave 只有 weave/fusion、weave/swarm、weave/advisor 三个调用 id，请求里的 id 不是其中之一。已配置的调用 id：${configured}。`,
+      `Weave 只有 weave/swarm 一个调用 id，请求里的 id 不是它。已配置的调用 id：${configured}。`,
     ),
   };
 }
