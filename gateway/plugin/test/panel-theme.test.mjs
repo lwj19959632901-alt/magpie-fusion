@@ -62,8 +62,11 @@ test("copy: an id that is not live yet (未配置 / 已停用) copies with a war
 
   const unconfigured = runPanel({ models: CATALOG, options: { pairs: [] } });
   await settle();
-  click(copyButtonOf(unconfigured, "swarm"));
-  assert.equal(unconfigured.nodes.get("status").textContent, "swarm/… 还没上线（未配置）：已复制，但客户端里还调不到它。");
+  const copy = copyButtonOf(unconfigured, "swarm");
+  assert.equal(copy.disabled, true, "no lead: the copy button is disabled");
+  click(copy);
+  assert.deepEqual(unconfigured.calls.copy, [], "the placeholder swarm/… is never copied");
+  assert.equal(unconfigured.nodes.get("status").textContent, "还没有可复制的调用 id：先选协调者，再点列头「应用」。");
 });
 
 test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fallback", async () => {
@@ -122,6 +125,8 @@ test("colors come from Magpie tokens only (system colors and hex only as var() f
   assert.ok(/html\[data-magpie-wall\]\{--rule:color-mix/.test(STYLE), "the wallpaper line token is raised");
   assert.ok(/html\[data-theme=dark\]\{--tint:color-mix/.test(STYLE), "the dark tint is raised");
   assert.ok(/html\[data-magpie-wall\]\[data-theme=light\]\{--sec:var\(--magpie-fg-2/.test(STYLE), "wall-light secondary text uses fg-2");
+  assert.ok(/html\[data-theme=dark\]\{--sec:var\(--magpie-fg-2/.test(STYLE), "dark/wall-dark secondary text uses fg-2");
+  assert.ok(/html\[data-magpie-wall\]\[data-theme=light\]\{--accent:color-mix\(in srgb,var\(--magpie-accent/.test(STYLE), "wall-light accent text is nudged to clear 4.5:1 on the tint");
   assert.ok(/html,body\{[^}]*background:transparent/.test(STYLE), "the host paints the background");
 });
 
@@ -131,11 +136,21 @@ test("no inner scrolling and no height cap: the panel reports its natural height
   assert.ok(!/max-height|min-height:\s*[1-9]\d{2,}px/.test(STYLE), "no height caps");
 });
 
-test("every focusable element has a focus ring rule (the column head included)", () => {
-  assert.match(STYLE, /\.hd:focus-visible\{outline:2px solid var\(--accent\)/, "the .hd column head shows a ring when apply/undo moves focus onto it");
-  for (const cls of ["cid", "apply", "undo", "chip", "addc", "nt-btn", "v"]) {
+test("every focusable element has a focus ring rule (column head and typer included)", () => {
+  assert.match(STYLE, /\.hd:focus-visible[^{]*\{outline:2px solid var\(--accent\)/, "the .hd column head shows a ring when apply/undo moves focus onto it");
+  for (const cls of ["cid", "apply", "undo", "chip", "addc", "nt-btn", "v", "typer"]) {
     assert.ok(STYLE.includes(`.${cls}:focus-visible`), `.${cls} has a focus ring rule`);
   }
+  assert.ok(STYLE.includes("td:has(>.roam:focus-visible)"), "the roaming select paints its cell ring via :has()");
+  assert.match(STYLE, /td\.focused\{outline:2px solid var\(--accent\)/, "the .focused fallback ring survives without :has()");
+});
+
+test("type scale: section/band titles are 11.5px, cap/pv are 12px, and the call-id token is nowrap", () => {
+  assert.match(STYLE, /\.sec-t\{font-size:11\.5px;/);
+  assert.match(STYLE, /tr\.r-sec th\{[^}]*font-size:11\.5px;/);
+  assert.match(STYLE, /\.cap\{display:block;font-size:12px;/);
+  assert.match(STYLE, /\.pv\{display:block;font-size:12px;/);
+  assert.match(STYLE, /\.nw\{white-space:nowrap\}/);
 });
 
 test("the serif face is only on the mode name", () => {
@@ -158,7 +173,7 @@ test("the host contract statics: one roaming select at build, dot/dot-free state
   const selects = walk(env.body, (n) => n.tagName === "SELECT");
   assert.equal(selects.length, 1, "exactly one native select");
   assert.equal(selects[0].parentNode, env.nodes.park, "parked until armed");
-  assert.match(STYLE, /\.dirty \.m::after\{content:""/, "the dirty dot is a drawn disc");
-  assert.ok(/\.off \.m[^,]*,[^ ]* \.t\{text-decoration:line-through/.test(STYLE) || /\.off \.m/.test(STYLE), "the strike is text-decoration");
+  assert.ok(/\.dirty \.m::after,\.dirty \.cid \.t::after\{content:""/.test(STYLE), "the dirty dot is a drawn disc (value and call id)");
+  assert.ok(/\.off \.m:not\(\.ditto\):not\(\.na\),\.off \.cid \.t\{text-decoration:line-through/.test(STYLE), "the strike is text-decoration");
   assert.match(cellOf(env, "swarm", "st").textContent, /在线/, "the state is a word");
 });

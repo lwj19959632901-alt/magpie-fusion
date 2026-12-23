@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.30.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.30.1` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -257,6 +257,15 @@ node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
 
+Measured for 0.30.1 (2026-12-23): after the panel front-end optimization (dark/
+wallpaper contrast and P5 compositing against the real host card, provider gate
+moved ahead of the ledger with the foreign ledger hidden, feedback moved next to
+the action with conflict wording unified, admission/clear/duplicate-id/string/429
+boundaries tightened, focus rings with a `:has()` fallback, screen-reader semantics
+and IA/band anchors, draft labels / reload selection / type sizes and empty-state
+guards), all four gates are green — engine/workflow layer `304/304`, plugin
+`212/212`, visual `50/50`, `git diff --check` clean.
+
 Measured for 0.30.0 (2026-12-23): after the panel front-end redesign (sectioned
 ledger visual redesign + hardened write path + the new panel-parity / panel-write
 gates + the 429 regex narrowing and fmtWhen fix), all four gates are green —
@@ -378,6 +387,49 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.30.1 Panel front-end optimization: contrast fix, provider gate ahead of the ledger and interaction guards (2026-12-23)
+
+- **P0 contrast and the real host card**: dark and wall-dark secondary text falls
+  back to `fg-2` (`--sec`), and the wall-light accent is mixed towards `fg` to
+  clear 4.5:1; visual P5 now composites the effective background layer by layer
+  from `color(srgb)`/`rgba`, and the new `HOST-GROUND` check verifies the host
+  card is not `#121212`, the iframe is transparent and the color-scheme matches
+  the fixture.
+- **Provider gate moved ahead**: on a failed handshake or a foreign provider only
+  the two-line note remains — the whole ledger, help and receipt are hidden and
+  the ledger controls are inert; the ledger renders only after the provider is
+  confirmed.
+- **Feedback and conflicts converged**: status/hints move next to the action
+  (under the ledger, before help); the state cell always keeps its 「状态」 cap;
+  a conflict is carried by the banner alone (one wording, one "reload (discards
+  the draft)" entry) with status cleared instead of duplicated; the reload button
+  is hidden while saving.
+- **Cannot-apply / clear loop**: admission refusals (collision, overlong, invalid
+  or non-string id, self-loop) and a last-combo clear show a must remark with the
+  reason; the last combo's confirm row warns and suggests disable; the Clear
+  option is disabled for an unsaved combo with an explanation; empty state and a
+  missing catalog show actionable hints; copy is disabled while loading.
+- **Write-path boundaries**: a second stored row with a duplicate derived id can
+  be located by saved content/ordinal, edited and cleared; fresh-snapshot
+  collisions and an empty-table guard that leaves only bad rows refuse the write;
+  `sameValue` is key-order independent; undo resets cleared/clearArm/conflict/
+  status; non-string lead/worker/verifierModel are refused; 429 counts as a rate
+  limit only with rate-limit wording (a bare 429 is not mislabelled).
+- **Interaction and accessibility**: `typer` gains `:focus-visible`; `:has()`
+  falls back to a `.focused` class ring (added on focus, removed on blur); typer
+  opens on Enter/Space/F2, Enter commits, Escape restores, blur commits while
+  the Apply node stays mounted; section titles become `role=heading`, bands get
+  `scope=row` and sections get `aria-label`; draft chip labels follow the draft
+  with a dirty dot and the new-combo button is hidden in the pending-new state;
+  reload restores selection by derived id; the 「调用 id 已移除」 remark survives
+  a clear.
+- **Visuals and tests**: new `s-off` and `s-cleared` fixtures (visual 46→50
+  shots) with `FOREIGN-ONLY` / `LAST-COMBO` / `TYPER-BAD` / `HOST-GROUND`
+  assertions, P4 hits the disabled/cleared strike, P7 waits for the loading
+  skeleton and stabilises the frame height; plugin 191→212 (+21 cases).
+- **Verification**: gates root 304 / plugin 212 / visual 50/50 / diff-check all
+  green.
 
 ### 0.30.0 Panel front-end redesign: sectioned ledger, hardened write path and mechanical parity/write gates (2026-12-23)
 

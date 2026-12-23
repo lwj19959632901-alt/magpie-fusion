@@ -5,6 +5,17 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-23 (0.30.1) note.** Panel front-end optimization only: dark and
+> wallpaper contrast fixes with visual P5 compositing against the real host
+> card, the provider gate moved ahead of the ledger (foreign handshakes show
+> only the two-line note), feedback moved next to the action with conflict
+> wording unified, admission / clear / duplicate-id / string / 429 boundaries
+> tightened, focus rings with a `:has()` fallback, screen-reader semantics and
+> IA/band anchors, plus draft labels, reload selection, type sizes and
+> empty-state guards. No upstream code was copied, no new upstream sources and
+> no attribution changes; the reference rows below remain records of the
+> version at the time.
+
 > **2026-12-23 (0.30.0) note.** Panel front-end redesign only: the single-column
 > ledger becomes a sectioned ledger (combo management / current combo / options
 > and state / latest run / help, each with a heading and summary, ledger and

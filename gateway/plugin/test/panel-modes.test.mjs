@@ -43,27 +43,27 @@ test("清空 arms in the status list and is confirmed by a visible button; the o
   assert.deepEqual(items, [
     ["在线", "在线"],
     ["停用", "停用（保留配置）"],
-    ["清空", "清空（移除这个模式）"],
+    ["清空", "清空（移除这个组合）"],
   ]);
 
   choose(env, "清空");
   const st = cellOf(env, "swarm", "st");
   assert.match(st.textContent, /清空/, "the pending word shows");
-  assert.match(st.textContent, /还没暂存：点下面的「确认清空」才会移除这一行。/, "the pending explanation shows");
+  assert.match(st.textContent, /点「确认清空」才会移除，点列头「应用」前不会删除。/, "the pending explanation shows");
   assert.equal(st.classList.contains("dirty"), false, "nothing is staged yet");
-  assert.equal(applyButtonOf(env, "swarm"), null, "no 应用 while only armed");
-  assert.equal(roam.children[2].textContent, "清空（移除这个模式）", "the option keeps its name: the confirm is a button, not a rename");
+  assert.equal(applyButtonOf(env, "swarm").parentNode.hidden, true, "no 应用 while only armed");
+  assert.equal(roam.children[2].textContent, "清空（移除这个组合）", "the option keeps its name: the confirm is a button, not a rename");
 
   // the confirm row is visible with both buttons
   const yes = confirmClearButtonOf(env, "swarm");
   assert.ok(yes, "a visible 确认清空 button");
-  assert.equal(yes.textContent, "确认清空（移除这个模式）");
+  assert.equal(yes.textContent, "确认清空（移除这个组合）");
   assert.ok(cancelClearButtonOf(env, "swarm"), "a visible 取消 button");
 
   click(yes);
   assert.equal(cellOf(env, "swarm", "st").classList.contains("dirty"), true, "the state cell carries the dot");
   assert.equal(cellOf(env, "swarm", "lead").classList.contains("off"), true, "the whole column is struck");
-  assert.ok(applyButtonOf(env, "swarm"), "应用 appears once staged");
+  assert.equal(applyButtonOf(env, "swarm").parentNode.hidden, false, "应用 appears once staged");
   assert.equal(cellOf(env, "swarm", "lead").classList.contains("ed"), false, "a struck column is not editable…");
   assert.equal(confirmClearButtonOf(env, "swarm"), null, "the confirm row goes away once staged");
 
@@ -71,13 +71,13 @@ test("清空 arms in the status list and is confirmed by a visible button; the o
   choose(env, "在线");
   assert.equal(cellOf(env, "swarm", "st").classList.contains("dirty"), false);
   assert.equal(cellOf(env, "swarm", "lead").classList.contains("off"), false, "the column is restored");
-  assert.equal(applyButtonOf(env, "swarm"), null);
+  assert.equal(applyButtonOf(env, "swarm").parentNode.hidden, true);
 
   armCell(env, "swarm", "st");
   choose(env, "清空");
-  assert.match(cellOf(env, "swarm", "st").textContent, /还没暂存/, "armed again");
+  assert.match(cellOf(env, "swarm", "st").textContent, /点「确认清空」才会移除/, "armed again");
   click(cancelClearButtonOf(env, "swarm"));
-  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /还没暂存/, "取消 leaves nothing staged");
+  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /点「确认清空」才会移除/, "取消 leaves nothing staged");
   assert.equal(cellOf(env, "swarm", "st").classList.contains("dirty"), false);
 
   armCell(env, "swarm", "st");
@@ -86,14 +86,18 @@ test("清空 arms in the status list and is confirmed by a visible button; the o
   assert.equal(cellOf(env, "swarm", "st").classList.contains("dirty"), true, "停用 vs 在线 is a real change");
 });
 
-test("清空 on an unsaved column is a no-op (there is nothing to remove)", async () => {
+test("清空 on an unsaved column is disabled in the list and explains why instead of silently ignoring", async () => {
   const env = runPanel({ models: CATALOG, options: { pairs: [] } });
   await settle();
   armCell(env, "swarm", "lead");
   choose(env, "glm/glm-5.3");
   armCell(env, "swarm", "st");
+  const roam = roamOf(env);
+  assert.equal(roam.children[2].value, "清空");
+  assert.equal(roam.children[2].disabled, true, "the 清空 option is disabled until the combo is saved");
   choose(env, "清空");
-  assert.ok(!/还没暂存/.test(cellOf(env, "swarm", "st").textContent), "no confirmation for an unsaved column");
+  assert.equal(env.nodes.get("status").textContent, "这个组合还没保存：先选好协调者并点「应用」，保存后才能清空。");
+  assert.ok(!/点「确认清空」才会移除/.test(cellOf(env, "swarm", "st").textContent), "no confirmation for an unsaved column");
   assert.equal(confirmClearButtonOf(env, "swarm"), null, "no confirm button for an unsaved column");
   assert.match(cellOf(env, "swarm", "st").textContent, /在线/, "the draft is untouched");
 });
@@ -323,9 +327,12 @@ test("empty Lead: hand-clearing the Lead disables 应用 (never writes lead:\"\"
   assert.match(cellOf(env, "swarm", "lead").textContent, /选模型/, "the Lead cell is back to the placeholder");
   assert.equal(applyButtonOf(env, "swarm").disabled, true);
   assert.equal(applyButtonOf(env, "swarm").title, "应用前要先选 协调者");
+  assert.match(noteTextOf(env, "swarm"), /先选协调者/, "the remark says to pick the coordinator first");
   assert.equal(cellOf(env, "swarm", "lead").classList.contains("bad"), false, "empty is not a bad id");
   assert.equal(cellOf(env, "swarm", "worker").classList.contains("ed"), false, "no Lead: the worker cell is not editable");
   assert.equal(cellOf(env, "swarm", "a").classList.contains("ed"), false);
+  click(cellOf(env, "swarm", "worker").querySelector(".v"));
+  assert.equal(env.nodes.get("status").textContent, "先选协调者，再选工人/验证者。", "clicking a locked cell explains why");
 
   // With an empty Lead there is nothing to apply: options.set never fires, so
   // a lead:"" pair can never be written. (Clearing the only configured mode is
@@ -346,6 +353,7 @@ test("focusin arms the cell and hands focus to the select; the armed cell leaves
   assert.equal(roam.getAttribute("aria-label"), "Swarm 协调者");
   const armedV = cellOf(env, "swarm", "lead").querySelector(".v");
   assert.equal(armedV.tabIndex, -1, "Shift+Tab cannot land back on the armed cell");
+  assert.equal(cellOf(env, "swarm", "lead").classList.contains("focused"), true, "the armed cell carries the .focused fallback ring class");
 
   roam.value = "glm/glm-5.3";
   fireChange(roam);
@@ -354,6 +362,8 @@ test("focusin arms the cell and hands focus to the select; the armed cell leaves
   next.focus();
   assert.equal(cellOf(env, "swarm", "lead").querySelector(".v").tabIndex, 0, "the previous cell re-enters the tab order");
   assert.equal(cellOf(env, "swarm", "worker").querySelector(".v").tabIndex, -1);
+  assert.equal(cellOf(env, "swarm", "lead").classList.contains("focused"), false, "the previous cell drops .focused");
+  assert.equal(cellOf(env, "swarm", "worker").classList.contains("focused"), true, "the new cell carries .focused");
 });
 
 test("pointer arming does not move the focus (the mouse clicks for itself)", async () => {
@@ -379,4 +389,62 @@ test("catalog: self-loop providers (swarm, legacy weave/fusion) are never offere
   for (const self of ["swarm/auto", "weave/auto", "fusion/auto"]) {
     assert.equal(values.includes(self), false, self);
   }
+});
+
+
+// ---- typer keyboard/blur paths and invalid verifier -------------------------
+
+test("no-catalog typer: Enter / Space / F2 open it, Enter commits, Escape reverts, blur commits", async () => {
+  const env = runPanel({ options: swarmOnly() });
+  await settle();
+  const leadV = () => cellOf(env, "swarm", "lead").querySelector(".v");
+  const typerOf = () => walk(cellOf(env, "swarm", "lead"), (n) => n.classList && n.classList.contains("typer"))[0] || null;
+
+  leadV().focus();
+  fireKey(leadV(), "Enter");
+  let typer = typerOf();
+  assert.ok(typer, "Enter opens the typer");
+  assert.equal(env.activeElement(), typer, "the typer takes focus");
+  typer.value = "glm/glm-5.3";
+  fireKey(typer, "Escape");
+  assert.equal(typerOf(), null, "Escape closes the typer");
+  assert.doesNotMatch(cellOf(env, "swarm", "lead").textContent, /glm-5\.3/, "Escape never commits");
+
+  fireKey(leadV(), "F2");
+  typer = typerOf();
+  assert.ok(typer, "F2 opens the typer");
+  typer.value = "glm/glm-5.3";
+  fireKey(typer, "Enter");
+  assert.equal(typerOf(), null, "Enter closes the typer");
+  assert.match(cellOf(env, "swarm", "lead").textContent, /glm-5\.3/, "Enter commits");
+
+  const applyBefore = applyButtonOf(env, "swarm");
+  fireKey(leadV(), " ");
+  typer = typerOf();
+  assert.ok(typer, "Space opens the typer");
+  typer.value = "dumate/kimi-k3";
+  typer.blur();
+  assert.equal(typerOf(), null, "blur closes the typer");
+  assert.match(cellOf(env, "swarm", "lead").textContent, /kimi-k3/, "blur commits");
+  assert.equal(applyButtonOf(env, "swarm"), applyBefore, "the apply button node survives a blur commit (no dead click)");
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1, "the same apply node saves right after the blur commit");
+});
+
+test("an invalid verifierModel disables 应用 with a field-specific must remark", async () => {
+  const env = runPanel({ options: swarmOnly() }); // no catalog: the typer is the way in
+  await settle();
+  click(cellOf(env, "swarm", "a").querySelector(".v"));
+  const typer = walk(cellOf(env, "swarm", "a"), (n) => n.classList && n.classList.contains("typer"))[0];
+  assert.ok(typer, "the verifier typer opened");
+  typer.value = "dumate/";
+  fireKey(typer, "Enter");
+  const apply = applyButtonOf(env, "swarm");
+  assert.equal(apply.disabled, true, "应用 is disabled");
+  assert.equal(apply.title, "有格子的 id 不是 provider/model 或路由组名");
+  assert.match(noteTextOf(env, "swarm"), /验证者「dumate\/」不是 provider\/model 或路由组名/);
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 0, "nothing written");
 });

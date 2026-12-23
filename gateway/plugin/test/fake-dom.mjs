@@ -334,8 +334,13 @@ export function runPanel({
       if (this.activeNode === node) return;
       const previous = this.activeNode;
       this.activeNode = node;
-      if (node) dispatch(node, "focusin");
+      // Leaving a text field fires blur on it (the typer commits on blur);
+      // real focus events then bubble focusout/focusin.
+      if (previous && previous !== node && (previous.tagName === "INPUT" || previous.tagName === "TEXTAREA" || (previous.classList && previous.classList.contains("typer")))) {
+        dispatch(previous, "blur");
+      }
       if (previous) dispatch(previous, "focusout");
+      if (node) dispatch(node, "focusin");
     },
   };
   const { app, park } = buildSkeleton(env);

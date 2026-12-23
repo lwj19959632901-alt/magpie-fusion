@@ -83,6 +83,13 @@
     if (text !== undefined && text !== null) n.textContent = text;
     return n;
   }
+  /** A section title that is a real heading for assistive technology. */
+  function secTitle(text) {
+    var n = el("span", "sec-t", text);
+    n.setAttribute("role", "heading");
+    n.setAttribute("aria-level", "2");
+    return n;
+  }
   function short(id) {
     // mirrors pairs.mjs pairShortName
     var raw = String(id == null ? "" : id).trim();
@@ -127,7 +134,8 @@
    *  Mirrors pairs.mjs isRoutableModelId (both sides of the FIRST "/" must be
    *  non-empty after trimming). */
   function validId(v) {
-    var raw = String(v == null ? "" : v).trim();
+    if (typeof v !== "string") return false;
+    var raw = v.trim();
     if (!raw) return false;
     var i = raw.indexOf("/");
     if (i < 0) return true;
@@ -138,13 +146,16 @@
    *  isSwarmSelfRef (bare names carry the :<effort> / [1m] suffix Magpie
    *  strips before the provider lookup). */
   function selfRef(v) {
-    var raw = String(v == null ? "" : v).trim();
+    if (typeof v !== "string") return false;
+    var raw = v.trim();
     if (!raw) return false;
-    var lower = raw.toLowerCase();
-    if (lower.indexOf("/") >= 0) return prov(raw).toLowerCase() === "swarm" || prov(raw).toLowerCase() === "weave" || prov(raw).toLowerCase() === "fusion";
-    var seg = lower;
+    if (raw.indexOf("/") >= 0) return prov(raw).toLowerCase() === "swarm" || prov(raw).toLowerCase() === "weave" || prov(raw).toLowerCase() === "fusion";
+    // Mirror pairs.mjs stripRoutingGroupRefSuffix: the [1m] mark is matched
+    // case-sensitively, the :<effort> suffix case-insensitively, then the
+    // provider lookup lowercases the rest.
+    var seg = raw;
     if (seg.slice(-4) === "[1m]") seg = seg.slice(0, -4).trim();
-    seg = seg.replace(/:(none|minimal|low|medium|high|xhigh|max|off)$/, "").trim();
+    seg = seg.replace(/:(none|minimal|low|medium|high|xhigh|max|off)$/i, "").trim().toLowerCase();
     return seg === "swarm" || seg === "weave" || seg === "fusion";
   }
   function specOf(mode, key) {
@@ -195,12 +206,14 @@
   /** An options.pairs row -> slot. The file cannot store "follow" (worker is
    *  never empty), so worker === lead is read back as 〃 and follows from then on. */
   function slotFromPair(pair, mode) {
-    var lead = (pair && pair.lead) || "";
-    var worker = (pair && pair.worker) || "";
+    // Keep raw values (including a non-string a hand-edited file may hold):
+    // the admission mirror refuses them instead of silently coercing them.
+    var lead = pair && pair.lead !== undefined && pair.lead !== null ? pair.lead : "";
+    var worker = pair && pair.worker !== undefined && pair.worker !== null ? pair.worker : "";
     if (worker === lead) worker = "";
     var options = defaults(mode);
     var given = pair && pair.workflowOptions;
-    if (given) for (var k in given) options[k] = given[k];
+    if (given && typeof given === "object" && !Array.isArray(given)) for (var k in given) options[k] = given[k];
     return { lead: lead, worker: lead ? worker : "", enabled: !pair || pair.enabled !== false, cleared: false, clearArm: false, options: options };
   }
   function emptySlot(mode) {
@@ -217,12 +230,14 @@
    *  maxCoordinatorSteps), and dropping them would silently rewrite a
    *  configuration the user never touched. */
   function pairFor(mode, s, raw) {
-    if (!s.lead || s.cleared) return null;
+    if (!s || typeof s.lead !== "string" || typeof s.worker !== "string" || !s.lead || s.cleared) return null;
+    var vm = typeof s.options.verifierModel === "string" ? s.options.verifierModel.trim() : s.options.verifierModel;
+    if (vm !== undefined && vm !== null && typeof vm !== "string") return null;
     var p = { lead: s.lead, worker: s.worker || s.lead, workflow: mode };
     var base = raw && raw.workflowOptions && typeof raw.workflowOptions === "object" && !Array.isArray(raw.workflowOptions) ? raw.workflowOptions : null;
     var o = Object.assign({}, base);
     o.maxWorkers = s.options.maxWorkers;
-    if (s.options.verifierModel) o.verifierModel = s.options.verifierModel;
+    if (vm) o.verifierModel = vm;
     else delete o.verifierModel;
     if (Object.keys(o).length) p.workflowOptions = o;
     if (!s.enabled) p.enabled = false;
@@ -298,6 +313,8 @@
   var RECEIPTS = {};
   var receiptsEl = null;
   var helpEl = null;
+  var ledgerEl = null;
+  var providerConfirmed = false;
   var PRE_NOTE = {
     kind: "pre",
     head: "待应用",
@@ -341,6 +358,7 @@
     conflict = "";
     selIdx = idx;
     loadSel(mode);
+    statusLine("");
     paint();
   }
   function addCombo() {
@@ -355,13 +373,14 @@
     conflict = "";
     selIdx = combos.length;
     loadSel(mode);
+    statusLine("");
     paint();
   }
   /** The combo section: one chip per saved combo (derived call id as label,
    *  selected = on) plus the pending new combo and ＋ 新建组合. */
   function paintCombos() {
     if (!combosEl) return;
-    if (lock) {
+    if (lock || !providerConfirmed) {
       combosEl.hidden = true;
       return;
     }
@@ -369,7 +388,9 @@
     var mode = MODES[0].id;
     var d = draft[mode];
     var newLabel = comboOf(d.lead, effWorker(d)) || "新组合";
-    var sig = selIdx + "|" + newLabel + "|" + combos.length + "|";
+    var selDirty = selIdx < combos.length && dirtyCol(mode);
+    var selDraftLabel = comboOf(d.lead, effWorker(d)) || "未配置";
+    var sig = selIdx + "|" + newLabel + "|" + (selDirty ? "1" : "0") + "|" + selDraftLabel + "|" + combos.length + "|";
     for (var i = 0; i < combos.length; i += 1) {
       var p = combos[i];
       sig += (p.lead || "") + "|" + (p.worker || "") + "|" + (p.enabled === false ? "0" : "1") + ";";
@@ -378,22 +399,23 @@
     combosEl._sig = sig;
     combosEl.textContent = "";
     var hd = el("div", "sec-hd");
-    hd.appendChild(el("span", "sec-t", "组合管理"));
+    hd.appendChild(secTitle("组合管理"));
     hd.appendChild(el("span", "sec-x", combos.length ? "共 " + combos.length + " 个组合，点选切换" : "还没有组合"));
     combosEl.appendChild(hd);
     var strip = el("div", "combos");
     for (var j = 0; j < combos.length; j += 1) {
       var row = combos[j];
       var on = j === selIdx;
-      var label = comboOf(row.lead, row.worker || row.lead) || "未配置";
+      var changed = on && selDirty;
+      var label = changed ? selDraftLabel : comboOf(row.lead, row.worker || row.lead) || "未配置";
       var b = el("button", "chip" + (on ? " on" : ""));
       b.type = "button";
       b.setAttribute("data-act", "pick-combo");
       b.setAttribute("data-idx", String(j));
       b.setAttribute("data-fk", "combo-" + j);
       b.setAttribute("aria-pressed", on ? "true" : "false");
-      b.setAttribute("aria-label", "组合 " + label + (on ? "（当前）" : ""));
-      b.setAttribute("title", "swarm/" + label);
+      b.setAttribute("aria-label", "组合 " + label + (on ? (changed ? "（当前，已改未应用）" : "（当前）") : ""));
+      b.setAttribute("title", "swarm/" + label + (changed ? "（已改，未应用）" : ""));
       b.appendChild(el("span", "ct", label));
       strip.appendChild(b);
     }
@@ -407,13 +429,14 @@
       bp.setAttribute("title", "新组合：选好协调者与工人后点「应用」");
       bp.appendChild(el("span", "ct", newLabel));
       strip.appendChild(bp);
+    } else {
+      var add = el("button", "addc", "＋ 新建组合");
+      add.type = "button";
+      add.setAttribute("data-act", "add-combo");
+      add.setAttribute("data-fk", "add-combo");
+      add.setAttribute("aria-label", "新建组合");
+      strip.appendChild(add);
     }
-    var add = el("button", "addc", "＋ 新建组合");
-    add.type = "button";
-    add.setAttribute("data-act", "add-combo");
-    add.setAttribute("data-fk", "add-combo");
-    add.setAttribute("aria-label", "新建组合");
-    strip.appendChild(add);
     combosEl.appendChild(strip);
   }
 
@@ -481,13 +504,14 @@
   /** must > pre (pending edits) > should > nothing. */
   function noteFor(mode) {
     var bad = invalidCol(mode);
-    if (bad === "dup-id" || bad === "long-id") return admissionNote(mode, bad);
+    if (bad && dirtyCol(mode)) return admissionNote(mode, bad);
     var n = notes[mode];
     if (n && n.kind === "must") return n;
     if (dirtyCol(mode)) return PRE_NOTE;
     return n || null;
   }
-  /** The remark for a draft the engine would refuse to serve. */
+  /** The remark for a draft the engine would refuse to serve (or a 清空 the
+   *  empty-table guard would refuse). */
   function admissionNote(mode, bad) {
     var d = draft[mode];
     var id = comboOf(d.lead, effWorker(d));
@@ -496,6 +520,55 @@
         kind: "must",
         head: "调用 id 太长",
         text: "swarm/" + id + " 超过 64 个字符：引擎会整行丢弃它，保存了也调不到。请换一个更短的模型名。",
+      };
+    }
+    if (bad === "last-combo") {
+      return {
+        kind: "must",
+        head: "最后一个组合",
+        text: "这是最后一个组合，清空会被拒，请改用停用：停用会保留配置并注销调用 id。",
+      };
+    }
+    if (bad === "empty-lead") {
+      return {
+        kind: "must",
+        head: "先选协调者",
+        text: "先选协调者，再选工人/验证者；选好后列头「应用」才会启用。",
+      };
+    }
+    if (bad === "bad-id") {
+      var parts = [];
+      var selfOnly = true;
+      var fields = [
+        ["lead", MODE[mode].roles.lead],
+        ["worker", MODE[mode].roles.worker],
+        ["verifier", "验证者"],
+      ];
+      fields.forEach(function (f) {
+        var label = f[1];
+        var v = f[0] === "verifier" ? d.options.verifierModel : d[f[0]];
+        if (v === undefined || v === null) return;
+        if (typeof v !== "string") {
+          parts.push(label + " 的值不是字符串（要写成 provider/model 或路由组名）");
+          selfOnly = false;
+          return;
+        }
+        var raw = v.trim();
+        if (!raw) return;
+        if (!validId(raw)) {
+          parts.push(label + "「" + raw + "」不是 provider/model 或路由组名");
+          selfOnly = false;
+        } else if (selfRef(raw)) {
+          parts.push(label + "「" + raw + "」不能指向 swarm 自身");
+        }
+      });
+      var fix = selfOnly
+        ? "请换成其它模型后再点「应用」。"
+        : "请改写成 provider/model（如 dumate/kimi-k31）或路由组名（如 opus-anywhere）后再点「应用」。";
+      return {
+        kind: "must",
+        head: "模型 id 格式不对",
+        text: (parts.length ? parts.join("；") + "。" : "有格子的模型 id 格式不对。") + fix,
       };
     }
     return {
@@ -527,15 +600,32 @@
       return dirtyCell(mode, k);
     });
   }
+  /** How many combos other than the selected one the engine would admit. */
+  function admittedOthers() {
+    var count = 0;
+    for (var j = 0; j < combos.length; j += 1) {
+      if (j === selIdx) continue;
+      if (admits(combos[j])) count += 1;
+    }
+    return count;
+  }
   /** "" when the column may be applied; otherwise why not. */
   function invalidCol(mode) {
     var d = draft[mode];
-    if (d.cleared) return "";
+    if (d.cleared) return admittedOthers() === 0 ? "last-combo" : "";
+    if (d.lead === undefined || d.lead === null || d.lead === "") return "empty-lead";
+    if (typeof d.lead !== "string") return "bad-id";
     if (!d.lead) return "empty-lead";
-    var ids = [d.lead, d.worker, d.options.verifierModel];
-    for (var i = 0; i < ids.length; i += 1) {
-      var v = ids[i];
-      if (v && (!validId(v) || selfRef(v))) return "bad-id";
+    if (d.worker !== undefined && d.worker !== null && d.worker !== "" && typeof d.worker !== "string") return "bad-id";
+    var vm = d.options.verifierModel;
+    if (vm !== undefined && vm !== null && typeof vm !== "string") return "bad-id";
+    if (validId(d.lead) && selfRef(d.lead)) return "bad-id";
+    if (!validId(d.lead)) return "bad-id";
+    if (typeof d.worker === "string" && d.worker) {
+      if (selfRef(d.worker) || !validId(d.worker)) return "bad-id";
+    }
+    if (typeof vm === "string" && vm.trim()) {
+      if (selfRef(vm) || !validId(vm)) return "bad-id";
     }
     // The engine derives the call id from the two models and refuses a row
     // whose id is not 1-64 of [A-Za-z0-9._+-], and deduplicates by that id
@@ -588,11 +678,12 @@
     app.insertBefore(combosEl, hintEl);
 
     // 当前组合 — the ledger itself, inside a card
-    var ledger = el("section", "sec");
+    ledgerEl = el("section", "sec");
+    ledgerEl.setAttribute("aria-label", "当前组合");
     var ledgerHd = el("div", "sec-hd");
-    ledgerHd.appendChild(el("span", "sec-t", "当前组合"));
+    ledgerHd.appendChild(secTitle("当前组合"));
     ledgerHd.appendChild(el("span", "sec-x", "点格子改这一列，列头「应用」保存"));
-    ledger.appendChild(ledgerHd);
+    ledgerEl.appendChild(ledgerHd);
     var card = el("div", "card");
     table = document.createElement("table");
     table.setAttribute("aria-label", "Swarm 配置");
@@ -618,7 +709,8 @@
         tr.className = "r-sec";
         var band = document.createElement("th");
         band.className = "band";
-        band.appendChild(el("span", "sec-t", spec.band));
+        band.setAttribute("scope", "row");
+        band.appendChild(secTitle(spec.band));
         tr.appendChild(band);
         tbody.appendChild(tr);
         return;
@@ -641,26 +733,30 @@
     });
     table.appendChild(tbody);
     card.appendChild(table);
-    ledger.appendChild(card);
-    app.insertBefore(ledger, hintEl);
+    ledgerEl.appendChild(card);
+    app.insertBefore(ledgerEl, hintEl);
 
     // 最近一次运行 — the best-effort `.generated/receipt-<mode>.js` snapshot
     receiptsEl = el("section", "sec rcpt");
     receiptsEl.id = "receipts";
     receiptsEl.setAttribute("aria-label", "最近一次运行");
     receiptsEl.hidden = true;
-    app.insertBefore(receiptsEl, hintEl);
 
     // 说明 — the rules the panel enforces, in the user's words
     helpEl = el("section", "sec");
+    helpEl.setAttribute("aria-label", "说明");
     var helpHd = el("div", "sec-hd");
-    helpHd.appendChild(el("span", "sec-t", "说明"));
+    helpHd.appendChild(secTitle("说明"));
     helpEl.appendChild(helpHd);
     var helpCard = el("div", "card");
     var help = el("div", "help");
     var ul = document.createElement("ul");
+    var firstLi = document.createElement("li");
+    firstLi.appendChild(document.createTextNode("调用 id 由模型组合派生：swarm/"));
+    firstLi.appendChild(el("span", "nw", "<协调者短名>+<工人短名>"));
+    firstLi.appendChild(document.createTextNode("；两个角色用同一个模型时只写一次。"));
+    ul.appendChild(firstLi);
     [
-      "调用 id 由模型组合派生：swarm/<协调者短名>+<工人短名>；两个角色用同一个模型时只写一次。",
       "工人留空（〃）表示跟随协调者，验证者留空表示跟随工人。",
       "想下线一个组合请选「停用」——配置保留，调用 id 注销；「清空」会真的删掉这一行。",
       "面板永远不会写出空的组合表：空表等于未配置。",
@@ -673,11 +769,16 @@
     help.appendChild(ul);
     helpCard.appendChild(help);
     helpEl.appendChild(helpCard);
-    // The unconfigured hint belongs with the ledger it explains, not under the notes.
-    app.insertBefore(helpEl, statusEl);
+
+    // Feedback (#status) sits right under the ledger, before 说明; the
+    // unconfigured hint follows 当前组合. Both keep their mount points.
+    app.insertBefore(statusEl, hintEl);
+    app.appendChild(receiptsEl);
+    app.appendChild(helpEl);
 
     table.addEventListener("pointerover", onPointerOver);
     table.addEventListener("focusin", onFocusIn);
+    table.addEventListener("focusout", onFocusOut);
     app.addEventListener("click", onClick);
     app.addEventListener("keydown", onKeyDown);
   }
@@ -744,11 +845,13 @@
     ntRow.hidden = !anyNote;
     armRow.hidden = !anyArm;
     paintReceipts();
+    if (ledgerEl) ledgerEl.hidden = !providerConfirmed;
+    if (helpEl) helpEl.hidden = !providerConfirmed;
     var none = !lock && combos.length === 0 && MODES.every(function (m) {
       return !draft[m.id].lead && !saved[m.id].lead;
     });
-    hintEl.hidden = !none;
-    if (none) hintEl.textContent = "Swarm 还没配置。点「选模型」选好协调者与工人，再点列头的「应用」。";
+    hintEl.hidden = !providerConfirmed || !none;
+    if (none) hintEl.textContent = "Swarm 还没配置。先选协调者，再选工人/验证者，选好后点列头的「应用」。";
     if (fk && (!document.activeElement || document.activeElement === document.body)) {
       var again = app.querySelector('[data-fk="' + fk + '"]');
       if (again) again.focus();
@@ -830,7 +933,7 @@
     });
     if (rows.length) {
       var hd = el("div", "sec-hd");
-      hd.appendChild(el("span", "sec-t", "最近一次运行"));
+      hd.appendChild(secTitle("最近一次运行"));
       receiptsEl.appendChild(hd);
       var card = el("div", "card");
       rows.forEach(function (row) {
@@ -838,7 +941,7 @@
       });
       receiptsEl.appendChild(card);
     }
-    receiptsEl.hidden = rows.length === 0;
+    receiptsEl.hidden = rows.length === 0 || !providerConfirmed;
     receiptsEl._sig = sig;
   }
 
@@ -851,7 +954,7 @@
     else if (!lock && NO_CAT) {
       view = { kind: "info", text: "模型清单还没生成。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。", act: "retry-catalog", actText: "重试" };
     } else if (!lock && conflict) {
-      view = { kind: "alert", text: conflict, act: "reload", actText: "重新加载（会放弃草稿）" };
+      view = { kind: "alert", text: conflict, act: anySaving() ? "" : "reload", actText: "重新加载（会放弃草稿）" };
     }
     var sig = view ? view.kind + "|" + view.text + "|" + (view.act || "") : "";
     if (bannerEl._sig !== sig) {
@@ -876,58 +979,69 @@
 
   function paintHead(mode) {
     var cell = cells[mode + ".hd"];
-    var acts = "";
     var m = MODE[mode];
+    var acts = "";
+    var title = "";
     if (!lock) {
       if (phase[mode] === "saving") acts = "busy";
       else if (dirtyCol(mode)) {
         var bad = invalidCol(mode);
-        var title = "";
         if (bad === "bad-id") title = "有格子的 id 不是 provider/model 或路由组名";
         else if (bad === "empty-lead") title = "应用前要先选 " + m.roles.lead;
         else if (bad === "long-id") title = "调用 id 超过 64 个字符，引擎会丢弃这一行";
         else if (bad === "dup-id") title = "调用 id 和另一个组合撞号，引擎只认先保存的那个";
+        else if (bad === "last-combo") title = "这是最后一个组合，清空会被拒，请改用停用";
         else if (anySaving() || cooling()) title = "每秒最多保存 1 次";
         acts = "apply:" + (title ? "off:" + title : "on");
       } else if (phase[mode] === "applied") acts = "done";
     }
-    setBox(cell, "", mode + "|" + acts, function (box) {
+    // The head's nodes stay in place across paints: a blur-triggered commit
+    // must never replace the 应用 button under a mousedown (the click would
+    // land on a dead node). Only visibility, disabled and the title change.
+    var box = cell.firstElementChild;
+    var parts = box._hd;
+    if (!parts) {
       var hd = el("div", "hd");
       hd.setAttribute("tabindex", "-1");
       hd.setAttribute("data-fk", "hd-" + mode);
       hd.appendChild(el("span", "nm", m.name));
-      if (acts === "busy") {
-        var busy = el("span", "busy", "应用中…");
-        busy.setAttribute("role", "status");
-        hd.appendChild(busy);
-      } else if (acts.indexOf("apply:") === 0) {
-        var wrap = el("span", "acts");
-        var apply = el("button", "apply", "应用");
-        apply.type = "button";
-        apply.setAttribute("data-act", "apply");
-        apply.setAttribute("data-mode", mode);
-        apply.setAttribute("data-fk", "apply-" + mode);
-        apply.setAttribute("aria-label", "应用 " + m.name);
-        if (acts !== "apply:on") {
-          apply.disabled = true;
-          apply.title = acts.slice("apply:off:".length);
-        }
-        var undo = el("button", "undo", "还原");
-        undo.type = "button";
-        undo.setAttribute("data-act", "undo");
-        undo.setAttribute("data-mode", mode);
-        undo.setAttribute("data-fk", "undo-" + mode);
-        undo.setAttribute("aria-label", "还原 " + m.name);
-        wrap.appendChild(apply);
-        wrap.appendChild(undo);
-        hd.appendChild(wrap);
-      } else if (acts === "done") {
-        var done = el("span", "done", "已应用");
-        done.setAttribute("role", "status");
-        hd.appendChild(done);
-      }
+      var busy = el("span", "busy", "应用中…");
+      busy.setAttribute("role", "status");
+      hd.appendChild(busy);
+      var wrap = el("span", "acts");
+      var apply = el("button", "apply", "应用");
+      apply.type = "button";
+      apply.setAttribute("data-act", "apply");
+      apply.setAttribute("data-mode", mode);
+      apply.setAttribute("data-fk", "apply-" + mode);
+      apply.setAttribute("aria-label", "应用 " + m.name);
+      var undo = el("button", "undo", "还原");
+      undo.type = "button";
+      undo.setAttribute("data-act", "undo");
+      undo.setAttribute("data-mode", mode);
+      undo.setAttribute("data-fk", "undo-" + mode);
+      undo.setAttribute("aria-label", "还原 " + m.name);
+      wrap.appendChild(apply);
+      wrap.appendChild(undo);
+      hd.appendChild(wrap);
+      var done = el("span", "done", "已应用");
+      done.setAttribute("role", "status");
+      hd.appendChild(done);
       box.appendChild(hd);
-    });
+      parts = { hd: hd, busy: busy, wrap: wrap, apply: apply, undo: undo, done: done };
+      box._hd = parts;
+    }
+    parts.busy.hidden = acts !== "busy";
+    parts.wrap.hidden = acts.indexOf("apply:") !== 0;
+    parts.done.hidden = acts !== "done";
+    if (acts.indexOf("apply:") === 0) {
+      var on = acts === "apply:on";
+      parts.apply.disabled = !on;
+      parts.apply.title = on ? "" : title;
+    } else {
+      parts.apply.disabled = true;
+      parts.apply.title = "";
+    }
   }
 
   function paintCell(mode, k) {
@@ -937,9 +1051,14 @@
     if ((d.lead || saved[mode].lead) && (!d.enabled || d.cleared) && k !== "st") cls.push("off");
     if (k === "id") {
       var idText = callIdOf(d.lead, effWorker(d));
-      setBox(cell, cls.join(" "), mode + "|id|" + idText + "|" + (copied[mode] ? "1" : "0") + "|" + cls.join(","), function (box) {
+      var idCls = cls.slice();
+      if (dirtyCol(mode)) idCls.push("dirty");
+      var canCopy = !lock && typeof d.lead === "string" && d.lead.trim() !== "";
+      setBox(cell, idCls.join(" "), mode + "|id|" + idText + "|" + (copied[mode] ? "1" : "0") + "|" + idCls.join(",") + "|" + (canCopy ? "1" : "0"), function (box) {
         var b = el("button", "cid");
         b.type = "button";
+        b.disabled = !canCopy;
+        if (!canCopy) b.title = lock ? "读取完成前还不能复制调用 id" : "先选协调者并点「应用」，才有可复制的调用 id";
         b.setAttribute("data-act", "copy");
         b.setAttribute("data-mode", mode);
         b.setAttribute("data-copy", idText);
@@ -1034,7 +1153,8 @@
       view = { cap: null, main: "—", mainCls: "na", pv: null };
       label = m.name + " 没有这项选项";
     } else if (key === "verifierModel") {
-      var vm = d.options.verifierModel;
+      var vmRaw = d.options.verifierModel;
+      var vm = typeof vmRaw === "string" ? vmRaw.trim() : vmRaw;
       if (!vm) {
         view = { cap: cap, ditto: true, pv: tong(m.roles.worker) };
         label += "〃 " + tong(m.roles.worker) + (effWorker(d) ? "，现在是 " + effWorker(d) : "");
@@ -1081,7 +1201,10 @@
     var cur = stateWord(d) || stateWord(saved[mode]);
     if (!cur && !d.clearArm) {
       setBox(cell, "", mode + "|st|none", function (box) {
-        box.appendChild(el("span", "stx", "未配置"));
+        var v = el("div", "v");
+        v.appendChild(el("span", "cap", "状态"));
+        v.appendChild(el("span", "m na", "未配置"));
+        box.appendChild(v);
       });
       return;
     }
@@ -1093,7 +1216,7 @@
     if (dirty) cls.push("dirty");
     if (d.clearArm) cur = "清空";
     var label = MODE[mode].name + " 状态：" + cur + (dirty ? "（已改，未应用）" : "");
-    var pv = d.clearArm ? "还没暂存：点下面的「确认清空」才会移除这一行。" : null;
+    var pv = d.clearArm ? "点「确认清空」才会移除，点列头「应用」前不会删除。" : null;
     var armedHere = armed === cell;
     var sig = [mode, "st", cls.join(","), can ? "1" : "0", armedHere ? "1" : "0", label, pv || ""].join("|");
     setBox(cell, cls.join(" "), sig, function (box) {
@@ -1121,13 +1244,15 @@
     var cell = cells[mode + ".arm"];
     var d = draft[mode];
     var on = !!d.clearArm;
-    setBox(cell, "", mode + "|arm|" + (on ? "1" : "0"), function (box) {
+    var last = admittedOthers() === 0;
+    setBox(cell, "", mode + "|arm|" + (on ? "1" : "0") + "|" + (last ? "last" : ""), function (box) {
       if (!on) return;
       var s = el("span", "nt arm");
       s.appendChild(el("b", null, "确认清空这个组合？"));
-      s.appendChild(document.createTextNode("点「确认清空」才会暂存：这一行会从组合表里移除，调用 id 注销。选其它状态或点「取消」都不动它。"));
+      if (last) s.appendChild(el("b", null, "这是最后一个组合，清空会被拒，请改用停用。"));
+      s.appendChild(document.createTextNode("点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除，调用 id 注销。选其它状态或点「取消」都不动它。"));
       var acts = el("span", "nt-acts");
-      var yes = el("button", "nt-btn danger", "确认清空（移除这个模式）");
+      var yes = el("button", "nt-btn danger", "确认清空（移除这个组合）");
       yes.type = "button";
       yes.setAttribute("data-act", "confirm-clear");
       yes.setAttribute("data-mode", mode);
@@ -1216,7 +1341,7 @@
       if (d.lead) spec.marks[d.lead] = "（= " + leadCap + "，记为 〃，之后跟着它变）";
       if (s.worker && s.worker !== d.worker && s.worker !== d.lead) spec.marks[s.worker] = "（已保存）";
     } else if (key === "verifierModel") {
-      spec.value = d.options.verifierModel;
+      spec.value = typeof d.options.verifierModel === "string" ? d.options.verifierModel.trim() : d.options.verifierModel;
       spec.head.push({ v: "", t: "〃 " + tong(workerCap) + "（" + short(effWorker(d)) + "）" });
       if (effWorker(d)) spec.marks[effWorker(d)] = "（= " + workerCap + "，记为 〃）";
     } else if (k === "st") {
@@ -1226,7 +1351,7 @@
         items: [
           { v: "在线", t: "在线" },
           { v: "停用", t: "停用（保留配置）" },
-          { v: "清空", t: "清空（移除这个模式）" },
+          { v: "清空", t: "清空（移除这个组合）", off: !saved[mode].lead },
         ],
       };
     } else {
@@ -1282,7 +1407,9 @@
       if (listKind !== kindKey) {
         roam.textContent = "";
         spec.items.forEach(function (it) {
-          roam.appendChild(new Option(it.t, it.v));
+          var o = new Option(it.t, it.v);
+          if (it.off) o.disabled = true;
+          roam.appendChild(o);
         });
         listKind = kindKey;
       }
@@ -1304,6 +1431,7 @@
   }
   function disarm() {
     if (!armed) return;
+    armed.classList.remove("focused");
     var v = armed.querySelector(".v");
     if (v && v.hasAttribute("tabindex")) v.tabIndex = 0;
     roam.hidden = true;
@@ -1360,7 +1488,12 @@
       if (value === "清空") {
         // Step one only: the visible 确认清空 button is the second step.
         if (d.cleared || d.clearArm) return;
-        if (!saved[mode].lead) return; // nothing saved to remove: a no-op
+        if (!saved[mode].lead) {
+          // Nothing saved to remove yet: explain instead of silently ignoring.
+          statusLine("这个组合还没保存：先选好协调者并点「应用」，保存后才能清空。");
+          paint();
+          return;
+        }
         d.clearArm = true; // arms the confirmation, stages nothing
       } else {
         d.clearArm = false;
@@ -1396,11 +1529,21 @@
   }
 
   // ---- apply one column (the ONLY write path) ----
-  function refuse(mode, text, conflictText) {
+  var CONFLICT_TEXT = "这个组合在别处发生了变化：已拒绝保存，没有覆盖任何改动。请点「重新加载（会放弃草稿）」重新读取最新配置。";
+  /** A conflict is carried by the banner alone (one wording, one action). */
+  function refuse(mode, conflictText) {
     phase[mode] = "";
     conflict = conflictText || "";
-    statusLine(text);
+    statusLine("");
     paint();
+  }
+  /** 429 is a rate-limit only with rate-limit wording; a bare 429 number in
+   *  an unrelated error must not be mislabelled 保存太频繁. */
+  function isRateLimitMessage(msg) {
+    var text = String(msg || "");
+    if (/once a second|每秒|rate[\s_-]*limit|too many requests|throttl|限流|per second/i.test(text)) return true;
+    if (/\b429\b/.test(text) && /\blimit(?:ed|s|ing)?\b|throttl|too many requests|once a second|per second|每秒|限流/i.test(text)) return true;
+    return false;
   }
   function apply(mode) {
     if (lock || anySaving() || cooling() || !dirtyCol(mode) || invalidCol(mode)) return;
@@ -1413,7 +1556,8 @@
     disarm();
     paint();
     var hd = app.querySelector('[data-fk="hd-' + mode + '"]');
-    if (hd && (document.activeElement === document.body || !document.activeElement)) hd.focus();
+    var focusNow = document.activeElement;
+    if (hd && (!focusNow || focusNow === document.body || focusNow.disabled || focusNow.hidden)) hd.focus();
     (async function () {
       var current;
       var next;
@@ -1432,33 +1576,33 @@
         if (rowId) {
           // Locate the row by the id derived from ITS SAVED models — never by
           // object identity (every get hands back a new deserialized object).
+          // Stored duplicates can share a derived id: match the saved content
+          // first, and if the candidates are still identical use this combo's
+          // ordinal among the saved swarm rows, so the second duplicate is
+          // editable/clearable instead of being locked forever.
+          var cands = [];
           for (var j = 0; j < swarmAt.length; j += 1) {
-            if (derivedId(next[swarmAt[j]]) === rowId) {
-              located = swarmAt[j];
-              break;
+            if (derivedId(next[swarmAt[j]]) === rowId) cands.push(swarmAt[j]);
+          }
+          if (cands.length === 1) {
+            located = cands[0];
+          } else if (cands.length > 1) {
+            var matches = [];
+            for (var c = 0; c < cands.length; c += 1) {
+              if (sameValue(next[cands[c]], row)) matches.push(cands[c]);
+            }
+            if (matches.length === 1) {
+              located = matches[0];
+            } else if (matches.length > 1) {
+              var rank = 0;
+              for (var r0 = 0; r0 < selIdx && r0 < combos.length; r0 += 1) {
+                if (derivedId(combos[r0]) === rowId) rank += 1;
+              }
+              if (rank < matches.length) located = matches[rank];
             }
           }
-          if (located < 0) {
-            // Not found under its saved id. Either the row was removed, or it
-            // was edited into another combination (a model change moves the
-            // derived id). With the same number of swarm rows and a different
-            // id at the edited position it was edited; anything else is a
-            // removal. Both refuse: the wording is all that differs.
-            var sameShape = swarmAt.length === combos.length && sel < swarmAt.length;
-            var moved = sameShape && derivedId(next[swarmAt[sel]]) !== rowId;
-            refuse(
-              mode,
-              moved
-                ? "这个组合在别处被改过了：已拒绝保存，没有覆盖任何改动。请点「重新加载（会放弃草稿）」重新读取最新配置。"
-                : "这个组合在别处被删掉了：已拒绝保存，没有写回任何东西。请点「重新加载（会放弃草稿）」重新读取最新配置。",
-              moved
-                ? "这个组合在别处被改过了，本次保存已拒绝，没有覆盖任何改动。"
-                : "这个组合在别处被删掉了，本次保存已拒绝，没有写回任何东西。"
-            );
-            return;
-          }
-          if (!sameValue(next[located], row)) {
-            refuse(mode, "这个组合在别处被改过了：已拒绝保存，没有覆盖任何改动。请点「重新加载（会放弃草稿）」重新读取最新配置。", "这个组合在别处被改过了，本次保存已拒绝，没有覆盖任何改动。");
+          if (located < 0 || !sameValue(next[located], row)) {
+            refuse(mode, CONFLICT_TEXT);
             return;
           }
         } else if (row && sel < swarmAt.length && sameValue(next[swarmAt[sel]], row)) {
@@ -1468,7 +1612,7 @@
           // concurrent change.
           located = swarmAt[sel];
         } else if (row) {
-          refuse(mode, "这个组合在别处被改过了：已拒绝保存，没有覆盖任何改动。请点「重新加载（会放弃草稿）」重新读取最新配置。", "这个组合在别处被改过了，本次保存已拒绝，没有覆盖任何改动。");
+          refuse(mode, CONFLICT_TEXT);
           return;
         }
         var written = pairFor(mode, after, located >= 0 ? next[located] : null);
@@ -1480,7 +1624,7 @@
           for (var m = 0; m < swarmAt.length; m += 1) {
             if (swarmAt[m] === located || !admits(next[swarmAt[m]])) continue;
             if (derivedId(next[swarmAt[m]]) === wid) {
-              refuse(mode, "swarm/" + wid + " 已被另一个组合占用：引擎只认先保存的那一个，本次保存已拒绝。请点「重新加载（会放弃草稿）」重新读取最新配置。", "swarm/" + wid + " 已被另一个组合占用，本次保存已拒绝。");
+              refuse(mode, "swarm/" + wid + " 已被另一个组合占用，本次保存已拒绝。请点「重新加载（会放弃草稿）」重新读取最新配置。");
               return;
             }
           }
@@ -1489,12 +1633,14 @@
         } else if (located >= 0) {
           next.splice(located, 1);
         }
-        var swarmCount = 0;
+        var admittedCount = 0;
         for (var n = 0; n < next.length; n += 1) {
-          if (workflowOf(next[n]) === "swarm") swarmCount += 1;
+          if (admits(next[n])) admittedCount += 1;
         }
-        if (swarmCount === 0) {
-          // An empty table IS "unconfigured": the panel never saves one.
+        if (admittedCount === 0) {
+          // No admitted row IS "unconfigured" to the engine: the panel never
+          // saves a table the engine would read as empty (even if only rows
+          // it drops remain).
           phase[mode] = "";
           paint();
           statusLine("这是最后一个组合：清空会把配置表写空（等于未配置），已拒绝。想让它下线请选「停用」——配置保留，调用 id 注销。");
@@ -1507,7 +1653,7 @@
         phase[mode] = "";
         paint();
         var msg = String((err && err.message) || err || "未知错误");
-        if (/429|once a second|每秒/i.test(msg)) {
+        if (isRateLimitMessage(msg)) {
           statusLine("保存太频繁：每秒最多 1 次，请稍后再试。这一列的改动还在。");
         } else {
           statusLine("保存失败：" + msg + "。这一列的改动还在，可再点「应用」。");
@@ -1527,9 +1673,11 @@
       saved[mode] = after;
       draft[mode] = clone(after);
       if (!written) {
-        // the current combo was removed: show the combo now at selIdx
+        // the current combo was removed: show the combo now at selIdx and
+        // keep the 调用 id 已移除 remark that was computed for this apply.
+        var removedNote = noteAfter(mode, before, after);
         loadSel(mode);
-        notes[mode] = null;
+        notes[mode] = removedNote;
       } else {
         savedRow = written;
         notes[mode] = mergeNote(notes[mode], noteAfter(mode, before, after));
@@ -1554,6 +1702,7 @@
     });
     draft[mode] = clone(saved[mode]);
     conflict = "";
+    statusLine("");
     paint();
     var hd = app.querySelector('[data-fk="hd-' + mode + '"]');
     if (hd && (document.activeElement === document.body || !document.activeElement)) hd.focus();
@@ -1563,8 +1712,16 @@
   }
   function copyId(mode) {
     var d = draft[mode];
-    var id = callIdOf(d.lead, effWorker(d));
     var s = saved[mode];
+    if (lock) {
+      statusLine("读取完成前还不能复制调用 id。");
+      return;
+    }
+    if (typeof d.lead !== "string" || !d.lead.trim()) {
+      statusLine("还没有可复制的调用 id：先选协调者，再点列头「应用」。");
+      return;
+    }
+    var id = callIdOf(d.lead, effWorker(d));
     var copiedOk = false;
     if (api && typeof api.copy === "function") {
       try {
@@ -1625,10 +1782,25 @@
   }
   function onFocusIn(e) {
     var t = e.target;
-    if (t === roam || t === typer || !t.classList || !t.classList.contains("v")) return;
+    if (t === roam) {
+      // Class-based twin of td:has(>.roam:focus-visible): keeps the 2px ring
+      // on kernels without :has().
+      if (armed) armed.classList.add("focused");
+      return;
+    }
+    if (t === typer || !t.classList || !t.classList.contains("v")) return;
     var td = cellOf(t);
     if (!td || !editable(td) || usesTyper(td)) return;
     arm(td, true);
+  }
+  function onFocusOut(e) {
+    var t = e.target;
+    if (t === roam) {
+      if (armed) armed.classList.remove("focused");
+      return;
+    }
+    var td = cellOf(t);
+    if (td && td !== armed) td.classList.remove("focused");
   }
   function onClick(e) {
     var t = e.target.closest ? e.target.closest("[data-act]") : null;
@@ -1650,7 +1822,15 @@
     // pointer move before it): arm the cell; the next press opens the list.
     var v = e.target.closest ? e.target.closest(".v") : null;
     var td = v && cellOf(v);
-    if (!td || !editable(td)) return;
+    if (!td) return;
+    if (!editable(td)) {
+      var mode = td.getAttribute("data-mode");
+      var k = td.getAttribute("data-k");
+      if (!lock && k !== "st" && !draft[mode].cleared && (typeof draft[mode].lead !== "string" || !draft[mode].lead)) {
+        statusLine("先选协调者，再选工人/验证者。");
+      }
+      return;
+    }
     if (usesTyper(td)) openTyper(td);
     else arm(td, true);
   }
@@ -1811,6 +1991,7 @@
   // options read -> columns -> first full paint (ready signal last) ----
   var api = window.magpie;
   function startLoad() {
+    var keepId = !lock && selIdx < combos.length ? derivedId(combos[selIdx]) : "";
     lock = "loading";
     NO_CAT = false;
     conflict = "";
@@ -1827,6 +2008,14 @@
         var pairs = Array.isArray(options.pairs) ? options.pairs : [];
         combos = swarmRows(pairs);
         selIdx = 0;
+        if (keepId) {
+          for (var k0 = 0; k0 < combos.length; k0 += 1) {
+            if (derivedId(combos[k0]) === keepId) {
+              selIdx = k0;
+              break;
+            }
+          }
+        }
         MODES.forEach(function (m) {
           loadSel(m.id);
         });
@@ -1860,10 +2049,12 @@
           lock = "foreign";
           bannerEl.hidden = true;
           table.hidden = true;
+          if (ledgerEl) ledgerEl.hidden = true;
           if (combosEl) combosEl.hidden = true;
           if (receiptsEl) receiptsEl.hidden = true;
           if (helpEl) helpEl.hidden = true;
           hintEl.hidden = true;
+          statusEl.hidden = true;
           var f = el("div", "foreign");
           f.appendChild(el("p", null, "此面板只管理 Swarm 供应商的模式。"));
           f.appendChild(el("p", "sub", "在 Magpie 里打开「供应商 → Swarm」，再配置 Swarm。"));
@@ -1871,6 +2062,7 @@
           setReady();
           return;
         }
+        providerConfirmed = true;
         startLoad();
       },
       function (err) {

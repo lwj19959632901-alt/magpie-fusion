@@ -12,6 +12,8 @@ import {
   isRoutableModelId,
   isSwarmSelfRef,
   pairComboId,
+  pairShortName,
+  providerSegment,
   sanitizePairs,
   strictSwarmFilter,
   validatePair,
@@ -38,7 +40,7 @@ function liftFunction(name) {
 /** The panel's pure admission functions, lifted out of its IIFE by source
  *  text — the gate reads what the host actually serves. */
 function panelRules() {
-  const names = ["short", "prov", "slug", "comboOf", "derivedId", "selfRef", "validId", "admits"];
+  const names = ["short", "prov", "slug", "comboOf", "derivedId", "selfRef", "validId", "admits", "sameValue"];
   const src = names.map(liftFunction).join("\n\n");
   const pattern = /var ID_PATTERN = ([^;]+);/.exec(PANEL_JS);
   assert.ok(pattern, "panel.js declares ID_PATTERN");
@@ -129,6 +131,11 @@ const SELF_CASES = [
   "",
   "   ",
   "Swarm:Medium[1m]",
+  "swarm[1M]",
+  "swarm:high[1M]",
+  "SWARM[1M]",
+  "swarm:HIGH",
+  "SWARM:HIGH[1m]",
 ];
 
 test("parity: the panel's selfRef === pairs.mjs isSwarmSelfRef on every case", () => {
@@ -137,10 +144,47 @@ test("parity: the panel's selfRef === pairs.mjs isSwarmSelfRef on every case", (
   }
 });
 
-test("parity: the panel's validId === pairs.mjs isRoutableModelId on every case", () => {
+test("parity: the panel's validId === pairs.mjs isRoutableModelId on every case, and refuses non-strings", () => {
   for (const ref of [...SELF_CASES, "dumate/", "/x", "a/b/c", "dumate/ kimi ", " dumate/kimi"]) {
     assert.equal(PANEL.validId(ref), isRoutableModelId(ref), JSON.stringify(ref));
   }
+  for (const value of [42, 0, true, null, undefined, {}, [], ["a/b"]]) {
+    assert.equal(PANEL.validId(value), isRoutableModelId(value), JSON.stringify(value));
+    assert.equal(PANEL.validId(value), false, `${JSON.stringify(value)} is not a string`);
+    assert.equal(PANEL.selfRef(value), isSwarmSelfRef(value), `selfRef(${JSON.stringify(value)})`);
+  }
+});
+
+test("parity: short / prov / slug match pairShortName / providerSegment / comboSlugPart", () => {
+  const cases = [
+    "dumate/kimi-k31",
+    "dumate/kimi-k31/extra",
+    "  dumate/kimi-k31  ",
+    "bare",
+    "Opus anywhere",
+    "a/b c/d",
+    "  x/y  ",
+    "dumate/",
+    "/x",
+    "",
+    "   ",
+    "x/😀",
+    "+a+",
+    "a--b",
+  ];
+  for (const ref of cases) {
+    assert.equal(PANEL.short(ref), pairShortName(ref), `short(${JSON.stringify(ref)})`);
+    assert.equal(PANEL.prov(ref), providerSegment(ref), `prov(${JSON.stringify(ref)})`);
+    assert.equal(PANEL.slug(pairShortName(ref)), pairComboId(ref, ""), `slug(${JSON.stringify(ref)})`);
+  }
+});
+
+test("parity: sameValue compares nested objects order-independently (arrays keep order)", () => {
+  assert.equal(PANEL.sameValue({ a: 1, b: { c: 2, d: [3, 4] } }, { b: { d: [3, 4], c: 2 }, a: 1 }), true);
+  assert.equal(PANEL.sameValue({ a: 1, b: { c: 2 } }, { a: 1, b: { c: 3 } }), false);
+  assert.equal(PANEL.sameValue([1, 2], [2, 1]), false);
+  assert.equal(PANEL.sameValue({ a: undefined }, { b: undefined }), false);
+  assert.equal(PANEL.sameValue(null, {}), false);
 });
 
 // ---- the admission rule, end to end ---------------------------------------
@@ -191,16 +235,23 @@ const ADMISSION_CASES = [
   { lead: "fusion:high[1m]", worker: "workbuddy/hy4flash" },
   { lead: "provider/" + "a".repeat(70), worker: "workbuddy/hy4flash" }, // id too long
   { lead: "a/b", worker: "a/b", workflow: "advisor" }, // another workflow
+  { lead: "a/b", worker: "a/b", workflow: 42 }, // non-string workflow
+  { lead: "a/b", worker: "a/b", workflow: null }, // null defaults to swarm
   { lead: "a/b", worker: "a/b", workflow: "" }, // blank defaults to swarm
   { lead: "a/b", worker: "a/b", workflow: "swarm" },
   { lead: "a/b", worker: "a/b", workflowOptions: { maxWorkers: 4, verifierMode: "off" } },
   { lead: "a/b", worker: "a/b", workflowOptions: { verifierModel: "swarm/auto" } }, // verifier self-loop
   { lead: "a/b", worker: "a/b", workflowOptions: { verifierModel: "dumate/kimi-k31" } },
   { lead: "a/b", worker: "a/b", workflowOptions: { verifierModel: 42 } }, // not a string
+  { lead: "a/b", worker: "a/b", workflowOptions: { verifierModel: "   " } }, // blank verifier follows the worker
+  { lead: "a/b", worker: "a/b", workflowOptions: null }, // null workflowOptions
   { lead: "a/b", worker: "a/b", workflowOptions: "nope" }, // not an object
   { lead: "a/b", worker: "a/b", workflowOptions: [] }, // an array
   { lead: "a/b", worker: "a/b", enabled: "false" }, // not a boolean
+  { lead: "a/b", worker: "a/b", enabled: true }, // enabled:true is the default shape
   { lead: "a/b", worker: "a/b", enabled: false },
+  { lead: 42, worker: "a/b" }, // non-string lead
+  { lead: "a/b", worker: 42 }, // non-string worker
   { lead: "a/b", worker: "a/b", id: "legacy", clientLabel: "acme", leadFallbacks: ["x/y"] }, // ignored fields
   null,
   "not-an-object",

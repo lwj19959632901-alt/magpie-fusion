@@ -52,6 +52,7 @@ const CATALOG = [
   { id: "group/opus-anywhere", provider: "group", model: "opus-anywhere", name: "Opus Anywhere", context: 0, output: 0, input: ["text"] },
 ];
 const SWARM_PAIR = { id: "swarm", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" };
+const SWARM_OFF = { ...SWARM_PAIR, enabled: false };
 const SWARM_LONG = { id: "swarm", lead: "verylongprovidername/some-extremely-long-model-identifier", worker: "verylongprovidername/some-extremely-long-model-identifier" };
 const M1_PAIRS = [SWARM_PAIR];
 const M1_RECEIPTS = {
@@ -80,6 +81,8 @@ const FIXTURES = {
   // 0.30: the arm step of 清空 (the visible confirm row) and a refused write
   // (the row moved under the panel: banner + 重新加载).
   "s-arm": { pairs: M1_PAIRS, drive: "arm-clear", ditto: [] },
+  "s-off": { pairs: [SWARM_OFF], ditto: [] },
+  "s-cleared": { pairs: M1_PAIRS, drive: "confirm-clear", ditto: [] },
   "s-conflict": {
     pairs: M1_PAIRS,
     drive: "apply-conflict",
@@ -119,11 +122,32 @@ function panelChecks(args) {
     };
   };
   const parseColor = (str) => {
-    const match = /rgba?\(([^)]+)\)/.exec(String(str || ""));
-    if (!match) return null;
-    const parts = match[1].split(",").map((part) => Number(part.trim()));
-    if (parts.length < 3 || parts.slice(0, 3).some(Number.isNaN)) return null;
-    return [parts[0], parts[1], parts[2], parts.length > 3 ? parts[3] : 1];
+    const s = String(str || "").trim();
+    if (!s) return null;
+    if (s === "transparent") return [0, 0, 0, 0];
+    let match = /^rgba?\(([^)]+)\)$/.exec(s);
+    if (match) {
+      const parts = match[1].split(/[,\s/]+/).filter(Boolean).map(Number);
+      if (parts.length < 3 || parts.slice(0, 3).some(Number.isNaN)) return null;
+      const alpha = parts.length > 3 ? parts[3] : 1;
+      return [parts[0], parts[1], parts[2], Number.isNaN(alpha) ? 1 : alpha];
+    }
+    // color-mix(in srgb, …) serializes as color(srgb r g b / a).
+    match = /^color\((srgb|srgb-linear)\s+([^)]+)\)$/.exec(s);
+    if (match) {
+      const parts = match[2].split(/[\s/]+/).filter(Boolean).map(Number);
+      if (parts.length < 3 || parts.slice(0, 3).some(Number.isNaN)) return null;
+      let rgb = parts.slice(0, 3).map((value) => value * 255);
+      if (match[1] === "srgb-linear") {
+        rgb = parts.slice(0, 3).map((value) => {
+          const c = value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055;
+          return c * 255;
+        });
+      }
+      const alpha = parts.length > 3 ? parts[3] : 1;
+      return [rgb[0], rgb[1], rgb[2], Number.isNaN(alpha) ? 1 : alpha];
+    }
+    return null;
   };
   const hexToRgb = (hex) => {
     const value = String(hex).replace("#", "");
@@ -149,14 +173,29 @@ function panelChecks(args) {
     return style.visibility !== "hidden" && style.display !== "none";
   };
   const effectiveBg = (el) => {
+    // Composite every translucent layer (--tint is color-mix(…, transparent))
+    // onto the opaque host card, bottom-up, instead of skipping alpha < 0.99.
+    const layers = [];
     let node = el;
     while (node && node.nodeType === 1) {
       const color = parseColor(getComputedStyle(node).backgroundColor);
-      if (color && color[3] >= 0.99) return color.slice(0, 3);
+      if (color && color[3] > 0) layers.push(color);
       node = node.parentElement;
     }
-    return backdrop;
+    let base = backdrop.slice();
+    for (let i = layers.length - 1; i >= 0; i -= 1) {
+      const layer = layers[i];
+      const a = Math.max(0, Math.min(1, layer[3]));
+      base = [
+        layer[0] * a + base[0] * (1 - a),
+        layer[1] * a + base[1] * (1 - a),
+        layer[2] * a + base[2] * (1 - a),
+      ];
+    }
+    return base;
   };
+  const toHex = (rgb) =>
+    "#" + rgb.map((channel) => Math.max(0, Math.min(255, Math.round(channel))).toString(16).padStart(2, "0")).join("");
   const fmt = (value) => Math.round(value * 100) / 100;
   const cell = (mode, k) => document.querySelector(`td[data-mode="${mode}"][data-k="${k}"]`);
   const tableShown = (() => {
@@ -245,11 +284,18 @@ function panelChecks(args) {
       if (parseFloat(after.width) < 4) fail(`the dirty dot is ${after.width} wide`);
       break; // one proof is enough: the rule is shared
     }
-    for (const el of document.querySelectorAll(".off .m")) {
-      if (el.classList.contains("ditto") || el.classList.contains("na")) continue;
+    const offEls = [...document.querySelectorAll(".off .m")].filter(
+      (el) => !el.classList.contains("ditto") && !el.classList.contains("na"),
+    );
+    if (args.offExpected && offEls.length === 0) fail("the off fixture rendered no .off .m value");
+    for (const el of offEls) {
       const deco = getComputedStyle(el).textDecorationLine || getComputedStyle(el).textDecoration;
       if (!/line-through/.test(deco)) fail(`a stopped value "${el.textContent.slice(0, 18)}" is not struck`);
-      break;
+    }
+    if (args.offExpected) {
+      const cidT = document.querySelector(".off .cid .t");
+      if (!cidT) fail("the off fixture rendered no struck call id");
+      else if (!/line-through/.test(getComputedStyle(cidT).textDecorationLine)) fail("the stopped call id is not struck");
     }
   }
 
@@ -281,7 +327,15 @@ function panelChecks(args) {
       const size = parseFloat(style.fontSize);
       const weight = Number(style.fontWeight) || 400;
       const large = size >= 24 || (size >= 18.66 && weight >= 700);
-      check(`text ${el.tagName}#${el.id || el.className} "${el.textContent.trim().slice(0, 18)}"`, color.slice(0, 3), effectiveBg(el), large ? 3 : 4.5);
+      // Dark/wall-dark themes must clear 4.5:1 on EVERY visible text; light
+      // keeps the 3:1 allowance for large text.
+      const minimum = args.darkExpected ? 4.5 : large ? 3 : 4.5;
+      check(`text ${el.tagName}#${el.id || el.className} "${el.textContent.trim().slice(0, 18)}"`, color.slice(0, 3), effectiveBg(el), minimum);
+    }
+    const card = document.querySelector(".card");
+    if (card && args.darkExpected) {
+      const ground = effectiveBg(card);
+      if (toHex(ground) === "#121212") fail(`the composited dark card ground is #121212, not the host card`);
     }
     // The invalid-cell red bar (a box-shadow, not a text tint).
     for (const el of document.querySelectorAll(".bad > .box > .v")) {
@@ -366,16 +420,50 @@ function panelChecks(args) {
   }
 
   // IA-SECTIONS: the partitioned ledger — every labelled section is present.
-  // The combo strip is hidden while the panel is still reading (s-loading),
-  // and the whole ledger is hidden for a foreign provider (s-foreign).
+  // The combo strip is hidden while the panel is still reading (s-loading);
+  // the provider gate keeps the whole ledger hidden until api.ready confirms
+  // the Swarm provider, and for a foreign provider only the two-line note shows.
   if (tableShown) {
     const fail = fails("IA-SECTIONS");
-    const titles = [...document.querySelectorAll(".sec-t")].map((el) => el.textContent.trim());
+    const titles = [...document.querySelectorAll(".sec > .sec-hd > .sec-t")].filter(visible).map((el) => el.textContent.trim());
     for (const want of ["当前组合", "说明"]) {
       if (!titles.includes(want)) fail(`the ${want} section is missing (${titles.join(" / ")})`);
     }
     if (!args.loading && !titles.includes("组合管理")) fail(`the 组合管理 section is missing (${titles.join(" / ")})`);
+    const at = (title) => titles.indexOf(title);
+    if (at("当前组合") >= 0 && at("说明") >= 0 && at("当前组合") > at("说明")) fail(`当前组合 must precede 说明 (${titles.join(" / ")})`);
+    if (!args.loading && at("组合管理") >= 0 && at("当前组合") >= 0 && at("组合管理") > at("当前组合")) {
+      fail(`组合管理 must precede 当前组合 (${titles.join(" / ")})`);
+    }
+    if (args.receiptsExpected) {
+      if (at("最近一次运行") < 0) fail(`the 最近一次运行 section is missing (${titles.join(" / ")})`);
+      else {
+        if (at("当前组合") >= 0 && at("最近一次运行") < at("当前组合")) fail("最近一次运行 must follow 当前组合");
+        if (at("最近一次运行") > at("说明")) fail("最近一次运行 must precede 说明");
+      }
+    } else if (at("最近一次运行") >= 0) {
+      fail("最近一次运行 should stay hidden without a receipt snapshot");
+    }
     if (!document.querySelector(".card")) fail("the ledger card is missing");
+    // Section titles are headings and the ledger/说明 sections carry names.
+    for (const heading of document.querySelectorAll(".sec-t")) {
+      if (heading.getAttribute("role") !== "heading" || heading.getAttribute("aria-level") !== "2") {
+        fail(`title "${heading.textContent.trim()}" is not a level-2 heading`);
+      }
+    }
+    for (const label of ["当前组合", "说明"]) {
+      if (!document.querySelector(`section[aria-label="${label}"]`)) fail(`the ${label} section lacks an accessible name`);
+    }
+    // The two bands keep their anchors: 角色 / 选项与状态, no data-mode/data-k.
+    const bands = [...document.querySelectorAll(".r-sec")];
+    const bandTitles = bands.map((row) => ((row.querySelector(".sec-t") || {}).textContent || "").trim());
+    if (bandTitles.join(",") !== "角色,选项与状态") fail(`band titles are ${bandTitles.join(" / ") || "(none)"}`);
+    for (const row of bands) {
+      if (row.hasAttribute("data-mode") || row.hasAttribute("data-k")) fail("a band row carries data-mode/data-k");
+      if (row.querySelector("[data-mode],[data-k]")) fail("a band row contains a cell with data-mode/data-k");
+      const th = row.querySelector("th");
+      if (!th || th.getAttribute("scope") !== "row") fail("a band th lacks scope=row");
+    }
   }
 
   // ONE-SELECT: exactly one native select exists (the roaming one).
@@ -614,7 +702,7 @@ async function main() {
       shots.push({ fixture: "m2", width, theme });
     }
   }
-  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts", "s-multi", "s-arm", "s-conflict"]) {
+  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts", "s-multi", "s-arm", "s-off", "s-cleared", "s-conflict"]) {
     for (const theme of ["light", "dark"]) shots.push({ fixture, width: 480, theme });
   }
   shots.push({ fixture: "m1", width: 480, theme: "light", gray: true, name: "m1-480-light-gray" });
@@ -722,10 +810,30 @@ async function main() {
         const rootTree = await browser.send("Page.getFrameTree", {}, pageSessionId);
         const rootWorld = await browser.send("Page.createIsolatedWorld", { frameId: rootTree.frameTree.frame.id, worldName: "swarm-host-sync" }, pageSessionId);
         await evalCtx({ sessionId: pageSessionId, contextId: rootWorld.executionContextId }, `(() => { document.getElementById("frame").style.height = ${JSON.stringify(Math.max(0, Number(docHeight) || 0))} + "px"; return true; })()`);
+        // Headless frame production is not wall-clock driven: poll until the
+        // iframe viewport adopted the height (no vertical scrollbar shrinking
+        // the ledger's width).
+        await waitFor(async () => evalCtx(frame, `document.documentElement.clientWidth >= window.innerWidth`), {
+          timeoutMs: 2000,
+          interval: 50,
+          label: "the frame height sync",
+        }).catch(() => {});
         await sleep(80);
       };
 
       let loadingRects = null;
+      if (isP7Shot) {
+        // The provider gate keeps the ledger hidden until api.ready resolves;
+        // wait for the loading skeleton before measuring its geometry.
+        await waitFor(
+          () =>
+            evalCtx(
+              frame,
+              `(() => { const sec = document.querySelector('section[aria-label="当前组合"]'); const t = document.querySelector("table"); return Boolean(sec && !sec.hidden && t && t.getBoundingClientRect().height > 0); })()`,
+            ),
+          { label: "the loading skeleton" },
+        );
+      }
       if (isP7Shot || shot.reduced) {
         await syncFrameHeight();
         loadingRects = JSON.parse(await evalCtx(frame, measureExpr));
@@ -738,6 +846,24 @@ async function main() {
         if (!banner.includes("正在读取")) throw new Error(`the loading fixture is not stuck in 正在读取 ("${banner}")`);
       } else if (shot.fixture === "s-foreign") {
         await waitFor(() => evalCtx(frame, `(() => { const f = document.querySelector(".foreign"); return f && f.getBoundingClientRect().height > 0; })()`), { label: "the foreign note" });
+        const foreignState = await evalCtx(frame, `(() => {
+          const shown = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+          const note = document.querySelector(".foreign");
+          return {
+            ledger: shown(document.querySelector('section[aria-label="当前组合"]')),
+            table: shown(document.querySelector("table")),
+            combos: shown(document.getElementById("combos")),
+            help: shown(document.querySelector('section[aria-label="说明"]')),
+            status: shown(document.getElementById("status")),
+            lines: note ? note.children.length : 0,
+            text: note ? note.textContent : "",
+          };
+        })()`);
+        record.checks["FOREIGN-ONLY"] =
+          !foreignState.ledger && !foreignState.table && !foreignState.combos && !foreignState.help && !foreignState.status &&
+          foreignState.lines === 2 && foreignState.text.includes("此面板只管理 Swarm 供应商的模式。")
+            ? { pass: true, details: [] }
+            : { pass: false, details: [JSON.stringify(foreignState)] };
       } else if (shot.fixture === "s-nocatalog") {
         // The catalog retry ladder (250+750+1500+2500ms) runs before NO_CAT.
         await waitFor(async () => {
@@ -891,6 +1017,33 @@ async function main() {
         await waitFor(() => evalCtx(frame, `(() => { const b = document.querySelector('[data-act="confirm-clear"]'); return Boolean(b && b.getBoundingClientRect().height > 0); })()`), { label: "the visible confirm row" });
         record.checks["ARM-VISIBLE"] = { pass: true, details: [] };
       }
+      if (fixture.drive === "confirm-clear") {
+        // Stage 清空 and confirm it on the last combo: the column is struck,
+        // the note warns, and 应用 is disabled before any write.
+        const staged = await evalCtx(frame, `(() => {
+          const td = document.querySelector('td[data-mode="swarm"][data-k="st"]');
+          td.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+          const roam = document.querySelector("select.roam");
+          if (!roam || roam.hidden) return "not armed";
+          roam.value = "清空";
+          roam.dispatchEvent(new Event("change", { bubbles: true }));
+          const yes = document.querySelector('[data-act="confirm-clear"]');
+          if (!yes) return "no confirm button";
+          yes.click();
+          const lead = document.querySelector('td[data-mode="swarm"][data-k="lead"]');
+          return lead && lead.classList.contains("off") ? true : "not struck";
+        })()`);
+        if (staged !== true) throw new Error(`the confirm-clear drive failed: ${staged}`);
+        const last = await evalCtx(frame, `(() => {
+          const apply = document.querySelector('[data-fk="apply-swarm"]');
+          const note = document.querySelector('td[data-mode="swarm"][data-k="nt"]');
+          return { disabled: Boolean(apply && apply.disabled), note: note ? note.textContent : "" };
+        })()`);
+        record.checks["LAST-COMBO"] =
+          last.disabled && last.note.includes("这是最后一个组合，清空会被拒，请改用停用")
+            ? { pass: true, details: [] }
+            : { pass: false, details: [`apply disabled=${last.disabled}, note="${last.note.slice(0, 80)}"`] };
+      }
       if (fixture.drive === "apply-conflict") {
         // The host edited the same combo between the panel's read and its
         // write: the panel must refuse and offer a reload, never clobber.
@@ -900,12 +1053,21 @@ async function main() {
         }
         const applied = await evalCtx(frame, applyExpr("swarm"));
         if (applied !== true) throw new Error(`swarm apply failed: ${applied}`);
-        await waitFor(async () => (await evalCtx(frame, statusTextExpr)).includes("重新加载"), { label: "the conflict refusal" });
+        await waitFor(async () => (await evalCtx(frame, bannerTextExpr)).includes("重新加载"), { label: "the conflict refusal" });
         const stillDirty = await evalCtx(frame, `(() => { const td = document.querySelector('td[data-mode="swarm"][data-k="lead"]'); return td && td.classList.contains("dirty"); })()`);
         if (!stillDirty) throw new Error("the conflict dropped the swarm draft");
-        const reload = await evalCtx(frame, `(() => { const b = document.querySelector('#banner [data-act="reload"]'); return b ? b.textContent : ""; })()`);
+        const conflictState = await evalCtx(frame, `(() => {
+          const b = document.getElementById("banner");
+          const s = document.getElementById("status");
+          const reload = document.querySelector('#banner [data-act="reload"]');
+          return { banner: b && !b.hidden ? b.textContent : "", status: s ? s.textContent : "", reload: reload ? reload.textContent : "" };
+        })()`);
         record.checks["CONFLICT-REFUSED"] =
-          reload === "重新加载（会放弃草稿）" ? { pass: true, details: [] } : { pass: false, details: [`the banner offers "${reload}"`] };
+          conflictState.reload === "重新加载（会放弃草稿）" &&
+          conflictState.banner.includes("这个组合在别处发生了变化") &&
+          conflictState.status === ""
+            ? { pass: true, details: [] }
+            : { pass: false, details: [`reload="${conflictState.reload}" banner="${conflictState.banner.slice(0, 80)}" status="${conflictState.status}"`] };
       }
       if (fixture.drive === "typer-bad") {
         // No catalog: the cell opens a text field; a bad id marks the cell.
@@ -922,6 +1084,15 @@ async function main() {
         })()`);
         if (opened !== true) throw new Error(`the typer drive failed: ${opened}`);
         await waitFor(() => evalCtx(frame, `(() => { const td = document.querySelector('td[data-mode="swarm"][data-k="lead"]'); return td && td.classList.contains("bad"); })()`), { label: "the invalid mark" });
+        const badState = await evalCtx(frame, `(() => {
+          const apply = document.querySelector('[data-fk="apply-swarm"]');
+          const note = document.querySelector('td[data-mode="swarm"][data-k="nt"]');
+          return { disabled: Boolean(apply && apply.disabled), note: note ? note.textContent : "" };
+        })()`);
+        record.checks["TYPER-BAD"] =
+          badState.disabled && badState.note.includes("协调者「dumate/」不是 provider/model 或路由组名")
+            ? { pass: true, details: [] }
+            : { pass: false, details: [`apply disabled=${badState.disabled}, note="${badState.note.slice(0, 80)}"`] };
       }
 
       const rectDiffs = (early, settled) => {
@@ -967,9 +1138,44 @@ async function main() {
         reduced: Boolean(shot.reduced),
         dittoModes: fixture.ditto ?? [],
         loading: shot.fixture === "s-loading",
+        offExpected: shot.fixture === "s-off" || shot.fixture === "s-cleared",
+        receiptsExpected: Boolean(fixture.receipts && Object.keys(fixture.receipts).length),
       };
       const checks = await evalCtx(frame, `(${panelChecks.toString()})(${JSON.stringify(checkArgs)})`);
       Object.assign(record.checks, checks);
+
+      // HOST-GROUND: the host box behind the transparent iframe paints the
+      // fixture card (not the UA #121212) and matches the fixture color-scheme.
+      const hostGround = JSON.parse(await evalCtx({ sessionId: pageSessionId }, `JSON.stringify((() => {
+        const box = document.getElementById("box");
+        const frame = document.getElementById("frame");
+        const cs = getComputedStyle(document.documentElement);
+        return {
+          boxBg: getComputedStyle(box).backgroundColor,
+          frameBg: getComputedStyle(frame).backgroundColor,
+          scheme: cs.colorScheme.trim().toLowerCase(),
+          theme: document.documentElement.getAttribute("data-theme"),
+        };
+      })())`));
+      const parseRgba = (str) => {
+        const match = /rgba?\(([^)]+)\)/.exec(String(str || ""));
+        if (!match) return null;
+        const parts = match[1].split(",").map((part) => Number(part.trim()));
+        return parts.length >= 3 ? { rgb: parts.slice(0, 3), a: parts.length > 3 ? parts[3] : 1 } : null;
+      };
+      const boxParsed = parseRgba(hostGround.boxBg);
+      const frameParsed = parseRgba(hostGround.frameBg);
+      const cardRgb = hexToRgb(theme.tokens.card);
+      const hostGroundIssues = [];
+      if (!boxParsed || boxParsed.rgb.some((channel, index) => Math.abs(channel - cardRgb[index]) > 1)) {
+        hostGroundIssues.push(`box background ${hostGround.boxBg} != card ${theme.tokens.card}`);
+      }
+      if (boxParsed && boxParsed.rgb.join(",") === "18,18,18") hostGroundIssues.push("box background is #121212");
+      if (!frameParsed || frameParsed.a !== 0) hostGroundIssues.push(`iframe background ${hostGround.frameBg} is not transparent`);
+      const schemeWant = theme.dark ? "dark" : "light only";
+      if (hostGround.scheme !== schemeWant) hostGroundIssues.push(`host color-scheme "${hostGround.scheme}", want "${schemeWant}"`);
+      if (hostGround.theme !== (theme.dark ? "dark" : "light")) hostGroundIssues.push(`host data-theme "${hostGround.theme}"`);
+      record.checks["HOST-GROUND"] = { pass: hostGroundIssues.length === 0, details: hostGroundIssues };
 
       // Screenshot before the P11 flow mutates anything.
       const screenshot = await browser.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }, pageSessionId);

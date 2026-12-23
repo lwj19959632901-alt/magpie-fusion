@@ -16,6 +16,7 @@ import {
   choose,
   click,
   confirmClearButtonOf,
+  noteTextOf,
   plainClone,
   runPanel,
   settle,
@@ -133,4 +134,106 @@ test("清空 a combo removes only that combo when another remains; the last one 
   assert.deepEqual(payload.pairs[0], { lead: "glm/glm-5.3", worker: "glm/glm-5.3" }, "the other combo survives");
   assert.equal(comboChips(env).length, 1, "the removed combo chip is gone");
   assert.equal(cellOf(env, "swarm", "lead").textContent.includes("glm-5.3"), true, "the editor now shows the remaining combo");
+});
+
+
+test("the selected chip follows the draft derived id and the call id row carries a dirty dot", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: {
+      pairs: [
+        { lead: LEAD, worker: WORKER },
+        { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+      ],
+    },
+  });
+  await settle();
+  let chips = comboChips(env);
+  assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+hy4flash");
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  chips = comboChips(env);
+  assert.match(chips[0].textContent, /kimi-k31\+glm-5\.3/, "the selected chip shows the draft derived id");
+  assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+glm-5.3（已改，未应用）");
+  assert.equal(chips[0].getAttribute("aria-pressed"), "true");
+  assert.equal(chips[1].getAttribute("title"), "swarm/glm-5.3", "unselected chips keep the saved label");
+  const idCell = cellOf(env, "swarm", "id");
+  assert.equal(idCell.classList.contains("dirty"), true, "the call id row carries the dirty dot");
+  assert.match(idCell.textContent, /swarm\/kimi-k31\+glm-5\.3/);
+});
+
+test("a stored row with no derivable id shows a 未配置 chip", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: "", worker: "" }] } });
+  await settle();
+  const chips = comboChips(env);
+  assert.equal(chips.length, 1);
+  assert.equal(chips[0].textContent, "未配置");
+  assert.equal(chips[0].getAttribute("title"), "swarm/未配置");
+});
+
+test("while the pending new combo is selected, ＋ 新建组合 is not offered", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: WORKER }] } });
+  await settle();
+  assert.ok(addComboButton(env), "the button exists on a saved combo");
+  click(addComboButton(env));
+  await settle();
+  assert.equal(addComboButton(env), null, "no dead 新建组合 button in the pending state");
+  assert.equal(comboChips(env).length, 2, "the pending chip is shown");
+});
+
+test("clearing a combo keeps the 调用 id 已移除 remark for the combo now shown", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: {
+      pairs: [
+        { lead: LEAD, worker: WORKER },
+        { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+      ],
+    },
+  });
+  await settle();
+  armCell(env, "swarm", "st");
+  choose(env, "清空");
+  click(confirmClearButtonOf(env, "swarm"));
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /调用 id 已移除/);
+  assert.match(noteTextOf(env, "swarm"), /swarm\/kimi-k31\+hy4flash 的配置已删除/);
+  assert.match(cellOf(env, "swarm", "lead").textContent, /glm-5\.3/, "the editor shows the remaining combo");
+});
+
+test("reloading after a conflict keeps the selected combo when its derived id survives", async () => {
+  const store = {
+    pairs: [
+      { lead: LEAD, worker: WORKER },
+      { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+    ],
+  };
+  let reads = 0;
+  const env = runPanel({
+    models: CATALOG,
+    optionsGet: () => {
+      reads += 1;
+      const snap = JSON.parse(JSON.stringify(store));
+      if (reads === 2) snap.pairs[1].workflowOptions = { maxWorkers: 4 }; // same id, changed content
+      return snap;
+    },
+    optionsSet: () => {},
+  });
+  await settle();
+  const chips = () => walk(env.nodes.get("combos"), (n) => n.getAttribute && n.getAttribute("data-act") === "pick-combo");
+  click(chips()[1]);
+  await settle();
+  assert.equal(chips()[1].getAttribute("aria-pressed"), "true");
+  armCell(env, "swarm", "b");
+  choose(env, "4");
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(env.nodes.get("banner").textContent, /这个组合在别处发生了变化/);
+  click(walk(env.nodes.get("banner"), (n) => n.getAttribute && n.getAttribute("data-act") === "reload")[0]);
+  await settle();
+  const after = chips();
+  assert.equal(after.length, 2);
+  assert.equal(after[1].getAttribute("aria-pressed"), "true", "the reload keeps the second combo selected");
+  assert.match(cellOf(env, "swarm", "lead").textContent, /glm-5\.3/);
 });

@@ -65,6 +65,8 @@ test("loading: the call id is visible on the first frame, everything else is a p
     const t = walk(cellOf(env, mode, "id"), (n) => n.classList && n.classList.contains("t"))[0];
     assert.equal(t.textContent, "swarm/…", "the call id cell is visible on the first frame (combo not read yet)");
     assert.equal(cellOf(env, mode, "lead").textContent.includes("…"), true, "lead cell is a placeholder");
+    const copy = walk(cellOf(env, mode, "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
+    assert.equal(copy.disabled, true, "copy is disabled while loading");
   }
   assert.equal(env.nodes.get("banner").textContent, "正在读取 Swarm 模式与模型清单…");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), null, "loading never sets the ready signal");
@@ -83,12 +85,14 @@ test("bridge missing: the alert banner says to reopen the page, and the ready si
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 });
 
-test("handshake failure: 与 Magpie 握手失败 with the reason, ready lands", async () => {
+test("handshake failure: 与 Magpie 握手失败 with the reason, ready lands, ledger never renders", async () => {
   const env = runPanel({ models: CATALOG, ready: Promise.reject(new Error("boom")) });
   await settle();
   assert.equal(env.nodes.get("banner").textContent, "与 Magpie 握手失败：boom");
   assert.equal(env.nodes.get("banner").getAttribute("role"), "alert");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
+  const ledger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
+  assert.equal(ledger.hidden, true, "the ledger stays hidden on a failed handshake");
 });
 
 test("initial options.get failure: the error banner carries 重试加载 and the retry re-runs the load", async () => {
@@ -111,17 +115,27 @@ test("initial options.get failure: the error banner carries 重试加载 and the
   assert.equal(cellOf(env, "swarm", "lead").textContent.includes("选模型"), true);
 });
 
-test("foreign gate: another provider gets two lines and no writable control; options.set is unreachable", async () => {
+test("foreign gate: another provider gets two lines only; the whole ledger and its controls are hidden", async () => {
   const env = runPanel({ provider: { id: "dumate", name: "DuMate" }, models: CATALOG });
   await settle();
   const foreign = walk(env.nodes.app, (n) => n.classList && n.classList.contains("foreign"))[0];
   assert.ok(foreign, "the foreign note exists");
+  assert.equal(foreign.children.length, 2, "only the two lines");
   assert.equal(foreign.children[0].textContent, "此面板只管理 Swarm 供应商的模式。");
   assert.equal(foreign.children[1].textContent, "在 Magpie 里打开「供应商 → Swarm」，再配置 Swarm。");
   const table = walk(env.nodes.app, (n) => n.tagName === "TABLE")[0];
   assert.equal(table.hidden, true, "the ledger is hidden");
+  const ledger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
+  assert.equal(ledger.hidden, true, "the 当前组合 section is hidden");
+  assert.equal(env.nodes.get("combos").hidden, true, "the combo strip is hidden");
+  assert.equal(env.nodes.get("hint").hidden, true, "the hint is hidden");
+  assert.equal(env.nodes.get("status").hidden, true, "the status line is hidden");
+  assert.equal(receiptsElOf(env).hidden, true, "the receipt strip is hidden");
+  const help = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "说明")[0];
+  assert.equal(help.hidden, true, "the 说明 section is hidden");
   assert.equal(walk(env.nodes.app, (n) => n.tagName === "BUTTON" && !table.contains(n)).length, 0, "no buttons outside the hidden ledger");
   assert.equal(walk(foreign, (n) => n.tagName === "BUTTON" || (n.getAttribute && n.getAttribute("role") === "button")).length, 0, "no writable control in the note");
+  assert.equal(env.calls.get, 0, "options.get was never reached");
   assert.equal(env.calls.set.length, 0, "options.set was never reached");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 });
@@ -212,9 +226,11 @@ test("empty config: options.pairs missing/[] renders the unconfigured column + t
     const env = runPanel({ models: CATALOG, options });
     await settle();
     assert.equal(env.nodes.get("hint").hidden, false, JSON.stringify(options));
-    assert.equal(env.nodes.get("hint").textContent, "Swarm 还没配置。点「选模型」选好协调者与工人，再点列头的「应用」。");
+    assert.equal(env.nodes.get("hint").textContent, "Swarm 还没配置。先选协调者，再选工人/验证者，选好后点列头的「应用」。");
     for (const mode of MODES) {
-      assert.equal(cellOf(env, mode, "st").textContent, "未配置");
+      assert.equal(cellOf(env, mode, "st").textContent, "状态未配置");
+      const cap = walk(cellOf(env, mode, "st"), (n) => n.classList && n.classList.contains("cap"))[0];
+      assert.equal(cap.textContent, "状态", "the empty state cell keeps its 状态 caption");
     }
     assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 
@@ -246,7 +262,7 @@ test("all-disabled: an enabled:false row renders struck; applying 在线 drops e
   assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/);
 });
 
-test("clearing the last configured mode is refused and never writes []", async () => {
+test("clearing the last configured mode is warned before confirming and refused before any write", async () => {
   const env = runPanel({
     models: CATALOG,
     options: { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] },
@@ -254,15 +270,17 @@ test("clearing the last configured mode is refused and never writes []", async (
   await settle();
   armCell(env, "swarm", "st");
   choose(env, "清空");
+  const armRow = cellOf(env, "swarm", "arm");
+  assert.match(armRow.textContent, /这是最后一个组合，清空会被拒，请改用停用/, "the confirm row warns it is the last combo");
   click(confirmClearButtonOf(env, "swarm"));
+  assert.match(cellOf(env, "swarm", "st").textContent, /清空/, "the staged 清空 is still there");
+  assert.match(noteTextOf(env, "swarm"), /这是最后一个组合，清空会被拒，请改用停用/, "the remark row explains the refusal");
+  const apply = applyButtonOf(env, "swarm");
+  assert.equal(apply.disabled, true, "应用 is disabled for the last combo");
+  assert.equal(apply.title, "这是最后一个组合，清空会被拒，请改用停用");
   applyTo(env, "swarm");
   await settle();
   assert.equal(env.calls.set.length, 0, "options.set never fired");
-  assert.equal(
-    env.nodes.get("status").textContent,
-    "这是最后一个组合：清空会把配置表写空（等于未配置），已拒绝。想让它下线请选「停用」——配置保留，调用 id 注销。"
-  );
-  assert.match(cellOf(env, "swarm", "st").textContent, /清空/, "the staged 清空 is still there");
 });
 
 test("options.pairs rows that fail the admission rule are invisible to the panel (same rule as the engine)", async () => {
@@ -277,7 +295,7 @@ test("options.pairs rows that fail the admission rule are invisible to the panel
   });
   await settle();
   for (const mode of MODES) {
-    assert.equal(cellOf(env, mode, "st").textContent, "未配置", `${mode} shows unconfigured`);
+    assert.equal(cellOf(env, mode, "st").textContent, "状态未配置", `${mode} shows unconfigured`);
   }
   assert.equal(env.nodes.get("hint").hidden, false);
 });
@@ -364,4 +382,67 @@ test("receipts: a foreign provider hides the strip", async () => {
   });
   await settle();
   assert.equal(receiptsElOf(foreign).hidden, true, "the foreign gate hides the receipt strip");
+});
+
+
+// ---- provider gate before ready, and the section/heading/band anchors ----
+
+test("provider gate: before api.ready resolves the ledger stays hidden; only the loading banner shows", async () => {
+  const gate = deferred();
+  const env = runPanel({ models: CATALOG, ready: gate.promise, options: { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] } });
+  await settle(6);
+  const ledger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
+  assert.equal(ledger.hidden, true, "the ledger is hidden before the provider is known");
+  assert.equal(env.nodes.get("banner").textContent, "正在读取 Swarm 模式与模型清单…");
+  assert.equal(env.calls.get, 0, "no options.get before the provider gate");
+  gate.resolve();
+  await settle();
+  assert.equal(ledger.hidden, false, "the ledger appears once the provider is Swarm");
+  assert.equal(env.calls.get, 1, "options.get runs after the gate");
+  assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
+});
+
+test("ledger structure: status/hint placement, section headings, band scope and band anchors", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER }] },
+    receipts: {
+      swarm: {
+        phase: "COMPLETED",
+        verification: "verified",
+        checks: { total: 1, passed: 1 },
+        review: "accept",
+        reworkRounds: 0,
+        updatedAt: "2026-12-23T00:15:00.000Z",
+      },
+    },
+  });
+  await settle();
+  const app = env.nodes.app;
+  const ledger = walk(app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
+  const help = walk(app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "说明")[0];
+  const status = env.nodes.get("status");
+  const hint = env.nodes.get("hint");
+  const at = (node) => app.children.indexOf(node);
+  assert.ok(at(ledger) >= 0 && at(ledger) < at(status) && at(status) < at(help), "status sits below the ledger and before 说明");
+  assert.ok(at(ledger) < at(hint), "hint follows 当前组合");
+  const headings = walk(app, (n) => n.classList && n.classList.contains("sec-t"));
+  assert.ok(headings.length >= 5, "every section and band title exists");
+  for (const h of headings) {
+    assert.equal(h.getAttribute("role"), "heading", h.textContent);
+    assert.equal(h.getAttribute("aria-level"), "2", h.textContent);
+  }
+  const bands = walk(app, (n) => n.classList && n.classList.contains("r-sec"));
+  assert.equal(bands.length, 2);
+  assert.deepEqual(bands.map((row) => row.querySelector(".sec-t").textContent), ["角色", "选项与状态"]);
+  for (const row of bands) {
+    assert.equal(row.getAttribute("data-mode"), null);
+    assert.equal(row.getAttribute("data-k"), null);
+    assert.equal(walk(row, (n) => n.hasAttribute("data-mode") || n.hasAttribute("data-k")).length, 0, "band rows carry no cell anchors");
+    const th = walk(row, (n) => n.tagName === "TH")[0];
+    assert.equal(th.getAttribute("scope"), "row", "the band th is a row header");
+  }
+  const nw = walk(help, (n) => n.classList && n.classList.contains("nw"))[0];
+  assert.ok(nw, "the call-id token is a nowrap span");
+  assert.equal(nw.textContent, "<协调者短名>+<工人短名>");
 });

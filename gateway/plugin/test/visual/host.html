@@ -99,6 +99,10 @@ html.gray, html.gray body { filter: grayscale(1); }
     for (const [key, value] of Object.entries(fixture.theme.tokens || {})) {
       root.style.setProperty(`--magpie-${key}`, value);
     }
+    // Match the host document's color-scheme to the fixture so dark fixtures
+    // paint the card, never the UA's default dark canvas (#121212).
+    root.style.colorScheme = fixture.theme.dark ? "dark" : "light only";
+    root.dataset.theme = fixture.theme.dark ? "dark" : "light";
     root.style.setProperty("--panel-w", `${params.get("w") || "480"}px`);
     if (params.get("gray") === "1") root.classList.add("gray");
     if (fixture.picture) {
