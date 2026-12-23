@@ -11,7 +11,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.26.0` (user-facing name **Weave**; repo/package name
+- Version: `0.26.1` (user-facing name **Weave**; repo/package name
   `magpie-weave`, provider id `weave`, model prefix `weave/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Weave plugin options — the legacy
@@ -79,7 +79,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 
 **Q: Which clients and protocols are supported?** Any client connected to Magpie. Native support: Anthropic Messages (default), OpenAI Chat Completions compatible, and OpenAI Responses (`/v1/responses`). File/shell tools are executed by your client's native tools; the Weave plugin never runs commands itself.
 
-**Q: Do images work?** Yes — public http(s) image URLs and base64 `data:` images reach the Coordinator; local/private/reserved addresses become placeholder text and are not forwarded. Whether a model accepts images also depends on the input modalities Magpie declares for it.
+**Q: Do images work?** Whether `weave/swarm` accepts images now depends entirely on the **Coordinator** you configured for Swarm in the panel (since 0.26.1). Public http(s) image URLs and base64 `data:` images reach the Coordinator; local/private/reserved addresses become placeholder text and are not forwarded. A text-only Coordinator makes `weave/swarm` declare text-only too — Magpie then rejects images at the gateway, so do not send images to a text-only model. Images are never forwarded to workers.
 
 **Q: Where is the configuration stored?** Only in Magpie's Weave plugin option `options.pairs` (since 0.23.0). The old `~/.magpie-fusion/pairs.json` and old option keys are never read — re-pick the combo in the panel once after upgrading.
 
@@ -325,6 +325,30 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.26.1 Image declaration narrowed to the Coordinator's modality (2026-12-23)
+
+- **Fixes the first known consequence of the 0.26.0 cut**: `weave/swarm` now
+  declares `modalities.input` strictly equal to the Coordinator (Lead slot)
+  entry's input modalities in the catalog snapshot (`["text"]` when unknown).
+  After 0.26.0 removed the Fusion image-forwarding lane, the old
+  `resolveImageForward` rule (text-only Coordinator + image-capable Worker ⇒
+  declaration gains `image`) was no longer truthful — Swarm never relays pixels
+  to workers, yet the declaration advertised image intake, inviting clients to
+  send images to a text-only Coordinator for its upstream to reject.
+- **Removed with it**: `resolveImageForward` and `catalogInputHas` in
+  `pairs.mjs`; the imageForward component of `engineCacheKey`; the imageForward
+  field of `index.mjs`'s route cache and the catalog-modality-flip engine
+  rebuild (engine behavior does not depend on catalog modalities — a flip only
+  affects `provider.models()`'s declaration); the `imageForward` key of
+  `ensureEngine` config.
+- **Behavior change**: a catalog modality flip no longer rebuilds the engine
+  (the old lead-failover test (h) "flip rebuilds" assertion is reversed to
+  "flip does not rebuild"); a text-only Coordinator with a vision Worker now
+  truthfully declares `["text"]` instead of `["text","image"]`.
+- Image delivery to the Coordinator is unchanged: public http(s) URLs and
+  base64 `data:` images are forwarded, local/private/reserved addresses become
+  placeholders, Weave never downloads, and images are never forwarded to workers.
 
 ### 0.26.0 Swarm only: Fusion and Advisor removed (2026-12-23)
 

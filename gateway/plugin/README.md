@@ -278,40 +278,31 @@ Magpie 里 `weave/<id>` 模型条目的 `limit`：客户端按声明的上下文
 
 ### 输入模态与图片
 
-`weave/swarm` 声明的 `modalities.input` 按**数据路径**派生（`pairs.mjs` 的
-`resolveInputModalities` / `resolveImageForward`）：
+`weave/swarm` 声明的 `modalities.input` 严格等于 **Coordinator（Lead 槽）在目录
+快照里的输入模态**（`pairs.mjs` 的 `resolveInputModalities`；目录里查不到时为
+`["text"]`）。客户端内容全部流向 Coordinator，且 Swarm 没有 Lead→Worker 图片
+转发车道（Fusion 的 `parkedImages` / `fusion_delegate` 逻辑随 `coordinator.mjs`
+在 0.26.0 删除；工人经 `swarm_spawn` 只收文字简报），所以 Worker 的模态**不会**
+撑宽声明——0.26.0 期间遗留的旧 `resolveImageForward`（Coordinator 纯文本 + 工人
+收图 ⇒ 声明追加 `image`）已在 0.26.1 删除，声明与运行时能力重新一致。
 
-- **基础 = Coordinator（Lead 槽）的输入模态**（客户端内容全部流向 Coordinator；
-  目录里查不到时为 `["text"]`）。
-- **`resolveImageForward` 开关**：Coordinator **已知**只收文本、且 Worker 收图片时
-  为开（Coordinator 一侧要求「已知」：目录条目没有 `input` 数组就不算「不收图片」）。
-  开关为开时声明追加 `"image"`（`["text","image"]`），并进入引擎缓存签名。
-- **Coordinator 自己收图片 ⇒ 开关为关**：图片原样留在 Coordinator 路径。
+🔴 **Coordinator 纯文本 ⇒ `weave/swarm` 纯文本**：Magpie 在网关层按声明的
+`modalities.input` 拒图，客户端不会给纯文本 Coordinator 发图。客户端配置里
+`weave/swarm` 规则的 `supportsImage` 是**按配对成立的事实**，不是常量。换组合后
+核对：`magpie provider refresh weave` 后看 `/v1/models` 里 `weave/swarm` 的
+`modalities.input`，再同步规则。
 
-🔴 **Swarm 没有独立的 Lead→Worker 图片暂存/转发车道**：那套「剥离用户图片 →
-暂存 `parkedImages` → 首次 `fusion_delegate` 挂给 Worker → 返工重附」的逻辑住在
-已删除的 Fusion `coordinator.mjs` 里。Swarm 的工人经 `swarm_spawn` 收到的是**文字
-简报**，客户端图片块留在 Coordinator 路径——Coordinator 收图时自己看，工人不直接
-承接客户端图片。因此 `resolveImageForward` 目前只影响**模态声明与缓存签名**，Swarm
-运行时并不据此把像素转给工人：若 Coordinator 纯文本而声明因开关含 `image`，客户端
-发来的图片会到达纯文本 Coordinator，由其上游决定接受与否。这是 0.26 减法的一处已知
-后果（声明与转发实现不再一一对应），列为后续候选——要么给 Swarm 实现自己的图片
-车道，要么让声明只反映 Coordinator 自身模态。
-
-**旧快照的保守退化**：没有目录快照、或快照是旧格式（条目里没有 `input` 数组）时，
-开关一律为关、声明 `["text"]`。**声明**（`modalities.input`）要等 `provider.models()`
-重算后才更新（宿主启动、每小时、保存 options 触发的插件重载，或手动刷新模型列表；
-目录侧 60 秒 TTL + 失败退避重试）。无目录时回落到内置 `AUTO_MODEL` 默认值
-（`["text"]`）；没有已启用模式时不注册模型。
-
-🔴 **客户端侧运维注意**：客户端配置里 `weave/swarm` 规则的 `supportsImage` 是
-**按配对成立的事实**，不是常量。换组合后核对：`magpie provider refresh weave` 后看
-`/v1/models` 里 `weave/swarm` 的 `modalities.input`，再同步规则。
+**旧快照的保守退化**：没有目录快照、或快照是旧格式（条目里没有 `input` 数组）时
+声明 `["text"]`。**声明**（`modalities.input`）要等 `provider.models()` 重算后才
+更新（宿主启动、每小时、保存 options 触发的插件重载，或手动刷新模型列表；目录侧
+60 秒 TTL + 失败退避重试）。无目录时回落到内置 `AUTO_MODEL` 默认值（`["text"]`）；
+没有已启用模式时不注册模型。目录模态翻转只影响声明，不再重建引擎（引擎缓存键
+不含图片转发标志）。
 
 **图片 URL 与 base64**：公开 http(s) 图片 URL（0.21.1 起，字符串或 `{url}` 对象）与
 base64 `data:` 图片转成 Anthropic 图片块交给 Coordinator；本机/私网/保留地址、带用户
 名或密码的 URL、非 http(s) 协议、非 base64 的 `data:` URL 只留文字占位、不转发，
-Weave 从不下载图片。
+Weave 从不下载图片。图片不转给工人。
 
 **单路由错误语义**（Swarm 只有自己的 Coordinator 一条路由，Worker 路由不变）：
 
@@ -491,10 +482,11 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   `coordinator.mjs` 一并删除（见「输入模态与图片」）。Swarm 的客户端图片块留在
   Coordinator 路径，工人经 `swarm_spawn` 只收文字简报；Coordinator 工具返回的
   `tool_result` 里若带图片，仍走原有续轮路径（`buildToolResultBlocks` →
-  `toolResultText` 拍平成文本）。`resolveImageForward` 目前只影响模态声明与缓存
-  签名，是 0.26 减法的已知后果，列为后续候选。
+  `toolResultText` 拍平成文本）。0.26.1 起声明只反映 Coordinator 自身模态
+  （纯文本 Coordinator ⇒ `weave/swarm` 纯文本），旧的 `resolveImageForward`
+  已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.26.0）
+## 测试（0.26.1）
 
 ```bash
 # 仓库根：引擎/工作流层

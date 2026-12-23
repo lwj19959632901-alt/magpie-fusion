@@ -48,15 +48,15 @@
 // per-segment Lead step budget (8), the lead-route cooldown (60 s), the Lead
 // context budget (1 MB) and the (absent) tool ceilings are built-in constants
 // since 0.23.0 — no longer per-pair fields. The per-pair engine cache keys on
-// the resolved route + those constants + the worker + the image-forwarding
-// flag + workflow/workflowOptions, so an edit that changes a pair's lead
-// rebuilds that pair's engine on the next request.
+// the resolved route + those constants + the worker + workflow/workflowOptions,
+// so an edit that changes a pair's lead rebuilds that pair's engine on the next
+// request.
 //
-// Vision passthrough ("retina", 2026-11-25): when a pair's Lead is text-only
-// and its Worker takes images, image blocks are forwarded from the Lead path to
-// the Worker (swarm.mjs strips + parks them, the Worker's first message
-// carries them). The flag comes from the catalog snapshot's modality fields
-// (models.mjs) and is OFF without one. See pairs.mjs resolveImageForward.
+// Image intake (0.26.1): the declared modalities.input mirrors the pair's Lead
+// (Coordinator) catalog entry — ["text"] without one. There is no image
+// forwarding lane (the Fusion parking lived in the removed coordinator.mjs;
+// Swarm workers receive text briefs), so the Worker's modality never widens
+// the declaration.
 
 import fs from "node:fs";
 
@@ -72,7 +72,6 @@ import {
   loadPairs,
   normalizePairId,
   resolveContextLimit,
-  resolveImageForward,
   resolveInputModalities,
   resolveLeadCooldownMs,
   resolveLeadRoutes,
@@ -289,48 +288,22 @@ export const FusionPlugin = async (input = {}, options = {}) => {
   const readCatalogSnapshot = () => readModelsSnapshotFile(input?.modelsCatalogFile || defaultModelsFile());
 
   /**
-   * The pair's image-forwarding flag, resolved from a catalog snapshot (absent
-   * or old-format snapshot => false). The route cache below computes it once
-   * per pair state/catalog snapshot and hands the SAME value to ensureEngine
-   * and retireReplacedEngines, so the engine cache key's trailing flag can
-   * never disagree between the two call sites.
-   */
-  const imageForwardForPair = (pair, catalog) => {
-    try {
-      return resolveImageForward(pair, { catalog });
-    } catch {
-      return false;
-    }
-  };
-
-  /**
-   * Route cache for the current pairsState: pair id -> { routes, imageForward }.
+   * Route cache for the current pairsState: pair id -> { routes }.
    * resolveLeadRoutes() emits derivation notices; resolving it per request (and
    * again in retireReplacedEngines) replayed those notices and rebuilt lists
-   * needlessly. The cache is recomputed only when the options signature
-   * changes; when only the catalog snapshot changed, just imageForward is
-   * refreshed so a modality flip still rebuilds the engine (see
-   * lead-failover.test.mjs (h)).
+   * needlessly. The cache is recomputed when the options signature changes.
+   * (0.26.1: no imageForward entry any more — the forwarding flag left with
+   * the Fusion parking lane, and a catalog modality flip no longer changes
+   * engine behavior.)
    */
   let routeCache = new Map();
   let routeCacheStateSignature = null;
-  let routeCacheCatalog;
   const buildRouteCache = () => {
     // Only ENABLED pairs serve: a disabled mode's engine must retire at the
     // same refresh as removing it would.
     const pairs = servedPairs(pairsState?.pairs);
-    const catalog = readCatalogSnapshot();
     const signature = optionsSignature ?? "";
-    if (routeCacheStateSignature === signature) {
-      if (routeCacheCatalog !== catalog) {
-        for (const pair of pairs) {
-          const entry = routeCache.get(pair.id);
-          if (entry) entry.imageForward = imageForwardForPair(pair, catalog);
-        }
-        routeCacheCatalog = catalog;
-      }
-      return;
-    }
+    if (routeCacheStateSignature === signature) return;
     const next = new Map();
     for (const pair of pairs) {
       let routes = [];
@@ -339,11 +312,10 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       } catch (err) {
         log(`lead routes failed: ${err?.message ?? err}`);
       }
-      next.set(pair.id, { routes, imageForward: imageForwardForPair(pair, catalog) });
+      next.set(pair.id, { routes });
     }
     routeCache = next;
     routeCacheStateSignature = signature;
-    routeCacheCatalog = catalog;
   };
   const routeInfoFor = (pair) => {
     const id = pair?.id;
@@ -355,7 +327,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     } catch (err) {
       log(`lead routes failed: ${err?.message ?? err}`);
     }
-    const entry = { routes, imageForward: imageForwardForPair(pair, readCatalogSnapshot()) };
+    const entry = { routes };
     routeCache.set(id, entry);
     return entry;
   };
@@ -432,7 +404,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
       }
       try {
         const info = routeInfoFor(pair);
-        const key = engineCacheKey(pair, { routes: info.routes, imageForward: info.imageForward });
+        const key = engineCacheKey(pair, { routes: info.routes });
         if (key !== record.key) retireRecord(id, record);
       } catch (err) {
         retireRecord(id, record);
@@ -468,14 +440,7 @@ export const FusionPlugin = async (input = {}, options = {}) => {
     // through engineCacheKey.
     const leadTools = resolveLeadTools(pair);
     const workerTools = resolvePairWorkerTools(pair);
-    // Image-forwarding flag ("retina"): true when the pair's Lead is text-only
-    // and its Worker takes images. Since 0.26 it only augments the declared
-    // modalities and the cache key — the Fusion Lead->Worker parking lane was
-    // removed with coordinator.mjs and Swarm does not relay pixels to workers.
-    // Taken from the same route cache entry retireReplacedEngines uses, so both
-    // cache-key call sites agree.
-    const imageForward = routeInfo.imageForward;
-    const key = engineCacheKey(pair, { routes: leadModels, imageForward });
+    const key = engineCacheKey(pair, { routes: leadModels });
     let record = engines.get(id);
     if (record && (record.retired || record.key !== key)) {
       retireRecord(id, record);
@@ -498,7 +463,6 @@ export const FusionPlugin = async (input = {}, options = {}) => {
           maxLeadSteps,
           leadTools,
           workerTools,
-          imageForward,
           leadCooldownMs,
         },
         // input.engineOptions: extra createFusionEngine options (tests only);
@@ -697,9 +661,10 @@ export const FusionPlugin = async (input = {}, options = {}) => {
    * would compact far too early.
    *
    * modalities.input is likewise derived per pair from the data path
-   * (pairs.mjs resolveInputModalities): the Lead's input modalities, plus
-   * image when the pair forwards images to its Worker. Without a catalog (or
-   * with an old-format snapshot) every pair declares ["text"] — as before.
+   * (pairs.mjs resolveInputModalities): exactly the Lead's (Coordinator's)
+   * input modalities — there is no forwarding lane, so the Worker never widens
+   * the declaration. Without a catalog (or with an old-format snapshot) every
+   * pair declares ["text"] — as before.
    */
   const modelsFromPairs = (pairs, catalog) => {
     const modelFor = (pair) => {

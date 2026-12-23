@@ -41,7 +41,6 @@ import {
   normalizeWorkflowOptions,
   pairDisplayName,
   resolveContextLimit,
-  resolveImageForward,
   resolveInputModalities,
   resolveLeadCooldownMs,
   resolveLeadContextBudgetBytes,
@@ -537,30 +536,21 @@ const MODALITY_CATALOG = [
   modalityEntry("p/empty", []),
 ];
 
-test("resolveInputModalities/resolveImageForward: derived from the data path (Lead's input, +image iff forwarded)", () => {
+test("resolveInputModalities: exactly the Lead's (Coordinator's) catalog input — no forwarding lane since 0.26.1", () => {
   const mod = (pair, catalog = MODALITY_CATALOG) => resolveInputModalities(pair, { catalog });
-  const fwd = (pair, catalog = MODALITY_CATALOG) => resolveImageForward(pair, { catalog });
-  const retina = { id: "retina", lead: "p/text", worker: "p/vision" };
-  assert.equal(fwd(retina), true);
-  assert.deepEqual(mod(retina), ["text", "image"]);
   const visionLead = { id: "vl", lead: "p/vision", worker: "p/text" };
-  assert.equal(fwd(visionLead), false);
   assert.deepEqual(mod(visionLead), ["text", "image"]);
-  assert.equal(fwd({ lead: "p/vision", worker: "p/vision" }), false);
   assert.deepEqual(mod({ lead: "p/vision", worker: "p/vision" }), ["text", "image"]);
   assert.deepEqual(mod({ lead: "p/text", worker: "p/text" }), ["text"]);
-  assert.equal(fwd({ lead: "p/legacy", worker: "p/vision" }), false, "an unknown Lead does not forward");
+  // A text-only Lead with a vision Worker still declares text-only: Swarm
+  // workers receive text briefs, so the Worker's modality must not widen
+  // the declaration (the old imageForward rule is gone with the lane).
+  assert.deepEqual(mod({ lead: "p/text", worker: "p/vision" }), ["text"]);
   assert.deepEqual(mod({ lead: "p/legacy", worker: "p/vision" }), ["text"]);
-  assert.equal(fwd({ lead: "p/empty", worker: "p/vision" }), false, "an empty input array is unknown too");
-  assert.equal(fwd({ lead: "p/missing", worker: "p/vision" }), false);
-  assert.equal(fwd({ lead: "p/text", worker: "p/legacy" }), false, "an unknown Worker is assumed NOT to take images");
-  assert.equal(fwd({ lead: "p/text", worker: "p/empty" }), false);
-  assert.equal(fwd({ lead: "p/text", worker: "p/missing" }), false);
   assert.deepEqual(mod({ lead: "p/empty" }), ["text"]);
   assert.deepEqual(mod({ lead: "p/missing" }), ["text"]);
   for (const catalog of [undefined, null, {}, "nope"]) {
-    assert.equal(resolveImageForward(retina, { catalog }), false);
-    assert.deepEqual(resolveInputModalities(retina, { catalog }), ["text"]);
+    assert.deepEqual(resolveInputModalities({ lead: "p/vision", worker: "p/vision" }, { catalog }), ["text"]);
   }
   assert.deepEqual(mod({ lead: "p/vision", worker: "p/vision" }, [modalityEntry("p/vision", ["image", "text", "image"])]), ["image", "text"]);
 });
@@ -595,7 +585,7 @@ test("the strategy resolvers return the built-in constants and ignore 0.22 pair 
 
 // ---- engineCacheKey -----------------------------------------------------------------
 
-test("engineCacheKey: resolved routes + worker + constants + imageForward + workflow(Options)", () => {
+test("engineCacheKey: resolved routes + worker + constants + workflow(Options)", () => {
   const pair = { id: "swarm", lead: LEAD, worker: WORKER };
   const expected = [
     JSON.stringify([LEAD]),
@@ -606,14 +596,11 @@ test("engineCacheKey: resolved routes + worker + constants + imageForward + work
     "1000000",
     "null",
     "null",
-    "0",
     "swarm",
     "{}",
   ].join("\n");
   assert.equal(engineCacheKey(pair), expected);
   assert.equal(engineCacheKey(pair, { routes: resolveLeadRoutes(pair) }), expected);
-  assert.notEqual(engineCacheKey(pair, { imageForward: true }), expected);
-  assert.ok(engineCacheKey(pair, { imageForward: true }).includes("\n1\n"));
   assert.equal(
     engineCacheKey({ ...pair, leadTimeoutMs: 5_000, maxLeadSteps: 3, leadCooldownMs: 0, leadTools: ["x"], leadFallbacks: ["p/fb"] }),
     expected,

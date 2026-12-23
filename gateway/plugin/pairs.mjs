@@ -440,40 +440,19 @@ export function resolveMaxContext(pair, { catalog } = {}) {
   return clamped;
 }
 
-/** True when the catalog entry for `modelId` lists an input modality. */
-function catalogInputHas(catalog, modelId, modality) {
-  const input = catalogEntryFor(catalog, modelId)?.input;
-  return Array.isArray(input) && input.includes(modality);
-}
-
 /**
- * Whether the client's image blocks are forwarded from the Lead path to the
- * Worker: true only when the pair's PRIMARY Lead is KNOWN to be text-only (its
- * catalog entry lists input modalities and image is not one of them) AND the
- * Worker has image. Knowledge is required on the Lead side on purpose:
- * stripping pixels off a Lead whose modality is unknown could send them to a
- * text-only model, so an entry without an `input` array (an absent or
- * old-format snapshot) never forwards. Without a catalog both sides read as
- * text-only and this is false — the conservative, pre-forwarding behavior.
- */
-export function resolveImageForward(pair, { catalog } = {}) {
-  const leadInput = catalogEntryFor(catalog, pair?.lead)?.input;
-  const leadKnownTextOnly = Array.isArray(leadInput) && leadInput.length > 0 && !leadInput.includes("image");
-  return leadKnownTextOnly && catalogInputHas(catalog, pair?.worker, "image");
-}
-
-/**
- * The advertised INPUT modalities of a fusion model, derived from the data
- * path: the client's content all flows to the Lead, so the base is the PRIMARY
- * Lead's input modalities (["text"] when unknown); image is added only when
- * forwarding is on, because then image blocks reach the pair through the
- * Worker path.
+ * The advertised INPUT modalities of a weave model, derived from the data
+ * path: the client's content all flows to the Coordinator (Lead slot), so
+ * the declaration is exactly the PRIMARY Lead's input modalities
+ * (["text"] when unknown). Since 0.26.1 there is no image-forwarding lane
+ * (the Fusion Lead->Worker parking lived in the removed coordinator.mjs and
+ * Swarm workers only receive text briefs), so the Worker's modality never
+ * augments the declaration — advertising an image intake the engine cannot
+ * route would invite clients to send images to a text-only Coordinator.
  */
 export function resolveInputModalities(pair, { catalog } = {}) {
   const leadInput = catalogEntryFor(catalog, pair?.lead)?.input;
-  const input = Array.isArray(leadInput) && leadInput.length ? [...new Set(leadInput)] : ["text"];
-  if (resolveImageForward(pair, { catalog }) && !input.includes("image")) input.push("image");
-  return input;
+  return Array.isArray(leadInput) && leadInput.length ? [...new Set(leadInput)] : ["text"];
 }
 
 /**
@@ -736,21 +715,16 @@ export function resolvePairWorkerTools() {
  * engine construction (config), not per turn. index.mjs keys its engine Map
  * on this string. options.routes accepts a resolveLeadRoutes result already
  * computed by the caller, so a request does not resolve the list twice.
- * options.imageForward is the pair's image-forwarding flag
- * (resolveImageForward); it enters the key because the coordinator reads it
- * from engine construction, so a catalog flip that changes it must rebuild
- * the engine. 🔴 Every call site must pass the SAME resolved flag for the
- * same pair state: index.mjs computes it once from the catalog snapshot and
- * hands it to both ensureEngine and retireReplacedEngines — a mismatch would
- * retire every engine on each pairs edit.
+ * (0.26.1: the imageForward flag left the key with the forwarding lane —
+ * Swarm behavior no longer depends on it.)
  */
-export function engineCacheKey(pair, { log, routes, imageForward } = {}) {
+export function engineCacheKey(pair, { log, routes } = {}) {
   const list = Array.isArray(routes) ? routes : resolveLeadRoutes(pair, { log });
   const leadTools = JSON.stringify(resolveLeadTools(pair));
   const workerTools = JSON.stringify(resolvePairWorkerTools(pair));
   const workflow = resolveWorkflow(pair);
   const workflowOptions = JSON.stringify(resolveWorkflowOptions(pair));
-  return `${JSON.stringify(list)}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${resolveMaxLeadSteps(pair)}\n${resolveLeadCooldownMs(pair)}\n${resolveLeadContextBudgetBytes(pair)}\n${leadTools}\n${workerTools}\n${imageForward === true ? "1" : "0"}\n${workflow}\n${workflowOptions}`;
+  return `${JSON.stringify(list)}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${resolveMaxLeadSteps(pair)}\n${resolveLeadCooldownMs(pair)}\n${resolveLeadContextBudgetBytes(pair)}\n${leadTools}\n${workerTools}\n${workflow}\n${workflowOptions}`;
 }
 
 /**

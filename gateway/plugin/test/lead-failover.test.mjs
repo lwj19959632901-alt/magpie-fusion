@@ -143,9 +143,9 @@ test("createFusionEngine without any lead model keeps the configuration error", 
   );
 });
 
-// ---- image forwarding ("retina"): engine cache keying ------------------------
+// ---- engine cache keying (the old "retina" flag is gone since 0.26.1) --------
 
-async function retinaPlugin(t, { pairs, catalog }) {
+async function cacheKeyPlugin(t, { pairs, catalog }) {
   const dir = tempDir(t);
   const live = { pairs };
   const catalogFile = path.join(dir, "models.js");
@@ -185,53 +185,54 @@ async function retinaPlugin(t, { pairs, catalog }) {
 const snapshotWith = (entries) =>
   `window.MAGPIE_FUSION_MODELS = ${JSON.stringify(entries.map(([id, input]) => ({ id, provider: id.split("/")[0], model: id.split("/")[1], name: id, context: 200_000, output: 8_192, input })))};\n`;
 
-const RETINA_PAIRS = [{ id: "swarm", lead: "x/text-lead", worker: "x/vision-worker" }];
+const KEYED_PAIRS = [{ id: "swarm", lead: "x/text-lead", worker: "x/vision-worker" }];
 
-test("(h) engineCacheKey: a pairs edit that does not change modality never retires the engine", async (t) => {
+test("(h) engineCacheKey: a pairs edit that leaves swarm's row alone never retires the engine", async (t) => {
   const catalog = snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text", "image"]]]);
-  const { plugin, builds, ask, editPairs } = await retinaPlugin(t, { pairs: RETINA_PAIRS, catalog });
+  const { plugin, builds, ask, editPairs } = await cacheKeyPlugin(t, { pairs: KEYED_PAIRS, catalog });
 
-  assert.equal((await ask("retina-h-1", "swarm")).status, 200);
+  assert.equal((await ask("key-h-1", "swarm")).status, 200);
   assert.equal(builds.length, 1, "the first request builds swarm's engine");
   assert.deepEqual(
     builds[0],
-    { maxLeadSteps: 8, leadTools: null, workerTools: null, imageForward: true, leadCooldownMs: 60_000 },
-    "the flag and the cooldown default reach the coordinator config",
+    { maxLeadSteps: 8, leadTools: null, workerTools: null, leadCooldownMs: 60_000 },
+    "the cooldown default and tool ceilings reach the coordinator config (no imageForward since 0.26.1)",
   );
 
-  // A pairs edit that leaves swarm's lead/worker (hence its modality) alone:
-  // an extra hand-edited row the admission rule drops.
-  await editPairs([...RETINA_PAIRS, { id: "extra", lead: "x/text-lead", worker: "x/text-lead" }]);
-  assert.equal((await ask("retina-h-2", "swarm")).status, 200);
-  assert.equal(builds.length, 1, "no rebuild: both call sites agreed the flag is still true");
+  // A pairs edit that leaves swarm's lead/worker alone: an extra hand-edited
+  // row the admission rule drops.
+  await editPairs([...KEYED_PAIRS, { id: "extra", lead: "x/text-lead", worker: "x/text-lead" }]);
+  assert.equal((await ask("key-h-2", "swarm")).status, 200);
+  assert.equal(builds.length, 1, "no rebuild: the effective key did not change");
 
   await plugin.config({});
-  assert.equal((await ask("retina-h-4", "swarm")).status, 200);
+  assert.equal((await ask("key-h-4", "swarm")).status, 200);
   assert.equal(builds.length, 1, "config() must not retire it either");
 
   await plugin.dispose();
 });
 
-test("(h) engineCacheKey: a modality flip in the catalog rebuilds the engine with the new flag", async (t) => {
-  const { plugin, builds, ask, catalogFile } = await retinaPlugin(t, { pairs: RETINA_PAIRS, catalog: null });
+test("(h) engineCacheKey: a catalog modality flip no longer rebuilds the engine (no forwarding flag since 0.26.1)", async (t) => {
+  const { plugin, builds, ask, catalogFile } = await cacheKeyPlugin(t, { pairs: KEYED_PAIRS, catalog: null });
 
-  assert.equal((await ask("retina-h-flip-1", "swarm")).status, 200);
+  assert.equal((await ask("key-h-flip-1", "swarm")).status, 200);
   assert.equal(builds.length, 1);
-  assert.equal(builds[0].imageForward, false, "no snapshot: forwarding is off");
 
+  // The flip changes the DECLARED modalities (provider.models) but not the
+  // engine: Swarm behavior never depended on the worker's modality, and the
+  // forwarding flag is gone from the cache key.
   fs.writeFileSync(catalogFile, snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text", "image"]]]), "utf8");
-  assert.equal((await ask("retina-h-flip-2", "swarm")).status, 200);
-  assert.equal(builds.length, 2, "the catalog flip rebuilt the engine");
-  assert.equal(builds[1].imageForward, true);
+  assert.equal((await ask("key-h-flip-2", "swarm")).status, 200);
+  assert.equal(builds.length, 1, "the catalog flip does not rebuild the engine");
 
-  assert.equal((await ask("retina-h-flip-3", "swarm")).status, 200);
-  assert.equal(builds.length, 2);
+  assert.equal((await ask("key-h-flip-3", "swarm")).status, 200);
+  assert.equal(builds.length, 1);
 
   await plugin.dispose();
 });
 
 test("(i) the 0.22 strategy fields are ignored: the coordinator config carries the constants only", async (t) => {
-  const { plugin, builds, ask } = await retinaPlugin(t, {
+  const { plugin, builds, ask } = await cacheKeyPlugin(t, {
     pairs: [
       {
         id: "swarm",
@@ -251,7 +252,7 @@ test("(i) the 0.22 strategy fields are ignored: the coordinator config carries t
   assert.equal(builds.length, 1);
   assert.deepEqual(
     builds[0],
-    { maxLeadSteps: 8, leadTools: null, workerTools: null, imageForward: false, leadCooldownMs: 60_000 },
+    { maxLeadSteps: 8, leadTools: null, workerTools: null, leadCooldownMs: 60_000 },
     "the legacy fields never reach the coordinator config",
   );
   await plugin.dispose();

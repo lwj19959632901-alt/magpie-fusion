@@ -1,6 +1,6 @@
 {
   "name": "magpie-weave",
-  "version": "0.26.0",
+  "version": "0.26.1",
   "description": "Weave: a Swarm workflow as a Magpie provider plugin — a Coordinator splits work across named Workers with a shared board and independent verification, all routed through the local Magpie gateway",
   "type": "module",
   "main": "./index.mjs",

@@ -9,7 +9,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.26.0`（对外名称 **Weave**；仓库/包名 `magpie-weave`、provider id
+- 版本：`0.26.1`（对外名称 **Weave**；仓库/包名 `magpie-weave`、provider id
   `weave`、模型前缀 `weave/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Weave 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下。）
@@ -83,7 +83,7 @@ A：插件本身不联网、没有遥测；所有模型调用都走本机 Magpie
 A：只要客户端能连 Magpie 就能用。原生支持 Anthropic Messages（默认）、OpenAI Chat Completions 兼容、OpenAI Responses（`/v1/responses`）。读写文件、跑命令这些工具是借用你客户端的原生工具执行的，Weave 插件自己不执行命令。
 
 **Q：支持图片吗？**
-A：支持。公开的 http(s) 图片 URL 与 base64 `data:` 图片会转给 Coordinator；本机/私网/保留地址只会变成占位文字、不转发。模型是否收图还取决于 Magpie 里该模型声明的输入模态。
+A：`weave/swarm` 是否收图，完全看你在面板里给 Swarm 配的 **Coordinator** 是否收图（0.26.1 起）。公开的 http(s) 图片 URL 与 base64 `data:` 图片会转给 Coordinator；本机/私网/保留地址只会变成占位文字、不转发。Coordinator 是纯文本模型时，`weave/swarm` 也声明为纯文本——Magpie 会在网关层直接拒图，别再给纯文本模型发图。图片不会转给工人。
 
 **Q：配置保存在哪？**
 A：只保存在 Magpie 的 Weave 插件选项 `options.pairs` 里（0.23.0 起）。旧版的 `~/.magpie-fusion/pairs.json` 与旧选项键都不再读取——升级后请在面板里重选一次。
@@ -323,6 +323,24 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.26.1 图片声明收敛到 Coordinator 模态（2026-12-23）
+
+- **修掉 0.26.0 减法的第一处已知后果**：`weave/swarm` 声明的 `modalities.input`
+  现在严格等于 Coordinator（Lead 槽）在目录快照里的输入模态（查不到 =
+  `["text"]`）。0.26.0 删除 Fusion 的图片转发车道后，旧的
+  `resolveImageForward`（Coordinator 纯文本 + 工人收图 ⇒ 声明追加 `image`）
+  已经名不副实——Swarm 运行时从不把像素转给工人，声明却是收图的，等于邀请
+  客户端把图发给纯文本 Coordinator、由其上游拒绝。
+- **随之删除**：`pairs.mjs` 的 `resolveImageForward` 与 `catalogInputHas`；
+  `engineCacheKey` 的 imageForward 分量；`index.mjs` 路由缓存里的 imageForward
+  字段与目录模态翻转触发的引擎重建（引擎行为不依赖目录模态，翻转只影响
+  `provider.models()` 的声明）；`ensureEngine` config 的 `imageForward` 键。
+- **行为变化**：目录模态翻转不再重建引擎（原 lead-failover 测试 (h) 的「翻转
+  重建」断言反转为「翻转不重建」）；纯文本 Coordinator + 视觉工人的组合从
+  声明 `["text","image"]` 变为如实声明 `["text"]`。
+- 图片到达 Coordinator 的规则不变：公开 http(s) URL 与 base64 `data:` 转发、
+  本机/私网/保留地址占位化、Weave 从不下载；图片不转给工人。
 
 ### 0.26.0 只做 Swarm：砍掉 Fusion 与 Advisor（2026-12-23）
 
