@@ -3,6 +3,7 @@
 // requireToolCallBeforeSubmit), and the 3-key Swarm prompt loader.
 import test from "node:test";
 import assert from "node:assert/strict";
+import os from "node:os";
 import path from "node:path";
 
 import {
@@ -14,6 +15,7 @@ import {
   normalizeWorkerReport,
 } from "../gateway/worker.mjs";
 import { loadPrompts, promptsDir, sha256Hex } from "../gateway/prompts.mjs";
+import { toolResultElisionPlaceholder } from "../gateway/context-budget.mjs";
 
 const WORKER_ROUTE = { providerId: "p-worker", modelId: "worker-model", baseUrl: "http://127.0.0.1:3/v1", apiKey: "k" };
 
@@ -547,4 +549,59 @@ test("prompt loader: prompt files carry the key role contracts", () => {
   assert.match(prompts.swarmWorker, /swarm_post/);
   assert.match(prompts.swarmVerifier, /swarm_submit_verification/);
   assert.match(prompts.swarmVerifier, /needs_human/);
+});
+
+test("prompt loader: unreadable/empty errors keep the absolute path in details.file but only the basename in the message", () => {
+  const fakeDir = path.join(os.tmpdir(), "magpie-swarm-missing-prompts-fixture");
+  const resolvedDir = path.resolve(fakeDir);
+  let unreadable = null;
+  try {
+    loadPrompts({ dir: fakeDir });
+  } catch (err) {
+    unreadable = err;
+  }
+  assert.ok(unreadable, "a missing prompt directory must throw");
+  assert.equal(unreadable.code, "prompt_unreadable");
+  assert.equal(unreadable.details.file, path.join(resolvedDir, "swarm-coordinator.md"));
+  assert.match(unreadable.message, /swarm-coordinator\.md/);
+  assert.equal(unreadable.message.includes(resolvedDir), false, "the host path never reaches the message");
+  assert.equal(unreadable.message.includes("ENOENT:"), false, "raw fs error text is not echoed");
+
+  let empty = null;
+  try {
+    loadPrompts({ dir: fakeDir, readFile: (file) => (file.endsWith("swarm-worker.md") ? "" : "x") });
+  } catch (err) {
+    empty = err;
+  }
+  assert.ok(empty, "an empty prompt file must throw");
+  assert.equal(empty.code, "prompt_empty");
+  assert.equal(empty.details.file, path.join(resolvedDir, "swarm-worker.md"));
+  assert.match(empty.message, /swarm-worker\.md/);
+  assert.equal(empty.message.includes(resolvedDir), false);
+});
+
+test("worker loop: old large tool results are elided once the transcript crosses the context budget, recent ones stay verbatim", async () => {
+  const big = "y".repeat(60 * 1024);
+  const responses = Array.from({ length: 8 }, (_, index) => llmResponse([toolUse("Read", { path: `f${index}.txt` }, `t${index + 1}`)]));
+  responses.push(llmResponse([], "done"));
+  const { loop, calls } = makeLoop(responses, { tools: [{ name: "Read" }, { name: SUBMIT_TOOL }] });
+  for (let index = 0; index < 8; index += 1) {
+    const outcome = await loop.step();
+    assert.equal(outcome.kind, "tools");
+    loop.ingest([{ type: "tool_result", tool_use_id: outcome.calls[0].workerToolUseId, content: big }]);
+  }
+  const finalOutcome = await loop.step();
+  assert.equal(finalOutcome.kind, "incomplete");
+  const sent = calls[calls.length - 1].messages;
+  const results = sent
+    .filter((message) => message.role === "user" && Array.isArray(message.content))
+    .flatMap((message) => message.content.filter((block) => block.type === "tool_result"));
+  assert.equal(results.length, 8);
+  for (let index = 0; index < 4; index += 1) {
+    assert.equal(results[index].content, toolResultElisionPlaceholder(big.length), `result ${index} elided`);
+  }
+  for (let index = 4; index < 8; index += 1) {
+    assert.equal(results[index].content, big, `result ${index} (recent window) stays verbatim`);
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(sent)) < 256 * 1024, "the request is back under the high-water mark");
 });

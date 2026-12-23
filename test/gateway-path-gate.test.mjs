@@ -91,7 +91,23 @@ test("allowedPathsOverlap returns the first overlapping normalized pair or null"
 test("extractWritePaths scans only the known shallow keys, strings/arrays, deduped", () => {
   assert.deepEqual(
     PATH_KEYS,
-    ["path", "file_path", "filePath", "filepath", "file_paths", "paths", "files", "notebook_path", "target_file", "filename"],
+    [
+      "path",
+      "file_path",
+      "filePath",
+      "filepath",
+      "file_paths",
+      "paths",
+      "files",
+      "notebook_path",
+      "target_file",
+      "filename",
+      "source",
+      "destination",
+      "output_path",
+      "new_path",
+      "old_path",
+    ],
   );
   assert.deepEqual(extractWritePaths("Write", { path: "a.txt" }), ["a.txt"]);
   assert.deepEqual(
@@ -104,4 +120,32 @@ test("extractWritePaths scans only the known shallow keys, strings/arrays, dedup
   assert.deepEqual(extractWritePaths("Write", ["path"]), []);
   assert.deepEqual(extractWritePaths("Write", { nested: { path: "no" } }), []);
   assert.deepEqual(extractWritePaths("Read", { target_file: "t", notebook_path: "n" }), ["n", "t"]);
+});
+
+test("extractWritePaths covers structured move/copy keys (source/destination/output_path/new_path/old_path)", () => {
+  assert.deepEqual(extractWritePaths("move", { source: "src/a", destination: "outside/b" }), ["src/a", "outside/b"]);
+  assert.deepEqual(extractWritePaths("Edit", { path: "src/a", destination: "outside/b" }), ["src/a", "outside/b"]);
+  assert.deepEqual(
+    extractWritePaths("rename", { old_path: "src/a", new_path: "src/b", output_path: "out/c" }),
+    ["out/c", "src/b", "src/a"],
+  );
+});
+
+test("pathsOverlap/allowedPathsOverlap fold host case and trailing dots/spaces only on win32", () => {
+  if (process.platform === "win32") {
+    assert.equal(pathsOverlap("Src", "src"), true);
+    assert.equal(pathsOverlap("src", "src."), true);
+    assert.equal(pathsOverlap("src/ /a", "src/a"), true);
+    assert.equal(pathsOverlap("C:/Repo", "c:/repo\\src"), true);
+    assert.equal(pathsOverlap(".", "C:/repo"), false, "relative root never overlaps an absolute drive path");
+    assert.equal(pathsOverlap("/src", "src"), false, "POSIX absolute never overlaps a relative path");
+    assert.equal(pathsOverlap("...", "/"), false, "all-stripped segments keep a non-matching key");
+    assert.deepEqual(allowedPathsOverlap(["Src", "src"]), { a: "Src", b: "src" });
+    assert.deepEqual(allowedPathsOverlap(["src", "src."]), { a: "src", b: "src." });
+  } else {
+    assert.equal(pathsOverlap("Src", "src"), false);
+    assert.equal(pathsOverlap("src", "src."), false);
+    assert.equal(pathsOverlap("src/ /a", "src/a"), false);
+    assert.equal(allowedPathsOverlap(["src", "src."]), null);
+  }
 });

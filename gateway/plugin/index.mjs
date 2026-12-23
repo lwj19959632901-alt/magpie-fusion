@@ -610,6 +610,10 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
         // bench the whole swarm account).
         return dialectError(400, String(err?.message ?? err), dialect, { code: MODE_ERROR_CODE, headers: { "x-should-retry": "false" } });
       }
+      // Local troubleshooting detail (absolute prompt path etc.) belongs in the
+      // host log only — the 400 body carries just err.message, which is
+      // basename-safe.
+      log(`engine setup failed (${err?.code ?? "error"}): ${err?.details?.file ?? err?.message ?? err}`);
       return dialectError(400, String(err?.message ?? err), dialect);
     }
     if (disposed) {

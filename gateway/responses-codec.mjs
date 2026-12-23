@@ -6,7 +6,9 @@
 // adapted out to the Responses API shape (`/v1/responses`).
 //
 // The module is intentionally standalone (it must not import client-codec.mjs,
-// which imports this file).
+// which imports this file). sse-pump.mjs is a zero-dependency pure helper.
+
+import { pumpSseBody } from "./sse-pump.mjs";
 
 export const DIALECT_RESPONSES = "responses";
 
@@ -674,9 +676,7 @@ export function responsesStreamFromAnthropic(source, decoder = new TextDecoder()
 
   return new ReadableStream({
     async start(controller) {
-      const reader = source.getReader();
-      activeReader = reader;
-      let buffer = "";
+      let reader = null;
       let sequence = 0;
       let terminal = false;
 
@@ -1085,43 +1085,22 @@ export function responsesStreamFromAnthropic(source, decoder = new TextDecoder()
       };
 
       try {
-        for (;;) {
-          if (terminal || closed || cancelledByDownstream) {
-            return;
-          }
-          let result;
-          try {
-            result = await reader.read();
-          } catch (err) {
-            if (cancelledByDownstream || terminal || closed) return;
-            emitFailed(err instanceof Error ? err.message : String(err ?? "Swarm 内部错误"));
-            return;
-          }
-          if (result.done) break;
-          if (cancelledByDownstream || terminal || closed) return;
-          const value = result.value;
-          buffer += typeof value === "string" ? value : decoder.decode(value, { stream: true });
-          buffer = buffer.replace(/\r\n/g, "\n");
-          let split;
-          while ((split = buffer.indexOf("\n\n")) >= 0) {
-            const frame = buffer.slice(0, split);
-            buffer = buffer.slice(split + 2);
+        await pumpSseBody(
+          source,
+          (frame) => {
             if (frame.trim()) flushFrame(frame);
-            if (terminal || closed || cancelledByDownstream) return;
-          }
-        }
-
-        if (terminal || closed || cancelledByDownstream) return;
-        buffer += decoder.decode();
-        buffer = buffer.replace(/\r\n/g, "\n");
-        let split;
-        while ((split = buffer.indexOf("\n\n")) >= 0) {
-          const frame = buffer.slice(0, split);
-          buffer = buffer.slice(split + 2);
-          if (frame.trim()) flushFrame(frame);
-          if (terminal || closed || cancelledByDownstream) return;
-        }
-        if (buffer.trim()) flushFrame(buffer);
+          },
+          () => terminal || closed || cancelledByDownstream,
+          undefined,
+          {
+            decoder,
+            preferReader: true,
+            onReader: (value) => {
+              reader = value;
+              activeReader = value;
+            },
+          },
+        );
         if (terminal || closed || cancelledByDownstream) return;
         emitFailed("Responses 流在 response.completed 之前结束");
       } catch (err) {
@@ -1130,7 +1109,7 @@ export function responsesStreamFromAnthropic(source, decoder = new TextDecoder()
       } finally {
         if (activeReader === reader) activeReader = null;
         try {
-          reader.releaseLock();
+          reader?.releaseLock();
         } catch {
           // Reader already cancelled/released downstream.
         }

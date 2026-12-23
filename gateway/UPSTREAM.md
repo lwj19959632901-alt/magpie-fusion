@@ -5,6 +5,27 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.31.0) note.** Backend optimization only: tool-face
+> classification gains `str_replace_based_edit_tool` / `execute_command` and
+> camelCase variants tested against the anchored exact-name patterns (the generic
+> shell pattern still runs on the raw name only); `PATH_KEYS` adds `source` /
+> `destination` / `output_path` / `new_path` / `old_path` and shell tools are
+> skipped in the path-gate violation loop; overlap detection is host-aware on
+> win32 (ASCII case fold + trailing dot/space strip per segment, POSIX
+> unchanged); the worker dependency brief heading marks upstream reports as task
+> data, not instructions; prompt-load error messages carry only the basename and
+> a stable reason code (the absolute path stays in `details.file` for logs, and
+> the plugin logs engine setup failures before returning a path-free 400); path
+> rejections count three CONSECUTIVE rejected steps (reset on an in-scope tools
+> step or rework); `gateway/context-budget.mjs` adds high/low-water transcript
+> elision (`elideOldToolResults`) wired into the worker loop and the coordinator;
+> `gateway/sse-pump.mjs` is the shared incremental SSE pump for `llm.mjs` and
+> both client codecs; `swarm_spawn` enforces goal/brief/constraints/checks/command
+> and per-session worker limits; and `citations_delta` appends in place with a
+> copied start-frame citations array. No upstream code was copied, no new
+> upstream sources and no attribution changes; the reference rows below remain
+> records of the version at the time.
+
 > **2026-12-23 (0.30.1) note.** Panel front-end optimization only: dark and
 > wallpaper contrast fixes with visual P5 compositing against the real host
 > card, the provider gate moved ahead of the ledger (foreign handshakes show

@@ -12,6 +12,10 @@
 //     supported generically. Drive letters are upper-cased; the rest of the
 //     path is compared CASE-SENSITIVELY (the helpers do not know the host
 //     filesystem's case rules, so callers should not rely on case folding).
+//     Exception: OVERLAP detection (pathsOverlap / allowedPathsOverlap) is
+//     host-aware on win32, where the filesystem is case-insensitive and strips
+//     trailing dots/spaces per segment, so `Src`/`src` and `src`/`src.` overlap
+//     there; POSIX keeps the exact case-sensitive rule.
 //   * UNC (`//server/share`) paths collapse to a single leading slash; they are
 //     not distinguished from POSIX absolute paths.
 //   * A relative path that would escape above its root (`../x`) normalizes to
@@ -34,6 +38,11 @@ export const PATH_KEYS = Object.freeze([
   "notebook_path",
   "target_file",
   "filename",
+  "source",
+  "destination",
+  "output_path",
+  "new_path",
+  "old_path",
 ]);
 
 /**
@@ -80,7 +89,7 @@ export function normalizePath(raw) {
 }
 
 function isRelativeNormalized(candidate) {
-  return !candidate.startsWith("/") && !/^[A-Z]:\//.test(candidate);
+  return !candidate.startsWith("/") && !/^[A-Za-z]:\//.test(candidate);
 }
 
 /** Is `prefix` equal to or a segment-boundary prefix of `target`? */
@@ -91,6 +100,45 @@ function isPrefixOf(prefix, target) {
   return target.startsWith(`${prefix}/`);
 }
 
+const OVERLAP_CASE_FOLD = process.platform === "win32";
+
+/**
+ * Comparison key for OVERLAP detection only (pathsOverlap / allowedPathsOverlap).
+ * On win32 the host filesystem is case-insensitive and strips trailing dots and
+ * spaces from every segment, so `Src`, `src` and `src.` name the same entry;
+ * POSIX keeps the exact normalized string. Only ASCII letters are folded (no
+ * locale-aware toLowerCase), `.`/`..` segments are never stripped, and a path
+ * whose segments all collapse keeps its original key so it can never turn into
+ * an empty prefix that matches everything.
+ */
+function overlapKey(normalized) {
+  if (!OVERLAP_CASE_FOLD) return normalized;
+  if (normalized === "." || normalized === "/") return normalized;
+  let prefix = "";
+  let rest = normalized;
+  const drive = /^([A-Za-z]):(?:\/(.*))?$/.exec(normalized);
+  if (drive) {
+    prefix = `${drive[1].toLowerCase()}:/`;
+    rest = drive[2] ?? "";
+  } else if (normalized.startsWith("/")) {
+    prefix = "/";
+    rest = normalized.replace(/^\/+/, "");
+  }
+  const parts = [];
+  for (const segment of rest.split("/")) {
+    if (!segment) continue;
+    if (segment === "." || segment === "..") {
+      parts.push(segment);
+      continue;
+    }
+    const cleaned = segment.replace(/[. ]+$/, "");
+    if (!cleaned) continue;
+    parts.push(cleaned.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
+  }
+  if (!parts.length) return prefix && rest === "" ? prefix : normalized;
+  return `${prefix}${parts.join("/")}`;
+}
+
 /**
  * True when two paths are equal or one contains the other at a `/` boundary.
  * Invalid or empty inputs never overlap.
@@ -99,7 +147,9 @@ export function pathsOverlap(a, b) {
   const na = normalizePath(a);
   const nb = normalizePath(b);
   if (!na || !nb) return false;
-  return isPrefixOf(na, nb) || isPrefixOf(nb, na);
+  const ka = overlapKey(na);
+  const kb = overlapKey(nb);
+  return isPrefixOf(ka, kb) || isPrefixOf(kb, ka);
 }
 
 /**
@@ -129,7 +179,11 @@ export function allowedPathsOverlap(allowedPaths) {
     if (!normalized[i]) continue;
     for (let j = i + 1; j < normalized.length; j += 1) {
       if (!normalized[j]) continue;
-      if (isPrefixOf(normalized[i], normalized[j]) || isPrefixOf(normalized[j], normalized[i])) {
+      const ka = overlapKey(normalized[i]);
+      const kb = overlapKey(normalized[j]);
+      if (isPrefixOf(ka, kb) || isPrefixOf(kb, ka)) {
+        // Report the un-folded normalized strings so callers show the
+        // original path casing in diagnostics.
         return { a: normalized[i], b: normalized[j] };
       }
     }

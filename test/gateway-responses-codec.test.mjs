@@ -790,3 +790,74 @@ test("responsesStreamFromAnthropic forwards downstream cancellation to the sourc
   assert.equal(cancelReason, "client gone", "cancel reason reaches the source");
   assert.equal(cancelCalls, 1, "source cancel is forwarded exactly once");
 });
+
+test("responsesStreamFromAnthropic reassembles frames delivered byte by byte", async () => {
+  const frames = [
+    { type: "message_start", message: { id: "msg_b1", model: "auto", usage: { input_tokens: 2 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "逐字节" } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+    { type: "message_stop" },
+  ];
+  const events = await collectResponsesEvents(frames, { chunkSize: 1 });
+  const deltas = events.filter((entry) => entry.event === "response.output_text.delta");
+  assert.equal(deltas.map((entry) => entry.payload.delta).join(""), "逐字节");
+  assert.equal(events[events.length - 1].event, "response.completed");
+});
+
+test("responsesStreamFromAnthropic normalizes CRLF frames, including a CR/LF split across chunks", async () => {
+  const frames = [
+    { type: "message_start", message: { id: "msg_crlf", model: "auto", usage: { input_tokens: 1 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "crlf ok" } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+    { type: "message_stop" },
+  ];
+  const bytes = encoder.encode(anthropicSse(frames).replace(/\n/g, "\r\n"));
+  // 7-byte chunks force CR/LF pairs and blank lines to straddle chunk seams.
+  const out = await new Response(responsesStreamFromAnthropic(streamOf(bytes, 7))).text();
+  const events = parseResponsesSse(out);
+  const deltas = events.filter((entry) => entry.event === "response.output_text.delta");
+  assert.equal(deltas.map((entry) => entry.payload.delta).join(""), "crlf ok");
+  assert.equal(events[events.length - 1].event, "response.completed");
+});
+
+test("responsesStreamFromAnthropic scans a large frame linearly, not the whole buffer per chunk", async () => {
+  const big = "z".repeat(30_000);
+  const frames = [
+    { type: "message_start", message: { id: "msg_perf", model: "auto", usage: { input_tokens: 1 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: big } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+    { type: "message_stop" },
+  ];
+  const bytes = encoder.encode(anthropicSse(frames));
+  const originalReplace = String.prototype.replace;
+  const originalIndexOf = String.prototype.indexOf;
+  let scanned = 0;
+  String.prototype.replace = function (pattern, ...rest) {
+    if (pattern instanceof RegExp && pattern.source === "\\r\\n" && pattern.flags === "g") scanned += this.length;
+    return originalReplace.call(this, pattern, ...rest);
+  };
+  String.prototype.indexOf = function (search, fromIndex) {
+    if (search === "\n\n") scanned += this.length;
+    return originalIndexOf.call(this, search, fromIndex);
+  };
+  let out;
+  try {
+    out = await new Response(responsesStreamFromAnthropic(streamOf(bytes, 1))).text();
+  } finally {
+    String.prototype.replace = originalReplace;
+    String.prototype.indexOf = originalIndexOf;
+  }
+  const events = parseResponsesSse(out);
+  const deltas = events.filter((entry) => entry.event === "response.output_text.delta");
+  assert.equal(deltas.map((entry) => entry.payload.delta).join(""), big);
+  assert.ok(
+    scanned < 20 * bytes.length,
+    `SSE scan touched ${scanned} characters for ${bytes.length} byte-per-chunk bytes (quadratic rescan?)`,
+  );
+});

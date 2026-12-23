@@ -50,27 +50,41 @@ export const READ_STATE_TOOL_DEF = Object.freeze({
 // ---------------------------------------------------------------------------
 
 const FILE_WRITE_TOOL_PATTERNS = Object.freeze([
-  /^(edit|write|multiedit|notebookedit|todowrite)$/i,
+  /^(edit|write|multiedit|notebookedit|todowrite|str_replace_based_edit_tool)$/i,
   /^(strreplace|str_replace_editor|apply_patch|patch|create_file|write_file|edit_file|delete_file|delete|move|rename)$/i,
 ]);
 
 const SHELL_TOOL_PATTERNS = Object.freeze([
-  /^(bash|shell|sh|zsh|fish|pwsh|powershell|cmd|terminal|local_shell|run_command|run_shell|execute|exec|code_execution)$/i,
+  /^(bash|shell|sh|zsh|fish|pwsh|powershell|cmd|terminal|local_shell|run_command|run_shell|execute|exec|code_execution|execute_command)$/i,
   /(^|_)(bash|shell|exec)(_|$)/i,
 ]);
+
+// CamelCase client names (RunCommand, ExecuteCommand, StrReplaceBasedEditTool)
+// are also tested in snake_case against the anchored exact-name patterns, so a
+// PascalCase tool is not a blind spot. The generic shell pattern above stays
+// raw-only: camelizing would turn BashTool/BashOutput into Bash_Tool/Bash_Output
+// and misclassify them as shells.
+function nameVariants(text) {
+  const snake = text.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  return snake === text ? [text] : [text, snake];
+}
 
 export function isShellTool(name) {
   // MCP clients expose every server tool as mcp__<server>__<tool>; classify
   // the bare tail so mcp__filesystem__write_file is not a blind spot.
   const text = mcpToolTail(String(name ?? "").trim());
   if (!text) return false;
-  return SHELL_TOOL_PATTERNS.some((pattern) => pattern.test(text));
+  if (SHELL_TOOL_PATTERNS[1].test(text)) return true;
+  return nameVariants(text).some((candidate) => SHELL_TOOL_PATTERNS[0].test(candidate));
 }
 
 export function isWriteTool(name) {
   const text = mcpToolTail(String(name ?? "").trim());
   if (!text) return false;
-  return FILE_WRITE_TOOL_PATTERNS.some((pattern) => pattern.test(text)) || isShellTool(text);
+  return (
+    nameVariants(text).some((candidate) => FILE_WRITE_TOOL_PATTERNS.some((pattern) => pattern.test(candidate))) ||
+    isShellTool(text)
+  );
 }
 
 /**

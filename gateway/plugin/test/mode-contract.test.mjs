@@ -15,9 +15,12 @@
 // the file:line each is defined at).
 import test from "node:test";
 import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
 
 import SwarmPlugin from "../index.mjs";
 import { MODE_ERROR_CODE } from "../pairs.mjs";
+import { loadPrompts } from "../../prompts.mjs";
 
 async function makePlugin(t, pairs) {
   const plugin = await SwarmPlugin(
@@ -103,6 +106,32 @@ test("contract: an unconfigured mode and a disabled mode refuse in every dialect
     const message = assertContract(refusal, dialect);
     assert.match(message, /Swarm 组合 b\+w 已停用（调用 id swarm\/b\+w）/, dialect);
     assert.match(message, /已配置的调用 id：无/, dialect);
+  }
+});
+
+test("contract: an engine setup failure (unreadable prompts) is a 400 that never echoes the host path", async (t) => {
+  const fakeDir = path.join(os.tmpdir(), "magpie-swarm-missing-prompts-fixture");
+  const plugin = await SwarmPlugin(
+    {
+      magpie: { log() {} },
+      modelsCatalog: false,
+      createEngine: () => {
+        loadPrompts({ dir: fakeDir });
+      },
+    },
+    { pairs: [{ id: "swarm", lead: "x/b", worker: "x/w" }] },
+  );
+  t.after(() => plugin.dispose());
+  const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
+  const refusals = await refuseInAllDialects(installed.fetch, "swarm/b+w");
+  for (const [dialect, refusal] of Object.entries(refusals)) {
+    assert.equal(refusal.status, 400, dialect);
+    const serialized = JSON.stringify(refusal.body);
+    assert.equal(serialized.includes(fakeDir), false, `${dialect}: host path leaked`);
+    assert.equal(serialized.includes(path.resolve(fakeDir)), false, `${dialect}: resolved host path leaked`);
+    assert.equal(serialized.includes("open '"), false, `${dialect}: raw fs error text leaked`);
+    assert.equal("details" in refusal.body.error, false, `${dialect}: details are never echoed to the client`);
+    assert.match(refusal.body.error.message, /swarm-coordinator\.md/, dialect);
   }
 });
 

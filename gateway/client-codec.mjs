@@ -21,6 +21,7 @@ import {
   responsesResponseBody,
   responsesStreamFromAnthropic,
 } from "./responses-codec.mjs";
+import { pumpSseBody } from "./sse-pump.mjs";
 
 export { DIALECT_RESPONSES, normalizeResponsesRequest };
 
@@ -411,8 +412,6 @@ export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
   const encoder = new TextEncoder();
   return new ReadableStream({
     async start(controller) {
-      const reader = source.getReader();
-      let buffer = "";
       let messageId = "chatcmpl-swarm";
       let model = "auto";
       let promptTokens = 0;
@@ -515,18 +514,9 @@ export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
         // OpenAI analogue — the deltas they frame still arrive.
       };
       try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let split;
-          while ((split = buffer.indexOf("\n\n")) >= 0) {
-            flush(buffer.slice(0, split));
-            buffer = buffer.slice(split + 2);
-          }
-        }
-        buffer += decoder.decode();
-        if (buffer.trim()) flush(buffer);
+        // Read to EOF (never stop at message_stop): the OpenAI stream always
+        // terminates with exactly one [DONE], emitted below / by emitDone.
+        await pumpSseBody(source, flush, () => false, undefined, { decoder, preferReader: true });
       } catch (err) {
         controller.error(err);
         return;

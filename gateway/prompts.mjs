@@ -47,10 +47,14 @@ export function loadPrompts(options = {}) {
     try {
       text = read(file);
     } catch (err) {
-      throw swarmError("prompt_unreadable", `cannot read ${file}: ${err?.message ?? err}`, { file });
+      // Only the file's basename and a stable reason code reach the message:
+      // Node fs errors embed the host's absolute path, which must never be
+      // echoed to clients (the full path stays in details.file for logs).
+      const reason = err?.code ?? err?.name ?? "read error";
+      throw swarmError("prompt_unreadable", `cannot read ${path.basename(file)}: ${reason}`, { file });
     }
     if (typeof text !== "string" || text.trim() === "") {
-      throw swarmError("prompt_empty", `prompt file is empty: ${file}`, { file });
+      throw swarmError("prompt_empty", `prompt file is empty: ${path.basename(file)}`, { file });
     }
     texts[role] = text;
     digests[role] = sha256Hex(text);

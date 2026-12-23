@@ -21,6 +21,7 @@
 //     suspended Worker, which the session bridge reports as "unknown").
 
 import { swarmError } from "../src/paths.mjs";
+import { elideOldToolResults } from "./context-budget.mjs";
 
 /** DEFAULT_POLICY from coordinator.ts:158-161 (commandMaxSeconds is unused in Stage 2). */
 export const DEFAULT_POLICY = Object.freeze({ maxWorkerSteps: 150, maxReworkRounds: 3, commandMaxSeconds: 600 });
@@ -337,6 +338,10 @@ export function createWorkerLoop(options = {}) {
 
   function pushResults(blocks) {
     messages.push({ role: "user", content: blocks });
+    // Bound the transcript (worker AND verifier share this loop): old large
+    // tool results are elided once the context crosses the high-water mark.
+    // Internal swarm_* results stay protected by name on this side.
+    messages = elideOldToolResults(messages, { protectSwarmNames: true }).messages;
   }
 
   /** Answer one gateway-internal tool call in-process (never emitted to the client). */

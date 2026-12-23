@@ -523,14 +523,33 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.30.1）
+## 测试（0.31.0）
 
 ```bash
 # 仓库根：引擎/工作流层
-node --test test/*.test.mjs                        # 304/304 pass
+node --test test/*.test.mjs
 # 本目录：插件层
-node --test test/*.test.mjs                        # 212/212 pass
+node --test test/*.test.mjs
 ```
+
+2026-12-24 0.31.0 后端优化（工具面别名、路径门补键与 win32 重叠检测、提示词装载错误
+脱敏、连续越界计数、上下文预算省略、SSE 泵共用、spawn 输入上限、citations 线性追加）
+本轮新增/扩展测试：
+
+- 插件层 `test/mode-contract.test.mjs`：新增 engine setup 失败（提示词不可读）的三方言
+  400 用例——status 400、响应体不含假目录/绝对路径/原始 fs 错误文本、无 `details`
+  字段、message 含 `swarm-coordinator.md`。
+- 引擎层 `test/gateway-properties.test.mjs`：上下文预算属性测试（输入不被改、配对保持、
+  字节记账精确、保护/最近窗口逐字保留、占位符显式、低于高水位返回原引用、幂等字节
+  稳定）与 `NAMES` 扩充；`test/gateway-tool-face-alias.test.mjs`：正负例别名分类；
+  `test/gateway-path-gate.test.mjs`：`PATH_KEYS` 逐字钉住、move/混合键提取与 win32
+  分支用例；`test/gateway-swarm.test.mjs`：越界整步拒绝/混合键/Read 不受影响/Bash
+  只警告/`apply_patch` 仍警告、连续越界与 verifier-fix 清零、依赖简报逐字断言、
+  coordinator 上下文预算、5 类 spawn 超限与 64 累计上限；
+  `test/gateway-verification-primitives.test.mjs`：提示词装载脱敏单测与 worker loop
+  大结果省略集成用例；`test/gateway-llm.test.mjs`：citations 顺序追加；
+  `test/gateway-responses-codec.test.mjs` / `test/gateway-client-dialect.test.mjs`：
+  逐字节投递、CRLF 跨 chunk 拆分与线性扫描 tripwire。
 
 2026-12-23 0.30.1 面板前端优化（深色/暗壁纸对比度与 P5 真实宿主卡面、provider 门禁
 前置与外来台账隐藏、反馈位置与冲突文案收敛、准入/清空/重复 id/字符串/429 边界、

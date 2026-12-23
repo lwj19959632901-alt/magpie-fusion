@@ -768,3 +768,93 @@ test("adaptResponse: Anthropic stop_reason max_tokens maps to OpenAI finish_reas
   assert.equal(responsesBody.status, "incomplete");
   assert.equal(responsesBody.incomplete_details.reason, "max_output_tokens");
 });
+
+// ---- shared SSE pump: byte-per-chunk delivery, CRLF and linear scanning ----
+
+function byteStream(bytes, chunkSize = 1) {
+  return new ReadableStream({
+    start(controller) {
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        controller.enqueue(bytes.slice(offset, offset + chunkSize));
+      }
+      controller.close();
+    },
+  });
+}
+
+function openAiChunkPayloads(out) {
+  return out
+    .split("\n\n")
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => line.slice("data: ".length));
+}
+
+test("openAiStreamFromAnthropic reassembles frames delivered byte by byte", async () => {
+  const frames = [
+    { type: "message_start", message: { id: "msg_bb", model: "auto", usage: { input_tokens: 2 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "逐字节" } },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+    { type: "message_stop" },
+  ];
+  const bytes = new TextEncoder().encode(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join(""));
+  const out = await new Response(openAiStreamFromAnthropic(byteStream(bytes, 1))).text();
+  const payloads = openAiChunkPayloads(out);
+  assert.equal(payloads[payloads.length - 1], "[DONE]");
+  const chunks = payloads.slice(0, -1).map((line) => JSON.parse(line));
+  assert.equal(chunks.map((chunk) => chunk.choices?.[0]?.delta?.content ?? "").join(""), "逐字节");
+});
+
+test("openAiStreamFromAnthropic normalizes CRLF frames, including a CR/LF split across chunks", async () => {
+  const frames = [
+    { type: "message_start", message: { id: "msg_crlf", model: "auto", usage: { input_tokens: 2 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "crlf ok" } },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+    { type: "message_stop" },
+  ];
+  const bytes = new TextEncoder().encode(frames.map((f) => `data: ${JSON.stringify(f)}\r\n\r\n`).join(""));
+  const out = await new Response(openAiStreamFromAnthropic(byteStream(bytes, 7))).text();
+  const payloads = openAiChunkPayloads(out);
+  assert.equal(payloads[payloads.length - 1], "[DONE]");
+  const chunks = payloads.slice(0, -1).map((line) => JSON.parse(line));
+  assert.equal(chunks.map((chunk) => chunk.choices?.[0]?.delta?.content ?? "").join(""), "crlf ok");
+});
+
+test("openAiStreamFromAnthropic scans a large frame linearly, not the whole buffer per chunk", async () => {
+  const big = "w".repeat(30_000);
+  const frames = [
+    { type: "message_start", message: { id: "msg_perf", model: "auto", usage: { input_tokens: 1 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: big } },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+    { type: "message_stop" },
+  ];
+  const bytes = new TextEncoder().encode(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join(""));
+  const originalReplace = String.prototype.replace;
+  const originalIndexOf = String.prototype.indexOf;
+  let scanned = 0;
+  String.prototype.replace = function (pattern, ...rest) {
+    if (pattern instanceof RegExp && pattern.source === "\\r\\n" && pattern.flags === "g") scanned += this.length;
+    return originalReplace.call(this, pattern, ...rest);
+  };
+  String.prototype.indexOf = function (search, fromIndex) {
+    if (search === "\n\n") scanned += this.length;
+    return originalIndexOf.call(this, search, fromIndex);
+  };
+  let out;
+  try {
+    out = await new Response(openAiStreamFromAnthropic(byteStream(bytes, 1))).text();
+  } finally {
+    String.prototype.replace = originalReplace;
+    String.prototype.indexOf = originalIndexOf;
+  }
+  const payloads = openAiChunkPayloads(out);
+  assert.equal(payloads[payloads.length - 1], "[DONE]");
+  const chunks = payloads.slice(0, -1).map((line) => JSON.parse(line));
+  assert.equal(chunks.map((chunk) => chunk.choices?.[0]?.delta?.content ?? "").join(""), big);
+  assert.ok(
+    scanned < 20 * bytes.length,
+    `SSE scan touched ${scanned} characters for ${bytes.length} byte-per-chunk bytes (quadratic rescan?)`,
+  );
+});

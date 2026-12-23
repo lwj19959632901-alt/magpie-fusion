@@ -579,6 +579,41 @@ test("stream: thinking and signature deltas rebuild the block and never fire onT
   assert.equal(result.degraded, false);
 });
 
+test("stream: citations_delta appends in order and keeps a start-frame citations array", async () => {
+  const body = [
+    frame("message_start", { type: "message_start", message: { id: "msg_c", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", {
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "text", text: "", citations: [{ type: "char_location", cited_text: "seed" }] },
+    }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "citations_delta", citation: { type: "char_location", cited_text: "one" } } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "citations_delta", citation: { type: "char_location", cited_text: "two" } } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "citations_delta", citation: { type: "char_location", cited_text: "three" } } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 4 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  const result = await callMessages({ route: ROUTE, messages: MESSAGES, stream: true, fetchImpl: sseFetch(body) });
+  assert.deepEqual(
+    result.content[0].citations.map((citation) => citation.cited_text),
+    ["seed", "one", "two", "three"],
+  );
+
+  // Without a start-frame citations array, deltas build one in order.
+  const body2 = [
+    frame("message_start", { type: "message_start", message: { id: "msg_c2", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "citations_delta", citation: { cited_text: "a" } } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "citations_delta", citation: { cited_text: "b" } } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  const result2 = await callMessages({ route: ROUTE, messages: MESSAGES, stream: true, fetchImpl: sseFetch(body2) });
+  assert.deepEqual(result2.content[0].citations, [{ cited_text: "a" }, { cited_text: "b" }]);
+});
+
 test("stream: message_delta usage overrides the message_start placeholder and keeps extension fields (§9.4)", async () => {
   const body = [
     frame("message_start", {

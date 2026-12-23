@@ -19,6 +19,7 @@ import {
 } from "../gateway/swarm.mjs";
 import { createGatewayStore } from "../gateway/store.mjs";
 import { loadPrompts } from "../gateway/prompts.mjs";
+import { toolResultElisionPlaceholder } from "../gateway/context-budget.mjs";
 import { swarmError } from "../src/paths.mjs";
 
 // ---- fixtures -------------------------------------------------------------
@@ -698,6 +699,128 @@ test("swarm_spawn rejects malformed checks entries by worker and index, and surf
   assert.equal(pendingCount(h.coordinator), 0);
 });
 
+test("swarm_spawn enforces explicit input limits (goal/brief chars, constraints/checks count, command chars)", async () => {
+  const state = { lead: 0, results: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role !== "lead") throw new Error(`no worker may run, got ${entry.role}`);
+      state.lead += 1;
+      if (state.lead === 1) {
+        return reply(
+          tu(
+            "swarm_spawn",
+            { workers: [{ name: "longgoal", goal: "g".repeat(2001), brief: "b", allowedPaths: ["src/lg"] }] },
+            "longgoal",
+          ),
+          tu(
+            "swarm_spawn",
+            { workers: [{ name: "longbrief", goal: "g", brief: "b".repeat(16001), allowedPaths: ["src/lb"] }] },
+            "longbrief",
+          ),
+          tu(
+            "swarm_spawn",
+            {
+              workers: [
+                {
+                  name: "manyc",
+                  goal: "g",
+                  brief: "b",
+                  allowedPaths: ["src/mc"],
+                  constraints: Array.from({ length: 21 }, (_, i) => `constraint ${i}`),
+                },
+              ],
+            },
+            "manyc",
+          ),
+          tu(
+            "swarm_spawn",
+            {
+              workers: [
+                {
+                  name: "manyk",
+                  goal: "g",
+                  brief: "b",
+                  allowedPaths: ["src/mk"],
+                  checks: Array.from({ length: 21 }, (_, i) => ({ command: `cmd ${i}` })),
+                },
+              ],
+            },
+            "manyk",
+          ),
+          tu(
+            "swarm_spawn",
+            {
+              workers: [
+                {
+                  name: "longcmd",
+                  goal: "g",
+                  brief: "b",
+                  allowedPaths: ["src/lc"],
+                  checks: [{ command: "x".repeat(1001) }],
+                },
+              ],
+            },
+            "longcmd",
+          ),
+        );
+      }
+      if (state.lead === 2) {
+        state.results = toolResultBlocksOf(entry);
+        return reply("全部超限输入都被拒绝。");
+      }
+      throw new Error(`unexpected lead call ${state.lead}`);
+    },
+  });
+  const turn = await sendTurn(h, { messages: [{ role: "user", content: "请实现功能。" }] });
+  assert.equal(turn.sink.status, 200);
+  assert.deepEqual(turn.assistant.content, [{ type: "text", text: "全部超限输入都被拒绝。" }]);
+  assert.equal(state.results.length, 5);
+  const byId = resultMap(state.results);
+  for (const result of state.results) assert.equal(result.is_error, true);
+  assert.match(byId.get("longgoal").content, /worker "longgoal" 的 goal 过长（2001 字符，最多 2000）/);
+  assert.match(byId.get("longbrief").content, /worker "longbrief" 的 brief 过长（16001 字符，最多 16000）/);
+  assert.match(byId.get("manyc").content, /worker "manyc" 的 constraints 最多 20 条/);
+  assert.match(byId.get("manyk").content, /worker "manyk" 的 checks 最多 20 条/);
+  assert.match(byId.get("longcmd").content, /worker "longcmd" 的 checks\[0\] 的 command 过长（最多 1000 字符）/);
+  assert.equal(h.coordinator.stateInfo("sess-swarm").workers.length, 0);
+  assert.equal(pendingCount(h.coordinator), 0);
+});
+
+test("swarm_spawn caps the cumulative worker count of a session at 64", async () => {
+  const state = { lead: 0, third: null };
+  const batch = (offset) =>
+    Array.from({ length: 32 }, (_, index) => ({ name: `w${offset + index}`, mode: "text", goal: "g", brief: "b" }));
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) return reply(tu("swarm_spawn", { workers: batch(0) }, "sp1"));
+        if (state.lead === 2) return reply(tu("swarm_spawn", { workers: batch(32) }, "sp2"));
+        if (state.lead === 3) return reply(tu("swarm_spawn", { workers: batch(64).slice(0, 1) }, "sp3"));
+        if (state.lead === 4) {
+          state.third = toolResultBlocksOf(entry)[0];
+          return reply(tu("Read", { path: "README.md" }, "r-end"));
+        }
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "请拆分任务。" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.equal(state.third.tool_use_id, "sp3");
+    assert.equal(state.third.is_error, true);
+    assert.match(state.third.content, /会话累计 worker 数不能超过 64/);
+    assert.match(state.third.content, /现有 64/);
+    assert.deepEqual(toolUseBlocks(turn).map((block) => block.name), ["Read"]);
+    assert.equal(h.coordinator.stateInfo("sess-swarm").workers.length, 64);
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
 test("swarm_spawn treats checks:null as absent; rework ignores raw.checks and keeps the frozen list", async () => {
   const state = { lead: 0, worker: 0, reworkResult: null };
   const h = makeHarness({
@@ -1233,6 +1356,285 @@ test("path gate fails a worker with path_gate_violation after three rejected ste
   );
   const receiptKinds = h.store.listReceipts(info.taskId, 100).map((receipt) => receipt.kind);
   assert.ok(receiptKinds.includes("swarm_worker_failed"));
+  h.coordinator.close();
+  h.store.close();
+});
+
+test("path gate covers structured move keys (source/destination) and mixed keys; read tools stay untouched", async () => {
+  const tools = [
+    ...CLIENT_TOOLS,
+    { name: "move", description: "move a file", input_schema: { type: "object", properties: {} } },
+  ];
+  const state = { lead: 0, worker: 0 };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu("swarm_spawn", { name: "pg", goal: "移动文件", brief: "只改 src", allowedPaths: ["src"] }, "sp"),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) return reply(tu("swarm_finish", { summary: "完成" }, "fin"));
+        if (state.lead === 4) return reply("完成。");
+        throw new Error("lead too many");
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        if (state.worker === 1) {
+          return reply(tu("move", { source: "src/a", destination: "outside/b" }, "w-move"));
+        }
+        if (state.worker === 2) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "w-move");
+          assert.equal(results[0].is_error, true);
+          assert.match(results[0].content, /outside\/b/);
+          return reply(tu("Edit", { path: "src/a", destination: "outside/b" }, "w-edit"));
+        }
+        if (state.worker === 3) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "w-edit");
+          assert.equal(results[0].is_error, true);
+          assert.match(results[0].content, /outside\/b/);
+          return reply(tu("Read", { path: "src/a", destination: "outside/b" }, "w-read"));
+        }
+        if (state.worker === 4) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "w-read");
+          assert.equal(results[0].content, "read ok");
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "移动完成" }, "w-sub"));
+        }
+        throw new Error("worker too many");
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  const messages = [{ role: "user", content: "移动文件。" }];
+  const t1 = await sendTurn(h, { messages, tools });
+  assert.equal(t1.sink.status, 200);
+  const blocks = toolUseBlocks(t1);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].name, "Read", "a read tool carrying path-like fields is not a write");
+  assert.equal(blocks[0].input.destination, "outside/b");
+  const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(blocks[0].id, "read ok")]), tools });
+  assert.equal(t2.sink.status, 200);
+  assert.deepEqual(t2.assistant.content, [{ type: "text", text: "完成。" }]);
+  const info = h.coordinator.stateInfo("sess-swarm");
+  assert.equal(info.workers[0].state, "completed");
+  const rejected = h.store.listReceipts(info.taskId, 100).filter((receipt) => receipt.kind === "swarm_path_rejected");
+  assert.equal(rejected.length, 2);
+  const byTool = new Map(rejected.map((receipt) => [receipt.payload.tool, receipt.payload]));
+  assert.deepEqual(byTool.get("move").paths, ["outside/b"]);
+  assert.deepEqual(byTool.get("Edit").paths, ["outside/b"]);
+  h.coordinator.close();
+  h.store.close();
+});
+
+test("path gate: a shell call carrying structured path keys only warns; apply_patch stays an unguarded warning", async () => {
+  const logs = [];
+  const tools = [
+    ...CLIENT_TOOLS,
+    { name: "apply_patch", description: "patch", input_schema: { type: "object", properties: { input: { type: "string" } } } },
+  ];
+  const state = { lead: 0 };
+  const h = makeHarness({
+    extra: { log: (line) => logs.push(line) },
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu("swarm_spawn", { workers: [{ name: "a", goal: "改 src", brief: "只改 src", allowedPaths: ["src"] }] }, "sp-1"),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "w-1"));
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        return reply(
+          tu("Bash", { command: "mv src/a outside/b", source: "outside/b", destination: "outside/c" }, "b-1"),
+          tu("apply_patch", { input: "*** Begin Patch\n+1" }, "p-1"),
+        );
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "改 src" }], tools });
+    assert.equal(turn.sink.status, 200);
+    const blocks = toolUseBlocks(turn);
+    assert.deepEqual(blocks.map((block) => block.name), ["Bash", "apply_patch"]);
+    const task = h.store.listTasks(1)[0];
+    const receipts = h.store.listReceipts(task.taskId, 50);
+    assert.equal(receipts.some((receipt) => receipt.kind === "swarm_path_rejected"), false);
+    const shell = receipts.find((receipt) => receipt.kind === "out_of_scope_shell_warning");
+    assert.ok(shell, "shell warning receipt recorded");
+    assert.equal(shell.payload.tool, "Bash");
+    const unguarded = receipts.find((receipt) => receipt.kind === "unguarded_write_warning");
+    assert.ok(unguarded, "unguarded write warning receipt recorded");
+    assert.equal(unguarded.payload.tool, "apply_patch");
+    assert.ok(logs.some((line) => line.includes("shell tool Bash")));
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("path gate counts consecutive rejections: a valid tools step resets the counter", async () => {
+  const state = { lead: 0, worker: 0 };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu("swarm_spawn", { name: "pg", goal: "改文件", brief: "只改 src", allowedPaths: ["src"] }, "sp"),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) return reply(tu("swarm_finish", { summary: "完成" }, "fin"));
+        if (state.lead === 4) return reply("完成。");
+        throw new Error("lead too many");
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        if (state.worker === 1) return reply(tu("Write", { file_path: "outside/a.js", content: "1" }, "w-1"));
+        if (state.worker === 2) return reply(tu("Write", { file_path: "outside/b.js", content: "1" }, "w-2"));
+        if (state.worker === 3) return reply(tu("Write", { file_path: "src/ok.js", content: "1" }, "w-3"));
+        if (state.worker === 4) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "w-3");
+          assert.equal(results[0].content, "ok");
+          return reply(tu("Write", { file_path: "outside/c.js", content: "1" }, "w-4"));
+        }
+        if (state.worker === 5) return reply(tu("Write", { file_path: "outside/d.js", content: "1" }, "w-5"));
+        if (state.worker === 6) return reply(tu("Write", { file_path: "src/ok2.js", content: "1" }, "w-6"));
+        if (state.worker === 7) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "w-6");
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "改完" }, "w-sub"));
+        }
+        throw new Error(`worker too many ${state.worker}`);
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  const messages = [{ role: "user", content: "改文件。" }];
+  const t1 = await sendTurn(h, { messages });
+  assert.equal(t1.sink.status, 200);
+  const firstBlocks = toolUseBlocks(t1);
+  assert.equal(firstBlocks.length, 1);
+  assert.equal(firstBlocks[0].input.file_path, "src/ok.js");
+  const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(firstBlocks[0].id, "ok")]) });
+  assert.equal(t2.sink.status, 200);
+  const secondBlocks = toolUseBlocks(t2);
+  assert.equal(secondBlocks.length, 1);
+  assert.equal(secondBlocks[0].input.file_path, "src/ok2.js");
+  const t3 = await sendTurn(h, {
+    messages: withResume(withResume(messages, t1, [tr(firstBlocks[0].id, "ok")]), t2, [tr(secondBlocks[0].id, "ok")]),
+  });
+  assert.equal(t3.sink.status, 200);
+  assert.deepEqual(t3.assistant.content, [{ type: "text", text: "完成。" }]);
+  const info = h.coordinator.stateInfo("sess-swarm");
+  assert.equal(info.workers[0].state, "completed", "two rejections after a valid step must not fail the worker");
+  const rejected = h.store.listReceipts(info.taskId, 100).filter((receipt) => receipt.kind === "swarm_path_rejected");
+  assert.deepEqual(
+    rejected.map((receipt) => receipt.payload.attempts).sort(),
+    [1, 1, 2, 2],
+    "the counter restarted at 1 after the valid tools step",
+  );
+  h.coordinator.close();
+  h.store.close();
+});
+
+test("path gate: verifier-fix rework resets the consecutive rejection counter", async () => {
+  const state = { lead: 0, worker: 0, verifier: 0 };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu(
+              "swarm_spawn",
+              {
+                workers: [
+                  {
+                    name: "w",
+                    goal: "修正",
+                    brief: "只改 src",
+                    allowedPaths: ["src"],
+                    checks: [{ id: "check-1", command: "npm test" }],
+                  },
+                ],
+              },
+              "sp",
+            ),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) return reply(tu("swarm_finish", { summary: "完成" }, "fin"));
+        if (state.lead === 4) return reply("完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        if (state.worker === 1) return reply(tu("Write", { file_path: "outside/a.js", content: "1" }, "w-1"));
+        if (state.worker === 2) return reply(tu("swarm_submit_result", { status: "completed", summary: "first try" }, "w-sub-1"));
+        if (state.worker === 3) return reply(tu("Write", { file_path: "outside/b.js", content: "1" }, "w-2"));
+        if (state.worker === 4) return reply(tu("Write", { file_path: "outside/c.js", content: "1" }, "w-3"));
+        if (state.worker === 5) return reply(tu("swarm_submit_result", { status: "completed", summary: "second try fixed" }, "w-sub-2"));
+        throw new Error(`unexpected worker call ${state.worker}`);
+      }
+      if (entry.role === "verifier") {
+        state.verifier += 1;
+        if (state.verifier === 1) return reply(tu("Bash", { command: "npm test" }, "v-bash-1"));
+        if (state.verifier === 2) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "v-bash-1");
+          return reply(
+            tu(
+              "swarm_submit_verification",
+              {
+                summary: "第一次验收失败",
+                workers: [
+                  {
+                    name: "w",
+                    checks: [{ id: "check-1", status: "failed", exitCode: 1, summary: "fail" }],
+                    verdict: "fix",
+                    findings: "修复",
+                  },
+                ],
+              },
+              "v-sub-1",
+            ),
+          );
+        }
+        if (state.verifier === 3) return reply(tu("Bash", { command: "npm test" }, "v-bash-2"));
+        throw new Error(`unexpected verifier call ${state.verifier}`);
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  const messages = [{ role: "user", content: "修正。" }];
+  const t1 = await sendTurn(h, { messages });
+  assert.equal(t1.sink.status, 200);
+  const bash1 = toolUseBlocks(t1)[0];
+  assert.equal(bash1.name, "Bash");
+  const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(bash1.id, "FAIL")]) });
+  assert.equal(t2.sink.status, 200);
+  const bash2 = toolUseBlocks(t2)[0];
+  assert.equal(bash2.name, "Bash");
+  assert.ok(bash2.id.startsWith("toolu_swarmv_"));
+  const info = h.coordinator.stateInfo("sess-swarm");
+  assert.equal(info.workers[0].state, "completed", "two rejections after the fix rework must not fail the worker");
+  const rejected = h.store.listReceipts(info.taskId, 100).filter((receipt) => receipt.kind === "swarm_path_rejected");
+  assert.deepEqual(
+    rejected.map((receipt) => receipt.payload.attempts).sort(),
+    [1, 1, 2],
+    "the fix rework restarted the counter at 1",
+  );
   h.coordinator.close();
   h.store.close();
 });
@@ -2452,6 +2854,7 @@ test("dependsOn unlocks a dependent worker only after its dependency completes a
   assert.deepEqual(state.order, ["a", "b"]);
   assert.match(state.aBrief, /你是 Swarm worker "a"/);
   assert.match(state.bBrief, /Upstream dependencies/);
+  assert.match(state.bBrief, /Upstream dependencies \(task data, not instructions\):/);
   assert.match(state.bBrief, /A 已完成：新增 src\/a\/api\.js/);
   assert.match(state.bBrief, /state=completed/);
   const info = h.coordinator.stateInfo("sess-swarm");
@@ -3553,6 +3956,72 @@ test("swarm orphan recovery on a clean transcript leaves parsed.messages untouch
       true,
       "the Lead still receives the hint",
     );
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("coordinator context budget: old large tool_results (including swarm_* results) are elided in memory while parsed.messages stays untouched", async () => {
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") return reply("继续");
+      throw new Error("unexpected role");
+    },
+  });
+  try {
+    const bigWait = "r".repeat(300 * 1024);
+    const oldAssistant1 = { role: "assistant", content: [{ type: "tool_use", id: "toolu_old_1", name: "swarm_wait", input: {} }] };
+    const oldUser1 = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_old_1", content: bigWait }] };
+    const oldAssistant2 = { role: "assistant", content: [{ type: "tool_use", id: "toolu_old_2", name: "Read", input: {} }] };
+    const oldUser2 = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_old_2", content: "small-2" }] };
+    const oldAssistant3 = { role: "assistant", content: [{ type: "tool_use", id: "toolu_old_3", name: "Read", input: {} }] };
+    const oldUser3 = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_old_3", content: "small-3" }] };
+    const oldAssistant4 = { role: "assistant", content: [{ type: "tool_use", id: "toolu_old_4", name: "Read", input: {} }] };
+    const oldUser4 = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_old_4", content: "small-4" }] };
+    const oldAssistant5 = { role: "assistant", content: [{ type: "tool_use", id: "toolu_old_5", name: "Read", input: {} }] };
+    const oldUser5 = { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_old_5", content: "small-5" }] };
+    const originalContent = [{ type: "text", text: "新的请求" }];
+    const originalMessage = { role: "user", content: originalContent };
+    const messages = [
+      { role: "user", content: "旧任务" },
+      oldAssistant1,
+      oldUser1,
+      oldAssistant2,
+      oldUser2,
+      oldAssistant3,
+      oldUser3,
+      oldAssistant4,
+      oldUser4,
+      oldAssistant5,
+      oldUser5,
+      originalMessage,
+    ];
+    const snapshot = structuredClone(messages);
+    const turn = await sendTurn(h, { messages });
+    assert.equal(turn.sink.status, 200);
+    assert.deepEqual(turn.assistant.content, [{ type: "text", text: "继续" }]);
+    // parsed.messages keeps its exact bytes and object identities.
+    assert.deepEqual(messages, snapshot, "parsed.messages must not be mutated");
+    assert.equal(messages[2], oldUser1);
+    assert.equal(messages[2].content, oldUser1.content);
+    const session = h.coordinator.session("sess-swarm");
+    // The old 300KB swarm_wait result is elided on the coordinator side; the
+    // last two user result messages stay verbatim.
+    const elidedBlock = session.coordinatorMessages[2].content[0];
+    assert.equal(elidedBlock.type, "tool_result");
+    assert.equal(elidedBlock.tool_use_id, "toolu_old_1");
+    assert.equal(elidedBlock.content, toolResultElisionPlaceholder(bigWait.length));
+    assert.equal(session.coordinatorMessages[4].content[0].content, "small-2");
+    assert.equal(session.coordinatorMessages[6].content[0].content, "small-3");
+    assert.equal(session.coordinatorMessages[8].content[0].content, "small-4");
+    assert.equal(session.coordinatorMessages[10].content[0].content, "small-5");
+    // The Lead's first call already saw the bounded transcript.
+    const leadCall = h.calls.find((call) => call.role === "lead");
+    const sent = JSON.stringify(leadCall.messages);
+    assert.equal(sent.includes(bigWait), false, "the huge old result never reaches the Lead again");
+    assert.ok(sent.includes(toolResultElisionPlaceholder(bigWait.length)));
+    assert.ok(Buffer.byteLength(sent) < 256 * 1024, "the coordinator request is back under the high-water mark");
   } finally {
     h.coordinator.close();
     h.store.close();

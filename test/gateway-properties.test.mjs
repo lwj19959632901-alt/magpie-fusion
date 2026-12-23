@@ -11,7 +11,7 @@
 //   - exploration trace budget/ordering (0.24.0)
 //   - writer tool face exclusivity (Lead never sees writes, 0.25.0 MCP alias)
 //   - codec stop_reason mapping (0.25.0 truncation passthrough)
-//   - context elision never drops or rewrites recent/protected evidence
+//   - context elision bounds the transcript without dropping or rewriting recent/protected evidence
 //   - event reducer guards (seq continuity, idempotency, terminal rejection)
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -36,6 +36,7 @@ import {
 } from "../gateway/tool-face.mjs";
 import { verifierToolsFor } from "../gateway/swarm.mjs";
 import { normalizeWorkerReport, normalizeVerificationReport } from "../gateway/worker.mjs";
+import { elideOldToolResults, toolResultElisionPlaceholder } from "../gateway/context-budget.mjs";
 import { openAiCompletionBody } from "../gateway/client-codec.mjs";
 import { responsesResponseBody } from "../gateway/responses-codec.mjs";
 import { reduce, GATEWAY_SCHEMA_VERSION, APPLIED_EVENT_IDS_LIMIT } from "../gateway/store.mjs";
@@ -231,7 +232,22 @@ test("property: isWriteTool/isShellTool classify MCP aliases by their bare tail"
 
 test("property: the Lead face never contains a write/shell/internal tool, whatever the ceiling", () => {
   const r = rng(12);
-  const NAMES = ["Read", "Grep", "Glob", "Write", "Edit", "Bash", "mcp__fs__write_file", "mcp__s__bash", "swarm_submit_result", "WebFetch"];
+  const NAMES = [
+    "Read",
+    "Grep",
+    "Glob",
+    "Write",
+    "Edit",
+    "Bash",
+    "mcp__fs__write_file",
+    "mcp__s__bash",
+    "swarm_submit_result",
+    "WebFetch",
+    "str_replace_based_edit_tool",
+    "execute_command",
+    "RunCommand",
+    "ExecuteCommand",
+  ];
   for (let i = 0; i < 300; i += 1) {
     const clientTools = NAMES.filter(() => r() < 0.7).map((name) => ({ name, description: name, input_schema: { type: "object" } }));
     const ceiling = r() < 0.5 ? null : NAMES.filter(() => r() < 0.5);
@@ -378,5 +394,115 @@ test("property: normalizeWorkflowOptions is idempotent, drops unknown keys and c
         assert.ok(value.length > 0 && !value.startsWith("swarm/"), `${key}=${value}`);
       }
     }
+  }
+});
+
+// ---- context budget -------------------------------------------------------
+
+test("property: elideOldToolResults bounds the transcript without dropping or rewriting recent/protected evidence", () => {
+  const r = rng(21);
+  for (let i = 0; i < 60; i += 1) {
+    const steps = int(r, 1, 6);
+    const messages = [{ role: "user", content: "brief" }];
+    const entries = [];
+    for (let step = 0; step < steps; step += 1) {
+      const blockCount = int(r, 1, 5);
+      const toolUses = [];
+      const toolResults = [];
+      for (let b = 0; b < blockCount; b += 1) {
+        const id = `toolu_${step}_${b}`;
+        const name = pick(r, ["Read", "Bash", "swarm_read_state", "swarm_wait", "apply_patch"]);
+        const isError = r() < 0.2;
+        const size = pick(r, [0, 12, 600, 1500, 4000, 9000]);
+        const content = isError ? `error-${step}-${b}` : "x".repeat(size);
+        toolUses.push({ type: "tool_use", id, name, input: {} });
+        toolResults.push({ type: "tool_result", tool_use_id: id, ...(isError ? { is_error: true } : {}), content });
+        entries.push({ id, name, isError, content, ordinal: entries.length });
+      }
+      messages.push({ role: "assistant", content: toolUses });
+      messages.push({ role: "user", content: toolResults });
+    }
+    const snapshot = structuredClone(messages);
+    const highWaterBytes = int(r, 1500, 16000);
+    const options = {
+      highWaterBytes,
+      lowWaterBytes: Math.floor(highWaterBytes / 2),
+      keepRecent: 4,
+      keepRecentMessages: 2,
+      minElideBytes: 1024,
+      protectSwarmNames: r() < 0.5,
+    };
+    const beforeBytes = Buffer.byteLength(JSON.stringify(messages));
+    const result = elideOldToolResults(messages, options);
+    assert.deepEqual(messages, snapshot, "the input transcript is never mutated");
+    if (beforeBytes <= highWaterBytes) {
+      assert.equal(result.messages, messages, "under the high-water mark the original array reference is returned");
+      assert.equal(result.elided, 0);
+      assert.equal(result.freedBytes, 0);
+      continue;
+    }
+    if (result.elided === 0) {
+      assert.equal(result.messages, messages, "no elision returns the original array reference");
+      assert.equal(result.freedBytes, 0);
+      continue;
+    }
+    assert.notEqual(result.messages, messages, "elision returns a new array");
+    // Pairing: every tool_use keeps exactly one tool_result, in order.
+    const outIds = result.messages.flatMap((message) =>
+      Array.isArray(message.content)
+        ? message.content.filter((block) => block?.type === "tool_result").map((block) => block.tool_use_id)
+        : [],
+    );
+    assert.deepEqual(outIds, entries.map((entry) => entry.id), "tool_use/tool_result pairing is preserved");
+    // Byte accounting: the serialized transcript shrinks by exactly freedBytes.
+    const afterBytes = Buffer.byteLength(JSON.stringify(result.messages));
+    assert.equal(afterBytes, beforeBytes - result.freedBytes, "JSON-encoded byte accounting is exact");
+    assert.ok(afterBytes < beforeBytes, "elision always shrinks the transcript");
+    // Protected evidence is untouched: errors, swarm_* names (when protected),
+    // the last 2 user result messages (a whole batch) and the last 4 results.
+    const userResultMessages = [];
+    result.messages.forEach((message, messageIndex) => {
+      if (
+        message?.role === "user" &&
+        Array.isArray(message.content) &&
+        message.content.some((block) => block?.type === "tool_result")
+      ) {
+        userResultMessages.push(messageIndex);
+      }
+    });
+    const protectedMessageIndexes = new Set(userResultMessages.slice(-2));
+    const keptOrdinals = new Set(entries.slice(-4).map((entry) => entry.ordinal));
+    let cursor = 0;
+    let elidedBlocks = 0;
+    result.messages.forEach((message, messageIndex) => {
+      if (!Array.isArray(message.content)) return;
+      for (const block of message.content) {
+        if (block?.type !== "tool_result") continue;
+        const entry = entries[cursor];
+        cursor += 1;
+        const mustKeep =
+          entry.isError ||
+          (options.protectSwarmNames && entry.name.startsWith("swarm_")) ||
+          protectedMessageIndexes.has(messageIndex) ||
+          keptOrdinals.has(entry.ordinal);
+        if (mustKeep) {
+          assert.equal(block.content, entry.content, `${entry.id} protected evidence must stay verbatim`);
+        } else if (block.content !== entry.content) {
+          elidedBlocks += 1;
+          assert.equal(
+            block.content,
+            toolResultElisionPlaceholder(entry.content.length),
+            "elided content is the explicit, count-only placeholder",
+          );
+        }
+      }
+    });
+    assert.equal(elidedBlocks, result.elided, "the reported elided count matches the rewritten blocks");
+    // Byte-stable and idempotent: the same transcript elides to the same bytes
+    // and a second pass is a no-op returning the same array reference.
+    const again = elideOldToolResults(result.messages, options);
+    assert.equal(again.elided, 0);
+    assert.equal(again.freedBytes, 0);
+    assert.equal(again.messages, result.messages, "elision is idempotent and byte-stable");
   }
 });
