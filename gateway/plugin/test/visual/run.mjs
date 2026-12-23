@@ -76,6 +76,7 @@ const FIXTURES = {
   "s-nocatalog": { pairs: M1_PAIRS, noCatalog: true, drive: "typer-bad", ditto: [] },
   "s-draft": { pairs: M1_PAIRS, drive: "apply-fail", setError: { message: "rate limited: at most once a second (429)" }, ditto: ["swarm"] },
   "s-saved": { pairs: M1_PAIRS, drive: "apply-swarm", ditto: ["swarm"] },
+  "s-multi": { pairs: [SWARM_PAIR, { id: "swarm", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }], ditto: [] },
   "s-receipts": {
     pairs: M1_PAIRS,
     ditto: [],
@@ -589,7 +590,7 @@ async function main() {
       shots.push({ fixture: "m2", width, theme });
     }
   }
-  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts"]) {
+  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts", "s-multi"]) {
     for (const theme of ["light", "dark"]) shots.push({ fixture, width: 480, theme });
   }
   shots.push({ fixture: "m1", width: 480, theme: "light", gray: true, name: "m1-480-light-gray" });

@@ -230,6 +230,111 @@
     head: "待应用",
     text: "点列头「应用」保存这一列。保存会重载插件，正在运行的请求会完成；模型列表会自动更新，下一条请求生效。",
   };
+  var combos = [];
+  var selIdx = 0;
+  var combosEl = null;
+
+  // ---- combos (0.29.0): options.pairs may hold several swarm combos ----
+  /** Every swarm-workflow row in a raw options.pairs list, in order. */
+  function swarmRows(pairs) {
+    var out = [];
+    for (var i = 0; i < pairs.length; i += 1) {
+      if (workflowOf(pairs[i]) === "swarm") out.push(pairs[i]);
+    }
+    return out;
+  }
+  /** Load the selected combo (or an empty slot when selIdx is the pending
+   *  new combo) into the single editor column. */
+  function loadSel(mode) {
+    var row = selIdx < combos.length ? combos[selIdx] : null;
+    saved[mode] = slotFromPair(row, mode);
+    loaded[mode] = row || null;
+    draft[mode] = clone(saved[mode]);
+    notes[mode] = null;
+    phase[mode] = "";
+    copied[mode] = false;
+  }
+  function pickCombo(idx) {
+    var mode = MODES[0].id;
+    if (lock || anySaving()) return;
+    if (!(idx >= 0 && idx <= combos.length)) return;
+    disarm();
+    if (idx === selIdx) return;
+    if (dirtyCol(mode)) {
+      statusLine("当前组合有未应用的改动：先点「应用」或「还原」，再切换组合。");
+      return;
+    }
+    selIdx = idx;
+    loadSel(mode);
+    paint();
+  }
+  function addCombo() {
+    var mode = MODES[0].id;
+    if (lock || anySaving()) return;
+    disarm();
+    if (dirtyCol(mode)) {
+      statusLine("当前组合有未应用的改动：先点「应用」或「还原」，再新建组合。");
+      return;
+    }
+    if (selIdx === combos.length) return; // already on the pending new combo
+    selIdx = combos.length;
+    loadSel(mode);
+    paint();
+  }
+  /** The combo strip above the ledger: one chip per saved combo (derived call
+   *  id as label, selected = on) plus the pending new combo and ＋ 新建组合. */
+  function paintCombos() {
+    if (!combosEl) return;
+    if (lock) {
+      combosEl.hidden = true;
+      return;
+    }
+    combosEl.hidden = false;
+    var mode = MODES[0].id;
+    var d = draft[mode];
+    var newLabel = comboOf(d.lead, effWorker(d)) || "新组合";
+    var sig = selIdx + "|" + newLabel + "|";
+    for (var i = 0; i < combos.length; i += 1) {
+      var p = combos[i];
+      sig += (p.lead || "") + "|" + (p.worker || "") + "|" + (p.enabled === false ? "0" : "1") + ";";
+    }
+    if (combosEl._sig === sig) return;
+    combosEl._sig = sig;
+    combosEl.textContent = "";
+    combosEl.appendChild(el("span", "cl", "组合"));
+    for (var j = 0; j < combos.length; j += 1) {
+      var p = combos[j];
+      var on = j === selIdx;
+      var label = comboOf(p.lead, p.worker || p.lead) || "未配置";
+      var b = el("button", "chip" + (on ? " on" : ""));
+      b.type = "button";
+      b.setAttribute("data-act", "pick-combo");
+      b.setAttribute("data-idx", String(j));
+      b.setAttribute("data-fk", "combo-" + j);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+      b.setAttribute("aria-label", "组合 " + label + (on ? "（当前）" : ""));
+      b.setAttribute("title", "swarm/" + label);
+      b.appendChild(el("span", "ct", label));
+      combosEl.appendChild(b);
+    }
+    if (selIdx >= combos.length) {
+      var bp = el("button", "chip on");
+      bp.type = "button";
+      bp.setAttribute("data-act", "pick-combo");
+      bp.setAttribute("data-idx", String(combos.length));
+      bp.setAttribute("aria-pressed", "true");
+      bp.setAttribute("aria-label", "新组合（未应用）");
+      bp.setAttribute("title", "新组合：选好协调者与工人后点「应用」");
+      bp.appendChild(el("span", "ct", newLabel));
+      combosEl.appendChild(bp);
+    }
+    var add = el("button", "addc", "＋ 新建组合");
+    add.type = "button";
+    add.setAttribute("data-act", "add-combo");
+    add.setAttribute("data-fk", "add-combo");
+    add.setAttribute("aria-label", "新建组合");
+    combosEl.appendChild(add);
+  }
 
   function setReady() {
     if (readyDone) return;
@@ -399,6 +504,11 @@
     });
     table.appendChild(tbody);
     app.insertBefore(table, hintEl);
+    combosEl = el("div", "combos");
+    combosEl.id = "combos";
+    combosEl.setAttribute("role", "group");
+    combosEl.setAttribute("aria-label", "组合");
+    app.insertBefore(combosEl, table);
     // The latest-run receipt strip sits under the ledger; hidden until one of
     // the three best-effort `.generated/receipt-<mode>.js` snapshots loads.
     receiptsEl = el("div", "rcpt");
@@ -457,6 +567,7 @@
     var active = document.activeElement;
     var fk = active && active.getAttribute ? active.getAttribute("data-fk") : null;
     paintBanner();
+    paintCombos();
     var anyNote = false;
     MODES.forEach(function (m) {
       paintHead(m.id);
@@ -469,7 +580,7 @@
     });
     ntRow.hidden = !anyNote;
     paintReceipts();
-    var none = !lock && MODES.every(function (m) {
+    var none = !lock && combos.length === 0 && MODES.every(function (m) {
       return !draft[m.id].lead && !saved[m.id].lead;
     });
     hintEl.hidden = !none;
@@ -1069,6 +1180,7 @@
     var before = clone(saved[mode]);
     var after = draft[mode].cleared ? emptySlot(mode) : clone(draft[mode]);
     var written = pairFor(mode, after);
+    var sel = selIdx;
     phase[mode] = "saving";
     disarm();
     paint();
@@ -1076,33 +1188,28 @@
     if (hd && (document.activeElement === document.body || !document.activeElement)) hd.focus();
     (async function () {
       var current;
-      var fresh;
+      var next = combos.slice();
       try {
         current = (await api.options.get()) || {};
-        fresh = Array.isArray(current.pairs) ? current.pairs : [];
-        // 0.28.0: the panel edits ONE combo (the first swarm row); every other
-        // row in the freshly-read options rides along untouched.
-        var mine = -1;
-        for (var fi = 0; fi < fresh.length; fi += 1) {
-          if (workflowOf(fresh[fi]) === mode) {
-            mine = fi;
-            break;
-          }
+        // 0.29.0: multiple combos live in options.pairs. The editor writes the
+        // combo it is showing (replacing selIdx, appending a new one, or
+        // splicing it out on 清空); the other combos ride along untouched.
+        if (written) {
+          if (sel >= next.length) next.push(written);
+          else next[sel] = written;
+        } else if (sel < next.length) {
+          next.splice(sel, 1);
         }
-        var others = fresh.filter(function (_p, idx) {
-          return idx !== mine;
-        });
-        var pairs = (written ? [written] : []).concat(others);
-        if (pairs.length === 0) {
+        if (next.length === 0) {
           // An empty table IS "unconfigured": the panel never saves one.
           phase[mode] = "";
           paint();
-          statusLine("这是最后一个已配置的模式：清空会把配置表写空（等于未配置），已拒绝。想让它下线请选「停用」——配置保留，调用 id 注销。");
+          statusLine("这是最后一个组合：清空会把配置表写空（等于未配置），已拒绝。想让它下线请选「停用」——配置保留，调用 id 注销。");
           return;
         }
         // options.set replaces the WHOLE options object: re-read first and
         // carry every non-pairs key back verbatim.
-        await api.options.set(Object.assign({}, current, { pairs: pairs }));
+        await api.options.set(Object.assign({}, current, { pairs: next }));
       } catch (err) {
         phase[mode] = "";
         paint();
@@ -1115,18 +1222,18 @@
         return; // the draft stays as it was; never retried automatically
       }
       cooldownUntil = Date.now() + 1100;
+      combos = next;
+      selIdx = Math.min(sel, combos.length - 1);
       loaded[mode] = written; // null after a 清空 — the passthrough can never revive it
       saved[mode] = after;
       draft[mode] = clone(after);
-      MODES.forEach(function (m) {
-        if (m.id === mode) return;
-        if (dirtyCol(m.id)) return; // a dirty column keeps its draft and its old baseline
-        var row = rowForMode(fresh, m.id);
-        saved[m.id] = slotFromPair(row, m.id);
-        loaded[m.id] = row || null; // deleted elsewhere is deleted, never revived
-        draft[m.id] = clone(saved[m.id]);
-      });
-      notes[mode] = mergeNote(notes[mode], noteAfter(mode, before, after));
+      if (!written) {
+        // the current combo was removed: show the combo now at selIdx
+        loadSel(mode);
+        notes[mode] = null;
+      } else {
+        notes[mode] = mergeNote(notes[mode], noteAfter(mode, before, after));
+      }
       phase[mode] = "applied";
       statusLine("已保存，模型列表会自动更新，下一条请求生效。");
       paint();
@@ -1229,6 +1336,8 @@
       if (act === "copy") copyId(mode);
       else if (act === "apply") apply(mode);
       else if (act === "undo") undo(mode);
+      else if (act === "pick-combo") pickCombo(Number(t.getAttribute("data-idx")));
+      else if (act === "add-combo") addCombo();
       else if (act === "retry-load") startLoad();
       else if (act === "retry-catalog") retryCatalog();
       return;
@@ -1411,11 +1520,10 @@
       function (results) {
         var options = results[1] || {};
         var pairs = Array.isArray(options.pairs) ? options.pairs : [];
+        combos = swarmRows(pairs);
+        selIdx = 0;
         MODES.forEach(function (m) {
-          var row = rowForMode(pairs, m.id);
-          saved[m.id] = slotFromPair(row, m.id);
-          loaded[m.id] = row || null;
-          draft[m.id] = clone(saved[m.id]);
+          loadSel(m.id);
         });
         lock = null;
         paint();
@@ -1447,6 +1555,7 @@
           lock = "foreign";
           bannerEl.hidden = true;
           table.hidden = true;
+          if (combosEl) combosEl.hidden = true;
           if (receiptsEl) receiptsEl.hidden = true;
           hintEl.hidden = true;
           var f = el("div", "foreign");

@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.28.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.29.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -216,18 +216,23 @@ from the lead/worker short names; synthetic example data):
   `qwenwork/flash` → call id `swarm/kimi-k3+flash`, display name
   `Swarm · kimi-k3+flash`; only configured and enabled combos register models.
 
-**Usage (the Swarm panel, provider editor)**: the single-column Swarm ledger —
-click a cell to pick a model (one roaming native `<select>` for the whole page;
-when the model catalog is not generated yet the cell becomes a text field so
-you can type a `provider/model` or group name), "Apply" in the column head
-saves it (the save reloads the plugin and the model list automatically and
-in-flight requests finish; "Revert" drops the draft), click the call id to copy
-it, pick "Disabled" in the state row to unregister the call id while keeping the
-combo, and "Clear" (a two-step confirm) removes the combo — clearing the last
-configured combo is refused with an explanation. The panel edits the first
-swarm combo; other combo rows kept in options.pairs ride along untouched on
-save (maintain several combos via `magpie plugin options magpie-swarm`). An
-empty table means unconfigured and the panel never saves one.
+**Usage (the Swarm panel, provider editor)**: a combo strip on top lists every
+configured combo (one chip each, labelled with the derived call id's suffix —
+e.g. the tail of `swarm/kimi-k3+flash` — the one being edited highlighted, its
+title the full call id). Click a chip to switch the combo being edited, click
+"＋ 新建组合" for an empty draft (pick Coordinator/Worker, then Apply appends it
+to options.pairs), and pick "Clear" (a two-step confirm) in the state row to
+remove the current combo (the last remaining combo is refused with an
+explanation). The single-column ledger below edits the selected combo — click
+a cell to pick a model (one roaming native `<select>` for the whole page; when
+the model catalog is not generated yet the cell becomes a text field so you
+can type a `provider/model` or group name), "Apply" in the column head saves it
+(the save reloads the plugin and the model list automatically and in-flight
+requests finish; "Revert" drops the draft), click the call id to copy it, and
+pick "Disabled" in the state row to unregister the call id while keeping the
+combo. Switching or adding is refused with a message while the draft has
+unsaved edits — a draft is never dropped silently. An empty table means
+unconfigured and the panel never saves one.
 
 **Pairing advice** (the role slots are the cost-routing knobs: the worker slot
 saves the most with a faster, cheaper model): Swarm = a Coordinator good at
@@ -251,6 +256,11 @@ HTTP write. Outbound calls follow the host's `MAGPIE_ADDR` (default
 node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
+
+Measured for 0.29.0 (2026-12-23): after adding the combo-management strip (combo
+chips / ＋ 新建组合 / Clear removes the current combo; +4 panel-combos cases and
+2 s-multi visual shots), all four gates are green — engine/workflow layer
+`304/304`, plugin `163/163`, visual `42/42`, `git diff --check` clean.
 
 Measured for 0.28.0 (2026-12-23): after deriving the call id from the model
 combination and allowing several combos side by side, all four gates are green —
@@ -362,6 +372,32 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.29.0 Combo-management strip in the panel; Antigravity docs cross-check (2026-12-23)
+
+- **Combo management strip**: the panel now opens with a 「组合」 strip — one chip
+  per configured combo (label = the derived call id suffix, title = the full
+  call id, selected highlighted). Click a chip to switch the combo the ledger
+  edits; 「＋ 新建组合」 starts an empty draft that Apply appends to
+  options.pairs; 「清空」 (two-step confirm) removes the current combo (the last
+  remaining one is still refused). Switching or adding with unsaved edits asks
+  to Apply or Revert first — no silent draft loss; other combos ride along
+  untouched.
+- **Cross-check against Google Antigravity's official Swarm docs (learning
+  record)**: reviewed `antigravity.google/docs/swarm` and the Gemini 4 Carbon /
+  `/swarm` launch post — the Coordinator never does the technical work; named
+  Workers run with clean contexts and public briefs; one `@verifier` per 2–4
+  workers; a `@monitor` that stays quiet unless everyone goes quiet; an
+  append-only shared board with `@name`/`@all` mentions; idle members wait for
+  free; per-worker models and isolated workspaces; the Swarm pane's Board /
+  Members / Graph tabs. Already present here: named workers, shared board with
+  unread-mention injection, batch verifier with rework, per-worker
+  `workerModel`, `verifierModel`, frozen `checks`. Still missing: a monitor
+  watchdog, isolated workspaces, a live Graph view. This release's strip
+  follows their interaction constraints (distinguishable list items, visible
+  state words, ≥24px targets, no horizontal scroll).
+- **Verification**: gates root 304 / plugin 163 (+4 panel-combos) / visual
+  42/42 (+2 s-multi shots) / diff-check all green.
 
 ### 0.28.0 Call id derived from the model combination; multiple combos coexist (2026-12-23)
 

@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.28.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.29.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -220,13 +220,16 @@ magpie plugin login swarm
   `kiro/kimi-k3` + `qwenwork/flash` → 调用 id `swarm/kimi-k3+flash`、显示名
   `Swarm · kimi-k3+flash`；只有已配置且已启用的组合才注册模型。
 
-**用法（Swarm 面板，供应商编辑页）**：单列 Swarm 台账——点格子选模型（全页一个游动
-原生 `<select>`；模型目录未生成时格子变文本框，可直接手填 `provider/model` 或路由组
-名）、列头「应用」保存（保存会自动重载插件与模型列表，在途请求会跑完；「还原」放弃
-草稿）、点调用 id 复制、状态列选「停用」保留配置但注销调用 id、「清空」两步确认
-移除该组合（清空最后一个已配置组合会被拒绝并说明原因）。当前面板编辑第一条
-swarm 组合；保存在 options.pairs 里的其它组合行随保存原样保留（多条组合可用
-`magpie plugin options magpie-swarm` 维护）。空配置表 = 未配置，面板永不写出。
+**用法（Swarm 面板，供应商编辑页）**：顶部「组合」条列出所有已配置组合（每枚 chip
+的标签是派生调用 id 的后缀，如 `swarm/kimi-k3+flash` 的后半段，当前编辑的那枚高亮，
+title 为完整调用 id）；点 chip 切换正在编辑的组合，点「＋ 新建组合」进入一条空组合
+草稿（选好协调者/工人后点「应用」即追加进 options.pairs），状态列「清空」两步确认
+移除当前组合（只剩最后一个组合时拒绝并说明原因）。下面的单列台账编辑当前选中的
+组合——点格子选模型（全页一个游动原生 `<select>`；模型目录未生成时格子变文本框，
+可直接手填 `provider/model` 或路由组名）、列头「应用」保存（保存会自动重载插件与
+模型列表，在途请求会跑完；「还原」放弃草稿）、点调用 id 复制、状态列选「停用」保留
+配置但注销调用 id。有未应用改动时切换/新建会先提示「应用」或「还原」，不静默丢草稿。
+空配置表 = 未配置，面板永不写出。
 
 **配对建议**（角色槽就是成本路由旋钮：工人槽配更快更便宜的模型最省钱）：
 Swarm = 擅长拆解与仲裁的 Coordinator + 能独立执行切片的工人（验证者建议配与工人
@@ -271,6 +274,10 @@ magpie-swarm/
 node --test test/*.test.mjs                         # 引擎/工作流层
 cd gateway/plugin && node --test test/*.test.mjs    # 插件层
 ```
+
+0.29.0 实测（2026-12-23）：面板补多组合管理条（组合 chip 切换 / ＋ 新建组合 / 清空移除，
+新增 panel-combos 4 条与 s-multi 视觉 2 张）后四门禁全绿——引擎/工作流层 `304/304`、
+插件层 `163/163`、视觉 `42/42`、`git diff --check` 干净。
 
 0.28.0 实测（2026-12-23）：调用 id 改为模型组合派生 + 多组合并存后四门禁全绿——
 引擎/工作流层 `304/304`、插件层 `159/159`、视觉 `40/40`、`git diff --check` 干净。
@@ -347,6 +354,25 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.29.0 面板多组合管理条 + 对照 Antigravity 官方文档核对（2026-12-23）
+
+- **组合管理条**：面板顶部新增「组合」条——每个已配置组合一枚 chip（标签是派生调用
+  id 的后缀、title 是完整调用 id、选中高亮），点 chip 切换正在编辑的组合；「＋ 新建组合」
+  进入一条空组合草稿，选好协调者/工人并「应用」后追加进 options.pairs；「清空」两步确认
+  移除当前组合（只剩最后一个仍拒绝）。有未应用改动时切换/新建会提示先应用或还原，
+  不会静默丢草稿；单列台账只编辑当前选中的组合，其它组合行原样保留。
+- **对照 Antigravity 官方 Swarm 文档（学习记录）**：核对 `antigravity.google/docs/swarm`
+  与 Gemini 4 Carbon / `/swarm` 发布博文——Coordinator 不下场只派活/裁决、命名 Worker
+  各自独立上下文与公开 brief、每 2–4 个 worker 配 `@verifier`、`@monitor` 静默监控、
+  append-only 共享看板 + `@name/@all` 提及、idle 零 token 等待、per-worker 模型与独立
+  workspace、Swarm pane 的 Board / Members / Graph 三视图。核对本插件：已具备命名
+  worker、共享看板与未读提及注入、verifier 批次与 rework、per-worker `workerModel`、
+  `verifierModel`、冻结 `checks`；差距记录：monitor 看门狗、独立 workspace、实时
+  Graph 视图未做。本轮管理条沿用其「列表可分辨、状态词明示、按钮 ≥24px、无横向滚动」
+  的交互约束。
+- **验证**：门禁 root 304 / plugin 163（+4 条 panel-combos）/ visual 42/42（+ s-multi
+  浅/深两张）/ diff-check 全绿。
 
 ### 0.28.0 调用 id 改为模型组合派生、多组合并存（2026-12-23）
 

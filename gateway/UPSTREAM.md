@@ -5,6 +5,12 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-23 (0.29.0) note.** Panel-only change (combo-management strip:
+> chips / 新建组合 / 清空). Design cross-checked against Google Antigravity's
+> official Swarm documentation (antigravity.google/docs/swarm) and the Gemini 4
+> Carbon / `/swarm` launch post; no upstream code was copied and no attribution
+> changes — the reference rows below remain records of the version at the time.
+
 > **2026-12-23 (0.28.0) note.** Plugin call-id scheme only: the Swarm call id
 > is now derived from the model combination (`swarm/<lead>+<worker>`, e.g.
 > `swarm/kimi-k3+flash`) and several combos may coexist in `options.pairs`;

@@ -260,7 +260,7 @@ test("clearing the last configured mode is refused and never writes []", async (
   assert.equal(env.calls.set.length, 0, "options.set never fired");
   assert.equal(
     env.nodes.get("status").textContent,
-    "这是最后一个已配置的模式：清空会把配置表写空（等于未配置），已拒绝。想让它下线请选「停用」——配置保留，调用 id 注销。"
+    "这是最后一个组合：清空会把配置表写空（等于未配置），已拒绝。想让它下线请选「停用」——配置保留，调用 id 注销。"
   );
   assert.match(cellOf(env, "swarm", "st").textContent, /清空/, "the staged 清空 is still there");
 });
