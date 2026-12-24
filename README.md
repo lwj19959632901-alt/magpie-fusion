@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.42.1`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.43.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -395,6 +395,17 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 
 ## 版本记录（更新日志）
 
+### 0.43.0 后端优化：看板发帖寻址三处静默改为显式回报、worker 路由死面删除、看板提及洪泛标注未展示条数、裸模型引用剥后缀后再过自环哨兵、verifierModel 解析守住同步契约、两处陈旧注释修正（2026-12-24）
+
+- **看板发帖寻址显式回报**：`swarm_post` 三处此前的静默寻址行为改为显式——① @名入列前统一小写，去重、已知收件人核对与提及投递同一个小写域（`@W1` 能送达工人 `w1`）；② 显式给出 `to` 但没有任何有效收件人（`""`、`[]` 等）拒绝为 `swarm_post_invalid`——只有省略 `to` 才走文档化的 @all 默认，空寻址不再静默放大成广播；③ 收件人去重后超 32（MAX_RECIPIENTS）的截断以 `droppedRecipients` 回报砍掉条数。非 @all/@coordinator/会话内工人名的收件人以 `unknownRecipients` 回报（帖子仍按原址落库），回执同时回显最终 `recipients`。
+- **worker 路由死面删除**：`gateway/worker.mjs` 的 `resolveWorkerRoute` / `resolveWorkerTools` 连同 `SWARM_GATEWAY_WORKER` / `SWARM_GATEWAY_WORKER_TOOLS` env 协议一并删除——v1 单模型时代的死面，现行读取路径（组合 `worker` 槽与 per-worker `workerModel`）从不经它们；`gateway/plugin/pairs.mjs` 为防撞名而设的 `resolvePairWorkerTools` 注释块随死面移除。
+- **看板提及洪泛标注**：未读提及注入封顶最近 20 条，洪泛时追加一行「另有 N 条较早提及因上限未展示，可用 swarm_read 翻页」；`collectUnreadBoardMentions` 的 exactly-once 注释同步修正为现行语义（游标越过全部已扫描帖，每帖至多投递一次）。
+- **裸模型引用剥后缀再过哨兵**：`selfRouteProblem` 对裸 magpie 引用先按 Magpie 的顺序剥 `[1m]` 标记与 `:<effort>` 后缀再比对自环域——`swarm:high`、`weave:max[1m]`、`Fusion:off` 这类带后缀的自环写法在构造时即拒绝（此前构造点放行、只靠出站前哨兵拦）；比较保持大小写不敏感，真实模型引用不受影响。
+- **verifierModel 守住同步契约**：`workflowOptions.verifierModel` 的解析点显式拒绝 thenable——构造点的 `resolveRoute` 是同步契约（不同于 swarm_spawn 处 await 的 workerModel 解析），Promise 结果会落进 `selfRouteProblem` 被误读为畸形路由；现抛 `swarm_route_invalid`，消息指明先在外层完成异步解析。
+- **dialectError 陈旧注释修正**：`gateway/plugin/index.mjs` dialectError 上方「Anthropic 错误体不含 code」的注释改写为现行——三种方言错误体都携带 `code`（Anthropic `{type,message,code}`、OpenAI `{message,type,code}`、Responses 信封同），只是形状不同。
+- **文档同步**：`gateway/plugin/README.md` 正文补齐看板调用者参考（文档收尾员接手，本轮登记）——「共享 board」条补三处寻址口径（@名大小写归一、显式空 `to` 拒绝、截断 `droppedRecipients` 回报，连同 `unknownRecipients` 与 `recipients` 回显），「已知限制」看门狗条补未读提及 20 条上限与洪泛标注；另修正三处过时/悬空的调用者参考——配置字段表 `id` 语义改写为 0.28.0 起的派生 id 现行口径（选项行 `id` 被忽略、承认只查 `workflow`），「会话键」条补齐四级头与 metadata 四键及 OpenAI `user` 字段，「客户端方言」条就地登记方言识别优先级链与 is_error 前缀约定（原指向 UPSTREAM.md 的指针悬空），「上下文/输出上限」节补 `maxContext` 广告规则；README.md / README.en.md / UPSTREAM.md 的 0.27.0 改名记录中指向这两个已删 env 的三处各补注删除时点；无协议面改动。
+- **测试**：root 388 → 395（+7：自环哨兵剥后缀、@名大小写归一、显式空 `to` 拒绝、未知收件人回报、截断计数、提及洪泛标注、verifierModel thenable 拒绝）；plugin 277 不变；无面板视觉改动。详见 `gateway/plugin/README.md`「测试（0.43.0）」。
+
 ### 0.42.1 图标重新设计：中心枢纽 + 卫星节点的蜂群拓扑（2026-12-24）
 
 - **插件图标重新设计**：沿用 Fusion/Weave 时代的两条交叉曲线（读作 x，含义不明）换为「中心枢纽 + 六个卫星节点」的拓扑图——中心点是协调者（Coordinator），卫星是命名工人（Workers），连线是共享看板与派工，与产品形态（1 个协调者 + N 个工人）一一对应；深色圆角底与单色线条不变，16px 下仍可辨。骨架断言（`test/gateway-plugin-skeleton.test.mjs` 的 `assertValidIcon`）只校验格式（SVG data URI、≤4KB、xmlns），内容不受钉，root/plugin 测试 388 / 277 与视觉 61/61 不变。
@@ -744,7 +755,7 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 - **环境变量**：`FUSION_MAGPIE_DATA_DIR` → `SWARM_MAGPIE_DATA_DIR`、
   `FUSION_GATEWAY_DB` → `SWARM_GATEWAY_DB`、`FUSION_RETENTION_DAYS` →
   `SWARM_RETENTION_DAYS`、`FUSION_GATEWAY_WORKER` → `SWARM_GATEWAY_WORKER`、
-  `FUSION_GATEWAY_WORKER_TOOLS` → `SWARM_GATEWAY_WORKER_TOOLS`。
+  `FUSION_GATEWAY_WORKER_TOOLS` → `SWARM_GATEWAY_WORKER_TOOLS`（这两个 worker 路由 env 已随 0.43.0 死面删除，见上方 0.43.0 条目）。
 - **模型可见内部工具名**：`fusion_submit_result` → `swarm_submit_result`、
   `fusion_read_state` → `swarm_read_state`、`fusion_submit_verification` →
   `swarm_submit_verification`；`fusion_delegate` / `fusion_takeover` /

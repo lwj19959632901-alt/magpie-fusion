@@ -149,8 +149,9 @@ function jsonError(status, message, { code, headers, type } = {}) {
 /**
  * jsonError in the caller's dialect (P1-7): OpenAI Chat and Responses get
  * their own error shapes. `code` (e.g. swarm_mode_not_configured) is carried
- * in the OpenAI and Responses bodies; the Anthropic body stays type + message.
- * `headers` rides on the Response (the 400 mode refusal sends
+ * in all three dialect bodies — Anthropic {type,message,code}, OpenAI
+ * {message,type,code}, the Responses envelope likewise; only the shapes
+ * differ. `headers` rides on the Response (the 400 mode refusal sends
  * x-should-retry: false so Magpie passes it to the client with no failover
  * and no bench — a 404 or a "model not found" wording would bench the whole
  * swarm account, yetone/magpie@5674a65 internal/gateway/fallback.go:2826).

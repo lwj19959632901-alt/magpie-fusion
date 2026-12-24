@@ -65,10 +65,10 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 
 | 字段 | 含义 | 默认 |
 | --- | --- | --- |
-| `id` | 模式槽 id，恒等于 `workflow`，只能是 `swarm` | 必填 |
+| `id` | 已废弃：0.28.0 起调用 id 由 `lead`/`worker` 短名派生（如 `dumate/kimi-k31` + `workbuddy/hy4flash` → `kimi-k31+hy4flash`）；选项行上的 `id` 被忽略 | 忽略 |
 | `lead` | Coordinator 模型，例如 `dumate/kimi-k31` | 必填 |
 | `worker` | 默认命名工人模型 | 必填非空 |
-| `workflow` | 工作流枚举，恒等于 `id`；缺省或空串按 `swarm` 归一化（等于默认值时省略不写） | `swarm` |
+| `workflow` | 工作流枚举，只能是 `swarm`；缺省或空串按 `swarm` 归一化（等于默认值时省略不写） | `swarm` |
 | `workflowOptions` | Swarm 的小 schema（见下表）；只在归一化后有键时写出 | 无 |
 | `enabled` | 布尔；只在停用时写 `false`（已停用模式不注册、请求得到「已停用」400） | 启用 |
 
@@ -92,7 +92,7 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 
 ### 工作流字段：`workflow` 与 `workflowOptions`
 
-模式槽的 `workflow` 恒等于其 id（`swarm`，缺省或空串 = `swarm`）；
+模式槽的 `workflow` 只能是 `swarm`（缺省或空串 = `swarm`）；
 `workflowOptions` 是 Swarm 的小 schema：
 
 | workflow | `lead` 槽 | `worker` 槽 | 额外模型 | `workflowOptions`（默认 / 钳制范围） |
@@ -101,8 +101,9 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 
 校验与兼容规则：
 
-- 非法 `workflow`（不是 `swarm`）或 id 与 workflow 不符的行在面板与引擎两侧
-  都被丢弃（同一条承认规则 `strictSwarmFilter`）；引擎侧记一行日志，绝不改名后注册。
+- 非法 `workflow`（不是 `swarm`）的行在面板与引擎两侧都被丢弃（同一条承认
+  规则 `strictSwarmFilter`，只查 `workflow`，选项行上的 `id` 从不读取）；
+  引擎侧记一行日志，绝不改名后注册。
 - `workflowOptions` 必须是对象；只保留 Swarm 的已知字段（未知字段忽略并 log），
   数字字段按表中范围 clamp，数字字符串也接受（面板表单值）。
 - `workflowOptions.verifierModel` 非空时必须是可路由模型引用（`provider/model`、路由组引用或裸组名），且不能指向 `swarm` 自身（含裸 `swarm` 与后缀形式；旧 `weave` 与 `fusion` 同样拒绝）。
@@ -209,7 +210,12 @@ pairs.json 与旧选项键不再读取）。
   `blocked(dependency_failed)`；可选 `workerModel` 经自环哨兵解析成独立路由。
 - **共享 board**：`swarm_post` / `swarm_read` 与 worker 报告、verdict 都落 SQLite
   `gateway_swarm_posts` 表，`swarm_wait` 返回最新看板摘要；消息是数据，提示注入
-  类文字不作为指令。
+  类文字不作为指令。发帖寻址是显式契约（0.43.0 起）：@名入列前统一小写
+  （去重、已知收件人核对与提及投递同一域），省略 `to` 默认 @all，显式给出
+  但没有有效收件人的 `to` 拒绝为 `swarm_post_invalid`；去重后超 32 的收件人
+  被截断并以 `droppedRecipients` 回报砍掉条数，非 @all/@coordinator/会话内
+  工人名的收件人以 `unknownRecipients` 回报（帖子仍按原址落库），回执回显
+  最终 `recipients`。
 - **并发与路径门**：每波最多 `maxWorkers` 个 worker 并行 `Promise.allSettled` 推进，
   单个失败不拖死其它；implement 模式的写工具调用先经 `extractWritePaths` 与
   `allowedPaths` 检查，越界整步拒发并记错重试；shell 命令与 diff 型写工具
@@ -278,6 +284,10 @@ Magpie 里 `swarm/<id>` 模型条目的 `limit`：客户端按声明的上下文
   发来的整根历史落在 Lead 上，Worker 只收简报、从不承接客户端历史（旧规则
   取 `min(lead, worker)` 只会把 1M 的 Lead 误压到 Worker 的窗口，保护不到
   任何真实请求）。
+- **`maxContext` 广告**：目录快照里主 Lead 另有正的 `maxContext` 且**大于**该组合
+  解析出的上下文上限时，钳入上下文范围后随模型条目广告；钳回不再更大或取不到值
+  时省略该字段（models.mjs 只把正值带进目录快照，保持无该字段的快照与旧形状字节
+  一致）。
 - 快照由宿主**本地读取**（`config()` / `provider.models()` 都不发请求，见
   `models.mjs` 的死锁注释）；快照自身由 TTL 刷新（60 秒，失败后
   1s/2s/4s/8s/16s 退避再每 30s 重试）维护，所以成员窗口变化后，声明值要等
@@ -407,8 +417,8 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   列表步骤就由状态行拒绝，不再进入待确认态；确认行按清空前该 id 是否被服务与清空后
   是否仍由另一行提供区分四种文案（仍由另一行提供 / 移除后由另一行提供（将重新注册）/
   调用 id 注销 / 调用 id 保持未注册）。
-- **加载校验与准入前置（0.30.0）**：与引擎同一条承认规则——id 是 `swarm` 且
-  `workflow` 缺省或等于 id 的行才显示；`workflowOptions` 必须是对象，验证者必须是
+- **加载校验与准入前置（0.30.0）**：与引擎同一条承认规则——`workflow` 缺省或
+  等于 `swarm` 且字段校验通过的行才显示；`workflowOptions` 必须是对象，验证者必须是
   可路由模型引用且不能指向 `swarm`/旧 `weave`/`fusion`。坏值给**行内可见错误**，
   修正前「应用」被拒，绝不静默改名或丢行。0.30.0 起准入规则也前置到面板：派生
   id 撞号（含 slug 折叠，只算引擎会接纳的行）、派生 id 超 64 字符、非法 id、自环
@@ -552,11 +562,13 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
 - **代码仍需重启**：改插件代码必须重启 Magpie；改组合不受此限制
   （`options.set` 后宿主自动重载插件并刷新模型列表）。
 - **长轮次首字节**：HTTP 响应/SSE 提交推迟到首个真实输出或终态错误，首个输出前不返回 200（等待期间由 Magpie 的 held-stream 保活向客户端发注释）。提交后的 SSE 仍先发 `event: ping`，随后由引擎维持周期 ping。Swarm 的 Coordinator/Worker/verifier 路径先缓冲，再由 `writeAssistantStream` 合成标准 SSE 事件（不做 token 级实时透传）。
-- **会话键**：优先请求头 `x-magpie-session`，其次
-  `metadata.session_id` / `metadata.user_id`，最后按「system + 首条 user 文本」
-  做 digest。该请求头同时透传到内部 Lead/Worker/verifier 回连调用，供 Magpie
-  路由追踪与会话亲和使用。宿主不保留 metadata 时，两个 system 与首条 user 文本都相同的
-  并发会话会撞同一个键——这是文档化的降级条件。
+- **会话键**：按优先级取——请求头 `x-magpie-session` → `x-swarm-session` →
+  `x-session-id` → `x-client-session`，其次 metadata 四键 `session_id` /
+  `sessionId` / `user_id` / `userId`，再其次 OpenAI 方言的 `user` 字段，最后按
+  「system + 首条 user 文本」做 digest（首条 user 无文本时掺入块结构摘要防碰撞）。
+  其中只有 `x-magpie-session` 会透传到内部 Lead/Worker/verifier 回连调用，供
+  Magpie 路由追踪与会话亲和使用。宿主不保留 metadata 时，两个 system 与首条
+  user 文本都相同的并发会话会撞同一个键——这是文档化的降级条件。
 - **并发与负载**：`magpie.maxConcurrency = 2`，按 2 个并发会话保守设置。每个
   模式模型请求进入/释放时以 `input.magpie.load("swarm", {<模式 id>: 百分比})`
   上报并发占用（2 个在途为 100%，空闲 0%），供 Magpie「Busy models last」路由
@@ -564,8 +576,14 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
 - **客户端方言**：Anthropic 是默认且恒等方言（字节不变）。0.20 起模型声明
   `also: ["@ai-sdk/openai"]`，支持 `also` 的 Magpie（0.1.6912+/0.1.6923 实测）把
   `/v1/responses` 原样 relay 到插件原生 Responses 编解码；未声明 `also` 的旧插件/
-  旧宿主或 `/v1/chat/completions` 仍由网关翻译或走 `client-codec` 防御层。两类部署的
-  会话钉扎通道、识别规则与 is_error 约定见 `gateway/UPSTREAM.md`。
+  旧宿主或 `/v1/chat/completions` 仍由网关翻译或走 `client-codec` 防御层。
+  方言识别优先级：显式标记（`x-swarm-client` / `x-swarm-dialect` 头或 body 的
+  `dialect` / `format` 字段带方言词）> 形状标记（Responses 先于 OpenAI Chat）>
+  端点路径（`/responses`、`/chat/completions`）> 默认 Anthropic。无标记陷阱：
+  不带任何标记的 OpenAI 客户端（纯文本、无工具）必须自识别（`x-swarm-client: openai`、
+  `x-swarm-dialect: openai` 或 body 字段 `dialect`/`format` = `openai`），否则按
+  Anthropic 服务。is_error 约定：OpenAI 方言 role:`tool` 的字符串内容以 `[error]` /
+  `[cancelled]` 前缀标记；会话钉扎通道见上一条「会话键」。
 - **原生 Responses 的边界**：流式失败时 `response.failed.response.output` 固定为
   空数组（规范允许）；多个文本块合并进同一 message item 的多个 `output_text`
   content part；不声明 `compaction` / `seals`（Swarm 不实现），宿主不会为
@@ -586,7 +604,9 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   实际调用工具后才允许调用 `swarm_submit_verification`（零工具调用提交会被拒绝）。
 - **Swarm 看门狗未实现**：插件按请求-响应协议推进，挂起等待客户端工具结果期间
   没有后台计时器，因此不做主动「进度停滞」注入；长时间无进展依赖上游/客户端
-  超时或用户中断。看板 `@name`/`@all` 未读提及会在对应 worker 下一步前注入。
+  超时或用户中断。看板 `@name`/`@all` 未读提及会在对应 worker 下一步前注入
+  （@名大小写不敏感；一条注入至多展示最近 20 条，洪泛时如实标注未展示的
+  较早条数并指向 `swarm_read` 翻页）。
 - **Swarm 不向工人转发图片**：Fusion 的 Lead→Worker 图片暂存/转发车道随
   `coordinator.mjs` 一并删除（见「输入模态与图片」）。Swarm 的客户端图片块留在
   Coordinator 路径，工人经 `swarm_spawn` 只收文字简报；Coordinator 工具返回的
@@ -595,7 +615,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.42.0）
+## 测试（0.43.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -603,6 +623,25 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.43.0 后端优化（看板发帖寻址三处静默改为显式回报、worker 路由死面删除、
+看板提及洪泛标注未展示条数、裸模型引用剥后缀后再过自环哨兵、verifierModel 解析守住
+同步契约、两处陈旧注释修正）本轮新增测试：
+
+- 引擎层 `test/gateway-swarm.test.mjs`（+7 条）：`selfRouteProblem` 对裸 magpie 引用先按
+  Magpie 顺序剥 `[1m]` 与 `:<effort>` 后缀再比对自环域（`swarm:high` / `swarm[1m]` /
+  `weave:max[1m]` / `Fusion:off` 拒绝，真实模型引用放行，比较保持大小写不敏感）；发帖
+  @名大小写归一（`@W1` 归一为 `@w1` 落库并投递到该 worker 的下一步注入，回执回显
+  `recipients`，不带 `unknownRecipients` / `droppedRecipients` 键）；显式空 `to`
+  （`""` 与 `[]` 两形）拒绝为 `swarm_post_invalid`（消息点名「省略 to 才是默认
+  @all」），被拒帖不落库；未知收件人回报（@all/@coordinator/会话内工人名为已知地址，
+  `@ghost` 进 `unknownRecipients`，帖子仍按原址落库）；去重后超 MAX_RECIPIENTS（32）
+  截断并回报 `droppedRecipients`（40 → 32，dropped=8）；未读提及洪泛注入封顶最近 20 条
+  并追加「另有 5 条较早提及因上限未展示，可用 swarm_read 翻页」（25 条中最早 5 条不
+  注入）；`workflowOptions.verifierModel` 解析点拒绝 thenable（`swarm_route_invalid`，
+  消息含「同步」与模型引用）。
+
+root 388 → 395 / plugin 277 不变 / 无面板视觉改动。
 
 2026-12-24 0.42.0 全栈优化（三份 README 补全调用者参考登记、swarm_read_state 工具面契约
 收尾、面板规格对拍补 default 与 enum 值域且 commit 按 kind 分派、shell 告警回执命令提取

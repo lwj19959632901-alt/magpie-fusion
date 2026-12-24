@@ -700,11 +700,6 @@ export function resolveLeadTools() {
  * the per-pair workerTools field, so the Worker keeps every client tool
  * except the gateway-internal names (writes included: the Worker is the
  * writing role).
- *
- * 🔴 Named resolvePairWorkerTools on purpose: gateway/worker.mjs already
- * exports an env-based resolveWorkerTools (re-exported by the removed
- * coordinator.mjs), and both resolve to null — a wrong import between the two
- * would be silent, so the names must not be interchangeable.
  */
 export function resolvePairWorkerTools() {
   return null;

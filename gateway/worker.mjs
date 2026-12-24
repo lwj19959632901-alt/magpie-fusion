@@ -128,36 +128,6 @@ function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/**
- * Resolve the Worker route. `SWARM_GATEWAY_WORKER=provider/model` (split at the
- * first "/" so model ids may contain slashes); absent => the Lead route (v1
- * single-model fallback, recorded so the status page can warn about it).
- */
-export function resolveWorkerRoute({ env = process.env, lead } = {}) {
-  const spec = String(env.SWARM_GATEWAY_WORKER ?? "").trim();
-  if (!spec) return { providerId: lead?.providerId ?? null, modelId: lead?.modelId ?? null, reason: "defaults_to_lead" };
-  const cut = spec.indexOf("/");
-  const providerId = cut > 0 ? spec.slice(0, cut).trim() : "";
-  const modelId = cut > 0 ? spec.slice(cut + 1).trim() : "";
-  if (!providerId || !modelId) {
-    throw swarmError("worker_route_invalid", `SWARM_GATEWAY_WORKER 必须是 provider/model，收到 "${spec}"`, { got: spec });
-  }
-  return { providerId, modelId, reason: null };
-}
-
-/**
- * Worker tool ceiling from config. Absent/`*` => every tool the client offered
- * (Stage 2 default; Stage 3 narrows this). A comma-separated list intersects.
- */
-export function resolveWorkerTools({ env = process.env } = {}) {
-  const raw = String(env.SWARM_GATEWAY_WORKER_TOOLS ?? "").trim();
-  if (!raw || raw === "*") return null;
-  return raw
-    .split(",")
-    .map((name) => name.trim())
-    .filter(Boolean);
-}
-
 /** Validate + normalize a swarm_submit_result payload. Throws a SwarmError. */
 export function normalizeWorkerReport(input) {
   if (!isPlainObject(input)) throw swarmError("report_invalid", "swarm_submit_result 需要对象参数");

@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.42.1` (user-facing name **Swarm**; repo/package name
+- Version: `0.43.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -434,6 +434,17 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.43.0 Back-end optimization: three silent board-post addressing behaviors made explicit, worker route dead surface removed, unread-mention flood marks the cut count, bare model refs stripped of suffixes before the self-loop sentinel, verifierModel resolution pinned to the sync contract, two stale comments fixed (2026-12-24)
+
+- **Board-post addressing reports explicitly**: three previously silent `swarm_post` addressing behaviors are now explicit — ① an @name is lowercased before it enters the list, so dedup, the known-recipient check and mention delivery share one lowercase domain (`@W1` reaches worker `w1`); ② an explicit `to` that yields no usable recipient (`""`, `[]`, …) is refused as `swarm_post_invalid` — only an omitted `to` takes the documented @all default, an empty one is no longer amplified into a silent broadcast; ③ when the deduped list exceeds the cap of 32 (MAX_RECIPIENTS), the cut entries are reported as `droppedRecipients`. Recipients other than @all/@coordinator/the session's worker names come back as `unknownRecipients` (the post is still stored as addressed), and the receipt echoes the final `recipients`.
+- **Worker route dead surface removed**: `gateway/worker.mjs` loses `resolveWorkerRoute` / `resolveWorkerTools` together with the `SWARM_GATEWAY_WORKER` / `SWARM_GATEWAY_WORKER_TOOLS` env protocol — a v1 single-model-era dead surface the current read path (the pair's `worker` slot and the per-worker `workerModel`) never went through; the name-collision comment block above `resolvePairWorkerTools` in `gateway/plugin/pairs.mjs` goes with it.
+- **Unread-mention flood marked**: the unread-mention note caps at the latest 20 posts, and a flood appends 「另有 N 条较早提及因上限未展示，可用 swarm_read 翻页」; the `collectUnreadBoardMentions` exactly-once comment is corrected to the current semantics (the cursor advances past every scanned post, so each post is delivered at most once).
+- **Bare refs stripped before the sentinel**: `selfRouteProblem` strips Magpie's `[1m]` mark and `:<effort>` suffix (in Magpie's order) from a bare magpie ref before comparing against the self-loop domain — suffixed self references such as `swarm:high`, `weave:max[1m]` and `Fusion:off` are now refused at construction (previously the construction point let them through and only the pre-outbound sentinel caught them); the comparison stays case-insensitive and real model refs are unaffected.
+- **verifierModel pinned to the sync contract**: the `workflowOptions.verifierModel` resolution point explicitly refuses a thenable — resolveRoute is a sync contract at construction (unlike the awaited workerModel resolution at swarm_spawn), and a Promise would fall into `selfRouteProblem` and be misread as a shapeless route; it now throws `swarm_route_invalid`, with a message that asks for the async resolution to happen outside first.
+- **Stale comment fixed**: the note above dialectError in `gateway/plugin/index.mjs` claiming the Anthropic error body carries no `code` is rewritten to the current shape — all three dialect bodies carry `code` (Anthropic `{type,message,code}`, OpenAI `{message,type,code}`, the Responses envelope likewise), only the shapes differ.
+- **Docs synced**: `gateway/plugin/README.md`'s body completes the board caller reference (docs finisher's take-over, registered this round) — the shared-board bullet gains the three addressing facts (@name case normalization, explicit-empty refusal, `droppedRecipients` truncation reporting, plus `unknownRecipients` and the `recipients` echo), and the watchdog known-limit entry gains the 20-mention cap and the flood marker; three stale or dangling caller references are corrected as well — the config field table's `id` semantics now states the post-0.28.0 derived-id rule (an `id` on an options row is ignored and admission checks `workflow` only), the session-key bullet completes the four-header precedence with the four metadata keys and the OpenAI `user` field, the client-dialect bullet registers the detection precedence and the is_error prefix convention in place (its `gateway/UPSTREAM.md` pointer was dangling), and the context/output-limit section registers the `maxContext` advertisement rule; the three 0.27.0 rename records pointing at the two deleted env vars (README.md, README.en.md, gateway/UPSTREAM.md) each gain a deletion-time note; no protocol-surface change.
+- **Tests**: root 388 → 395 (+7: sentinel suffix stripping, @name case normalization, explicit-empty refusal, unknown-recipient reporting, truncation count, mention-flood marker, verifierModel thenable refusal); plugin 277 unchanged; no panel visual change. See `gateway/plugin/README.md` 「测试（0.43.0）」.
 
 ### 0.42.1 Icon redesign: a hub-and-spoke swarm topology (2026-12-24)
 
@@ -1307,7 +1318,7 @@ at 0 rows during the isolated smoke.
 - **Environment variables**: `FUSION_MAGPIE_DATA_DIR` → `SWARM_MAGPIE_DATA_DIR`,
   `FUSION_GATEWAY_DB` → `SWARM_GATEWAY_DB`, `FUSION_RETENTION_DAYS` →
   `SWARM_RETENTION_DAYS`, `FUSION_GATEWAY_WORKER` → `SWARM_GATEWAY_WORKER`,
-  `FUSION_GATEWAY_WORKER_TOOLS` → `SWARM_GATEWAY_WORKER_TOOLS`.
+  `FUSION_GATEWAY_WORKER_TOOLS` → `SWARM_GATEWAY_WORKER_TOOLS` (both targets retired with the 0.43.0 worker-route dead-surface removal, see the 0.43.0 entry).
 - **Model-visible internal tool names**: `fusion_submit_result` →
   `swarm_submit_result`, `fusion_read_state` → `swarm_read_state`,
   `fusion_submit_verification` → `swarm_submit_verification`; `fusion_delegate` /

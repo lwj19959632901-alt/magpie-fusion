@@ -5,6 +5,26 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.43.0) note.** Back-end optimization: three previously
+> silent board-post addressing behaviors now report explicitly (recipient
+> names are lowercased into the shared delivery domain, an explicit-but-empty
+> `to` is refused as `swarm_post_invalid` instead of being amplified into a
+> silent @all broadcast, truncation of the deduped recipient list past the
+> cap of 32 is reported as `droppedRecipients`, unknown recipients surface
+> as `unknownRecipients`, and the receipt echoes the final `recipients`);
+> the v1-era worker route dead surface (`resolveWorkerRoute` /
+> `resolveWorkerTools` and the `SWARM_GATEWAY_WORKER` /
+> `SWARM_GATEWAY_WORKER_TOOLS` env protocol) is deleted; the unread-mention
+> note caps at the latest 20 posts and marks how many earlier ones were
+> cut; `selfRouteProblem` strips the `:<effort>` / `[1m]` suffixes from a
+> bare model ref before the self-loop check; the
+> `workflowOptions.verifierModel` resolution point explicitly refuses a
+> thenable resolveRoute result; and two stale comments are corrected (the
+> dialectError "no `code` in the Anthropic body" note and the mention
+> exactly-once wording). No upstream code was copied, no new dependency
+> was added and no attribution changes; the reference rows below remain
+> records of the version at the time.
+>
 > **2026-12-24 (0.42.1) note.** Icon only: the plugin icon becomes a
 > hub-and-spoke glyph (a center Coordinator node with six Worker satellites
 > and the delegation spokes), replacing the two crossing curves kept since
@@ -295,7 +315,8 @@ Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 > rename, no migration, the old `~/.magpie-fusion/` is not read and is left
 > as-is), the `SWARM_*` env vars
 > (`SWARM_MAGPIE_DATA_DIR`, `SWARM_GATEWAY_DB`, `SWARM_RETENTION_DAYS`,
-> `SWARM_GATEWAY_WORKER`, `SWARM_GATEWAY_WORKER_TOOLS`), the model-visible
+> `SWARM_GATEWAY_WORKER`, `SWARM_GATEWAY_WORKER_TOOLS`; the last two targets were
+> later deleted with the 0.43.0 worker-route dead-surface removal), the model-visible
 > internal tool names `swarm_submit_result` / `swarm_read_state` /
 > `swarm_submit_verification`, the protocol headers `x-swarm-client` /
 > `x-swarm-dialect` / `x-swarm-session`, the IDs `msg_swarm_*` /

@@ -322,6 +322,22 @@ test("tools helpers: verifierToolsFor keeps only shell tools within the ceiling;
   );
 });
 
+test("selfRouteProblem strips the :<effort>/[1m] suffix from bare magpie refs before the SELF check", () => {
+  // A bare ref carrying the suffix Magpie strips before provider lookup must
+  // still trip the sentinel (routes.mjs assertNotSwarmRoute applies the same
+  // order): the providerId/modelId pair here is what a foreign resolveRoute
+  // hands back for the bare spec it was given.
+  assert.ok(selfRouteProblem({ providerId: "magpie", modelId: "swarm:high" }), "effort suffix must not hide a self ref");
+  assert.ok(selfRouteProblem({ providerId: "magpie", modelId: "swarm[1m]" }), "[1m] mark must not hide a self ref");
+  assert.ok(selfRouteProblem({ providerId: "magpie", modelId: "weave:max[1m]" }), "suffixes strip in Magpie's order");
+  assert.ok(selfRouteProblem({ providerId: "magpie", modelId: "Fusion:off" }), "comparison stays case-insensitive");
+  assert.match(selfRouteProblem({ providerId: "magpie", modelId: "swarm:high" }), /拒绝自环/);
+  // Suffixed non-self bare refs and qualified ids keep passing.
+  assert.equal(selfRouteProblem({ providerId: "magpie", modelId: "kimi-k31:high" }), null);
+  assert.equal(selfRouteProblem({ providerId: "magpie", modelId: "opus-anywhere[1m]" }), null);
+  assert.equal(selfRouteProblem({ providerId: "magpie", modelId: "anthropic/claude:high" }), null);
+});
+
 test("normalizeBatchVerificationReport validates coverage, verdicts and failed summaries", () => {
   const batchSpec = [
     {
@@ -1296,6 +1312,184 @@ test("board post/read, single-object spawn sugar, worker internal tools (swarm_p
   h.store.close();
 });
 
+// ---- board post addressing (explicit recipients reporting) ------------------
+
+test("board post addressing normalizes @name case into the shared lowercase delivery domain", async () => {
+  const state = { lead: 0, worker: 0, noteSeen: null, postResult: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(tu("swarm_spawn", { name: "w1", mode: "explore", goal: "调查", brief: "只看源码" }, "sp"));
+        }
+        if (state.lead === 2) {
+          return reply(
+            tu("swarm_post", { to: ["@W1"], content: "大小写归一测试", kind: "note" }, "post-1"),
+            tu("swarm_wait", {}, "wait-1"),
+          );
+        }
+        if (state.lead === 3) {
+          state.postResult = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_finish", { summary: "完成" }, "fin"));
+        }
+        if (state.lead === 4) return reply("完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        if (state.worker === 1) {
+          const first = entry.messages[0];
+          const notes = Array.isArray(first?.content)
+            ? first.content
+                .filter((block) => block?.type === "text" && block.text.startsWith("Shared board unread mentions"))
+                .map((block) => block.text)
+            : [];
+          assert.equal(notes.length, 1, "@W1 must reach w1 after lowercase normalization");
+          assert.match(notes[0], /coordinator \(note\): 大小写归一测试/);
+          state.noteSeen = notes[0];
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "已读" }, "w-sub"));
+        }
+        throw new Error("worker too many");
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  const turn = await sendTurn(h, { messages: [{ role: "user", content: "发帖寻址测试。" }] });
+  assert.equal(turn.sink.status, 200);
+  assert.deepEqual(turn.assistant.content, [{ type: "text", text: "完成。" }]);
+  assert.equal(state.postResult.status, "posted");
+  assert.deepEqual(state.postResult.recipients, ["@w1"], "the result echoes the normalized recipients");
+  assert.equal("unknownRecipients" in state.postResult, false);
+  assert.equal("droppedRecipients" in state.postResult, false);
+  assert.ok(state.noteSeen);
+  const info = h.coordinator.stateInfo("sess-swarm");
+  const stored = h.store.listSwarmPosts(info.taskId).find((post) => post.kind === "note");
+  assert.deepEqual(stored.recipients, ["@w1"], "the stored post carries the lowercase tag");
+  h.coordinator.close();
+  h.store.close();
+});
+
+test("board post with an explicit empty to refuses as swarm_post_invalid instead of silently broadcasting to @all", async () => {
+  const state = { lead: 0, errors: [] };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role !== "lead") throw new Error(`unexpected role ${entry.role}`);
+      state.lead += 1;
+      if (state.lead === 1) {
+        return reply(
+          tu("swarm_post", { to: "", content: "空字符串收件人", kind: "note" }, "post-empty-str"),
+          tu("swarm_post", { to: [], content: "空数组收件人", kind: "note" }, "post-empty-arr"),
+        );
+      }
+      if (state.lead === 2) {
+        state.errors = toolResultBlocksOf(entry);
+        return reply(tu("swarm_finish", { summary: "空 to 已被显式拒绝" }, "fin"));
+      }
+      if (state.lead === 3) return reply("完成。");
+      throw new Error(`unexpected lead ${state.lead}`);
+    },
+  });
+  const turn = await sendTurn(h, { messages: [{ role: "user", content: "空 to 测试。" }] });
+  assert.equal(turn.sink.status, 200);
+  assert.equal(state.errors.length, 2);
+  for (const result of state.errors) {
+    assert.equal(result.is_error, true);
+    assert.match(result.content, /没有任何有效收件人/);
+  }
+  const info = h.coordinator.stateInfo("sess-swarm");
+  const stored = h.store.listSwarmPosts(info.taskId);
+  assert.equal(stored.filter((post) => post.kind === "note").length, 0, "refused posts are never stored");
+  assert.ok(stored.every((post) => post.recipients.length > 0), "no silent @all amplification survives");
+  h.coordinator.close();
+  h.store.close();
+});
+
+test("board post reports unknown recipients but keeps @all/@coordinator/worker names as known addresses", async () => {
+  const state = { lead: 0, worker: 0, postResult: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(tu("swarm_spawn", { name: "w1", mode: "explore", goal: "调查", brief: "只看源码" }, "sp"));
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait-1"));
+        if (state.lead === 3) return reply(tu("swarm_finish", { summary: "完成" }, "fin"));
+        if (state.lead === 4) return reply("完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        if (state.worker === 1) {
+          return reply(
+            tu(
+              "swarm_post",
+              { to: ["@coordinator", "@all", "@w1", "@ghost"], content: "向协调者提问", kind: "question" },
+              "w-post",
+            ),
+          );
+        }
+        if (state.worker === 2) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "w-post");
+          state.postResult = JSON.parse(results[0].content);
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "已提问" }, "w-sub"));
+        }
+        throw new Error("worker too many");
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  const turn = await sendTurn(h, { messages: [{ role: "user", content: "unknown 收件人测试。" }] });
+  assert.equal(turn.sink.status, 200);
+  assert.equal(state.postResult.status, "posted");
+  assert.deepEqual(state.postResult.recipients, ["@coordinator", "@all", "@w1", "@ghost"]);
+  assert.deepEqual(
+    state.postResult.unknownRecipients,
+    ["@ghost"],
+    "only the truly unknown tag is reported; @coordinator/@all/worker names stay known",
+  );
+  assert.equal("droppedRecipients" in state.postResult, false);
+  const info = h.coordinator.stateInfo("sess-swarm");
+  const stored = h.store.listSwarmPosts(info.taskId).find((post) => post.kind === "question");
+  assert.deepEqual(stored.recipients, ["@coordinator", "@all", "@w1", "@ghost"], "the post is still stored as addressed");
+  h.coordinator.close();
+  h.store.close();
+});
+
+test("board post reports droppedRecipients when the recipient cap truncates the deduped list", async () => {
+  const state = { lead: 0, postResult: null };
+  const many = Array.from({ length: 40 }, (_, index) => `w${String(index + 1).padStart(2, "0")}`);
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role !== "lead") throw new Error(`unexpected role ${entry.role}`);
+      state.lead += 1;
+      if (state.lead === 1) {
+        return reply(tu("swarm_post", { to: many, content: "截断计数测试", kind: "note" }, "post-1"));
+      }
+      if (state.lead === 2) {
+        state.postResult = JSON.parse(toolResultBlocksOf(entry)[0].content);
+        return reply(tu("swarm_finish", { summary: "截断计数已回报" }, "fin"));
+      }
+      if (state.lead === 3) return reply("完成。");
+      throw new Error(`unexpected lead ${state.lead}`);
+    },
+  });
+  const turn = await sendTurn(h, { messages: [{ role: "user", content: "截断计数测试。" }] });
+  assert.equal(turn.sink.status, 200);
+  assert.equal(state.postResult.status, "posted");
+  assert.equal(state.postResult.recipients.length, 32, "the stored list is capped at MAX_RECIPIENTS");
+  assert.equal(state.postResult.droppedRecipients, 8, "dropped = deduped count (40) - cap (32)");
+  const info = h.coordinator.stateInfo("sess-swarm");
+  const stored = h.store.listSwarmPosts(info.taskId).find((post) => post.kind === "note");
+  assert.equal(stored.recipients.length, 32);
+  assert.deepEqual(stored.recipients[0], "@w01");
+  assert.deepEqual(stored.recipients[31], "@w32");
+  h.coordinator.close();
+  h.store.close();
+});
+
 // ---- path gate -------------------------------------------------------------
 
 test("path gate rejects an out-of-allowed write internally without emitting it, then the worker retries within range", async () => {
@@ -1982,6 +2176,57 @@ test("worker sees unread @name and @all board mentions once before its next step
   assert.deepEqual(state.secondLastTexts, []);
   const info = h.coordinator.stateInfo("sess-swarm");
   assert.equal(info.workers[0].state, "completed");
+  h.coordinator.close();
+  h.store.close();
+});
+
+test("unread mentions flood shows the latest 20 and marks how many earlier ones were cut", async () => {
+  const state = { lead: 0, worker: 0, noteSeen: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(tu("swarm_spawn", { name: "w1", mode: "explore", goal: "调查", brief: "只看源码" }, "sp"));
+        }
+        if (state.lead === 2) {
+          const posts = Array.from({ length: 25 }, (_, index) =>
+            tu("swarm_post", { to: ["@w1"], content: `flood-${String(index).padStart(2, "0")}`, kind: "note" }, `post-${index}`),
+          );
+          return reply(...posts, tu("swarm_wait", {}, "wait-1"));
+        }
+        if (state.lead === 3) return reply(tu("swarm_finish", { summary: "完成" }, "fin"));
+        if (state.lead === 4) return reply("完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        if (state.worker === 1) {
+          const first = entry.messages[0];
+          const notes = Array.isArray(first?.content)
+            ? first.content
+                .filter((block) => block?.type === "text" && block.text.startsWith("Shared board unread mentions"))
+                .map((block) => block.text)
+            : [];
+          assert.equal(notes.length, 1);
+          state.noteSeen = notes[0];
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "已读" }, "w-sub"));
+        }
+        throw new Error("worker too many");
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  const turn = await sendTurn(h, { messages: [{ role: "user", content: "洪泛测试。" }] });
+  assert.equal(turn.sink.status, 200);
+  assert.deepEqual(turn.assistant.content, [{ type: "text", text: "完成。" }]);
+  assert.ok(state.noteSeen);
+  const lines = state.noteSeen.split("\n");
+  assert.equal(lines.length, 22, "header + 20 shown mentions + 1 flood marker");
+  assert.match(lines[1], /flood-05/, "the oldest shown mention is the 6th (last-20 window)");
+  assert.match(lines[20], /flood-24/, "the newest mention is shown");
+  assert.doesNotMatch(state.noteSeen, /flood-0[0-4]/, "the five earliest mentions are cut");
+  assert.equal(lines[21], "另有 5 条较早提及因上限未展示，可用 swarm_read 翻页");
   h.coordinator.close();
   h.store.close();
 });
@@ -4032,6 +4277,31 @@ test("verifierModel resolves through resolveRoute and rejects a swarm self-loop 
   });
   assert.deepEqual(routeCalls[routeCalls.length - 1], { spec: "good/model", role: "swarm-verifier" });
   coordinator.close();
+  store.close();
+});
+
+test("verifierModel rejects a thenable resolveRoute result: the sync contract fails explicitly", () => {
+  const store = createGatewayStore({ file: ":memory:" });
+  const prompts = loadPrompts();
+  assert.throws(
+    () =>
+      createSwarmCoordinator({
+        store,
+        prompts,
+        callLlm: async () => {
+          throw new Error("no call expected");
+        },
+        leadRoute: LEAD_ROUTE,
+        workerRoute: WORKER_ROUTE,
+        verifierRoute: undefined,
+        workflowOptions: { verifierModel: "good/model" },
+        resolveRoute: (spec) => Promise.resolve({ providerId: "p-async", modelId: spec }),
+      }),
+    (err) =>
+      err.code === "swarm_route_invalid" &&
+      /同步/.test(err.message) &&
+      /good\/model/.test(err.message),
+  );
   store.close();
 });
 
