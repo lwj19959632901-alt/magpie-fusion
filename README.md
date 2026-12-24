@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.35.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.36.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -382,6 +382,19 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.36.0 后端优化：验收冻结命令告警、缺省 lead tool_use id 配对、telemetry 默认透传与任务短码、worker 失败与暂停/验收信号透出、Retry-After 聚合与错误摘要、缓存用量透传、长文本截断与看板字节分页、暂停任务不可恢复提示、防御路径统一 failWorker（2026-12-24）
+
+- **验收器冻结命令告警**：`gateway/swarm.mjs` 新增 `extractShellCommand`（按 `command` / `cmd` / `input` 键取首个非空字符串并 trim，缺键或非字符串按 0.35.0 的 `{_raw}` 约定归一为 `JSON.stringify({_raw})`，因此不可能误匹配冻结命令）；`advanceVerifier` 的 tools 分支把本批次 `owner.batchSpec` 冻结 checks 的 command 收成集合，凡 shell 工具调用的命令不在集合内即写 `frozen_command_mismatch` 回执（`{commands, expected}`）、把告警暂存 `owner.pendingFrozenWarning` 并打日志，下一次 `advanceVerifier` 开头经 `owner.loop.note` 注入（`tool_result` 仍排在前，告警不进客户端）。本版不做拒发，也不拒绝缺 check id 的提交。
+- **缺省 lead tool_use id 配对**：`gateway/swarm.mjs` 新增 copy-on-write 的 `patchCoordinatorToolUseId`；上游 `tool_use` 缺 id（`upstreamId === null`）时铸造 `toolu_swarml_` id 并回补已追加的 assistant transcript 块，下一回合客户端回来的 `tool_result` 与 assistant 块 id 配对完整。
+- **telemetry 默认透传与任务短码**：`gateway/plugin/index.mjs` 的 `ensureEngine` 参数默认传 `telemetry: true`（`engineOptions` 展开仍可覆盖）；`gateway/swarm.mjs` 新增 `taskTag`（`session.taskId` 为空时返回空串），接入 `respondError`（lead 错误与等待 400）及 failWorker / coordinator LLM error / lead failover / degraded / verifier mismatch / incomplete 日志，客户端错误与主机日志同一 `[短码]` 格式；`gateway/plugin/engine.mjs` 内部错误文案在 err 带 `code` 时追加 `（code: <code>，详见主机日志 [swarm] 前缀）`，无 code 只保留日志提示且不出现 undefined（严格限定 engine catch 路径）。
+- **worker 失败与暂停/验收信号透出**：`gateway/swarm.mjs` 聚合非 completed 终态 worker 的 `{name, reason}`，`writeResponse` 透传 `workerFailures`；`gateway/session-bridge.mjs` 流式 `message_delta` 加 `worker_failures`、非流式 JSON 加 `workerFailures`，均为有失败时才出现、事件名与顺序不变；`finishSwarm` 写 `session.lastVerification`、每回合开头清空；`gateway/plugin/engine.mjs` 统一加响应头 `x-swarm-turn: paused`（`pausedByStepLimit`）与 `x-swarm-verification`（仅 finish 回合）；`describeLeadFailure` 增加 `retryAfterMs` 并随 `details.failures` 每项记录，`callCoordinatorStep` 在最后错误自身无 retry 头时取失败路由最小正 `retryAfterMs` 重建 `retry-after`（秒、向上取整）。
+- **worker 失败错误摘要与等待秒数**：`gateway/swarm.mjs` 把 `details.retryAfterMs`（向上取整秒）与 `leadErrorSummary(body)` 按 `message + （Retry-After Ns）+ ：body 摘要` 拼进 error，不重复 HTTP 状态；reason 枚举与 `failWorker` 收据键集（error/name/reason/state/truncated）不变。
+- **缓存用量透传**：`gateway/session-bridge.mjs` 在非流式 usage 与流式 `message_start` 中按 `Number.isFinite` 条件透传 `cache_read_input_tokens` / `cache_creation_input_tokens`（`message_delta` 仍只带 `output_tokens`），`createStreamWriter` 的 begin/finish `message_start` 与非流式 finish 同样条件补齐；`gateway/client-codec.mjs` 的 `openAiUsage` 把 `cache_read_input_tokens` 条件映射为 `prompt_tokens_details.cached_tokens`（缺省省略，`cache_creation` 不映射），OpenAI 流式从 `message_start` 捕获 `cache_read_input_tokens` 并在最终 chunk usage 条件带上 `prompt_tokens_details`。
+- **长文本截断与看板字节分页**：`gateway/swarm.mjs` 的 verifier `findings` 改为截断并加 `…（已截断）` 标记（上限 2000）而非拒绝；`composeWorkerBrief` 对返工反馈截断至 4000（覆盖 coordinator `reworkFeedback` 与 verifier `composeFixFeedback` 两通道）；`handleBoardRead` 按 64KiB 字节分页并保持 `latestSeq` 为最后返回 post 的 seq 可续拉；`buildWaitSummary` 把 `report.summary` 截断至 4000；`gateway/worker.mjs` 为 `unresolved` 单条加 500 字上限（幂等截断）。
+- **暂停任务不可恢复提示**：`gateway/swarm.mjs` 新增 `previousPausedTaskId`（经 `store.taskForSession` + `loadState().phase === "PAUSED"` 且 try/catch best-effort 判定）；新回合在 `startTask` 前经共用的 `appendCoordinatorHint` 注入原因中立提示「上次暂停的任务已不可恢复（配置变更、网关重启或会话已回收），已另起新任务。」（原 orphan 提示也改走 `appendCoordinatorHint`）；`STEP_LIMIT_TEXT` 与 `gateway/shared.mjs` 未动。
+- **防御调度路径统一 failWorker**：`gateway/swarm.mjs` 的 `queued → blocked(dependency_failed)` 与 `running → failed(scheduler_stuck)` 改走 `failWorker`（终态 state/reason 不变），incomplete 分支改走 `failWorker(state: "needs_human")` 并保留 `lastText` / `truncated` 与 300 字日志摘要、删去冗余合取；防御路径与 incomplete 都留 `swarm_worker_failed` 回执与 `worker_failed` 看板帖。
+- **测试**：引擎层新增 18 条、插件层新增 1 条（共 19 条）——`test/gateway-swarm.test.mjs`（+13）：非冻结命令写 `frozen_command_mismatch` 回执并在下一步验收前注入告警、冻结原文命令无告警无回执、缺 / 非字符串 command 归一为 `{_raw}` 走 mismatch，上游缺 tool_use id 铸造 `toolu_swarml_` 并回补 transcript 使下一回合配对，task 短码在客户端错误与主机日志一致且无 taskId 省略，最小正 `retryAfterMs` 重建 `retry-after` 且最后错误自带头优先，worker 失败错误拼接 body 摘要与 Retry-After 秒数且收据键集不变，超长 findings 截断并加标记、返工简报有界，超长 coordinator `reworkFeedback` 截断，看板按字节分页可续拉、wait 摘要截断 report 文本，暂停后 abort 再新回合出现不可恢复提示且仅一次、可续跑不提示，COMPLETED 任务与新会话不提示，防御路径 `queued` / `waiting_tool` 经 `failWorker` 写回执与看板帖；既有 incomplete 用例补 `worker_failed` 看板帖断言，4 处 lead 错误精确文案断言加入 task 短码；`test/gateway-plugin-engine.test.mjs`（+2）：内部错误带 `code` 时文案含 code 与主机日志指引、无 code 时不出现 undefined，`x-swarm-turn=paused` 与 `x-swarm-verification` 响应头及流式 `message_delta` 的 `worker_failures` / 非流式 `workerFailures`；`test/gateway-session-bridge.test.mjs`（+2）：`writeAssistantStream` 有失败时 `message_delta` / 非流式正文带 worker 失败、无失败省略，`writeAssistantStream` 与 `createStreamWriter` 仅在有限值时透传 cache 用量字段；`test/gateway-client-dialect.test.mjs`（+1）：`openAiCompletionBody` / `openAiStreamFromAnthropic` 把 `cache_read_input_tokens` 映射为 `prompt_tokens_details.cached_tokens`；插件层 `gateway/plugin/test/workflow.test.mjs`（+1）：`ensureEngine` 默认传 `telemetry: true` 且 `engineOptions` 仍可覆盖。详见 `gateway/plugin/README.md`「测试（0.36.0）」。
 
 ### 0.35.0 后端优化：中止与会话隔离、路径门根与盘符相对拒绝、流式聚合与工具入参归一、验收范围扩展与校验收紧、标签净化与错误脱敏、缓存与会话回收（2026-12-24）
 

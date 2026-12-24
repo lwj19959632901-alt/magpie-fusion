@@ -41,7 +41,15 @@ export const REPORT_STATUSES = Object.freeze(["completed", "blocked", "needs-dec
 
 const MAX_SUMMARY_CHARS = 16_000;
 const MAX_UNRESOLVED = 30;
+const MAX_UNRESOLVED_ITEM_CHARS = 500;
+const TRUNCATION_SUFFIX = "…（已截断）";
 const MAX_VERIFICATION_SUMMARY_CHARS = 2000;
+
+/** Truncate bounded text with an explicit marker (idempotent). */
+function clipText(text, maxChars) {
+  if (typeof text !== "string" || text.length <= maxChars) return text;
+  return text.slice(0, Math.max(0, maxChars - TRUNCATION_SUFFIX.length)) + TRUNCATION_SUFFIX;
+}
 
 /** Default transport retry budget per Worker step: 1 retry = 2 attempts. */
 export const DEFAULT_MAX_TRANSPORT_RETRIES = 1;
@@ -164,7 +172,9 @@ export function normalizeWorkerReport(input) {
   }
   const unresolvedRaw = input.unresolved === undefined ? [] : input.unresolved;
   if (!Array.isArray(unresolvedRaw)) throw swarmError("report_invalid_unresolved", "unresolved 必须是字符串数组");
-  const unresolved = unresolvedRaw.filter((item) => typeof item === "string" && item.trim() !== "").map((item) => item.trim());
+  const unresolved = unresolvedRaw
+    .filter((item) => typeof item === "string" && item.trim() !== "")
+    .map((item) => clipText(item.trim(), MAX_UNRESOLVED_ITEM_CHARS));
   if (unresolved.length > MAX_UNRESOLVED) {
     throw swarmError("report_too_large", `unresolved 超过 ${MAX_UNRESOLVED} 条`, { length: unresolved.length });
   }

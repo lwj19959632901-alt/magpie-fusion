@@ -468,7 +468,7 @@ export function createSwarmEngine(options = {}) {
     log,
   });
 
-  function jsonResponse(sse) {
+  function jsonResponse(sse, extraHeaders = {}) {
     const status = Number.isInteger(sse.sink.status) ? sse.sink.status : 200;
     const body = sse.text();
     const headers = new Headers();
@@ -478,6 +478,10 @@ export function createSwarmEngine(options = {}) {
         : { "content-type": "application/json; charset=utf-8" };
     for (const [key, value] of Object.entries(source)) {
       if (key.toLowerCase() === "content-length") continue;
+      if (value === undefined || value === null) continue;
+      headers.set(key, String(value));
+    }
+    for (const [key, value] of Object.entries(extraHeaders)) {
       if (value === undefined || value === null) continue;
       headers.set(key, String(value));
     }
@@ -526,6 +530,25 @@ export function createSwarmEngine(options = {}) {
     const errorBody = (message, type = "api_error") =>
       JSON.stringify({ type: "error", error: { type, message } });
     const genericErrorMessage = "Swarm 插件内部错误";
+    const genericErrorDetail = (err) => {
+      const code = typeof err?.code === "string" && err.code.trim() ? err.code.trim() : null;
+      return code
+        ? `${genericErrorMessage}（code: ${code}，详见主机日志 [swarm] 前缀）`
+        : `${genericErrorMessage}（详见主机日志 [swarm] 前缀）`;
+    };
+    const swarmSignalHeaders = () => {
+      const out = {};
+      try {
+        const session = coordinator.session?.(effectiveKey);
+        if (session?.pausedByStepLimit === true) out["x-swarm-turn"] = "paused";
+        if (typeof session?.lastVerification === "string" && session.lastVerification) {
+          out["x-swarm-verification"] = session.lastVerification;
+        }
+      } catch {
+        // A coordinator without a session accessor: no turn signal headers.
+      }
+      return out;
+    };
     const abortMessage = "请求已中止";
     /**
      * Latest-run receipt (best effort, after the turn settles): resolve THIS
@@ -666,15 +689,16 @@ export function createSwarmEngine(options = {}) {
         });
       } catch (err) {
         log(`turn failed: ${err?.message ?? err}`);
+        const detail = genericErrorDetail(err);
         if (!sse.sink.headersSent) {
-          const payload = errorBody(genericErrorMessage);
+          const payload = errorBody(detail);
           sse.sink.writeHead(500, { "content-type": "application/json; charset=utf-8" });
           sse.sink.end(payload);
         } else if (!sse.sink.writableEnded && !sse.sink.destroyed) {
           if (!sinkContentType().includes("application/json")) {
             // An SSE response that already committed bytes must not be
             // silently truncated: append an Anthropic-style error frame.
-            sse.sink.write(errorFrame(errorBody(genericErrorMessage)));
+            sse.sink.write(errorFrame(errorBody(detail)));
           }
           finish();
         } else {
@@ -695,7 +719,7 @@ export function createSwarmEngine(options = {}) {
 
     if (parsed.stream !== true) {
       await Promise.race([turn, abortSettled]);
-      return jsonResponse(sse);
+      return jsonResponse(sse, swarmSignalHeaders());
     }
 
     // Hold the HTTP status until the turn produces its first body byte or
@@ -711,14 +735,18 @@ export function createSwarmEngine(options = {}) {
       // abort path already committed its JSON body, so never wait on a turn
       // that may ignore its signal.
       await Promise.race([turn, abortSettled]);
-      return jsonResponse(sse);
+      return jsonResponse(sse, swarmSignalHeaders());
     }
-    if (settled && contentType.includes("application/json")) return jsonResponse(sse);
+    if (settled && contentType.includes("application/json")) return jsonResponse(sse, swarmSignalHeaders());
 
     sse.activate();
     return new Response(sse.stream, {
       status: 200,
-      headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+        ...swarmSignalHeaders(),
+      },
     });
   }
 

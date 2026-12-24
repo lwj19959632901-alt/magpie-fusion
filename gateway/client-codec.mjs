@@ -381,7 +381,13 @@ function openAiFinishReason(stopReason) {
 function openAiUsage(usage) {
   const input = Number.isFinite(usage?.input_tokens) ? usage.input_tokens : 0;
   const output = Number.isFinite(usage?.output_tokens) ? usage.output_tokens : 0;
-  return { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
+  const out = { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
+  // OpenAI has no cache-creation analogue; cache reads map to cached_tokens and
+  // the field is omitted when the upstream reported none.
+  if (Number.isFinite(usage?.cache_read_input_tokens)) {
+    out.prompt_tokens_details = { cached_tokens: usage.cache_read_input_tokens };
+  }
+  return out;
 }
 
 /** {type:'error',error:{type,message}} -> {error:{message,type,code}}. */
@@ -437,6 +443,7 @@ export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
       let messageId = "chatcmpl-swarm";
       let model = "auto";
       let promptTokens = 0;
+      let cachedTokens = null;
       let toolIndex = -1;
       let doneSent = false;
       // Emit the OpenAI stream terminator exactly once, even when the upstream
@@ -476,6 +483,9 @@ export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
           messageId = String(payload.message?.id ?? messageId);
           model = String(payload.message?.model ?? model);
           promptTokens = Number.isFinite(payload.message?.usage?.input_tokens) ? payload.message.usage.input_tokens : 0;
+          if (Number.isFinite(payload.message?.usage?.cache_read_input_tokens)) {
+            cachedTokens = payload.message.usage.cache_read_input_tokens;
+          }
           controller.enqueue(chunk({ role: "assistant", content: "" }));
           return;
         }
@@ -518,7 +528,12 @@ export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
           const output = Number.isFinite(payload.usage?.output_tokens) ? payload.usage.output_tokens : 0;
           controller.enqueue(
             chunk({}, openAiFinishReason(payload.delta?.stop_reason), {
-              usage: { prompt_tokens: promptTokens, completion_tokens: output, total_tokens: promptTokens + output },
+              usage: {
+                prompt_tokens: promptTokens,
+                completion_tokens: output,
+                total_tokens: promptTokens + output,
+                ...(cachedTokens !== null ? { prompt_tokens_details: { cached_tokens: cachedTokens } } : {}),
+              },
             }),
           );
           return;

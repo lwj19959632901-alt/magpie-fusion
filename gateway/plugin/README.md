@@ -579,7 +579,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.35.0）
+## 测试（0.36.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -587,6 +587,36 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.36.0 后端优化（验收器冻结命令告警、缺省 lead tool_use id 配对、telemetry
+默认透传与任务短码、worker 失败与暂停/验收信号透出、Retry-After 聚合与错误摘要、缓存
+用量透传、长文本截断与看板字节分页、暂停任务不可恢复提示、防御调度路径统一
+failWorker）本轮新增/扩展测试：
+
+- 引擎层 `test/gateway-swarm.test.mjs`（+13 条）：非冻结命令写
+  `frozen_command_mismatch` 回执并在下一步验收前注入告警；冻结原文命令无告警无回执；
+  缺 / 非字符串 command 归一为 `{_raw}` 走 mismatch；上游缺 tool_use id 铸造
+  `toolu_swarml_` 并回补 transcript 使下一回合配对；task 短码在客户端错误与主机日志
+  一致、无 taskId 省略；最小正 `retryAfterMs` 重建 `retry-after` 且最后错误自带头
+  优先；worker 失败错误拼接 body 摘要与 Retry-After 秒数且收据键集不变；超长
+  findings 截断并加标记、返工简报有界；超长 coordinator `reworkFeedback` 截断；
+  看板按字节分页可续拉、wait 摘要截断 report 文本；暂停后 abort 再新回合出现不可恢复
+  提示且仅一次、可续跑不提示，COMPLETED 任务与新会话不提示；防御路径 `queued` /
+  `waiting_tool` 经 `failWorker` 写 `swarm_worker_failed` 回执与 `worker_failed`
+  看板帖；既有 incomplete 用例补 `worker_failed` 看板帖断言，4 处 lead 错误精确文案
+  断言加入 task 短码。
+- 引擎层 `test/gateway-plugin-engine.test.mjs`（+2 条）：内部错误带 `code` 时文案含
+  code 与主机日志指引、无 code 时不出现 undefined；`x-swarm-turn=paused` 与
+  `x-swarm-verification` 响应头，流式 `message_delta` 带 `worker_failures`、非流式
+  JSON 带 `workerFailures`。
+- 引擎层 `test/gateway-session-bridge.test.mjs`（+2 条）：`writeAssistantStream`
+  有失败时 `message_delta` / 非流式正文带 worker 失败、无失败省略；
+  `writeAssistantStream` 与 `createStreamWriter` 仅在有限值时透传 cache 用量字段。
+- 引擎层 `test/gateway-client-dialect.test.mjs`（+1 条）：`openAiCompletionBody` /
+  `openAiStreamFromAnthropic` 把 `cache_read_input_tokens` 映射为
+  `prompt_tokens_details.cached_tokens`。
+- 插件层 `test/workflow.test.mjs`（+1 条）：`ensureEngine` 默认传 `telemetry: true`
+  且 `engineOptions` 仍可覆盖。
 
 2026-12-24 0.35.0 后端优化（中止与会话隔离、路径门根与盘符相对拒绝、流式整包聚合与
 工具入参归一、写工具别名补盲、验收范围扩展与 requirements 校验收紧、客户端标签净化与

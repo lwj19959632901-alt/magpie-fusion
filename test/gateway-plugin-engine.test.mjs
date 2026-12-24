@@ -826,3 +826,131 @@ test("B4 telemetry:false engine still writes events/work orders and the panel re
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("B3 engine: generic internal error names err.code and the host log pointer; a missing code omits it without undefined", async () => {
+  const makeEngine = (thrown) =>
+    createSwarmEngine({
+      leadModel: LEAD,
+      workerModel: WORKER,
+      store: createGatewayStore({ file: ":memory:" }),
+      callLlm: textLlm(),
+      log: () => {},
+      swarmFactory: () => ({
+        handleTurn: async () => {
+          throw thrown;
+        },
+        session: () => null,
+        close() {},
+      }),
+    });
+  const coded = makeEngine(Object.assign(new Error("boom"), { code: "swarm_boom" }));
+  try {
+    for (const stream of [false, true]) {
+      const response = await coded.respond({
+        body: { model: "auto", stream, max_tokens: 32, messages: [{ role: "user", content: "hi" }] },
+        sessionKey: `coded-${stream}`,
+      });
+      assert.equal(response.status, 500);
+      const body = await response.json();
+      assert.deepEqual(Object.keys(body).sort(), ["error", "type"], "the Anthropic error envelope stays type+error");
+      assert.deepEqual(Object.keys(body.error).sort(), ["message", "type"], "no structured code field is added");
+      assert.equal(body.error.message, "Swarm 插件内部错误（code: swarm_boom，详见主机日志 [swarm] 前缀）");
+    }
+  } finally {
+    coded.close();
+  }
+  const plain = makeEngine(new Error("boom"));
+  try {
+    const response = await plain.respond({
+      body: { model: "auto", stream: false, max_tokens: 32, messages: [{ role: "user", content: "hi" }] },
+      sessionKey: "plain-error",
+    });
+    assert.equal(response.status, 500);
+    const body = await response.json();
+    assert.equal(body.error.message, "Swarm 插件内部错误（详见主机日志 [swarm] 前缀）");
+    assert.equal(body.error.message.includes("undefined"), false);
+  } finally {
+    plain.close();
+  }
+});
+
+test("B4 engine: x-swarm-turn=paused and x-swarm-verification headers; worker_failures ride the terminal frames", async () => {
+  const contentReply = (blocks) => {
+    const content = Array.isArray(blocks) ? blocks : [blocks];
+    return {
+      message: { content },
+      content,
+      text: content.filter((block) => block.type === "text").map((block) => block.text).join(""),
+      toolUses: content.filter((block) => block.type === "tool_use"),
+      usage: { input_tokens: 10, output_tokens: 5 },
+      stopReason: content.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn",
+      durationMs: 1,
+    };
+  };
+  const tu = (name, input, id) => ({ type: "tool_use", id, name, input });
+  const tools = [
+    { name: "Edit", description: "edit", input_schema: { type: "object", properties: {} } },
+    { name: "Bash", description: "bash", input_schema: { type: "object", properties: {} } },
+  ];
+
+  const pauseEngine = engineWith(async () => contentReply(tu("swarm_read", { sinceSeq: 0 }, "r-1")), {
+    workflowOptions: { maxCoordinatorSteps: 1 },
+  });
+  try {
+    for (const stream of [false, true]) {
+      const response = await pauseEngine.respond({
+        body: { model: "auto", stream, max_tokens: 64, tools, messages: [{ role: "user", content: "读看板" }] },
+        sessionKey: `pause-hdr-${stream}`,
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("x-swarm-turn"), "paused");
+      assert.equal(response.headers.get("x-swarm-verification"), null);
+      await response.text();
+    }
+  } finally {
+    pauseEngine.close();
+  }
+
+  let lead = 0;
+  const finishLlm = async (request) => {
+    const names = (request.tools ?? []).map((tool) => tool.name);
+    if (names.includes("swarm_spawn")) {
+      lead += 1;
+      const step = ((lead - 1) % 4) + 1;
+      if (step === 1) {
+        return contentReply(tu("swarm_spawn", { workers: [{ name: "w", mode: "text", goal: "写", brief: "只写" }] }, "sp"));
+      }
+      if (step === 2) return contentReply(tu("swarm_wait", {}, "wait"));
+      if (step === 3) return contentReply(tu("swarm_finish", { summary: "记录失败" }, "fin"));
+      return contentReply({ type: "text", text: "完成。" });
+    }
+    throw Object.assign(new Error("worker 429"), {
+      code: "llm_upstream_status",
+      details: { status: 429, body: '{"error":{"message":"slow down"}}' },
+    });
+  };
+  const finishEngine = engineWith(finishLlm);
+  try {
+    for (const stream of [false, true]) {
+      const response = await finishEngine.respond({
+        body: { model: "auto", stream, max_tokens: 64, tools, messages: [{ role: "user", content: "写" }] },
+        sessionKey: `finish-hdr-${stream}`,
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("x-swarm-verification"), "unverified");
+      assert.equal(response.headers.get("x-swarm-turn"), null);
+      const failures = [{ name: "w", reason: "llm_upstream_status" }];
+      if (stream) {
+        const events = parseSse(await response.text());
+        const delta = JSON.parse(events.find((event) => event.event === "message_delta").data);
+        assert.deepEqual(delta.worker_failures, failures);
+        assert.equal(events.some((event) => event.event === "message_stop"), true);
+      } else {
+        const body = await response.json();
+        assert.deepEqual(body.workerFailures, failures);
+      }
+    }
+  } finally {
+    finishEngine.close();
+  }
+});

@@ -325,3 +325,47 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel for t
   assert.deepEqual(sw.workflowOptions, { maxWorkers: 2, verifierModel: "dumate/verifier" });
   assert.equal(sw.verifierModel, "dumate/verifier");
 });
+
+test("plugin: ensureEngine passes telemetry:true by default and engineOptions can still override it", async (t) => {
+  const buildPlugin = async (engineOptions) => {
+    const dir = tempDir(t);
+    const captured = [];
+    const plugin = await SwarmPlugin(
+      {
+        magpie: {},
+        modelsCatalogFile: path.join(dir, "models.js"),
+        modelsCatalog: false,
+        ...(engineOptions ? { engineOptions } : {}),
+        createEngine(options) {
+          captured.push(options);
+          return {
+            respond: async () =>
+              Response.json({
+                type: "message",
+                role: "assistant",
+                content: [{ type: "text", text: "ok" }],
+                usage: { input_tokens: 1, output_tokens: 1 },
+              }),
+            close() {},
+          };
+        },
+      },
+      { pairs: [{ lead: LEAD, worker: WORKER, workflow: "swarm" }] },
+    );
+    t.after(async () => {
+      await plugin.dispose();
+    });
+    const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
+    const res = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: COMBO, stream: false, messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res.status, 200);
+    return captured[0];
+  };
+  const byDefault = await buildPlugin(null);
+  assert.equal(byDefault.telemetry, true, "production plugin opts into local SQLite telemetry");
+  const overridden = await buildPlugin({ telemetry: false });
+  assert.equal(overridden.telemetry, false, "input.engineOptions still overrides the default");
+});

@@ -895,3 +895,58 @@ test("openAiStreamFromAnthropic scans a large frame linearly, not the whole buff
     `SSE scan touched ${scanned} characters for ${bytes.length} byte-per-chunk bytes (quadratic rescan?)`,
   );
 });
+
+// ---- B6: cache_read maps to OpenAI prompt_tokens_details.cached_tokens -------
+
+test("openAiCompletionBody/openAiStreamFromAnthropic: cache_read_input_tokens maps to prompt_tokens_details.cached_tokens", async () => {
+  const out = openAiCompletionBody({
+    id: "m",
+    model: "auto",
+    content: [{ type: "text", text: "x" }],
+    stop_reason: "end_turn",
+    usage: { input_tokens: 10, output_tokens: 4, cache_read_input_tokens: 6, cache_creation_input_tokens: 2 },
+  });
+  assert.deepEqual(out.usage, {
+    prompt_tokens: 10,
+    completion_tokens: 4,
+    total_tokens: 14,
+    prompt_tokens_details: { cached_tokens: 6 },
+  });
+  const plain = openAiCompletionBody({
+    id: "m",
+    model: "auto",
+    content: [{ type: "text", text: "x" }],
+    stop_reason: "end_turn",
+    usage: { input_tokens: 10, output_tokens: 4 },
+  });
+  assert.deepEqual(plain.usage, { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 });
+
+  const frames = [
+    { type: "message_start", message: { id: "msg_cache", model: "auto", usage: { input_tokens: 10, cache_read_input_tokens: 6 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 4 } },
+    { type: "message_stop" },
+  ];
+  const source = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("")));
+      controller.close();
+    },
+  });
+  const text = await new Response(openAiStreamFromAnthropic(source)).text();
+  const payloads = text
+    .split("\n\n")
+    .filter((line) => line.trim())
+    .map((line) => line.replace(/^data: /, ""));
+  const parsed = payloads.slice(0, -1).map((line) => JSON.parse(line));
+  const last = parsed[parsed.length - 1];
+  assert.equal(last.choices[0].finish_reason, "stop");
+  assert.deepEqual(last.usage, {
+    prompt_tokens: 10,
+    completion_tokens: 4,
+    total_tokens: 14,
+    prompt_tokens_details: { cached_tokens: 6 },
+  });
+});

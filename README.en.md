@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.35.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.36.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -413,6 +413,116 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.36.0 Backend optimization: verifier frozen-command warnings, missing lead tool_use id pairing, default telemetry and task short tag, worker-failure and pause/verification signals, Retry-After aggregation and error summaries, cache usage passthrough, long-text truncation and board byte paging, paused-task unrecoverable hint, defensive paths through failWorker (2026-12-24)
+
+- **Verifier frozen-command warning**: `gateway/swarm.mjs` adds
+  `extractShellCommand` (reads the first non-empty trimmed string from the
+  `command` / `cmd` / `input` keys; a missing key or non-string normalizes under
+  the 0.35.0 `{_raw}` convention to `JSON.stringify({_raw})`, so it can never
+  match a frozen command). The tools branch of `advanceVerifier` collects the
+  batch's frozen check commands (`owner.batchSpec`) and, for any shell tool call
+  whose command is not in that set, records a `frozen_command_mismatch` receipt
+  (`{commands, expected}`), stores the warning on `owner.pendingFrozenWarning`
+  and logs it; the next `advanceVerifier` injects it through `owner.loop.note`
+  (tool_result blocks stay first; the warning never reaches the client). This
+  version refuses no dispatch and does not reject a submission missing a check
+  id.
+- **Missing lead tool_use id pairing**: `gateway/swarm.mjs` adds the
+  copy-on-write `patchCoordinatorToolUseId`; when the upstream omits a `tool_use`
+  id (`upstreamId === null`), the minted `toolu_swarml_` id is written back into
+  the already-appended assistant transcript block so the next round's client
+  `tool_result` pairs with it.
+- **Default telemetry and task short tag**: `ensureEngine` in
+  `gateway/plugin/index.mjs` passes `telemetry: true` by default (the
+  `engineOptions` spread can still override it); `gateway/swarm.mjs` adds
+  `taskTag` (empty string when `session.taskId` is null), used by `respondError`
+  (lead errors and waiting 400s) and the failWorker / coordinator LLM error /
+  lead failover / degraded / verifier mismatch / incomplete logs so client
+  errors and host logs share one `[short]` format; the internal-error message in
+  `gateway/plugin/engine.mjs` appends `（code: <code>，详见主机日志 [swarm] 前缀）`
+  when the error carries a `code`, and only the log hint without `undefined`
+  when it has none (engine catch path only).
+- **Worker-failure and pause/verification signals**: `gateway/swarm.mjs`
+  aggregates non-completed terminal workers as `{name, reason}` and
+  `writeResponse` forwards `workerFailures`; `gateway/session-bridge.mjs` adds
+  `worker_failures` to the streaming `message_delta` and `workerFailures` to the
+  non-stream JSON body, present only when there are failures, with event names
+  and order unchanged; `finishSwarm` stores `session.lastVerification` and each
+  turn clears it at start; `gateway/plugin/engine.mjs` adds the response headers
+  `x-swarm-turn: paused` (`pausedByStepLimit`) and `x-swarm-verification` (finish
+  turn only) uniformly; `describeLeadFailure` adds `retryAfterMs` and records it
+  on each `details.failures` item, and `callCoordinatorStep` rebuilds
+  `retry-after` from the smallest positive `retryAfterMs` across failed routes
+  only when the last error has no retry header of its own (seconds, rounded up).
+- **Worker failure summary and wait seconds**: `gateway/swarm.mjs` joins
+  `details.retryAfterMs` (rounded-up seconds) and `leadErrorSummary(body)` into
+  the error as `message + （Retry-After Ns）+ ：body summary` without repeating
+  the HTTP status; the reason enum and the `failWorker` receipt key set
+  (error/name/reason/state/truncated) are unchanged.
+- **Cache usage passthrough**: `gateway/session-bridge.mjs` conditionally passes
+  `cache_read_input_tokens` / `cache_creation_input_tokens` through (only when
+  finite) in the non-stream usage and streaming `message_start` (`message_delta`
+  still carries only `output_tokens`), and `createStreamWriter` fills them the
+  same way in begin/finish `message_start` and non-stream finish; `openAiUsage`
+  in `gateway/client-codec.mjs` maps `cache_read_input_tokens` to
+  `prompt_tokens_details.cached_tokens` conditionally (omitted when absent;
+  `cache_creation` is not mapped), and the OpenAI stream captures
+  `cache_read_input_tokens` from `message_start` and carries
+  `prompt_tokens_details` on the final chunk usage when present.
+- **Long-text truncation and board byte paging**: verifier `findings` in
+  `gateway/swarm.mjs` truncate with the `…（已截断）` marker (cap 2000) instead of
+  being rejected; `composeWorkerBrief` truncates rework feedback to 4000
+  (covering both the coordinator `reworkFeedback` and verifier
+  `composeFixFeedback` channels); `handleBoardRead` pages by 64KiB bytes and
+  keeps `latestSeq` at the last returned post's seq so callers can continue;
+  `buildWaitSummary` truncates `report.summary` to 4000; `gateway/worker.mjs`
+  caps each `unresolved` item at 500 chars (idempotent truncation).
+- **Unrecoverable paused-task hint**: `gateway/swarm.mjs` adds
+  `previousPausedTaskId` (via `store.taskForSession` + `loadState().phase ===
+  "PAUSED"`, best-effort try/catch); before `startTask`, a new turn appends the
+  reason-neutral hint 「上次暂停的任务已不可恢复（配置变更、网关重启或会话已回收），已另起新任务。」
+  through the shared `appendCoordinatorHint` (the orphan hint now shares it
+  too); `STEP_LIMIT_TEXT` and `gateway/shared.mjs` are untouched.
+- **Defensive scheduler paths through failWorker**: `gateway/swarm.mjs` routes
+  `queued → blocked(dependency_failed)` and `running → failed(scheduler_stuck)`
+  through `failWorker` (final state/reason unchanged), and the incomplete branch
+  through `failWorker(state: "needs_human")` keeping `lastText` / `truncated`
+  and the 300-char log summary while dropping a redundant conjunction; both
+  defensive paths and incomplete workers leave a `swarm_worker_failed` receipt
+  and a `worker_failed` board post.
+- **Tests**: the engine layer adds 18 cases and the plugin layer 1 (19 total) —
+  `test/gateway-swarm.test.mjs` (+13: a non-frozen command records
+  `frozen_command_mismatch` and notes the next verifier step; an exact frozen
+  command yields no warning and no receipt; a missing / non-string command
+  normalizes to `{_raw}` and takes the mismatch path; a lead tool_use missing an
+  upstream id mints `toolu_swarml_` and patches the transcript so the next round
+  pairs; the task short tag matches across client errors and host logs and is
+  omitted without a taskId; the smallest positive `retryAfterMs` rebuilds
+  `retry-after` while a retry header on the last error wins; a worker failure
+  joins the body summary and Retry-After seconds without new receipt keys;
+  oversized findings truncate with the marker and the rework brief stays
+  bounded; oversized coordinator `reworkFeedback` truncates; board reads page by
+  bytes and continue from `latestSeq`, and the wait summary bounds report text;
+  aborting a paused task and starting fresh injects the unrecoverable hint once
+  while a resumable turn gets none; a COMPLETED task and a brand-new session get
+  no hint; defensive `queued` / `waiting_tool` paths go through `failWorker`
+  with receipts and board posts; the existing incomplete case asserts the
+  `worker_failed` board post and four exact lead-error assertions include the
+  task short tag); `test/gateway-plugin-engine.test.mjs` (+2: an internal error
+  with a `code` names it plus the host-log pointer and a missing code omits it
+  without `undefined`; `x-swarm-turn=paused` and `x-swarm-verification` headers
+  with `worker_failures` on the streaming `message_delta` and `workerFailures`
+  on the non-stream body); `test/gateway-session-bridge.test.mjs` (+2:
+  `writeAssistantStream` puts worker failures on `message_delta` / the non-stream
+  body only when there are failures; `writeAssistantStream` and
+  `createStreamWriter` pass cache usage fields through only when finite);
+  `test/gateway-client-dialect.test.mjs` (+1: `openAiCompletionBody` /
+  `openAiStreamFromAnthropic` map `cache_read_input_tokens` to
+  `prompt_tokens_details.cached_tokens`); plugin-layer
+  `gateway/plugin/test/workflow.test.mjs` (+1: `ensureEngine` passes
+  `telemetry: true` by default and `engineOptions` can still override it). See
+  `gateway/plugin/README.md` 「测试（0.36.0）」.
 
 ### 0.35.0 Backend optimization: abort and session isolation, path-gate root and drive-relative refusal, whole-package stream and tool-input normalization, wider verification scope and stricter validation, label sanitization and error redaction, cache and session reclamation (2026-12-24)
 

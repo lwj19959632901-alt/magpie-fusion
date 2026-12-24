@@ -137,6 +137,14 @@ const MAX_WORKER_CONSTRAINTS = 20;
 const MAX_WORKER_CHECKS = 20;
 const MAX_CHECK_COMMAND_CHARS = 1000;
 const MAX_SESSION_WORKERS = 64;
+// Bounded model-generated text surfaces: findings reach rework briefs and
+// transcripts, rework feedback reaches the worker brief, board reads can page
+// through many posts, and the wait summary embeds report text.
+const MAX_FINDINGS_CHARS = 2000;
+const MAX_REWORK_FEEDBACK_CHARS = 4000;
+const MAX_BOARD_READ_BYTES = 64 * 1024;
+const MAX_WAIT_REPORT_SUMMARY_CHARS = 4000;
+const TRUNCATION_SUFFIX = "…（已截断）";
 
 /** The verifier's structured batch submit tool (VERIFICATION_SUBMIT_TOOL). */
 export const SWARM_VERIFY_SUBMIT_TOOL = VERIFICATION_SUBMIT_TOOL;
@@ -388,6 +396,44 @@ function workerErrorText(error) {
   return flat.length > 300 ? flat.slice(0, 300) : flat;
 }
 
+/** Truncate bounded text with an explicit marker (idempotent). */
+function clipText(text, maxChars) {
+  if (typeof text !== "string" || text.length <= maxChars) return text;
+  return text.slice(0, Math.max(0, maxChars - TRUNCATION_SUFFIX.length)) + TRUNCATION_SUFFIX;
+}
+
+/** Short task id tag shared by client errors and host logs (empty before startTask). */
+function taskTag(session) {
+  return session?.taskId ? ` [${session.taskId.slice(5, 13)}]` : "";
+}
+
+const SHELL_COMMAND_KEYS = ["command", "cmd", "input"];
+
+/**
+ * Extract the command text from a shell tool input. Missing or non-string
+ * command keys normalize under the 0.35.0 {_raw} convention, so they can never
+ * accidentally match a frozen check command.
+ */
+function extractShellCommand(input) {
+  if (isPlainObject(input)) {
+    for (const key of SHELL_COMMAND_KEYS) {
+      const value = input[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  }
+  return JSON.stringify({ _raw: input ?? null });
+}
+
+/** Terminal workers that did not complete (for the turn's worker_failures signal). */
+function workerFailuresOf(session) {
+  const failures = [];
+  for (const worker of session?.workers?.values?.() ?? []) {
+    if (!TERMINAL_WORKER_STATES.has(worker.state) || worker.state === "completed") continue;
+    failures.push({ name: worker.name, reason: worker.reason ?? null });
+  }
+  return failures;
+}
+
 /** Common worker projection shared by waitSummary and stateInfo. */
 function workerSummary(worker) {
   return {
@@ -555,7 +601,9 @@ function describeLeadFailure(err, route) {
     status === 404 ||
     MODEL_NOT_FOUND_PATTERN.test(rawBody) ||
     MODEL_NOT_FOUND_PATTERN.test(String(err?.message ?? ""));
-  return { route: routeLabel(route), message: stripped, summary: summary || stripped, status, notFound };
+  const retryAfterMs =
+    Number.isFinite(err?.details?.retryAfterMs) && err.details.retryAfterMs > 0 ? err.details.retryAfterMs : null;
+  return { route: routeLabel(route), message: stripped, summary: summary || stripped, status, notFound, retryAfterMs };
 }
 
 function sendAnthropicError(sink, status, type, message, headers = {}) {
@@ -677,7 +725,9 @@ export function normalizeBatchVerificationReport(input, batchSpec = []) {
     let findings = "";
     if (raw.findings !== undefined && raw.findings !== null) {
       if (typeof raw.findings !== "string") reject(`worker "${name}" 的 findings 必须是字符串`);
-      findings = raw.findings.trim();
+      // Truncate instead of rejecting: verbose verifier prose must not turn
+      // into a whole-batch verification failure.
+      findings = clipText(raw.findings.trim(), MAX_FINDINGS_CHARS);
     }
     if (!Array.isArray(raw.checks)) reject(`worker "${name}" 的 checks 必须是数组并覆盖每个冻结 check id 恰好一次`);
     const checksById = new Map();
@@ -926,6 +976,7 @@ export function createSwarmCoordinator(options = {}) {
         abortController: new AbortController(),
         leadStickyRoute: null,
         pausedByStepLimit: false,
+        lastVerification: null,
         activeEmit: null,
       };
       sessions.set(sessionKey, session);
@@ -983,6 +1034,19 @@ export function createSwarmCoordinator(options = {}) {
     }
   }
 
+  /** Best-effort lookup of the previous task bound to this session, only when it is PAUSED. */
+  function previousPausedTaskId(session) {
+    try {
+      const previousTaskId = typeof store.taskForSession === "function" ? store.taskForSession(session.key) : null;
+      if (!previousTaskId) return null;
+      const state = store.loadState(previousTaskId);
+      return state?.phase === "PAUSED" ? previousTaskId : null;
+    } catch (err) {
+      log(`swarm previous task state read failed: ${err?.message ?? err}`);
+      return null;
+    }
+  }
+
   /** Best-effort event-sourcing write: reducer rejections are logged only. */
   function appendTaskEvent(session, type, payload = {}, meta = {}) {
     if (!session?.taskId) return null;
@@ -1026,7 +1090,7 @@ export function createSwarmCoordinator(options = {}) {
     const readable = workerReasonText(worker.reason);
     try {
       log(
-        `swarm worker ${worker.name}: ${worker.state} (${worker.reason ?? "unknown"}${readable && readable !== worker.reason ? ` / ${readable}` : ""})${errorText ? `: ${errorText}` : ""}`,
+        `swarm worker ${worker.name}: ${worker.state} (${worker.reason ?? "unknown"}${readable && readable !== worker.reason ? ` / ${readable}` : ""})${errorText ? `: ${errorText}` : ""}${taskTag(session)}`,
       );
     } catch {
       // Logging must never break failure handling.
@@ -1111,7 +1175,18 @@ export function createSwarmCoordinator(options = {}) {
   function handleBoardRead(session, input) {
     const rawSince = input?.sinceSeq;
     const sinceSeq = Number.isFinite(rawSince) && rawSince > 0 ? Math.trunc(rawSince) : 0;
-    const posts = session.taskId ? store.listSwarmPosts(session.taskId, { sinceSeq, limit: 500 }) : [];
+    const candidates = session.taskId ? store.listSwarmPosts(session.taskId, { sinceSeq, limit: 500 }) : [];
+    // Byte-bounded page: stop before the page would exceed the cap, but always
+    // return at least one post so latestSeq advances and the caller can
+    // continue from sinceSeq = latestSeq.
+    const posts = [];
+    let bytes = 0;
+    for (const post of candidates) {
+      const size = Buffer.byteLength(JSON.stringify(post), "utf8");
+      if (posts.length && bytes + size > MAX_BOARD_READ_BYTES) break;
+      posts.push(post);
+      bytes += size;
+    }
     const latestSeq = posts.length ? posts[posts.length - 1].seq : session.boardLatestSeq ?? 0;
     return { posts, latestSeq };
   }
@@ -1246,7 +1321,9 @@ export function createSwarmCoordinator(options = {}) {
         lines.push(`- ${depName} [state=${dep.state}, ${verificationText}]: ${reportText}`);
       }
     }
-    if (feedback) lines.push(`\nRework feedback (修复以下问题后重新提交报告):\n${feedback}`);
+    if (feedback) {
+      lines.push(`\nRework feedback (修复以下问题后重新提交报告):\n${clipText(feedback, MAX_REWORK_FEEDBACK_CHARS)}`);
+    }
     lines.push(
       `\n完成、受阻或需要决定时，用 ${SUBMIT_TOOL} 提交报告（status: completed / blocked / needs-decision），并用 swarm_post / swarm_read 在看板沟通。`,
     );
@@ -2250,26 +2327,24 @@ export function createSwarmCoordinator(options = {}) {
     if (outcome.kind === "incomplete") {
       // The worker ended without a report, but its last words may be real
       // work (and max_tokens means they were cut mid-sentence). Keep the
-      // tail (4000-char cap), the truncation flag and one log
-      // line; waitSummary exposes both to the coordinator.
+      // tail (4000-char cap), the truncation flag and one log line; waitSummary
+      // exposes both to the coordinator. failWorker owns the state/log/receipt/
+      // board post so this failure mode matches every other worker failure.
       const lastWords = typeof outcome.text === "string" && outcome.text.trim() ? outcome.text.trim().slice(0, 4000) : null;
       const truncated = outcome.truncated === true;
       worker.lastText = lastWords;
       worker.truncated = truncated;
-      worker.state = "needs_human";
-      worker.needsHuman = true;
-      worker.reason = "worker_ended_without_report";
-      worker.error = "worker ended without submitting a report";
       log(
         `swarm worker ${worker.name}: ended without submitting a report (${truncated ? "truncated by max_tokens" : "not truncated"})` +
-          (lastWords ? `; last output (unsubmitted, ${lastWords.length} chars): ${lastWords.slice(0, 300)}` : ""),
+          (lastWords ? `; last output (unsubmitted, ${lastWords.length} chars): ${lastWords.slice(0, 300)}` : "") +
+          taskTag(session),
       );
-      recordReceiptBestEffort(session, "swarm_worker_failed", {
-        name: worker.name,
-        state: worker.state,
-        reason: worker.reason,
-        error: worker.error,
-        truncated: outcome.kind === "incomplete" && outcome.truncated === true,
+      failWorker(session, worker, {
+        state: "needs_human",
+        reason: "worker_ended_without_report",
+        error: "worker ended without submitting a report",
+        truncated,
+        needsHuman: true,
       });
       return;
     }
@@ -2282,9 +2357,14 @@ export function createSwarmCoordinator(options = {}) {
       return;
     }
     const code = outcome.error?.code ?? null;
+    const details = outcome.error?.details;
+    const retrySec =
+      Number.isFinite(details?.retryAfterMs) && details.retryAfterMs > 0 ? Math.ceil(details.retryAfterMs / 1000) : null;
+    const bodySummary = leadErrorSummary(outcome.error);
+    const baseMessage = String(outcome.message ?? outcome.error?.message ?? "Worker 调用失败");
     failWorker(session, worker, {
       reason: code === "swarm_internal_step_limit" ? "internal_step_limit" : code ?? "worker_error",
-      error: String(outcome.message ?? outcome.error?.message ?? "Worker 调用失败"),
+      error: baseMessage + (retrySec ? `（Retry-After ${retrySec}s）` : "") + (bodySummary ? `：${bodySummary}` : ""),
       truncated: false,
     });
   }
@@ -2308,7 +2388,7 @@ export function createSwarmCoordinator(options = {}) {
         report: worker.report
           ? {
               status: worker.report.status,
-              summary: worker.report.summary,
+              summary: clipText(worker.report.summary, MAX_WAIT_REPORT_SUMMARY_CHARS),
               unresolved: worker.report.unresolved,
               steps: worker.report.steps,
             }
@@ -2504,6 +2584,12 @@ export function createSwarmCoordinator(options = {}) {
     if (isAborted(session, signal)) return;
     owner.guard = owner.guard ?? makeOwnerGuard();
     owner.guard.internalSteps = 0;
+    if (owner.pendingFrozenWarning) {
+      // Attach the mismatch warning to the pending user message (tool_result
+      // blocks stay first); loop.note never reaches the client.
+      owner.loop.note(owner.pendingFrozenWarning);
+      owner.pendingFrozenWarning = null;
+    }
     let outcome;
     try {
       outcome = await owner.loop.step(signal);
@@ -2516,6 +2602,29 @@ export function createSwarmCoordinator(options = {}) {
     }
     if (outcome.kind === "tools") {
       const calls = Array.isArray(outcome.calls) ? outcome.calls : [];
+      const frozenCommands = new Set();
+      for (const spec of owner.batchSpec ?? []) {
+        for (const check of spec.checks ?? []) {
+          if (typeof check.command === "string" && check.command.trim()) frozenCommands.add(check.command.trim());
+        }
+      }
+      const mismatched = [];
+      for (const call of calls) {
+        if (!isShellTool(call.name)) continue;
+        const command = extractShellCommand(call.input);
+        if (!frozenCommands.has(command)) mismatched.push({ tool: call.name, command });
+      }
+      if (mismatched.length) {
+        const commands = mismatched.map((entry) => entry.command);
+        const expected = [...frozenCommands];
+        recordReceiptBestEffort(session, "frozen_command_mismatch", { commands, expected });
+        owner.pendingFrozenWarning =
+          `[提示] 验收器执行的 shell 命令不在本批次冻结 checks 中：${commands.map((command) => JSON.stringify(command)).join("、")}。` +
+          `请只运行冻结 checks 原文（${expected.map((command) => JSON.stringify(command)).join("、")}）；其它命令的结果不能作为通过依据。`;
+        log(
+          `swarm verifier command mismatch: ${commands.map((command) => JSON.stringify(command)).join(", ")}${taskTag(session)}`,
+        );
+      }
       const ids = [];
       for (const call of calls) {
         const id = bridge.nextId("verifier");
@@ -2690,11 +2799,9 @@ export function createSwarmCoordinator(options = {}) {
               error: "等待客户端 tool_result，但本轮没有对应结果",
             });
           } else if (worker.state === "queued") {
-            worker.state = "blocked";
-            worker.reason = "dependency_failed";
+            failWorker(session, worker, { state: "blocked", reason: "dependency_failed" });
           } else if (worker.state === "running") {
-            worker.state = "failed";
-            worker.reason = "scheduler_stuck";
+            failWorker(session, worker, { reason: "scheduler_stuck" });
           }
         }
         continue;
@@ -2950,6 +3057,7 @@ export function createSwarmCoordinator(options = {}) {
       verificationOverride,
       unresolved,
     });
+    session.lastVerification = verification;
     session.finished = true;
     if (session.taskId) {
       const state = taskState(session);
@@ -3064,7 +3172,7 @@ export function createSwarmCoordinator(options = {}) {
             // failure, but never make the throttled route sticky — every
             // later coordinator step would re-hit it first.
             const next = ordered[index + 1];
-            log(`swarm lead degraded ${routeLabel(route)} → ${routeLabel(next)}: answered but empty, switching`);
+            log(`swarm lead degraded ${routeLabel(route)} → ${routeLabel(next)}: answered but empty, switching${taskTag(session)}`);
             recordReceiptBestEffort(session, "lead_degraded", {
               from: routeLabel(route),
               to: routeLabel(next),
@@ -3073,7 +3181,7 @@ export function createSwarmCoordinator(options = {}) {
           }
           // Last route also degraded: pass the empty answer through as-is
           // (never fabricate content); sticky names the delivering route.
-          log(`swarm lead degraded ${routeLabel(route)}: last route, passing the empty answer through`);
+          log(`swarm lead degraded ${routeLabel(route)}: last route, passing the empty answer through${taskTag(session)}`);
           recordReceiptBestEffort(session, "lead_degraded", {
             from: routeLabel(route),
             to: null,
@@ -3090,11 +3198,12 @@ export function createSwarmCoordinator(options = {}) {
           summary: failure.summary,
           status: failure.status,
           notFound: failure.notFound,
+          retryAfterMs: failure.retryAfterMs,
         });
         failedErrors.push(err);
         if (index === ordered.length - 1) break;
         const next = ordered[index + 1];
-        log(`swarm lead failover ${failure.route} → ${routeLabel(next)}: ${failure.summary}`);
+        log(`swarm lead failover ${failure.route} → ${routeLabel(next)}: ${failure.summary}${taskTag(session)}`);
         recordReceiptBestEffort(session, "lead_failover", {
           from: failure.route,
           to: routeLabel(next),
@@ -3111,7 +3220,15 @@ export function createSwarmCoordinator(options = {}) {
     const notFound =
       failures.some((failure) => failure.notFound) || terminal.status === 404 || MODEL_NOT_FOUND_PATTERN.test(rawBody);
     const status = notFound ? 400 : terminal.status;
-    const headers = notFound ? { ...terminal.headers, "x-should-retry": "false" } : terminal.headers;
+    const headers = { ...(notFound ? { ...terminal.headers, "x-should-retry": "false" } : terminal.headers) };
+    // Aggregate the smallest positive upstream Retry-After across failed routes
+    // only when the last error itself carried no retry header (it wins).
+    if (!("retry-after" in headers) && !("retry-after-ms" in headers)) {
+      const retryMs = failedErrors
+        .map((err) => err?.details?.retryAfterMs)
+        .filter((value) => Number.isFinite(value) && value > 0);
+      if (retryMs.length) headers["retry-after"] = String(Math.ceil(Math.min(...retryMs) / 1000));
+    }
     const type = errorTypeForStatus(status);
     const routes = ordered.map(routeLabel);
     const singleRoute = ordered.length === 1;
@@ -3169,6 +3286,40 @@ export function createSwarmCoordinator(options = {}) {
     session.coordinatorMessages = elideOldToolResults(session.coordinatorMessages).messages;
   }
 
+  /**
+   * Copy-on-write: give a tool_use block in the coordinator transcript the
+   * minted id when the upstream omitted it, so the next request's tool_result
+   * pairs with its assistant block.
+   */
+  function patchCoordinatorToolUseId(session, call, id) {
+    const list = session.coordinatorMessages;
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const message = list[index];
+      if (!message || message.role !== "assistant" || !Array.isArray(message.content)) continue;
+      const blockIndex = message.content.indexOf(call);
+      if (blockIndex === -1) continue;
+      const content = message.content.slice();
+      content[blockIndex] = { ...call, id };
+      list[index] = { ...message, content };
+      return true;
+    }
+    return false;
+  }
+
+  /** Append a [提示] text block to the last user message (copy-on-write). */
+  function appendCoordinatorHint(session, text) {
+    const hint = { type: "text", text };
+    const list = session.coordinatorMessages;
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const message = list[index];
+      if (message?.role === "user" && Array.isArray(message.content)) {
+        list[index] = { ...message, content: [...message.content, hint] };
+        return;
+      }
+    }
+    list.push({ role: "user", content: [hint] });
+  }
+
   /** The last user-role message's text blocks (used to resume a paused turn). */
   function lastUserMessageText(messages) {
     const list = Array.isArray(messages) ? messages : [];
@@ -3213,6 +3364,7 @@ export function createSwarmCoordinator(options = {}) {
   function writeResponse({ session, parsed, sink, emit, stopReason = null }) {
     let result;
     try {
+      const workerFailures = workerFailuresOf(session);
       result = writeAssistantStream(sink, {
         model: typeof parsed.model === "string" ? parsed.model : "auto",
         texts: emit.texts,
@@ -3220,6 +3372,7 @@ export function createSwarmCoordinator(options = {}) {
         usage: emit.usage,
         stream: parsed.stream === true,
         ...(stopReason ? { stopReason } : {}),
+        ...(workerFailures.length ? { workerFailures } : {}),
       });
     } catch (err) {
       log(`WARN swarm response write failed: ${err?.message ?? err}`);
@@ -3246,8 +3399,8 @@ export function createSwarmCoordinator(options = {}) {
     return { ...result, aborted: false };
   }
 
-  function respondError(sink, parsed, status, type, message, headers = {}) {
-    sendAnthropicError(sink, status, type, message, headers);
+  function respondError(sink, parsed, status, type, message, headers = {}, session = null) {
+    sendAnthropicError(sink, status, type, `${message}${taskTag(session)}`, headers);
     return { status, events: [], bytes: 0, aborted: false };
   }
 
@@ -3277,7 +3430,9 @@ export function createSwarmCoordinator(options = {}) {
           ? err.details.failures[err.details.failures.length - 1]
           : null;
         const summary = leadErrorSummary(err) || (typeof lastFailure?.summary === "string" ? lastFailure.summary : "");
-        log(`swarm coordinator LLM error: ${err?.message ?? err}${summary ? ` (upstream: ${summary})` : ""}`);
+        log(
+          `swarm coordinator LLM error: ${err?.message ?? err}${summary ? ` (upstream: ${summary})` : ""}${taskTag(session)}`,
+        );
         recordReceiptBestEffort(session, "lead_error", {
           message: String(err?.message ?? err),
           code: err?.code ?? null,
@@ -3297,7 +3452,7 @@ export function createSwarmCoordinator(options = {}) {
             : notFound
               ? `Swarm coordinator 调用失败：lead 模型未找到或未被上游服务（HTTP 404），请检查 Swarm 面板的 lead 模型配置`
               : `Swarm coordinator 调用失败：${err?.message ?? err}`;
-        return respondError(sink, parsed, status, type, message, headers);
+        return respondError(sink, parsed, status, type, message, headers, session);
       }
       addUsage(emit.usage, response.usage);
       const content = Array.isArray(response.content) ? response.content : [];
@@ -3339,6 +3494,12 @@ export function createSwarmCoordinator(options = {}) {
               // transcript, where the assistant tool_use block keeps it.
               id = bridge.nextId("lead");
               while (bridge.has(id)) id = bridge.nextId("lead");
+            }
+            if (upstreamId === null) {
+              // Missing upstream id: the transcript block we already appended
+              // must carry the minted id too, or the next round's tool_result
+              // (which maps back to this id) pairs with nothing.
+              patchCoordinatorToolUseId(session, call, id);
             }
             bridge.register({
               id,
@@ -3503,6 +3664,7 @@ export function createSwarmCoordinator(options = {}) {
     const fallbackLabel = dialect === "openai" ? "客户端" : "Anthropic";
     session.clientLabel = normalizeClientLabel(clientLabel) || fallbackLabel;
     touchSession(session);
+    session.lastVerification = null;
     const resultBlocks = lastToolResults(parsed.messages);
     const ids = resultBlocks.map((block) => block.tool_use_id);
     const classification = bridge.classify({ sessionKey: session.key, toolResultIds: ids });
@@ -3514,6 +3676,8 @@ export function createSwarmCoordinator(options = {}) {
         400,
         "invalid_request_error",
         `Swarm 仍在等待 ${classification.missing.length} 个 tool_result（${classification.missing.join(", ")}）；请把同一条 assistant 消息里的工具结果一次性返回。`,
+        {},
+        session,
       );
     }
 
@@ -3534,6 +3698,8 @@ export function createSwarmCoordinator(options = {}) {
           400,
           "invalid_request_error",
           `Swarm 仍在等待 ${missingPending.length} 个 tool_result（${missingPending.join(", ")}）；请把同一条 assistant 消息里的工具结果一次性返回。`,
+          {},
+          session,
         );
       }
       const allCancelled = classification.ids.every((id) =>
@@ -3715,26 +3881,19 @@ export function createSwarmCoordinator(options = {}) {
     // this list before any appendCoordinatorMessage() runs.
     session.coordinatorMessages = elideOldToolResults(session.coordinatorMessages).messages;
     if (orphan) {
-      const hint = {
-        type: "text",
-        text: "[提示] 上一回合的执行状态已丢失（网关重启、配置热保存或挂起超时），上方 tool_result 来自已结束的回合，请作为新请求处理；部分工具结果可能已被过滤。",
-      };
-      let hintIndex = -1;
-      for (let index = session.coordinatorMessages.length - 1; index >= 0; index -= 1) {
-        const message = session.coordinatorMessages[index];
-        if (message?.role === "user" && Array.isArray(message.content)) {
-          hintIndex = index;
-          break;
-        }
-      }
-      if (hintIndex !== -1) {
-        // Copy-on-write: never mutate a message/content array that may be
-        // shared with parsed.messages; replace the internal entry instead.
-        const message = session.coordinatorMessages[hintIndex];
-        session.coordinatorMessages[hintIndex] = { ...message, content: [...message.content, hint] };
-      } else {
-        session.coordinatorMessages.push({ role: "user", content: [hint] });
-      }
+      appendCoordinatorHint(
+        session,
+        "[提示] 上一回合的执行状态已丢失（网关重启、配置热保存或挂起超时），上方 tool_result 来自已结束的回合，请作为新请求处理；部分工具结果可能已被过滤。",
+      );
+    }
+    // A paused task bound to this session that could not be resumed (config
+    // change, gateway restart, eviction, or an abort) is replaced by a new
+    // task; say so deterministically instead of silently dropping it.
+    if (previousPausedTaskId(session)) {
+      appendCoordinatorHint(
+        session,
+        "[提示] 上次暂停的任务已不可恢复（配置变更、网关重启或会话已回收），已另起新任务。",
+      );
     }
     session.texts = userTexts(parsed.messages);
     startTask(session);

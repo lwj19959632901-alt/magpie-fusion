@@ -736,3 +736,90 @@ test("writeAssistantStream: upstream stopReason passes through without tool_use,
   });
   assert.equal(forced.stopReason, "tool_use");
 });
+
+// ---- B4: worker_failures turn signal ---------------------------------------
+
+test("writeAssistantStream: workerFailures ride message_delta (stream) and the JSON body (non-stream), omitted when empty", () => {
+  const failures = [{ name: "a", reason: "llm_upstream_status" }];
+  const sse = fakeRes();
+  writeAssistantStream(sse, { model: "auto", stream: true, texts: ["done"], toolUses: [], workerFailures: failures });
+  const events = parseSse(sse.body);
+  const delta = events.find((event) => event.event === "message_delta");
+  assert.deepEqual(delta.data.worker_failures, failures);
+  assert.equal(events.filter((event) => event.data && "worker_failures" in event.data).length, 1);
+  const json = fakeRes();
+  writeAssistantStream(json, { model: "auto", stream: false, texts: ["done"], toolUses: [], workerFailures: failures });
+  const body = JSON.parse(json.body);
+  assert.deepEqual(body.workerFailures, failures);
+
+  const plainSse = fakeRes();
+  writeAssistantStream(plainSse, { model: "auto", stream: true, texts: ["done"], toolUses: [] });
+  assert.equal(
+    parseSse(plainSse.body).some((event) => event.data && "worker_failures" in event.data),
+    false,
+    "no worker failures keeps the historical frame shape",
+  );
+  const plainJson = fakeRes();
+  writeAssistantStream(plainJson, { model: "auto", stream: false, texts: ["done"], toolUses: [] });
+  assert.equal("workerFailures" in JSON.parse(plainJson.body), false);
+});
+
+// ---- B6: cache usage passthrough -------------------------------------------
+
+test("usage cache fields: writeAssistantStream and createStreamWriter pass cache counts through only when finite", () => {
+  const usage = { input_tokens: 10, output_tokens: 4, cache_read_input_tokens: 6, cache_creation_input_tokens: 2 };
+  const json = fakeRes();
+  writeAssistantStream(json, { model: "auto", stream: false, texts: ["x"], toolUses: [], usage });
+  assert.deepEqual(JSON.parse(json.body).usage, usage);
+  const sse = fakeRes();
+  writeAssistantStream(sse, { model: "auto", stream: true, texts: ["x"], toolUses: [], usage });
+  const events = parseSse(sse.body);
+  assert.deepEqual(events.find((event) => event.event === "message_start").data.message.usage, {
+    input_tokens: 10,
+    output_tokens: 0,
+    cache_read_input_tokens: 6,
+    cache_creation_input_tokens: 2,
+  });
+  assert.deepEqual(events.find((event) => event.event === "message_delta").data.usage, { output_tokens: 4 });
+
+  const plain = fakeRes();
+  writeAssistantStream(plain, {
+    model: "auto",
+    stream: false,
+    texts: ["x"],
+    toolUses: [],
+    usage: { input_tokens: 10, output_tokens: 4 },
+  });
+  assert.deepEqual(JSON.parse(plain.body).usage, { input_tokens: 10, output_tokens: 4 });
+
+  const writerSink = fakeRes();
+  const writer = createStreamWriter(writerSink, { model: "auto", stream: true });
+  writer.begin({ usage: { input_tokens: 10, cache_read_input_tokens: 6, cache_creation_input_tokens: 2 } });
+  writer.textDelta("x");
+  writer.finish({ usage });
+  const writerEvents = parseSse(writerSink.body);
+  assert.deepEqual(writerEvents.find((event) => event.event === "message_start").data.message.usage, {
+    input_tokens: 10,
+    output_tokens: 0,
+    cache_read_input_tokens: 6,
+    cache_creation_input_tokens: 2,
+  });
+  assert.deepEqual(writerEvents.find((event) => event.event === "message_delta").data.usage, { output_tokens: 4 });
+
+  const writerJson = fakeRes();
+  const jsonWriter = createStreamWriter(writerJson, { model: "auto", stream: false });
+  jsonWriter.textDelta("x");
+  jsonWriter.finish({ usage });
+  assert.deepEqual(JSON.parse(writerJson.body).usage, usage);
+
+  const finishOnly = fakeRes();
+  const finishWriter = createStreamWriter(finishOnly, { model: "auto", stream: true });
+  finishWriter.addToolUse({ id: "toolu_1", name: "Read", input: {} });
+  finishWriter.finish({ usage });
+  assert.deepEqual(parseSse(finishOnly.body).find((event) => event.event === "message_start").data.message.usage, {
+    input_tokens: 10,
+    output_tokens: 0,
+    cache_read_input_tokens: 6,
+    cache_creation_input_tokens: 2,
+  });
+});

@@ -5,6 +5,29 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.36.0) note.** Backend optimization only: the verifier records a
+> `frozen_command_mismatch` receipt and injects a warning before its next step
+> (never a dispatch refusal) when a shell tool call's command is not among the
+> batch's frozen check commands, with missing/non-string command keys
+> normalized to `{_raw}`; a lead `tool_use` missing an upstream id gets a minted
+> `toolu_swarml_` id patched back into the assistant transcript so the next
+> round's `tool_result` pairs; `ensureEngine` passes `telemetry: true` by
+> default (overridable through `engineOptions`), task short tags join client
+> errors and host logs, and engine internal-error messages name `err.code` with
+> a host-log pointer; terminal non-completed workers surface as
+> `worker_failures` / `workerFailures` on streaming and non-stream responses,
+> `x-swarm-turn: paused` and `x-swarm-verification` headers are emitted, and
+> lead failover failures carry `retryAfterMs` with the smallest positive value
+> rebuilding `retry-after`; worker failure errors join the body summary and
+> Retry-After seconds; cache read/creation usage is passed through when finite
+> and maps to OpenAI `prompt_tokens_details.cached_tokens`; long findings,
+> rework feedback, wait summaries and unresolved items truncate with a marker,
+> board reads page by 64KiB bytes, a new turn after an unrecoverable paused
+> task gets a neutral hint, and defensive scheduler paths / incomplete workers
+> go through `failWorker`. No upstream code was copied, no new dependency was
+> added and no attribution changes; the reference rows below remain records of
+> the version at the time.
+>
 > **2026-12-24 (0.35.0) note.** Backend optimization only: a queued or pre-aborted
 > request returns 499 without calling `abortSession` (only a started, unsettled
 > turn aborts its session; `onStarted` fires from the session turn queue);

@@ -555,6 +555,13 @@ export function writeAssistantStream(sink, options = {}) {
     input_tokens: Number.isFinite(options.usage?.input_tokens) ? options.usage.input_tokens : approxTokens(JSON.stringify(options.messages ?? "")),
     output_tokens: Number.isFinite(options.usage?.output_tokens) ? options.usage.output_tokens : approxTokens(text),
   };
+  if (Number.isFinite(options.usage?.cache_read_input_tokens)) {
+    usage.cache_read_input_tokens = options.usage.cache_read_input_tokens;
+  }
+  if (Number.isFinite(options.usage?.cache_creation_input_tokens)) {
+    usage.cache_creation_input_tokens = options.usage.cache_creation_input_tokens;
+  }
+  const workerFailures = Array.isArray(options.workerFailures) ? options.workerFailures : [];
   const messageId = options.messageId ?? `msg_swarm_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
   if (options.stream !== true) {
@@ -567,6 +574,7 @@ export function writeAssistantStream(sink, options = {}) {
       stop_reason: stopReason,
       stop_sequence: null,
       usage,
+      ...(workerFailures.length ? { workerFailures } : {}),
     };
     const bytes = sendJson(sink, 200, message);
     return { status: 200, events: ["aggregated_non_stream"], bytes, blocks, stopReason };
@@ -591,7 +599,16 @@ export function writeAssistantStream(sink, options = {}) {
       content: [],
       stop_reason: null,
       stop_sequence: null,
-      usage: { input_tokens: usage.input_tokens, output_tokens: 0 },
+      usage: {
+        input_tokens: usage.input_tokens,
+        output_tokens: 0,
+        ...(Number.isFinite(options.usage?.cache_read_input_tokens)
+          ? { cache_read_input_tokens: options.usage.cache_read_input_tokens }
+          : {}),
+        ...(Number.isFinite(options.usage?.cache_creation_input_tokens)
+          ? { cache_creation_input_tokens: options.usage.cache_creation_input_tokens }
+          : {}),
+      },
     },
   });
   blocks.forEach((block, index) => {
@@ -616,6 +633,7 @@ export function writeAssistantStream(sink, options = {}) {
     type: "message_delta",
     delta: { stop_reason: stopReason, stop_sequence: null },
     usage: { output_tokens: usage.output_tokens },
+    ...(workerFailures.length ? { worker_failures: workerFailures } : {}),
   });
   emit("message_stop", { type: "message_stop" });
   sink.end();
@@ -701,7 +719,16 @@ export function createStreamWriter(sink, { model, stream = true, messages } = {}
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: Number.isFinite(seed.usage?.input_tokens) ? seed.usage.input_tokens : 0, output_tokens: 0 },
+        usage: {
+          input_tokens: Number.isFinite(seed.usage?.input_tokens) ? seed.usage.input_tokens : 0,
+          output_tokens: 0,
+          ...(Number.isFinite(seed.usage?.cache_read_input_tokens)
+            ? { cache_read_input_tokens: seed.usage.cache_read_input_tokens }
+            : {}),
+          ...(Number.isFinite(seed.usage?.cache_creation_input_tokens)
+            ? { cache_creation_input_tokens: seed.usage.cache_creation_input_tokens }
+            : {}),
+        },
       },
     });
   }
@@ -763,6 +790,12 @@ export function createStreamWriter(sink, { model, stream = true, messages } = {}
       input_tokens: Number.isFinite(options.usage?.input_tokens) ? options.usage.input_tokens : approxTokens(JSON.stringify(messages ?? "")),
       output_tokens: Number.isFinite(options.usage?.output_tokens) ? options.usage.output_tokens : approxTokens(text),
     };
+    if (Number.isFinite(options.usage?.cache_read_input_tokens)) {
+      usage.cache_read_input_tokens = options.usage.cache_read_input_tokens;
+    }
+    if (Number.isFinite(options.usage?.cache_creation_input_tokens)) {
+      usage.cache_creation_input_tokens = options.usage.cache_creation_input_tokens;
+    }
     const messageId = options.messageId ?? `msg_swarm_${randomUUID().replace(/-/g, "").slice(0, 20)}`;
 
     if (!streaming) {
@@ -795,7 +828,14 @@ export function createStreamWriter(sink, { model, stream = true, messages } = {}
           content: [],
           stop_reason: null,
           stop_sequence: null,
-          usage: { input_tokens: usage.input_tokens, output_tokens: 0 },
+          usage: {
+            input_tokens: usage.input_tokens,
+            output_tokens: 0,
+            ...(Number.isFinite(usage.cache_read_input_tokens) ? { cache_read_input_tokens: usage.cache_read_input_tokens } : {}),
+            ...(Number.isFinite(usage.cache_creation_input_tokens)
+              ? { cache_creation_input_tokens: usage.cache_creation_input_tokens }
+              : {}),
+          },
         },
       });
     }

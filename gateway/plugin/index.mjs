@@ -455,6 +455,9 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
         workflow,
         workflowOptions,
         verifierModel,
+        // Production troubleshooting relies on the local SQLite telemetry rows
+        // (usage / worker_calls / receipts); they stay local, never networked.
+        telemetry: true,
         // config reaches the coordinator ONLY through options.config (engine.mjs
         // forwards it verbatim). leadTools/workerTools (null = no ceiling) narrow
         // the two client faces and are read by Swarm. (0.26.2 removed the
