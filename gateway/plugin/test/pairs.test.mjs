@@ -543,6 +543,15 @@ test("catalogEntryFor: exact id, routing-group suffixes, bare alias tiers, ambig
   assert.equal(catalogEntryFor(ambiguous, "group/one"), ambiguous[0], "an explicit ref still resolves");
   assert.equal(catalogEntryFor(ambiguous, "unrelated"), undefined);
   assert.equal(catalogEntryFor(ambiguous, "opus").id, "auto/opus", "a unique model-id hit is not widened by names");
+  // Non-ASCII group names (0.44.0 pin): the name slug keeps only its ASCII
+  // residue, which still matches; a ref whose slug evaporates to "" misses
+  // every tier, and an unrelated entry with the same residue shadows the tier.
+  const cjk = [{ id: "group/moxing", provider: "group", model: "moxing", name: "模型A", context: 100_000 }];
+  assert.equal(catalogEntryFor(cjk, "a").id, "group/moxing", "ASCII residue of a non-ASCII name matches via the tier-4 name slug");
+  assert.equal(catalogEntryFor(cjk, "模型A").id, "group/moxing", "the exact display name still hits tier 3");
+  assert.equal(catalogEntryFor(cjk, "模型B"), undefined, "the slug evaporates to empty, so every tier misses");
+  const cjkShadowed = [...cjk, { id: "group/jia", provider: "group", model: "jia", name: "甲A", context: 200_000 }];
+  assert.equal(catalogEntryFor(cjkShadowed, "a"), undefined, "an unrelated group with the same residue makes the tier ambiguous");
 });
 
 test("resolveMaxContext: the Lead's catalog maxContext, only when it beats the context limit, clamped", () => {

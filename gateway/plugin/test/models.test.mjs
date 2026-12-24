@@ -959,4 +959,40 @@ describe("config() model declarations", () => {
     assert.equal(swarm.reasoning, true);
     assert.deepEqual(swarm.variants, { max: {} });
   });
+
+  it("logs a bare-name / routing-group Lead miss against a hit snapshot; qualified misses stay silent", async (t) => {
+    const dir = tempDir(t);
+    const file = path.join(dir, "models.js");
+    fs.writeFileSync(
+      file,
+      renderModelsJs([
+        { id: "group/team-pool", provider: "group", model: "team-pool", name: "Team Pool", context: 2_000_000, output: 32_000, input: ["text"] },
+        { id: "p/known", provider: "p", model: "known", name: "Known", context: 100_000, output: 4_000, input: ["text"] },
+      ]),
+      "utf8",
+    );
+    const logs = [];
+    const plugin = await SwarmPlugin(
+      { magpie: { log: (message) => logs.push(message) }, modelsCatalog: false, modelsCatalogFile: file },
+      {
+        pairs: [
+          { lead: "team-pol", worker: "p/known" },
+          { lead: "group/nope", worker: "p/known" },
+          { lead: "p/absent", worker: "p/known" },
+          { lead: "team-pool", worker: "p/known" },
+        ],
+      },
+    );
+    const config = {};
+    await plugin.config(config);
+    const misses = logs.filter((message) => message.includes("查无条目"));
+    assert.deepEqual(
+      misses.map((message) => message.match(/"([^"]+)"/)?.[1]).sort(),
+      ["group/nope", "team-pol"],
+      "bare-name and routing-group ref misses log the ref verbatim; a qualified miss and a hit stay silent",
+    );
+    const models = config.provider.swarm.models;
+    assert.deepEqual(models[pairComboId("team-pol", "p/known")].limit, { context: 200_000, output: 8_192 }, "a miss still declares the defaults");
+    assert.deepEqual(models[pairComboId("team-pool", "p/known")].limit, { context: 2_000_000, output: 32_000 }, "a hit still declares the catalog window");
+  });
 });

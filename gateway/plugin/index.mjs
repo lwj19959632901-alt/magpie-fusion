@@ -71,7 +71,9 @@ import {
   DEFAULT_CONTEXT_LIMIT,
   DEFAULT_OUTPUT_LIMIT,
   MODE_ERROR_CODE,
+  catalogEntryFor,
   engineCacheKey,
+  isRoutingGroupRef,
   loadPairs,
   normalizePairId,
   resolveContextLimit,
@@ -696,6 +698,21 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
       };
       if (maxContext > 0) model.maxContext = maxContext;
       if (pair?.name) model.name = pair.name;
+      // A snapshot hit whose catalog has no entry for a bare name or routing-
+      // group ref Lead is almost always a typo (a qualified provider/model
+      // miss usually just means an absent provider row, so it stays silent —
+      // that keeps periodic model refreshes from amplifying the noise). One
+      // line quoting the ref verbatim, never guessing members; the declared
+      // windows stay the defaults either way.
+      const leadRef = typeof pair?.lead === "string" ? pair.lead.trim() : "";
+      if (
+        Array.isArray(catalog) &&
+        leadRef &&
+        (!leadRef.includes("/") || isRoutingGroupRef(leadRef)) &&
+        catalogEntryFor(catalog, leadRef) === undefined
+      ) {
+        log(`models: Lead 引用 "${leadRef}" 在目录快照中查无条目，窗口回落默认（不猜成员，请核对路由组名/裸模型 id 拼写）`);
+      }
       return model;
     };
     return Object.fromEntries(pairs.map((pair) => [pair.id, modelFor(pair)]));

@@ -1,6 +1,6 @@
 {
   "name": "magpie-swarm",
-  "version": "0.43.0",
+  "version": "0.44.0",
   "description": "Swarm: the Antigravity Swarm workflow as a Magpie provider plugin — a Coordinator splits work across named Workers with a shared board and independent verification, all routed through the local Magpie gateway",
   "type": "module",
   "main": "./index.mjs",

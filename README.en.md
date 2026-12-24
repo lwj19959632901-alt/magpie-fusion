@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.43.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.44.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -219,7 +219,8 @@ no "refresh models" click. The 0.22 `~/.magpie-fusion/pairs.json`,
 read (no migration, no backup; see the severance in the 0.23.0 section). All
 model references accept qualified `provider/model` ids, routing-group refs
 (`group/<id>` / `auto/<model>`, optional `:<effort>` / `[1m]`), or bare group
-names/ids accepted by Magpie's `GroupFor` (e.g. `opus-anywhere`), reused as
+names/ids accepted by Magpie's `GroupFor` (e.g. `opus-anywhere`),
+or a bare model id (e.g. `glm-5.3`), reused as
 the two model slots per mode.
 
 The canonical shape the panel writes (the call id is not stored — it is derived
@@ -434,6 +435,38 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.44.0 Plugin observability and docs catch-up: a log line when a bare-name / routing-group Lead ref has no entry in a hit snapshot, routing-group member blind-spot warning, "bare model id" added to the config sections, panel-side reachability of bare refs documented, non-ASCII group-name slug-residue matching pinned in tests (2026-12-24)
+
+- **Lead-ref miss logged**: when `config()` reads a present model-catalog snapshot and the
+  Lead's bare name/id or routing-group ref (`group/<id>` / `auto/<model>`) has no entry in it,
+  one log line quotes the ref verbatim — members are never guessed and the declared windows
+  still fall back to the 200000/8192 defaults (such a miss is almost always a typo); a
+  qualified `provider/model` miss stays silent (it usually just means an absent provider row),
+  so periodic refreshes do not amplify the noise.
+- **Docs caught up**: `gateway/plugin/README.md` — the self-loop refusal paragraph gains the
+  routing-group member blind-spot warning (`/v1/models` does not expose group memberships, so
+  the plugin cannot tell whether a group contains `swarm/*` (or the old `weave/*` / `fusion/*`)
+  models; such a group configured as Lead/Worker/verifier loops back into this plugin and
+  recurses — exclude swarm itself from any routing group you configure); the
+  context/output-limit section registers the layered match for routing-group refs
+  (suffix-stripped exact id, bare id/name, slug, `auto-<slug>`, display name/slug) with the
+  rule that ambiguity or a miss falls back to the 200000/8192 defaults without guessing
+  members and without panel signals, plus the one log signal above; the panel-entry paragraph
+  documents how bare group names/model ids are reachable panel-side (the dropdown groups
+  `group/<id>` / `auto/<model>` entries into a leading 「路由组」 optgroup; bare refs are not
+  in the dropdown and can be entered by editing `options.pairs` or via the panel's free-text
+  fallback when the model catalog is missing/empty — by design, do not report as a bug); the
+  README.md / README.en.md config sections add "bare model id (e.g. `glm-5.3`)" to the
+  accepted model-reference forms.
+- **Tests**: root 395 unchanged; plugin 277 → 278 (+1: the Lead-miss log — bare-name and
+  routing-group misses quote the ref verbatim, a qualified miss stays silent, a hit still
+  advertises the catalog window, a miss still advertises the defaults); `pairs.test.mjs`'s
+  existing catalogEntryFor case gains 4 assertions pinning the current semantics of non-ASCII
+  group-name slug residue in bare-name matching (an ASCII residue hits via the tier-4 name
+  slug, the exact display name hits tier 3, a ref whose slug evaporates misses every tier,
+  and two groups sharing a residue make the tier ambiguous). No panel visual change. See
+  `gateway/plugin/README.md` 「测试（0.44.0）」.
 
 ### 0.43.0 Back-end optimization: three silent board-post addressing behaviors made explicit, worker route dead surface removed, unread-mention flood marks the cut count, bare model refs stripped of suffixes before the self-loop sentinel, verifierModel resolution pinned to the sync contract, two stale comments fixed (2026-12-24)
 

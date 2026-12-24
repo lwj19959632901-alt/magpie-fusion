@@ -88,7 +88,11 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 **图形入口只有一处**：供应商编辑页里的「Swarm」面板（`panel.html` +
 `panel.js`，经典脚本、零依赖、无构建）——单列 Swarm 台账就是该模式的编辑器
 （两个角色槽、条件字段、启用开关、「清空此模式」、带「复制」的调用 id），保存走
-列头的「应用」，经 Magpie 原生 `options.set` 落盘（见「保存与生效」）。
+列头的「应用」，经 Magpie 原生 `options.set` 落盘（见「保存与生效」）。模型下拉把健康
+目录里的 `group/<id>`、`auto/<model>` 条目归到最前的「路由组」optgroup，其余仍按
+provider 分组；裸组名/裸模型 id 不在下拉项里——可手改 `options.pairs` 录入，或在模型清单
+缺失/为空时经面板手填（此时模型槽退化为手填框，见 `panel.js` `usesTyper`）。此系有意设计，
+勿按 bug 上报。
 
 ### 工作流字段：`workflow` 与 `workflowOptions`
 
@@ -136,7 +140,10 @@ Worker 两路、verifier，构造时与每次出站 HTTP 前各断言一次）�
 不能指向 swarm 自身」。把 `lead` 配成 `swarm/...` 等于让插件递归调用自己。选项值若不是合法模型引用
 （例如手改 `plugins.json` 写成 `kimi-k31/` 或 `/kimi-k31`），加载时会 **忽略该值并打
 一行 log**，不会让每个请求都 400；裸组名/裸模型 id（如 `kimi-k31`、`opus-anywhere`）
-是合法引用，会保留。
+是合法引用，会保留。⚠ 路由组成员盲点：Magpie 的
+`/v1/models` 不暴露路由组成员清单，插件无法在运行时判断某个路由组是否包含
+`swarm/*`（及旧 `weave/*`、`fusion/*`）模型；把这样的组配成 Lead/Worker/verifier
+会回连本插件并递归——配置路由组时请排除 swarm 自身。
 
 出站调用按宿主注入的 `MAGPIE_ADDR` 定位本机 Magpie 网关（默认
 `http://127.0.0.1:3425`；通配地址归一回环，非法值回落默认），用 `node:http`
@@ -278,7 +285,10 @@ JSON textarea**，`pairs` 数组会原文整段显示在里面。要改模式请
 8000–4000000、输出钳 256–65536，取不到或不是正数则跳过）；② 历史默认
 **200000 / 8192**。解析结果就是
 Magpie 里 `swarm/<id>` 模型条目的 `limit`：客户端按声明的上下文算预算与
-压缩时机，声明小了会过早压缩。
+压缩时机，声明小了会过早压缩。路由组引用的匹配层级：去后缀精确 id、裸 id/名、slug、
+`auto-<slug>`、显示名/slug；歧义或查不到一律回落默认 **200000 / 8192**，不猜成员、无面板
+信号。唯一的日志信号：快照命中而 Lead 的裸名/路由组引用查不到条目时打一行 log（引原文，
+请核对拼写）；全限定 `provider/model` 的 miss 不打，那通常只是供应商条目缺席。
 
 - **声明反映的是主 Lead 的窗口**：客户端
   发来的整根历史落在 Lead 上，Worker 只收简报、从不承接客户端历史（旧规则
@@ -615,7 +625,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.43.0）
+## 测试（0.44.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -623,6 +633,21 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.44.0 插件可观测性补盲与文档口径收尾（快照命中下 Lead 裸名/路由组引用查无
+条目打一行日志、路由组成员盲点警告、裸模型 id 枚举、面板侧裸名可达路径）本轮新增/扩展
+测试：
+
+- 插件层 `test/models.test.mjs`（+1 条）：目录快照命中时 Lead 引用 miss 的日志面——裸名
+  （`team-pol`）与路由组引用（`group/nope`）查无条目各打一行 log（引用原文照录），全限定
+  `provider/model` miss（`p/absent`）与命中（`team-pool`）保持静默；miss 仍声明默认
+  200000/8192，命中仍声明目录窗口。
+- 插件层 `test/pairs.test.mjs`（既有 catalogEntryFor 用例 +4 断言）：非 ASCII 组名的 slug
+  残骸参与裸名匹配的现行语义——`模型A` 组的 ASCII 残骸 `a` 经 tier4 nameSlug 命中、精确
+  显示名 `模型A` 经 tier3 命中、slug 蒸发为空的 `模型B` 各层均 miss、同残骸双组（`模型A` 与
+  `甲A`）查 `a` 歧义不猜。
+
+root 395 不变 / plugin 277 → 278 / 无面板视觉改动。
 
 2026-12-24 0.43.0 后端优化（看板发帖寻址三处静默改为显式回报、worker 路由死面删除、
 看板提及洪泛标注未展示条数、裸模型引用剥后缀后再过自环哨兵、verifierModel 解析守住

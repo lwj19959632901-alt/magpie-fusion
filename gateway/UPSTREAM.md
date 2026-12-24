@@ -5,6 +5,19 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.44.0) note.** Plugin observability and docs catch-up:
+> when the model-catalog snapshot is present but the Lead's bare name/id
+> or routing-group ref has no entry in it, the plugin logs one line
+> quoting the ref verbatim (members are never guessed and the declared
+> windows stay the 200000/8192 defaults), while a qualified
+> `provider/model` miss stays silent; the docs register the routing-group
+> member blind spot (`/v1/models` does not expose memberships), the
+> layered bare-ref match with its silent fallback to the defaults, the
+> panel-side reachability of bare group names/model ids, and "bare model
+> id" as an accepted reference form. No upstream code was copied, no new
+> dependency was added and no attribution changes; the reference rows
+> below remain records of the version at the time.
+>
 > **2026-12-24 (0.43.0) note.** Back-end optimization: three previously
 > silent board-post addressing behaviors now report explicitly (recipient
 > names are lowercased into the shared delivery domain, an explicit-but-empty

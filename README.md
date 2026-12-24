@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.43.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.44.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -212,7 +212,7 @@ magpie plugin login swarm
 `workerModel` 旧选项键一律不再读取（无迁移、无备份；断代声明见 0.23.0 一节）。模型
 引用接受全限定 `provider/model`、路由组引用 `group/<id>` / `auto/<model>`（可带
 `:<effort>` / `[1m]` 后缀），或 Magpie 路由组裸名/id（如 `opus-anywhere` /
-`Opus anywhere`），并按模式复用为两个模型槽。
+`Opus anywhere`）或裸模型 id（如 `glm-5.3`），并按模式复用为两个模型槽。
 
 面板写出的规范形状（调用 id 不存盘——由 lead/worker 模型短名自动派生；示例为合成数据）：
 
@@ -394,6 +394,27 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.44.0 插件可观测性补盲与文档口径收尾：快照命中下 Lead 裸名/路由组引用查无条目打一行日志、自环段补路由组成员盲点警告、配置节补「裸模型 id」枚举、面板侧裸名可达路径言明、非 ASCII 组名 slug 残骸匹配钉测试（2026-12-24）
+
+- **Lead 引用 miss 打日志**：`config()` 读到模型目录快照、而 Lead 的裸名/裸 id 或路由组
+  引用（`group/<id>` / `auto/<model>`）在快照里查无条目时打一行 log——引用原文照录、不猜
+  成员，声明窗口仍回落默认 200000/8192（这类 miss 几乎总是拼写错误）；全限定
+  `provider/model` 的 miss 保持静默（通常只是供应商条目缺席），周期刷新不会放大噪音。
+- **文档口径收尾**：`gateway/plugin/README.md` 自环拒绝段补「路由组成员盲点」警告——
+  `/v1/models` 不暴露路由组成员清单，插件无法判断某组是否含 `swarm/*`（及旧 `weave/*`、
+  `fusion/*`）模型，把这样的组配成 Lead/Worker/verifier 会回连本插件并递归，配置路由组请
+  排除 swarm 自身；「上下文/输出上限」节补路由组引用匹配层级（去后缀精确 id、裸 id/名、
+  slug、`auto-<slug>`、显示名/slug）与「歧义或查不到一律回落默认 200000/8192、不猜成员、
+  无面板信号」口径，并登记上述唯一日志信号；「图形入口」段言明裸组名/裸模型 id 的面板侧
+  可达路径（`group/<id>`、`auto/<model>` 归最前「路由组」optgroup；裸名不在下拉，可手改
+  `options.pairs` 或在模型清单缺失/为空时经面板手填框录入——有意设计，勿报 bug）；
+  README.md / README.en.md 配置节的模型引用枚举补「裸模型 id（如 `glm-5.3`）」。
+- **测试**：root 395 不变；plugin 277 → 278（+1：Lead miss 日志——裸名与路由组引用 miss
+  引原文、全限定 miss 静默、命中仍广告目录窗口、miss 仍广告默认）；`pairs.test.mjs` 既有
+  catalogEntryFor 用例 +4 断言，钉死非 ASCII 组名 slug 残骸参与裸名匹配的现行语义（ASCII
+  残骸经 tier4 nameSlug 命中、精确显示名经 tier3 命中、slug 蒸发为空各层 miss、同残骸双组
+  歧义不猜）；无面板视觉改动。详见 `gateway/plugin/README.md`「测试（0.44.0）」。
 
 ### 0.43.0 后端优化：看板发帖寻址三处静默改为显式回报、worker 路由死面删除、看板提及洪泛标注未展示条数、裸模型引用剥后缀后再过自环哨兵、verifierModel 解析守住同步契约、两处陈旧注释修正（2026-12-24）
 
