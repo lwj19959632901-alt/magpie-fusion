@@ -16,6 +16,7 @@ import {
   choose,
   click,
   confirmClearButtonOf,
+  fireKey,
   noteTextOf,
   plainClone,
   runPanel,
@@ -149,12 +150,15 @@ test("the selected chip follows the draft derived id and the call id row carries
   await settle();
   let chips = comboChips(env);
   assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+hy4flash");
+  assert.equal(chips[0].classList.contains("dirty"), false, "a clean chip carries no dirty dot");
   armCell(env, "swarm", "worker");
   choose(env, "glm/glm-5.3");
   chips = comboChips(env);
   assert.match(chips[0].textContent, /kimi-k31\+glm-5\.3/, "the selected chip shows the draft derived id");
   assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+glm-5.3（已改，未应用）");
   assert.equal(chips[0].getAttribute("aria-pressed"), "true");
+  assert.equal(chips[0].classList.contains("dirty"), true, "the selected chip carries the dirty dot while the draft is unapplied");
+  assert.equal(chips[1].classList.contains("dirty"), false, "an untouched chip stays clean");
   assert.equal(chips[1].getAttribute("title"), "swarm/glm-5.3", "unselected chips keep the saved label");
   const idCell = cellOf(env, "swarm", "id");
   assert.equal(idCell.classList.contains("dirty"), true, "the call id row carries the dirty dot");
@@ -168,6 +172,43 @@ test("a stored row with no derivable id shows a 未配置 chip", async () => {
   assert.equal(chips.length, 1);
   assert.equal(chips[0].textContent, "未配置");
   assert.equal(chips[0].getAttribute("title"), "swarm/未配置");
+});
+
+test("a draft that derives no id keeps the saved chip label with the dirty dot (not 未配置)", async () => {
+  // No catalog on purpose: the typer is the way to hand-clear the Lead.
+  const env = runPanel({ options: { pairs: [{ lead: LEAD, worker: WORKER }] } });
+  await settle();
+  click(cellOf(env, "swarm", "lead").querySelector(".v"));
+  const typer = walk(cellOf(env, "swarm", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+  typer.value = "";
+  fireKey(typer, "Enter");
+  const chips = comboChips(env);
+  assert.equal(chips.length, 1);
+  assert.equal(chips[0].textContent, "kimi-k31+hy4flash", "the chip falls back to the saved derived id");
+  assert.equal(chips[0].classList.contains("dirty"), true, "the dirty dot marks the unapplied draft");
+  assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+hy4flash（已改，未应用）");
+  assert.doesNotMatch(chips[0].textContent, /未配置/, "未配置 is reserved for a row that never had an id");
+});
+
+test("the combo section pointer counts the combos (点选切换 only when another combo exists)", async () => {
+  const secXOf = (env) => walk(env.nodes.get("combos"), (n) => n.classList && n.classList.contains("sec-x"))[0];
+  const two = runPanel({
+    models: CATALOG,
+    options: {
+      pairs: [
+        { lead: LEAD, worker: WORKER },
+        { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+      ],
+    },
+  });
+  await settle();
+  assert.equal(secXOf(two).textContent, "共 2 个组合，点选切换");
+  const one = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: WORKER }] } });
+  await settle();
+  assert.equal(secXOf(one).textContent, "共 1 个组合", "a single combo has nothing to switch to");
+  const none = runPanel({ models: CATALOG, options: { pairs: [] } });
+  await settle();
+  assert.equal(secXOf(none).textContent, "还没有组合");
 });
 
 test("while the pending new combo is selected, ＋ 新建组合 is not offered", async () => {

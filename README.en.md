@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.36.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.37.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -413,6 +413,18 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.37.0 Panel front-end optimization: long-id wrap against overflow, status-line spacing, loading-skeleton state row, usage/verifier/paused help notes, no icon on disabled copy, de-duplicated clear-confirm and receipt wording, single-combo pointer, dirty chip dot with saved-label fallback, error/duplicate/long-id visual fixtures (2026-12-24)
+
+- **Long-id wrap**: `.banner` / `.nt` / `#status` gain `overflow-wrap:anywhere` (the clash remark, the refused dup-write banner and the copied-id status line embed up to 70-char latin ids; no more 300px blowout); new `s-longid` visual fixture (a 64-letter derived id at 300px with the remark and the status line on screen, LONGID-SCENE check).
+- **Spacing**: `.hint` / `#status` carry an 8px top AND bottom margin (the status line no longer hugs the 说明 heading after every save).
+- **Loading skeleton**: the locked state cell keeps its 状态 caption and a placeholder value like every other row; the dead `.stx` CSS is gone; the 当前组合 pointer hides while every cell is a placeholder and returns on unlock.
+- **Help notes**: three new items — how to call after saving (pick `swarm/<lead-short>(+<worker-short>)` in the client model list, or copy the call id), what the verifier is (an independent model judging pass / rework / needs-human; pair it with a different model than the worker), and the paused-run semantics (another message in the same session resumes; a config change or a gateway restart makes a paused task unrecoverable). The 说明 list grows 5 → 8.
+- **Disabled copy**: a disabled copy button renders no icon — just the greyed id and the reason in its title.
+- **Copy de-duplication**: the armed status cell points at the confirm row with a short 「在下方确认。」 instead of repeating the full sentence; a single combo reads 「共 1 个组合」 without the switch pointer; the receipt folds the verdict into one 「自动检查共 N 项…」 line instead of two.
+- **Chip draft state**: the selected chip shows the same accent dirty dot as cells whenever the draft differs from what is saved (including non-id fields like 停用 / 清空 / 并发数); a draft that derives no id (e.g. a hand-cleared Lead) falls back to the saved derived id with the dot instead of claiming 「未配置」.
+- **Visual fixtures**: new `s-error` (a refused options.get → the alert banner, ERROR-BANNER check), `s-dup` (two combos on one derived id → chip 「· 重复」 + 需修复 + the clash remark, DUP-SCENE check) and `s-longid`; 52 → 59 shots.
+- **Tests**: the six panel suites 138 → 143 — see `gateway/plugin/README.md` 「测试（0.37.0）」.
 
 ### 0.36.0 Backend optimization: verifier frozen-command warnings, missing lead tool_use id pairing, default telemetry and task short tag, worker-failure and pause/verification signals, Retry-After aggregation and error summaries, cache usage passthrough, long-text truncation and board byte paging, paused-task unrecoverable hint, defensive paths through failWorker (2026-12-24)
 

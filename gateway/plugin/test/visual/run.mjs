@@ -12,7 +12,11 @@
 // strip hidden), empty, loading (options.get held), foreign (another
 // provider's editor), nocatalog (no .generated/models.js -> the typer path),
 // draft (options.set 429 keeps the draft), saved (a successful apply),
-// s-receipts (a failed-checks receipt: needs-decision, many rework rounds).
+// s-receipts (a failed-checks receipt: needs-decision, many rework rounds),
+// s-error (options.get refused: the error banner), s-dup (two combos on one
+// derived id: chip 「· 重复」 + 需修复), s-longid (a 64-letter derived id at
+// 300px: the dup remark and the copied-id status line carry the 70-char
+// token).
 // Checks: P1 no h-scroll, P2 no clipped
 // text, P3 call ids first-frame visible, P4 states not color-only, P5
 // contrast, P6 m2 height at 300px, P7 loading==ready geometry, P8 host theme,
@@ -54,6 +58,11 @@ const CATALOG = [
 const SWARM_PAIR = { id: "swarm", lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" };
 const SWARM_OFF = { ...SWARM_PAIR, enabled: false };
 const SWARM_LONG = { id: "swarm", lead: "verylongprovidername/some-extremely-long-model-identifier", worker: "verylongprovidername/some-extremely-long-model-identifier" };
+// s-longid: a derived id of exactly 64 ASCII letters (no hyphen to break on),
+// so "swarm/<id>" is a 70-char unbreakable token in the remark/status line.
+const LONGID_MODEL = "longprovider/" + "a".repeat(64);
+const SWARM_LONGID = { id: "swarm", lead: LONGID_MODEL, worker: LONGID_MODEL };
+const SWARM_LONGID_OFF = { ...SWARM_LONGID, enabled: false };
 const M1_PAIRS = [SWARM_PAIR];
 const TWO_PAIRS = [SWARM_PAIR, { id: "swarm", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }];
 const M1_RECEIPTS = {
@@ -110,6 +119,16 @@ const FIXTURES = {
       },
     },
   },
+  // 0.36: the error banner (options.get refused), a duplicate-id clash (chip
+  // 「· 重复」 + 状态格「需修复」) and the 64-letter derived id at 300px (the
+  // dup remark + the copied-id status line carry the 70-char token).
+  "s-error": {
+    pairs: M1_PAIRS,
+    ditto: [],
+    getError: { message: "options.get deadline exceeded (request bridge-req-0123456789abcdef0123456789abcdef)" },
+  },
+  "s-dup": { pairs: [SWARM_PAIR, { ...SWARM_PAIR }], drive: "pick-dup", ditto: [] },
+  "s-longid": { pairs: [SWARM_LONGID_OFF, SWARM_LONGID], drive: "longid", ditto: ["swarm"] },
 };
 
 // -------------------------------------------------- the in-page check script --
@@ -706,9 +725,13 @@ async function main() {
       shots.push({ fixture: "m2", width, theme });
     }
   }
-  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts", "s-multi", "s-arm", "s-off", "s-cleared", "s-last", "s-conflict"]) {
+  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts", "s-multi", "s-arm", "s-off", "s-cleared", "s-last", "s-conflict", "s-error", "s-dup"]) {
     for (const theme of ["light", "dark"]) shots.push({ fixture, width: 480, theme });
   }
+  // The long-token fixtures: where the wrap rules earn their keep is 300px.
+  shots.push({ fixture: "s-longid", width: 300, theme: "light" });
+  shots.push({ fixture: "s-longid", width: 300, theme: "dark" });
+  shots.push({ fixture: "s-error", width: 300, theme: "light", name: "s-error-300-light" });
   shots.push({ fixture: "m1", width: 480, theme: "light", gray: true, name: "m1-480-light-gray" });
   shots.push({ fixture: "m2", width: 300, theme: "wall-dark", reduced: true, name: "m2-300-wall-dark-reduced" });
 
@@ -735,6 +758,7 @@ async function main() {
       options: fixture.pairs ? { pairs: fixture.pairs } : {},
       optionsGetDelayMs: isP7Shot ? 600 : (fixture.optionsGetDelayMs ?? 0),
       setError: fixture.setError ?? null,
+      getError: fixture.getError ?? null,
       // Answer the panel's apply-time re-read with a row the host already
       // changed (fixture.conflictOnGet = the read that gets the edited row).
       readIndex: fixture.conflictOnGet ?? 0,
@@ -1121,6 +1145,73 @@ async function main() {
             : { pass: false, details: [`apply disabled=${badState.disabled}, note="${badState.note.slice(0, 80)}"`] };
       }
 
+      if (shot.fixture === "s-error") {
+        // options.get refused: the alert banner names the failure and offers
+        // 重试加载; every cell is a 不可用 placeholder (the lock skeleton).
+        const scene = JSON.parse(await evalCtx(frame, `JSON.stringify((() => {
+          const b = document.getElementById("banner");
+          const lead = document.querySelector('td[data-mode="swarm"][data-k="lead"]');
+          const combos = document.getElementById("combos");
+          return {
+            banner: b && !b.hidden ? b.textContent : "",
+            role: b ? b.getAttribute("role") : "",
+            lead: lead ? lead.textContent : "",
+            combosHidden: combos ? combos.hidden : null,
+          };
+        })())`));
+        record.checks["ERROR-BANNER"] =
+          scene.role === "alert" && scene.banner.includes("读取 Swarm 模式失败：") && scene.banner.includes("重试加载") && scene.lead.includes("不可用") && scene.combosHidden === true
+            ? { pass: true, details: [] }
+            : { pass: false, details: [JSON.stringify(scene).slice(0, 240)] };
+      }
+      if (fixture.drive === "pick-dup" || fixture.drive === "longid") {
+        // Select the shadowed duplicate: its chip keeps 「· 重复」, the status
+        // cell says 需修复 and the remark row names the 撞号.
+        const picked = await evalCtx(frame, `(() => {
+          const chip = document.querySelector('[data-fk="combo-1"]');
+          if (!chip) return "no second chip";
+          chip.click();
+          return true;
+        })()`);
+        if (picked !== true) throw new Error(`the dup pick drive failed: ${picked}`);
+        await waitFor(
+          () => evalCtx(frame, `(() => { const td = document.querySelector('td[data-mode="swarm"][data-k="st"]'); return td && td.textContent.includes("需修复"); })()`),
+          { label: "the shadowed duplicate state" },
+        );
+        const dupScene = JSON.parse(await evalCtx(frame, `JSON.stringify((() => {
+          const chips = [...document.querySelectorAll('[data-act="pick-combo"]')].map((c) => c.textContent);
+          const st = document.querySelector('td[data-mode="swarm"][data-k="st"]');
+          const note = document.querySelector('td[data-mode="swarm"][data-k="nt"]');
+          return { chips, st: st ? st.textContent : "", note: note ? note.textContent : "" };
+        })())`));
+        record.checks["DUP-SCENE"] =
+          dupScene.chips.some((t) => t.includes(" · 重复")) && dupScene.st.includes("需修复") && dupScene.note.includes("调用 id 撞号")
+            ? { pass: true, details: [] }
+            : { pass: false, details: [JSON.stringify(dupScene).slice(0, 240)] };
+      }
+      if (fixture.drive === "longid") {
+        // Copy the not-yet-live long id: the status line then carries the
+        // 70-char unbreakable token next to the 撞号 remark — both must wrap.
+        const copied = await evalCtx(frame, `(() => {
+          const btn = document.querySelector('[data-fk="copy-swarm"]');
+          if (!btn || btn.disabled) return "copy disabled";
+          btn.click();
+          return true;
+        })()`);
+        if (copied !== true) throw new Error(`the long-id copy drive failed: ${copied}`);
+        await waitFor(async () => (await evalCtx(frame, statusTextExpr)).includes("还没上线"), { label: "the copy warning" });
+        const longScene = JSON.parse(await evalCtx(frame, `JSON.stringify((() => {
+          const status = document.getElementById("status");
+          const note = document.querySelector('td[data-mode="swarm"][data-k="nt"]');
+          return { status: status ? status.textContent : "", note: note ? note.textContent : "" };
+        })())`));
+        const token = "swarm/" + "a".repeat(64);
+        record.checks["LONGID-SCENE"] =
+          longScene.status.includes(token) && longScene.note.includes(token) && longScene.note.includes("调用 id 撞号")
+            ? { pass: true, details: [] }
+            : { pass: false, details: [`status="${longScene.status.slice(0, 90)}" note="${longScene.note.slice(0, 90)}"`] };
+      }
+
       const rectDiffs = (early, settled) => {
         const diffs = [];
         for (const key of ["heads", "ids"]) {
@@ -1163,7 +1254,9 @@ async function main() {
         fixture: shot.fixture,
         reduced: Boolean(shot.reduced),
         dittoModes: fixture.ditto ?? [],
-        loading: shot.fixture === "s-loading",
+        // s-error renders the same locked skeleton as s-loading (placeholder
+        // cells, no combo strip), so the word/state-section checks relax alike.
+        loading: shot.fixture === "s-loading" || shot.fixture === "s-error",
         offExpected: shot.fixture === "s-off" || shot.fixture === "s-cleared",
         receiptsExpected: Boolean(fixture.receipts && Object.keys(fixture.receipts).length),
       };

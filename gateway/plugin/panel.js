@@ -413,6 +413,7 @@
   var receiptsEl = null;
   var helpEl = null;
   var ledgerEl = null;
+  var ledgerSecX = null;
   var providerConfirmed = false;
   var PRE_NOTE = {
     kind: "pre",
@@ -488,9 +489,13 @@
     combosEl.hidden = false;
     var mode = MODES[0].id;
     var d = draft[mode];
+    var sv = saved[mode];
     var newLabel = comboOf(d.lead, effWorker(d)) || "新组合";
     var selDirty = selIdx < combos.length && dirtyCol(mode);
-    var selDraftLabel = comboOf(d.lead, effWorker(d)) || "未配置";
+    // A draft that derives no id (a hand-cleared Lead, a non-ASCII short name)
+    // still edits the combo it came from: fall back to the saved derived id
+    // (with the dirty dot) instead of claiming the combo is 未配置.
+    var selDraftLabel = comboOf(d.lead, effWorker(d)) || comboOf(sv.lead, effWorker(sv)) || "未配置";
     var pending = selIdx >= combos.length;
     var draftClash = pending || selDirty ? slotClash(mode, d) : null;
     var chips = [];
@@ -510,13 +515,15 @@
     combosEl.textContent = "";
     var hd = el("div", "sec-hd");
     hd.appendChild(secTitle("组合管理"));
-    hd.appendChild(el("span", "sec-x", combos.length ? "共 " + combos.length + " 个组合，点选切换" : "还没有组合"));
+    hd.appendChild(
+      el("span", "sec-x", combos.length > 1 ? "共 " + combos.length + " 个组合，点选切换" : combos.length === 1 ? "共 1 个组合" : "还没有组合"),
+    );
     combosEl.appendChild(hd);
     var strip = el("div", "combos");
     for (var j = 0; j < chips.length; j += 1) {
       var c = chips[j];
       var dupNote = c.dup ? "第 " + c.dup.ord + " 条重复，引擎只认更早的第一条；这一行会被引擎丢弃" : "";
-      var b = el("button", "chip" + (c.on ? " on" : ""));
+      var b = el("button", "chip" + (c.on ? " on" : "") + (c.changed ? " dirty" : ""));
       b.type = "button";
       b.setAttribute("data-act", "pick-combo");
       b.setAttribute("data-idx", String(j));
@@ -1048,7 +1055,8 @@
     ledgerEl.setAttribute("aria-label", "当前组合");
     var ledgerHd = el("div", "sec-hd");
     ledgerHd.appendChild(secTitle("当前组合"));
-    ledgerHd.appendChild(el("span", "sec-x", "点格子改这一列，列头「应用」保存"));
+    ledgerSecX = el("span", "sec-x", "点格子改这一列，列头「应用」保存");
+    ledgerHd.appendChild(ledgerSecX);
     ledgerEl.appendChild(ledgerHd);
     var card = el("div", "card");
     table = document.createElement("table");
@@ -1123,10 +1131,13 @@
     firstLi.appendChild(document.createTextNode("；两个角色用同一个模型时只写一次。"));
     ul.appendChild(firstLi);
     [
+      "保存后在客户端的模型列表里选 swarm/<协调者短名>（+<工人短名>）即可调用，也可点调用 id 行复制。",
       "工人留空（〃）表示跟随协调者，验证者留空表示跟随工人。",
+      "验证者是独立检查工人结果的模型（判通过/返工/转人工），建议与工人配不同模型。",
       "想下线一个组合请选「停用」——配置保留，调用 id 注销；「清空」会真的删掉这一行。",
       "面板永远不会写出空的组合表：空表等于未配置。",
       "保存会重载插件，正在运行的请求会完成；模型列表会自动更新，下一条请求生效。",
+      "最近一次运行显示「已暂停」时，在原会话再发一条消息可续跑；改配置或重启网关后暂停的任务不可恢复。",
     ].forEach(function (line) {
       var li = document.createElement("li");
       li.textContent = line;
@@ -1213,6 +1224,9 @@
     armRow.hidden = !anyArm;
     paintReceipts();
     if (ledgerEl) ledgerEl.hidden = !providerConfirmed;
+    // The 当前组合 pointer promises editable cells: while locked (loading or a
+    // failed read) every cell is a placeholder, so the pointer steps back.
+    if (ledgerSecX) ledgerSecX.hidden = !!lock;
     if (helpEl) helpEl.hidden = !providerConfirmed;
     var none = !lock && combos.length === 0 && MODES.every(function (m) {
       return !draft[m.id].lead && !saved[m.id].lead;
@@ -1264,14 +1278,13 @@
                   : "进行中";
     var parts = [word];
     var verification = String((r && r.verification) || "");
-    if (verification === "verified") parts.push("自动检查全部通过");
-    else if (verification === "failed") parts.push("自动检查有失败项");
-    else if (phaseWord === "COMPLETED") parts.push("未运行或未完成自动检查");
     var checks = r && r.checks && typeof r.checks === "object" ? r.checks : null;
     var total = checks ? Number(checks.total) || 0 : 0;
-    if (total > 0 && (verification === "verified" || verification === "failed")) {
-      parts.push("自动检查共 " + total + " 项，通过 " + (Number(checks.passed) || 0) + " 项");
-    }
+    // One 自动检查 segment: with counts the verdict folds into the count line
+    // instead of repeating "全部通过"/"有失败项" ahead of it.
+    if (verification === "verified") parts.push(total > 0 ? "自动检查共 " + total + " 项全部通过" : "自动检查全部通过");
+    else if (verification === "failed") parts.push(total > 0 ? "自动检查共 " + total + " 项，通过 " + (Number(checks.passed) || 0) + " 项" : "自动检查有失败项");
+    else if (phaseWord === "COMPLETED") parts.push("未运行或未完成自动检查");
     var review = String((r && r.review) || "");
     if (review === "accept") parts.push("审查已通过");
     else if (review === "rework") parts.push("已要求返工");
@@ -1467,7 +1480,9 @@
           var ok = el("span", "ok", "已复制");
           ok.setAttribute("role", "status");
           b.appendChild(ok);
-        } else {
+        } else if (canCopy) {
+          // A disabled copy carries no icon: the greyed id alone reads as
+          // "nothing to copy yet", the title says why.
           b.appendChild(copySvg());
         }
         box.appendChild(b);
@@ -1478,14 +1493,15 @@
     if (lock) {
       // loading / terminal error: the call id row above stays; every other
       // cell is a placeholder ("…" while reading, "不可用" after a failure).
+      // The 状态 cell keeps its caption like every other row, so the skeleton
+      // matches the ready layout line for line.
       var word = lock === "loading" ? "…" : "不可用";
       setBox(cell, "", mode + "|" + k + "|" + lock, function (box) {
-        if (k === "st") {
-          box.appendChild(el("span", "stx", lock === "loading" ? "…" : "—"));
-          return;
-        }
         var v = el("div", "v");
-        if (!key) {
+        if (k === "st") {
+          v.appendChild(el("span", "cap", "状态"));
+          v.appendChild(el("span", "m na", word));
+        } else if (!key) {
           v.appendChild(el("span", "m na", "—"));
         } else {
           v.appendChild(el("span", "cap", capOf(mode, k)));
@@ -1600,7 +1616,7 @@
     var cur = stateWord(mode, d) || stateWord(mode, saved[mode]);
     var shown = d.lead ? d : saved[mode];
     var hint = null;
-    if (d.clearArm) hint = "点「确认清空」才会移除，点列头「应用」前不会删除。";
+    if (d.clearArm) hint = "在下方确认。"; // the confirm row below carries the full wording
     else if (!saved[mode].lead && savedRow) hint = "这一行引擎不接纳，请先修复并「应用」";
     else if (!saved[mode].lead && d.lead) hint = "还没保存：先点列头「应用」，保存后才能清空";
     else if (cur === "需修复" && !slotBad(shown) && shown.enabled === true) {

@@ -59,8 +59,14 @@ html.gray, html.gray body { filter: grayscale(1); }
     }
     if (data.method === "options.get") {
       // fixture.optionsGetDelayMs: the loading-state fixture holds the reply.
-      // fixture.readIndex / readPairs: the apply-time re-read can answer with
-      // a row the host changed behind the panel's back (the conflict fixture).
+      // fixture.getError: the read fails the way a broken bridge would (the
+      // error-banner fixture). fixture.readIndex / readPairs: the apply-time
+      // re-read can answer with a row the host changed behind the panel's back
+      // (the conflict fixture).
+      if (fixture.getError) {
+        reply(data.id, undefined, { message: String(fixture.getError.message || "get failed") });
+        return;
+      }
       const delayMs = Number(fixture.optionsGetDelayMs) || 0;
       window.__gets = (window.__gets || 0) + 1;
       const overridden = fixture.readPairs && window.__gets === Number(fixture.readIndex);

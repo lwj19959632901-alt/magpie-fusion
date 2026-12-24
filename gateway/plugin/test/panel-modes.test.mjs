@@ -58,16 +58,17 @@ test("清空 arms in the status list and is confirmed by a visible button; the o
   choose(env, "清空");
   const st = cellOf(env, "swarm", "st");
   assert.match(st.textContent, /清空/, "the pending word shows");
-  assert.match(st.textContent, /点「确认清空」才会移除，点列头「应用」前不会删除。/, "the pending explanation shows");
+  assert.match(st.textContent, /在下方确认。/, "the status cell points at the confirm row instead of repeating it");
   assert.equal(st.classList.contains("dirty"), false, "nothing is staged yet");
   assert.equal(applyButtonOf(env, "swarm").parentNode.hidden, true, "no 应用 while only armed");
   assert.equal(roam.children[2].textContent, "清空（移除这个组合）", "the option keeps its name: the confirm is a button, not a rename");
 
-  // the confirm row is visible with both buttons
+  // the confirm row is visible with both buttons and carries the full wording
   const yes = confirmClearButtonOf(env, "swarm");
   assert.ok(yes, "a visible 确认清空 button");
   assert.equal(yes.textContent, "确认清空（移除这个组合）");
   assert.ok(cancelClearButtonOf(env, "swarm"), "a visible 取消 button");
+  assert.match(cellOf(env, "swarm", "arm").textContent, /点「确认清空」才会移除，点列头「应用」前不会删除/, "the confirm row keeps the full explanation");
 
   click(yes);
   assert.equal(cellOf(env, "swarm", "st").classList.contains("dirty"), true, "the state cell carries the dot");
@@ -84,9 +85,9 @@ test("清空 arms in the status list and is confirmed by a visible button; the o
 
   armCell(env, "swarm", "st");
   choose(env, "清空");
-  assert.match(cellOf(env, "swarm", "st").textContent, /点「确认清空」才会移除/, "armed again");
+  assert.match(cellOf(env, "swarm", "st").textContent, /在下方确认。/, "armed again");
   click(cancelClearButtonOf(env, "swarm"));
-  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /点「确认清空」才会移除/, "取消 leaves nothing staged");
+  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /在下方确认。/, "取消 leaves nothing staged");
   assert.equal(cellOf(env, "swarm", "st").classList.contains("dirty"), false);
 
   armCell(env, "swarm", "st");

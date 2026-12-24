@@ -579,7 +579,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.36.0）
+## 测试（0.37.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -587,6 +587,26 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.37.0 面板前端优化（长 id 折行防溢出、状态行与说明区间距、加载骨架状态行对齐、
+说明卡补调用/验证者/暂停三问、禁用态复制无图标、清空确认与回执文案去重、单组合指引收口、
+chip 草稿脏点与已保存标签回落、错误/撞号/长 id 视觉夹具）本轮新增/扩展测试：
+
+- `panel.test.mjs`：loading 与读取失败两态的状态格 cap「状态」+ 占位值、「当前组合」sec-x
+  锁定隐藏与解锁恢复、复制按钮 disabled/未配置/失败时无 SVG 且可用时恢复、「说明」列表 8 条
+  专项（首条派生规则不动，调用/跟随/验证者/暂停各就其位）；回执两处钉死断言同步为合并文案
+  （「自动检查共 N 项全部通过」/「自动检查共 N 项，通过 P 项」）并断言「自动检查」只出现一次。
+- `panel-modes.test.mjs`：clearArm 状态格改断言「在下方确认。」，确认行新增仍含完整
+  「点『确认清空』才会移除…」断言，取消后短文案消失。
+- `panel-combos.test.mjs`：chip 脏点（草稿未应用时选中 chip 带 `dirty`、其余 chip 不带）、草稿
+  派生不出 id 时回落已保存派生 id 且不含「未配置」、sec-x 计数三态（2/1/0）。
+- `panel-theme.test.mjs`：复制 SVG 正/反断言、`.banner`/`.nt`/`#status` 的 `overflow-wrap:anywhere`、
+  `.hint`/`#status` 上下 8px margin、`.chip.dirty .ct::after` 与 `.chip.on.dirty` currentColor 两条
+  CSS 规则。
+- 视觉：`s-error`（错误横幅，ERROR-BANNER，480×2 + 300×1）、`s-dup`（撞号态，DUP-SCENE，480×2）、
+  `s-longid`（64 字母 id 300px，LONGID-SCENE，300×2）；镜头 52 → 59。
+
+面板六个测试文件合计 138 → 143 条。
 
 2026-12-24 0.36.0 后端优化（验收器冻结命令告警、缺省 lead tool_use id 配对、telemetry
 默认透传与任务短码、worker 失败与暂停/验收信号透出、Retry-After 聚合与错误摘要、缓存

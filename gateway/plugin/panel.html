@@ -49,7 +49,7 @@ code{font-family:var(--magpie-code,ui-monospace,monospace);font-size:11.5px;colo
 /* ---- banners: loading / error / no-catalog / write-conflict only ---- */
 .banner{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;margin:6px 0 8px;padding:7px 10px;
   border-left:3px solid var(--red);border-radius:0 6px 6px 0;background:var(--tint);
-  font-size:12.5px;line-height:1.55;color:var(--fg)}
+  font-size:12.5px;line-height:1.55;color:var(--fg);overflow-wrap:anywhere}
 .banner.info{border-left-color:var(--accent)}
 .banner button{font:inherit;font-size:12.5px;color:var(--accent);background:none;border:0;padding:0 2px;
   min-height:24px;min-width:24px;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
@@ -111,14 +111,17 @@ tr.r-arm td{border-top:0}
 /* a changed, not yet applied cell: a dot after its value */
 .dirty .m::after,.dirty .cid .t::after{content:"";display:inline-block;width:6px;height:6px;margin:0 0 2px 5px;border-radius:50%;
   background:var(--accent);vertical-align:middle}
+/* the same dot on a selected chip whose draft moved (a dirty chip is always
+   .on, so the disc takes the chip's own foreground to stay visible) */
+.chip.dirty .ct::after{content:"";display:inline-block;width:6px;height:6px;margin:0 0 2px 5px;border-radius:50%;
+  background:var(--accent);vertical-align:middle}
+.chip.on.dirty .ct::after{background:currentColor}
 .nw{white-space:nowrap}
 /* a stopped or cleared column: struck, but kept at fg-2 (>= 6.3:1 on every card) */
 .off .m:not(.ditto):not(.na),.off .cid .t{text-decoration:line-through;text-decoration-thickness:1px;color:var(--fg-2)}
 /* a hand-typed id that is not provider/model (or points at swarm itself) */
 .bad>.box>.v{box-shadow:inset 3px 0 0 var(--red)}
 .bad .pv{color:var(--fg)}
-.stx{display:block;padding:7px 10px 8px;font-size:12px;line-height:1.35;color:var(--sec)}
-
 /* the ONE native select: invisible, laid over whichever cell the pointer or focus is on */
 .roam{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;opacity:0;cursor:pointer;
   font:13px var(--magpie-font,system-ui,sans-serif)}
@@ -151,7 +154,7 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 .addc:hover{background:var(--tint)}
 
 /* ---- the remarks row: what the host's model list needs, under the column it is about ---- */
-.nt{display:block;padding:7px 10px 8px;font-size:12px;line-height:1.55;color:var(--fg-2);animation:rise 220ms ease-out}
+.nt{display:block;padding:7px 10px 8px;font-size:12px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere;animation:rise 220ms ease-out}
 .nt+.nt{border-top:1px solid var(--rule)}
 .nt b{display:block;font-size:11.5px;font-weight:700;color:var(--fg)}
 .nt.must b{color:var(--accent)}
@@ -162,8 +165,8 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
   border:1px solid var(--rule);border-radius:12px;background:none;color:var(--fg);cursor:pointer}
 .nt-btn:hover{background:var(--tint)}
 .nt-btn.danger{border-color:var(--accent);color:var(--accent)}
-.hint{margin:8px 2px 0;font-size:12px;line-height:1.55;color:var(--fg-2)}
-#status{margin:8px 2px 0;font-size:12px;line-height:1.55;color:var(--fg-2)}
+.hint{margin:8px 2px;font-size:12px;line-height:1.55;color:var(--fg-2)}
+#status{margin:8px 2px;font-size:12px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere}
 #status:empty{display:none}
 .foreign{padding:22px 6px 18px}
 .foreign p{margin:0 0 6px;font-size:13px;color:var(--fg)}
@@ -191,7 +194,7 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
   thead th{padding:7px 8px 6px}
   .nm{font-size:15px}
   .cid{padding:5px 8px 7px;font-size:11px}
-  .v,.stx{padding:6px 8px 7px}
+  .v{padding:6px 8px 7px}
   .m{font-size:12.5px}
   .nt{padding:6px 8px 7px;font-size:11.5px}
   .nt-acts{gap:4px}
@@ -205,7 +208,7 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
   .wrap{padding:8px 14px 14px}
   thead th{padding:10px 14px 8px}
   .cid{padding:6px 14px 9px}
-  .v,.stx{padding:8px 14px 9px}
+  .v{padding:8px 14px 9px}
   .nt{padding:8px 14px 9px}
   tr.r-sec th{padding:6px 14px 5px}
   .rcpt-row{padding:5px 14px}

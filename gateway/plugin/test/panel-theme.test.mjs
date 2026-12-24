@@ -43,14 +43,17 @@ test("copy: magpie.copy runs synchronously in the click handler; the icon become
   const btn = copyButtonOf(env, "swarm");
   assert.equal(btn.getAttribute("data-copy"), CALL_ID);
   assert.equal(btn.getAttribute("aria-label"), "复制调用 id " + CALL_ID);
+  assert.equal(walk(btn, (n) => n.tagName === "SVG").length, 1, "an enabled copy carries the icon");
   click(btn);
   assert.deepEqual(env.calls.copy, [CALL_ID], "magpie.copy was called synchronously inside the click handler");
   assert.match(cellOf(env, "swarm", "id").textContent, /已复制/);
   const ok = walk(cellOf(env, "swarm", "id"), (n) => n.classList && n.classList.contains("ok"))[0];
   assert.equal(ok.getAttribute("role"), "status", "已复制 is its own status element");
+  assert.equal(walk(cellOf(env, "swarm", "id"), (n) => n.tagName === "SVG").length, 0, "已复制 replaces the icon");
   assert.equal(env.nodes.get("status").textContent, "", "a live id copies without any warning");
   await settle(); // the 1.6 s hold fires on the fake timers
   assert.ok(!/已复制/.test(cellOf(env, "swarm", "id").textContent), "the icon is back");
+  assert.equal(walk(copyButtonOf(env, "swarm"), (n) => n.tagName === "SVG").length, 1, "the icon returns with the id");
 });
 
 test("copy: an id that is not live yet (未配置 / 已停用) copies with a warning in the status line", async () => {
@@ -220,6 +223,21 @@ test("no inner scrolling and no height cap: the panel reports its natural height
   assert.ok(!/max-height|min-height:\s*[1-9]\d{2,}px/.test(STYLE), "no height caps");
 });
 
+test("a long unbreakable id wraps inside the banner, the remark row and the status line (no 300px blowout)", () => {
+  // The 70-char "swarm/<64>" tokens land in these three containers (a refused
+  // dup write, the 撞号 remark, the copied-id warning); each must wrap.
+  assert.match(STYLE, /\.banner\{[^}]*overflow-wrap:anywhere/, "the banner wraps");
+  assert.match(STYLE, /\.nt\{[^}]*overflow-wrap:anywhere/, "the remark row wraps");
+  assert.match(STYLE, /#status\{[^}]*overflow-wrap:anywhere/, "the status line wraps");
+});
+
+test("the status line and the hint keep a bottom margin off whatever section follows", () => {
+  assert.match(STYLE, /#status\{margin:8px 2px;/, "#status: 8px top and bottom");
+  assert.match(STYLE, /\.hint\{margin:8px 2px;/, ".hint: 8px top and bottom");
+  assert.doesNotMatch(STYLE, /#status\{margin:8px 2px 0/, "no zero bottom margin on #status");
+  assert.doesNotMatch(STYLE, /\.hint\{margin:8px 2px 0/, "no zero bottom margin on .hint");
+});
+
 test("every focusable element has a focus ring rule (column head and typer included)", () => {
   assert.match(STYLE, /\.hd:focus-visible[^{]*\{outline:2px solid var\(--accent\)/, "the .hd column head shows a ring when apply/undo moves focus onto it");
   for (const cls of ["cid", "apply", "undo", "chip", "addc", "nt-btn", "v", "typer"]) {
@@ -263,6 +281,8 @@ test("the host contract statics: one roaming select at build, dot/dot-free state
   assert.equal(selects.length, 1, "exactly one native select");
   assert.equal(selects[0].parentNode, env.nodes.park, "parked until armed");
   assert.ok(/\.dirty \.m::after,\.dirty \.cid \.t::after\{content:""/.test(STYLE), "the dirty dot is a drawn disc (value and call id)");
+  assert.ok(/\.chip\.dirty \.ct::after\{content:"";display:inline-block;width:6px;height:6px/.test(STYLE), "a dirty chip carries the same drawn disc");
+  assert.ok(/\.chip\.on\.dirty \.ct::after\{background:currentColor\}/.test(STYLE), "the disc stays visible on the filled selected chip");
   assert.ok(/\.off \.m:not\(\.ditto\):not\(\.na\),\.off \.cid \.t\{text-decoration:line-through/.test(STYLE), "the strike is text-decoration");
   assert.match(cellOf(env, "swarm", "st").textContent, /在线/, "the state is a word");
 });

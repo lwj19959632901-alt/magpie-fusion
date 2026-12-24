@@ -5,6 +5,21 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.37.0) note.** Panel front-end optimization only: `.banner` /
+> `.nt` / `#status` wrap long unbreakable ids anywhere; the status line and the
+> hint keep an 8px bottom margin; the locked state cell keeps its 状态 caption
+> and the 当前组合 pointer hides while every cell is a placeholder; the 说明
+> card answers how to call a saved combo, what the verifier is and how a paused
+> run resumes (or cannot); a disabled copy button renders no icon; the armed
+> status cell points at the confirm row instead of repeating it, a single combo
+> drops the switch pointer and the receipt folds the verdict into one
+> 「自动检查共 N 项…」 line; the selected chip shows a dirty dot for any
+> unapplied draft and falls back to the saved derived id when the draft derives
+> none; visual fixtures add s-error / s-dup / s-longid with named checks
+> (ERROR-BANNER / DUP-SCENE / LONGID-SCENE). No upstream code was copied, no
+> new dependency was added and no attribution changes; the reference rows below
+> remain records of the version at the time.
+>
 > **2026-12-24 (0.36.0) note.** Backend optimization only: the verifier records a
 > `frozen_command_mismatch` receipt and injects a warning before its next step
 > (never a dispatch refusal) when a shell tool call's command is not among the

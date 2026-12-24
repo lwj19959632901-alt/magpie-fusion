@@ -68,15 +68,26 @@ test("loading: the call id is visible on the first frame, everything else is a p
     const copy = walk(cellOf(env, mode, "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
     assert.equal(copy.disabled, true, "copy is disabled while loading");
     assert.equal(copy.title, "读取完成前还不能复制调用 id");
+    assert.equal(walk(copy, (n) => n.tagName === "SVG").length, 0, "a disabled copy carries no icon");
+    const st = cellOf(env, mode, "st");
+    const stCap = walk(st, (n) => n.classList && n.classList.contains("cap"))[0];
+    assert.equal(stCap && stCap.textContent, "状态", "the loading state cell keeps its 状态 caption like every other row");
+    const stValue = walk(st, (n) => n.classList && n.classList.contains("m"))[0];
+    assert.equal(stValue && stValue.textContent, "…", "the loading state cell is a captioned placeholder, not a bare strip");
   }
   assert.equal(env.nodes.get("banner").textContent, "正在读取 Swarm 模式与模型清单…");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), null, "loading never sets the ready signal");
+  const loadingLedger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
+  const loadingSecX = walk(loadingLedger, (n) => n.classList && n.classList.contains("sec-x"))[0];
+  assert.equal(loadingSecX.hidden, true, "the 当前组合 pointer is hidden while every cell is a placeholder");
   gate.resolve({ pairs: [] });
   await settle();
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1", "the first full paint sets the ready signal");
+  assert.equal(loadingSecX.hidden, false, "the 当前组合 pointer returns once the load lands");
   const settledCopy = walk(cellOf(env, MODES[0], "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
   assert.equal(settledCopy.disabled, true);
   assert.equal(settledCopy.title, "先选协调者并点「应用」，才有可复制的调用 id", "the loading title does not stick after load");
+  assert.equal(walk(settledCopy, (n) => n.tagName === "SVG").length, 0, "an unconfigured copy carries no icon either");
 });
 
 test("bridge missing: the alert banner says to reopen the page, and the ready signal still lands", async () => {
@@ -110,9 +121,17 @@ test("initial options.get failure: the error banner carries 重试加载 and the
   assert.equal(banner.textContent, "读取 Swarm 模式失败：读取被拒。重试加载");
   assert.equal(banner.getAttribute("role"), "alert");
   assert.equal(cellOf(env, "swarm", "lead").textContent.includes("不可用"), true, "cells show 不可用");
+  const failedSt = cellOf(env, "swarm", "st");
+  assert.equal(failedSt.textContent.includes("不可用"), true, "the state cell shows 不可用 after a failed read");
+  const failedStCap = walk(failedSt, (n) => n.classList && n.classList.contains("cap"))[0];
+  assert.equal(failedStCap && failedStCap.textContent, "状态", "the failed state cell keeps its 状态 caption");
+  const failedLedger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
+  const failedSecX = walk(failedLedger, (n) => n.classList && n.classList.contains("sec-x"))[0];
+  assert.equal(failedSecX.hidden, true, "the 当前组合 pointer stays hidden on a failed read");
   const failedCopy = walk(cellOf(env, "swarm", "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
   assert.equal(failedCopy.disabled, true);
   assert.equal(failedCopy.title, "读取失败，暂时不能复制调用 id");
+  assert.equal(walk(failedCopy, (n) => n.tagName === "SVG").length, 0, "a failed copy carries no icon");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1", "a terminal error is still first-paint complete");
 
   gate.fail = false;
@@ -120,6 +139,7 @@ test("initial options.get failure: the error banner carries 重试加载 and the
   await settle();
   assert.equal(env.nodes.get("banner").hidden, true, "the banner clears after the retry succeeds");
   assert.equal(cellOf(env, "swarm", "lead").textContent.includes("选模型"), true);
+  assert.equal(failedSecX.hidden, false, "the 当前组合 pointer returns after the retry");
 });
 
 test("foreign gate: another provider gets two lines only; the whole ledger and its controls are hidden", async () => {
@@ -331,8 +351,8 @@ test("receipts: the best-effort script loads at startup; a snapshot renders one 
   assert.ok(swarm, "swarm row");
   assert.match(swarm.textContent, /^Swarm 最近一次：/);
   assert.match(swarm.textContent, /已完成/);
-  assert.match(swarm.textContent, /自动检查全部通过/);
-  assert.match(swarm.textContent, /自动检查共 2 项，通过 2 项/);
+  assert.match(swarm.textContent, /自动检查共 2 项全部通过/, "a fully-passed check folds the verdict into the count line");
+  assert.equal((swarm.textContent.match(/自动检查/g) || []).length, 1, "one verdict, one 自动检查 segment");
   assert.match(swarm.textContent, /审查已通过/);
   assert.match(swarm.textContent, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
   assert.doesNotMatch(swarm.textContent, /verification|COMPLETED|phase|verified|accept|checks|goal|summary|sessionKey/);
@@ -366,8 +386,9 @@ test("receipts: no snapshots -> the strip stays hidden; a failed check snapshot 
   await settle();
   const row = receiptRowOf(env, "swarm");
   assert.match(row.textContent, /Swarm 最近一次：/);
-  assert.match(row.textContent, /自动检查有失败项/);
+  assert.doesNotMatch(row.textContent, /自动检查有失败项/, "the standalone failure verdict folds into the count line");
   assert.match(row.textContent, /自动检查共 3 项，通过 2 项/);
+  assert.equal((row.textContent.match(/自动检查/g) || []).length, 1, "one verdict, one 自动检查 segment");
 
   const direct = runPanel({
     models: CATALOG,
@@ -451,4 +472,32 @@ test("ledger structure: status/hint placement, section headings, band scope and 
   const nw = walk(help, (n) => n.classList && n.classList.contains("nw"))[0];
   assert.ok(nw, "the call-id token is a nowrap span");
   assert.equal(nw.textContent, "<协调者短名>+<工人短名>");
+});
+
+test("说明: the usage, verifier and paused-run notes sit among the pinned rules", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER }] },
+  });
+  await settle();
+  const help = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "说明")[0];
+  const lis = walk(help, (n) => n.tagName === "LI");
+  assert.equal(lis.length, 8, "the 说明 list: the pinned rules plus the usage, verifier and paused-run notes");
+  assert.match(lis[0].textContent, /^调用 id 由模型组合派生：swarm\//, "the derivation rule stays first");
+  assert.equal(
+    lis[1].textContent,
+    "保存后在客户端的模型列表里选 swarm/<协调者短名>（+<工人短名>）即可调用，也可点调用 id 行复制。",
+    "the usage note follows the derivation rule",
+  );
+  assert.equal(lis[2].textContent, "工人留空（〃）表示跟随协调者，验证者留空表示跟随工人。", "the follow rule keeps its place");
+  assert.equal(
+    lis[3].textContent,
+    "验证者是独立检查工人结果的模型（判通过/返工/转人工），建议与工人配不同模型。",
+    "the verifier note is its own item right after the follow rule",
+  );
+  assert.equal(
+    lis[7].textContent,
+    "最近一次运行显示「已暂停」时，在原会话再发一条消息可续跑；改配置或重启网关后暂停的任务不可恢复。",
+    "the paused-run note closes the list",
+  );
 });
