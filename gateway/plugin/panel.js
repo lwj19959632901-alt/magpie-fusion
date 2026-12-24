@@ -48,10 +48,22 @@
   MODES.forEach(function (m) {
     MODE[m.id] = m;
   });
+  // ---- 触点清单：加一行选项 / 加一个状态词要碰的地方（登记在此，不靠记忆兜底）----
+  // 新增选项行：MODES[].options、OPT、ROWS、ORDER、keyOf、dirtyCol（DIRTY_SLOTS）、
+  // editable、paintValue、listSpec、commit（新的 model 键要跟随工人重置，见 commit
+  // 的 follows）、pairFor、slotBad、undo、isModelCell、bad-id 的 fields 表。
+  // 测试钉点：panel-write.test.mjs 的 payload 断言、panel-parity.test.mjs 的
+  // ADMISSION_CASES、pairs.test.mjs 的 WORKFLOW_OPTION_SPECS 与 MODES.options 对拍、
+  // test/visual/run.mjs 的 P4 词表。
+  // 新增状态词：stateWord、listSpec 的 st items、test/visual/run.mjs 的 P4 词表。
   // The two option rows: 验证者 sits right under 工人 so its 〃 literally means
   // "same as the cell above".
   var OPT = { swarm: { a: "verifierModel", b: "maxWorkers" } };
   var ROWS = ["id", "lead", "worker", "a", "b", "st"];
+  // The slots a column diff watches (dirtyCol / undo). "id" stays out on
+  // purpose: dirtyCell("id") compares the options bag too, so it fires on a
+  // storedBad.options flip even when nothing visible was edited.
+  var DIRTY_SLOTS = ROWS.slice(1);
   // The ledger's display order, with the section bands that split it.
   var ORDER = [
     { k: "id" },
@@ -92,6 +104,10 @@
     n.setAttribute("aria-level", "2");
     return n;
   }
+  // The mirrored pure functions below are lifted out of THIS FILE'S SOURCE
+  // TEXT by test/panel-parity.test.mjs (brace matching) and pinned against
+  // pairs.mjs: keep { } out of their string/regex literals, and register every
+  // new mirrored function in that file's names array or it silently goes untested.
   function short(id) {
     // mirrors pairs.mjs pairShortName
     var raw = String(id == null ? "" : id).trim();
@@ -129,7 +145,9 @@
   }
   function fmtCtx(n) {
     if (!n) return "200K";
-    if (n >= 1e6) return (n % 1e6 === 0 ? String(n / 1e6) : (n / 1e6).toFixed(1)) + "M";
+    // One precision: a rounded-to-integer x.0M shows as xM, so 1_000_000 and
+    // 1_048_576 do not read as 1M next to 1.0M in the same list.
+    if (n >= 1e6) return (n % 1e6 === 0 ? String(n / 1e6) : (n / 1e6).toFixed(1).replace(/\.0$/, "")) + "M";
     return Math.round(n / 1000) + "K";
   }
   /** provider/model, or a bare routing-group name (no slash). "" is NOT valid.
@@ -166,7 +184,9 @@
     })[0];
   }
   function keyOf(mode, k) {
-    return k === "a" || k === "b" ? OPT[mode][k] : k;
+    // Membership, not truthiness: a new slot letter must never fall back to k
+    // itself just because its mapping is an empty string.
+    return OPT[mode] && Object.prototype.hasOwnProperty.call(OPT[mode], k) ? OPT[mode][k] : k;
   }
   function capOf(mode, k) {
     var m = MODE[mode];
@@ -507,8 +527,20 @@
       var label = changed ? selDraftLabel : comboOf(p.lead, p.worker || p.lead) || "未配置";
       var dup = changed ? draftClash : null;
       if (!changed && shadowAt(combos, i)) dup = { kind: "dup-id", ord: dupOrdinal(combos, i, derivedId(p)) };
-      chips.push({ on: on, changed: changed, label: label, dup: dup });
-      sig += (p.lead || "") + "|" + (p.worker || "") + "|" + (p.enabled === false ? "0" : "1") + "|" + (dup ? "d" + dup.ord : "") + ";";
+      // A light per-chip state word from the RAW pair (slotVerdict reads the
+      // selected combo by index, so it cannot serve the other chips). A dup
+      // row is admitted by definition, so this can never add 需修复 on top of
+      // its 「· 重复」 mark — only 停用 can coincide. The word joins the sig:
+      // a reload that only turns another row's workflowOptions bad (or its
+      // enabled non-boolean) must repaint the strip, not early-return.
+      var stWord = "";
+      if (!changed) {
+        var stSlot = slotFromPair(p, mode);
+        if (p.enabled === false) stWord = "停用";
+        else if (stSlot.enabled !== true || slotBad(stSlot)) stWord = "需修复";
+      }
+      chips.push({ on: on, changed: changed, label: label, dup: dup, stWord: stWord });
+      sig += (p.lead || "") + "|" + (p.worker || "") + "|" + (p.enabled === false ? "0" : "1") + "|" + (dup ? "d" + dup.ord : "") + "|" + stWord + ";";
     }
     if (combosEl._sig === sig) return;
     combosEl._sig = sig;
@@ -523,15 +555,19 @@
     for (var j = 0; j < chips.length; j += 1) {
       var c = chips[j];
       var dupNote = c.dup ? "第 " + c.dup.ord + " 条重复，引擎只认更早的第一条；这一行会被引擎丢弃" : "";
+      // The selected combo's state lives in its 状态 cell (stateWord); only the
+      // other chips carry the word on the chip itself.
+      var stText = c.stWord && !c.on ? c.stWord : "";
+      var stAria = c.stWord === "停用" ? "已停用" : c.stWord;
       var b = el("button", "chip" + (c.on ? " on" : "") + (c.changed ? " dirty" : ""));
       b.type = "button";
       b.setAttribute("data-act", "pick-combo");
       b.setAttribute("data-idx", String(j));
       b.setAttribute("data-fk", "combo-" + j);
       b.setAttribute("aria-pressed", c.on ? "true" : "false");
-      b.setAttribute("aria-label", "组合 " + c.label + (c.on ? (c.changed ? "（当前，已改未应用）" : "（当前）") : "") + (dupNote ? "（" + dupNote + "）" : ""));
-      b.setAttribute("title", "swarm/" + c.label + (dupNote ? " · " + dupNote : "") + (c.changed ? "（已改，未应用）" : ""));
-      b.appendChild(el("span", "ct", c.label + (c.dup ? " · 重复" : "")));
+      b.setAttribute("aria-label", "组合 " + c.label + (c.on ? (c.changed ? "（当前，已改未应用）" : "（当前）") : "") + (dupNote ? "（" + dupNote + "）" : "") + (stText ? "（" + stAria + "）" : ""));
+      b.setAttribute("title", "swarm/" + c.label + (dupNote ? " · " + dupNote : "") + (stText ? " · " + stAria : "") + (c.changed ? "（已改，未应用）" : ""));
+      b.appendChild(el("span", "ct", c.label + (c.dup ? " · 重复" : "") + (stText ? " · " + stText : "")));
       strip.appendChild(b);
     }
     if (pending) {
@@ -856,7 +892,7 @@
     return String(d.options[key]) !== String(s.options[key]) || !!d.storedBad.options !== !!s.storedBad.options;
   }
   function dirtyCol(mode) {
-    return ["lead", "worker", "a", "b", "st"].some(function (k) {
+    return DIRTY_SLOTS.some(function (k) {
       return dirtyCell(mode, k);
     });
   }
@@ -1020,10 +1056,8 @@
     if (k === "lead") return true;
     if (!d.lead) return false; // the Lead comes first
     if (k === "worker") return true;
-    if (k === "a" || k === "b") {
-      var key = keyOf(mode, k);
-      return !!key;
-    }
+    // Option slots are whatever OPT maps for this mode (membership, not a/b).
+    if (OPT[mode] && Object.prototype.hasOwnProperty.call(OPT[mode], k)) return !!OPT[mode][k];
     return false;
   }
   /** True when `n` can no longer hold focus: body, disabled, hidden (itself or
@@ -1375,7 +1409,7 @@
       else if (dirtyCol(mode)) {
         var bad = invalidCol(mode);
         if (bad === "bad-id") title = "有格子的 id 不是 provider/model 或路由组名";
-        else if (bad === "empty-lead") title = "应用前要先选 " + m.roles.lead;
+        else if (bad === "empty-lead") title = "应用前要先选" + (/^[A-Za-z]/.test(m.roles.lead) ? " " : "") + m.roles.lead;
         else if (bad === "long-id") title = "调用 id 超过 64 个字符，引擎会丢弃这一行";
         else if (bad === "empty-id") title = "模型短名里没有可用的字符，派生不出调用 id";
         else if (bad === "dup-id" || bad === "dup-displace") title = "调用 id 和另一个组合撞号，引擎只认先保存的那个";
@@ -1996,7 +2030,6 @@
       if (!key) return;
       if (d.storedBad && d.storedBad.options) d.storedBad.options = false;
       if (key === "verifierModel") d.options.verifierModel = value === effWorker(d) ? "" : value;
-      else if (key === "mode") d.options.mode = value;
       else d.options[key] = Number(value);
     }
     if (phase[mode] === "applied") phase[mode] = "";
@@ -2227,7 +2260,7 @@
     })();
   }
   function undo(mode) {
-    var changed = ["lead", "worker", "a", "b", "st"].filter(function (k) {
+    var changed = DIRTY_SLOTS.filter(function (k) {
       return dirtyCell(mode, k);
     });
     draft[mode] = clone(saved[mode]);

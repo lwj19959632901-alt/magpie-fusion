@@ -565,7 +565,7 @@ test("empty Lead: hand-clearing the Lead disables 应用 (never writes lead:\"\"
   fireKey(typer, "Enter");
   assert.match(cellOf(env, "swarm", "lead").textContent, /选模型/, "the Lead cell is back to the placeholder");
   assert.equal(applyButtonOf(env, "swarm").disabled, true);
-  assert.equal(applyButtonOf(env, "swarm").title, "应用前要先选 协调者");
+  assert.equal(applyButtonOf(env, "swarm").title, "应用前要先选协调者");
   assert.match(noteTextOf(env, "swarm"), /先选协调者/, "the remark says to pick the coordinator first");
   assert.equal(cellOf(env, "swarm", "lead").classList.contains("bad"), false, "empty is not a bad id");
   assert.equal(cellOf(env, "swarm", "worker").classList.contains("ed"), false, "no Lead: the worker cell is not editable");
@@ -613,6 +613,16 @@ test("pointer arming does not move the focus (the mouse clicks for itself)", asy
   assert.equal(roamOf(env).parentNode, cellOf(env, "swarm", "lead"), "armed");
   assert.notEqual(env.activeElement(), roamOf(env), "focus stayed put");
   assert.equal(cellOf(env, "swarm", "lead").classList.contains("focused"), false, "pointer arming does not add the focus ring class");
+});
+
+test("catalog: context sizes show one precision (1M, never 1.0M)", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [] } });
+  await settle();
+  armCell(env, "swarm", "lead");
+  const texts = walk(roamOf(env), (n) => n.tagName === "OPTION").map((n) => n.textContent);
+  assert.ok(texts.includes("kimi-k31 · 1M"), "a whole-million context shows 1M");
+  assert.ok(texts.includes("kimi-k3 · 1M"), "1_048_576 rounds to the same 1M, not 1.0M");
+  assert.equal(texts.some((t) => /\.\dM/.test(t)), false, `no x.yM tail anywhere (${texts.join(" / ")})`);
 });
 
 test("catalog: self-loop providers (swarm, legacy weave/fusion) are never offered", async () => {

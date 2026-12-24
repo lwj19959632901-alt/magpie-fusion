@@ -47,7 +47,9 @@ button,select,input{font:inherit;color:inherit}
 code{font-family:var(--magpie-code,ui-monospace,monospace);font-size:11.5px;color:var(--fg)}
 
 /* ---- banners: loading / error / no-catalog / write-conflict only ---- */
-.banner{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;margin:6px 0 8px;padding:7px 10px;
+/* banner text left edge = cell text left edge: padding = cell padding − 2px
+   (the 3px border bar vs the card's 1px edge), kept in step at each breakpoint */
+.banner{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;margin:6px 0 8px;padding:7px 8px 8px;
   border-left:3px solid var(--red);border-radius:0 6px 6px 0;background:var(--tint);
   font-size:12.5px;line-height:1.55;color:var(--fg);overflow-wrap:anywhere}
 .banner.info{border-left-color:var(--accent)}
@@ -92,6 +94,9 @@ tr.r-arm td{border-top:0}
   line-height:1.35;color:var(--fg-2);cursor:copy}
 .cid .t{overflow-wrap:anywhere}
 .cid:hover{color:var(--fg)}
+/* a disabled copy id must not pose as clickable (same cursor as .apply:disabled) */
+.cid:disabled{cursor:default}
+.cid:disabled:hover{color:var(--fg-2)}
 .cid svg{flex:none;width:12px;height:12px;color:var(--sec)}
 .cid .ok{font-family:var(--magpie-font,system-ui,sans-serif);font-size:11px;color:var(--accent)}
 
@@ -193,6 +198,7 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
   .wrap{padding:4px 6px 10px}
   thead th{padding:7px 8px 6px}
   .nm{font-size:15px}
+  .banner{padding:6px 6px 7px}
   .cid{padding:5px 8px 7px;font-size:11px}
   .v{padding:6px 8px 7px}
   .m{font-size:12.5px}
@@ -207,6 +213,7 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 @media (min-width:600px){
   .wrap{padding:8px 14px 14px}
   thead th{padding:10px 14px 8px}
+  .banner{padding:8px 12px 9px}
   .cid{padding:6px 14px 9px}
   .v{padding:8px 14px 9px}
   .nt{padding:8px 14px 9px}

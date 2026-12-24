@@ -5,6 +5,25 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.38.0) note.** Panel front-end optimization only: an unselected
+> combo chip carries a 停用 / 需修复 state word (text, title and aria-label; the
+> selected combo's state stays in its 状态 cell) and the word joins the strip
+> signature so a reload that only turns another combo's `workflowOptions` bad
+> still repaints; the touch points for adding an option row or a state word are
+> registered in a comment, `dirtyCol`/`undo` derive from `ROWS` and
+> `keyOf`/`editable` read OPT membership instead of `a`/`b` truthiness; a
+> disabled copy-id button keeps the default cursor and no hover brightening;
+> `.banner` joins the 400px/600px media queries so banner text and cell text
+> share one left edge at every breakpoint; `fmtCtx` strips the `.0` tail so
+> 1_000_000 and 1_048_576 both read `1M`; the apply-disabled title drops the
+> stray space before a CJK role name; the README's three 验收者 mentions read
+> 验证者; the `key === "mode"` dead branch from 0.26 leaves `commit()`; the
+> mirrored pure functions carry a comment stating the parity extraction
+> preconditions; visual fixtures add 300px shots of the empty ledger and the
+> bad-row face (59 → 61 shots, panel suites 143 → 146). No upstream code was
+> copied, no new dependency was added and no attribution changes; the reference
+> rows below remain records of the version at the time.
+>
 > **2026-12-24 (0.37.0) note.** Panel front-end optimization only: `.banner` /
 > `.nt` / `#status` wrap long unbreakable ids anywhere; the status line and the
 > hint keep an 8px bottom margin; the locked state cell keeps its 状态 caption

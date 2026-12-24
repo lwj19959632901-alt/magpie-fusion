@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.37.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.38.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -413,6 +413,19 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.38.0 Panel front-end optimization: combo-chip disabled/needs-repair state words, registered touch-point list with ROWS/OPT-derived scatters, no copy cursor or hover lift on disabled copy, .banner joins the breakpoint media queries, one context-size precision, no stray space in the apply-disabled title, 验证者 wording in the README, dead commit branch removed, parity preconditions annotated, empty-ledger and bad-row 300px visual shots (2026-12-24)
+
+- **Chip state words**: an unselected chip carries 「· 停用」 when its combo is disabled and 「· 需修复」 when its stored row fails validation (non-boolean `enabled`, a bad `workflowOptions` container), with matching title/aria-label (「已停用」/「需修复」); the selected combo keeps its state in its 状态 cell instead. The word joins the strip signature, so a reload that only turns another combo's `workflowOptions` bad still repaints the strip.
+- **Touch-point list and ROWS/OPT-derived scatters**: a comment registers every place a new option row or state word must touch (MODES/OPT/ROWS/ORDER/keyOf/dirtyCol/editable/paintValue/listSpec/commit/pairFor/slotBad/undo/isModelCell plus the test pins); `dirtyCol`/`undo` now derive from `DIRTY_SLOTS = ROWS.slice(1)` instead of a hand-kept array, and `keyOf`/`editable` read OPT membership (`hasOwnProperty`) rather than truthiness of `a`/`b`, so a new slot letter can never fall back to the raw key.
+- **Disabled copy affordance**: a disabled copy-id button keeps the default cursor and its hover no longer brightens (it no longer poses as clickable).
+- **Banner alignment**: `.banner` joins the 400px/600px media queries and its padding tracks the cell padding at every breakpoint, so banner text and cell text share one left edge.
+- **Context precision**: `fmtCtx` strips a `.0` tail — 1_000_000 and 1_048_576 both show `1M`, ending the `1M` vs `1.0M` mix in one list.
+- **Apply-disabled title**: 「应用前要先选协调者」 drops the stray space before a CJK role name (a latin role name keeps its separating space).
+- **README wording**: the three remaining 「验收者」 mentions read 「验证者」, matching the panel's term.
+- **Dead branch and parity note**: the `key === "mode"` branch left over from 0.26 leaves `commit()` (no slot maps to `mode` any more); the mirrored pure functions carry a comment stating the parity extraction preconditions (no `{`/`}` inside their string/regex literals, and every new mirrored function must be registered in `panel-parity.test.mjs`'s names array).
+- **Visual fixtures**: the `empty` ledger and the `s-nocatalog` bad-row face each gain a 300px shot covering the ≤400px breakpoint; 59 → 61 shots.
+- **Tests**: the six panel suites 143 → 146 — `panel-combos.test.mjs` adds the unselected-chip state word (text/title/aria-label, and its absence on the selected chip) and the reload-repaints-on-another-combo's-bad-options case; `panel-modes.test.mjs` adds the one-precision `fmtCtx` catalog check and syncs the apply-disabled title assertion; visual 61/61. See `gateway/plugin/README.md` 「测试（0.38.0）」.
 
 ### 0.37.0 Panel front-end optimization: long-id wrap against overflow, status-line spacing, loading-skeleton state row, usage/verifier/paused help notes, no icon on disabled copy, de-duplicated clear-confirm and receipt wording, single-combo pointer, dirty chip dot with saved-label fallback, error/duplicate/long-id visual fixtures (2026-12-24)
 

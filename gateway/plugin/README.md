@@ -579,7 +579,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.37.0）
+## 测试（0.38.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -587,6 +587,24 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.38.0 面板前端优化（组合管理 chip 停用/需修复状态词、新增选项行/状态词
+触点清单登记与 ROWS/OPT 派生散点、禁用态复制按钮光标与 hover、banner 纳入 400/600
+媒体查询与单元格左缘对齐、fmtCtx 显示精度统一、apply 置灰 title CJK 前多余空格、
+README 验收者→验证者措辞、commit 死分支清理、parity 提取前提标注、空清单与坏行夹具
+300px 镜头）本轮新增/扩展测试：
+
+- `panel-combos.test.mjs`：未选中 chip 的「· 停用」/「· 需修复」状态词（text/title/
+  aria-label 三处同步，「已停用」/「需修复」；选中 chip 不带、状态归其状态格）；reload
+  只把另一组合 `workflowOptions` 变坏时 chip 条仍重绘（sig 覆盖状态词），且写冲突横幅
+  拒写、重载后选中组合保持。
+- `panel-modes.test.mjs`：fmtCtx 单精度专项（1_000_000 与 1_048_576 都显示 `1M`，选项
+  列表任何处不再出现 `x.yM` 尾巴）；apply 置灰 title 断言同步为「应用前要先选协调者」
+  （CJK 角色名前无空格）。
+- 视觉：`empty`（空清单横幅）与 `s-nocatalog`（坏行编辑面）各补 300px 镜头，覆盖
+  ≤400px 断点下 banner 与单元格的左缘对齐；镜头 59 → 61。
+
+面板六个测试文件合计 143 → 146 条。
 
 2026-12-24 0.37.0 面板前端优化（长 id 折行防溢出、状态行与说明区间距、加载骨架状态行对齐、
 说明卡补调用/验证者/暂停三问、禁用态复制无图标、清空确认与回执文案去重、单组合指引收口、

@@ -732,6 +732,10 @@ async function main() {
   shots.push({ fixture: "s-longid", width: 300, theme: "light" });
   shots.push({ fixture: "s-longid", width: 300, theme: "dark" });
   shots.push({ fixture: "s-error", width: 300, theme: "light", name: "s-error-300-light" });
+  // The ≤400px breakpoint on the empty ledger and the bad-row typer faces (no
+  // 720: m1 already shows .nt there, and the red bar is width-independent).
+  shots.push({ fixture: "empty", width: 300, theme: "light" });
+  shots.push({ fixture: "s-nocatalog", width: 300, theme: "light" });
   shots.push({ fixture: "m1", width: 480, theme: "light", gray: true, name: "m1-480-light-gray" });
   shots.push({ fixture: "m2", width: 300, theme: "wall-dark", reduced: true, name: "m2-300-wall-dark-reduced" });
 

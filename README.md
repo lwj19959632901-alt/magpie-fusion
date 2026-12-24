@@ -5,13 +5,13 @@
 例如 `swarm/kimi-k3+flash`（显示名 `Swarm · kimi-k3+flash`）——一眼看出是哪组模型；
 可以并存多个不同模型的组合，各自一个调用 id。
 它是 Google Antigravity「蜂群模式」的移植——协调者把任务拆给多个命名工人并行执行、
-通过共享看板协调、再由独立验收者检查。请求进入 Magpie 后插件在本进程内完成编排，
+通过共享看板协调、再由独立验证者检查。请求进入 Magpie 后插件在本进程内完成编排，
 借用客户端原生工具执行读写与 shell，最后自己产出 Anthropic Messages 响应
 （Anthropic 默认恒等方言，OpenAI 兼容走 `client-codec`）。
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.37.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.38.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -36,7 +36,7 @@
 
 - **Coordinator（协调者，面板的 Lead 槽）**：只读、不直接改文件。负责理解需求、把任务拆成几个**命名工人**、通过一块**共享看板**协调他们、最后验收裁决。
 - **Worker（工人，面板的 Worker 槽是默认工人模型）**：真正调用你客户端的原生工具（读文件、写文件、跑命令）。每个工人有自己独立的上下文和可写路径（`allowedPaths`），最多 `maxWorkers` 个同时干，互不重叠。
-- **Verifier（独立验收者）**：每个工人完成后，自动叫一个独立模型照冻结的验收命令检查，给出 **通过 / 返工 / 转人工**；判「返工」会自动让工人重做（最多 `maxReverify` 次），用尽或「转人工」就交给你。
+- **Verifier（独立验证者）**：每个工人完成后，自动叫一个独立模型照冻结的验收命令检查，给出 **通过 / 返工 / 转人工**；判「返工」会自动让工人重做（最多 `maxReverify` 次），用尽或「转人工」就交给你。
 
 适合「几块活互不相干、可以同时做」的任务（多文件 / 多模块）。**短任务、强耦合的任务别硬开**——拆片、看板与仲裁的额外开销在这种任务上回不了本，直接用普通模型更快更省。
 
@@ -78,7 +78,7 @@ A：这个调用 id 不是已配置且启用的组合（0.28.0 起旧的固定 i
 A：可以。Worker 与 Coordinator 相同时是「跟随」，面板里显示 〃。
 
 **Q：会比直接选模型更慢更贵吗？**
-A：会——Swarm 一次对话会调用 Coordinator + 每个 Worker + Verifier。省钱配法：Coordinator 这个「动脑」的槽配擅长拆解仲裁的强模型，Worker 槽配更快更便宜的模型；验收者建议配与工人不同的模型以保持对抗。短任务别开 Swarm。
+A：会——Swarm 一次对话会调用 Coordinator + 每个 Worker + Verifier。省钱配法：Coordinator 这个「动脑」的槽配擅长拆解仲裁的强模型，Worker 槽配更快更便宜的模型；验证者建议配与工人不同的模型以保持对抗。短任务别开 Swarm。
 
 **Q：Swarm 会把我的数据发到别处吗？**
 A：插件本身不联网、没有遥测；所有模型调用都走本机 Magpie 网关，发给你在面板里自己选的模型。本地状态（任务、事件、看板）存在本机 SQLite（`~/.magpie-swarm/`）。
@@ -382,6 +382,19 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.38.0 面板前端优化：组合管理 chip 停用/需修复状态词、触点清单登记与 ROWS/OPT 派生散点、禁用态复制按钮光标与 hover、banner 纳入断点与左缘对齐、fmtCtx 精度统一、apply 置灰 title 空格、验收者→验证者措辞、commit 死分支清理、parity 前提标注、空清单与坏行 300px 视觉镜头（2026-12-24）
+
+- **chip 状态词**：未选中 chip 带「· 停用」（组合已停用）或「· 需修复」（存量行非法：enabled 非布尔、workflowOptions 容器坏），title/aria-label 同步「已停用」/「需修复」；选中组合的状态仍归其状态格。状态词加入 chip 条 sig——reload 只把别的组合 workflowOptions 变坏也会重绘 chip 条。
+- **触点清单与派生散点**：panel.js 注释登记「新增选项行/新增状态词」要碰的全部位置（MODES/OPT/ROWS/ORDER/keyOf/dirtyCol/editable/paintValue/listSpec/commit/pairFor/slotBad/undo/isModelCell 及测试钉点）；`dirtyCol`/`undo` 改从 `DIRTY_SLOTS = ROWS.slice(1)` 派生（不再手维护数组），`keyOf`/`editable` 改按 OPT 成员判定（hasOwnProperty），新槽位字母不再因映射为空串而回落原始键。
+- **禁用态复制按钮**：disabled 时 cursor:default、hover 不再提亮，不再冒充可点。
+- **banner 左缘对齐**：`.banner` 纳入 400/600 媒体查询，padding 跟随单元格断点，横幅文字与单元格文字在各断点共享同一左缘。
+- **fmtCtx 精度统一**：去掉 `.0` 尾巴——1_000_000 与 1_048_576 都显示 1M，同一列表不再 1M 与 1.0M 并存。
+- **apply 置灰 title**：「应用前要先选协调者」——CJK 角色名前的多余空格去掉（拉丁角色名保留分隔空格）。
+- **README 措辞**：三处「验收者」统一为面板口径「验证者」。
+- **死分支与 parity 标注**：commit() 里 `key === "mode"` 的 0.26 遗留死分支删除（已无任何槽位映射到 mode）；镜像纯函数处注释标注 parity 提取前提（字符串/正则字面量不含大括号、新镜像函数须登记进 panel-parity.test.mjs 的 names）。
+- **视觉夹具**：`empty`（空清单横幅）与 `s-nocatalog`（坏行编辑面）各补 300px 镜头，覆盖 ≤400px 断点下 banner 与单元格的左缘对齐；镜头 59 → 61。
+- **测试**：面板六个测试文件 143 → 146 条——`panel-combos.test.mjs` 加未选中 chip 状态词（text/title/aria-label、选中 chip 不带）与 reload 只坏别的组合 options 也重绘两条；`panel-modes.test.mjs` 加 fmtCtx 单精度专项并同步 apply 置灰 title 断言；视觉 61/61。详见 `gateway/plugin/README.md`「测试（0.38.0）」。
 
 ### 0.37.0 面板前端优化：长 id 折行防溢出、状态行与说明区间距、加载骨架状态行对齐、说明卡补调用/验证者/暂停三问、禁用态复制无图标、清空确认与回执文案去重、单组合指引收口、chip 草稿脏点与已保存标签回落、错误/撞号/长 id 视觉夹具（2026-12-24）
 

@@ -322,6 +322,78 @@ test("duplicate combo chips are marked 重复 with a title naming the earlier ro
   assert.match(pchip.getAttribute("title"), /第 2 条重复，引擎只认更早的第一条；这一行会被引擎丢弃/);
 });
 
+test("an unselected chip carries its 停用 / 需修复 state word (text, title, aria-label); the selected chip does not", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: {
+      pairs: [
+        { lead: LEAD, worker: WORKER },
+        { lead: "glm/glm-5.3", worker: "glm/glm-5.3", enabled: false },
+        { lead: "dumate/m1", worker: "dumate/m2", enabled: "yes" }, // non-boolean: the engine drops the row
+        { lead: "dumate/m3", worker: "dumate/m4", workflowOptions: "nope" }, // bad options container
+      ],
+    },
+  });
+  await settle();
+  const chips = comboChips(env);
+  assert.equal(chips.length, 4);
+  assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+hy4flash", "the selected chip shows no state word (its 状态 cell owns it)");
+  assert.doesNotMatch(chips[0].textContent, /停用|需修复/);
+
+  assert.match(chips[1].textContent, / · 停用$/);
+  assert.equal(chips[1].getAttribute("title"), "swarm/glm-5.3 · 已停用");
+  assert.match(chips[1].getAttribute("aria-label"), /（已停用）/);
+
+  assert.match(chips[2].textContent, / · 需修复$/);
+  assert.equal(chips[2].getAttribute("title"), "swarm/m1+m2 · 需修复");
+  assert.match(chips[2].getAttribute("aria-label"), /（需修复）/);
+
+  assert.match(chips[3].textContent, / · 需修复$/);
+  assert.equal(chips[3].getAttribute("title"), "swarm/m3+m4 · 需修复");
+  assert.match(chips[3].getAttribute("aria-label"), /（需修复）/);
+});
+
+test("the strip repaints when a reload only turns another combo's workflowOptions bad (sig covers the state word)", async () => {
+  const store = {
+    pairs: [
+      { lead: LEAD, worker: WORKER },
+      { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+    ],
+  };
+  let reads = 0;
+  const env = runPanel({
+    models: CATALOG,
+    optionsGet: () => {
+      reads += 1;
+      const snap = JSON.parse(JSON.stringify(store));
+      if (reads >= 2) {
+        snap.pairs[0].workflowOptions = "nope"; // the OTHER combo turns bad: same lead/worker/enabled
+        snap.pairs[1].workflowOptions = { maxWorkers: 4 }; // the edited combo moved: the write must refuse
+      }
+      return snap;
+    },
+    optionsSet: () => {},
+  });
+  await settle();
+  const chips = () => walk(env.nodes.get("combos"), (n) => n.getAttribute && n.getAttribute("data-act") === "pick-combo");
+  assert.doesNotMatch(chips()[0].textContent, /需修复/, "clean before the reload");
+
+  click(chips()[1]);
+  await settle();
+  armCell(env, "swarm", "b");
+  choose(env, "4");
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(env.nodes.get("banner").textContent, /这个组合在别处发生了变化/);
+  click(walk(env.nodes.get("banner"), (n) => n.getAttribute && n.getAttribute("data-act") === "reload")[0]);
+  await settle();
+  const after = chips();
+  assert.equal(after.length, 2);
+  assert.equal(after[1].getAttribute("aria-pressed"), "true", "the reload keeps the second combo selected");
+  assert.match(after[0].textContent, / · 需修复/, "the unselected chip picked up the bad-options word");
+  assert.equal(after[0].getAttribute("title"), "swarm/kimi-k31+hy4flash · 需修复");
+});
+
 test("新建组合 moves focus to the pending chip, and a strip rebuild puts it back on the new chip", async () => {
   const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: WORKER }] } });
   await settle();
