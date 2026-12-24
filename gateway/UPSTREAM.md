@@ -5,6 +5,24 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.34.0) note.** Panel front-end optimization only: duplicate
+> derived-id locating counts only same-content twins ahead of the selected row
+> (no twin in the fresh snapshot refuses the write); `slotVerdict` /
+> `shadowAt` / `dupOrdinal` / `slotClash` surface duplicate shadowing and
+> displacement hints in the state cell and mark duplicate combo chips 「· 重复」;
+> a changed derived id gets a remark naming both ids (已变更 / 刚注册 / 已移除)
+> and drops stale remarks; `BY` / `catOpt` / `byProv` use
+> `Object.create(null)` so prototype-key names like `toString` /
+> `constructor` are safe; the post-write tail of `apply` is wrapped in
+> `try/catch` with a reload hint and clears stale conflicts; a refused write
+> outranks the no-catalog banner and the reload frame hides the old draft;
+> clearing the last combo is refused at the list step and the confirm row
+> distinguishes four served-state texts; bad rows need an explicit state reselect
+> (`bad-workflow`) or the 确认跟随 button, and `focusLost` unifies focus
+> fallback. No upstream code was copied, no new dependency was added and no
+> attribution changes; the reference rows below remain records of the version at
+> the time.
+>
 > **2026-12-24 (0.33.0) note.** Panel front-end optimization only: stored rows
 > with malformed fields (non-boolean `enabled`, non-string `workflow`, non-plain
 > `workflowOptions`, empty `worker`) show 需修复 and are repaired explicitly

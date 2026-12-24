@@ -337,6 +337,16 @@
     });
     return out;
   }
+  /** Whether `row` (by object reference) is one of the kept rows the engine
+   *  actually serves right now (kept and not 停用). */
+  function rowServed(rows, row) {
+    if (!row) return false;
+    var kept = keptRows(Array.isArray(rows) ? rows : []);
+    for (var i = 0; i < kept.length; i += 1) {
+      if (kept[i].row === row) return row.enabled !== false;
+    }
+    return false;
+  }
   /** A slot whose visible values cannot be served by the engine. */
   function slotBad(s) {
     if (!s || s.cleared) return false;
@@ -361,12 +371,13 @@
     return !!s.lead && s.enabled === true && !s.cleared && !hasStoredBad(s) && !slotBad(s);
   }
   /** The one display word shared by the status cell and its dirty dot. */
-  function stateWord(s) {
+  function stateWord(mode, s) {
     if (s.cleared) return "清空";
     if (!s.lead) return "";
     if (s.enabled === false) return "停用";
     if (s.enabled !== true) return "需修复";
     if (slotBad(s)) return "需修复";
+    if (slotVerdict(mode, s)) return "需修复";
     return "在线";
   }
   function displayName(mode, s) {
@@ -389,7 +400,9 @@
   var errorReason = "";
   var conflict = ""; // a refused write: the row moved under us
   var CAT = [];
-  var BY = {};
+  // Model ids and providers are user data: a bare routing-group name like
+  // "toString" must not hit Object.prototype.
+  var BY = Object.create(null);
   var NO_CAT = false;
   var NO_CAT_REASON = ""; // "missing" | "empty"
   var foreignShown = false;
@@ -461,6 +474,8 @@
     loadSel(mode);
     statusLine("");
     paint();
+    var chip = combosEl && combosEl.querySelector('[data-fk="combo-pending"]');
+    if (chip) chip.focus();
   }
   /** The combo section: one chip per saved combo (derived call id as label,
    *  selected = on) plus the pending new combo and ＋ 新建组合. */
@@ -476,10 +491,19 @@
     var newLabel = comboOf(d.lead, effWorker(d)) || "新组合";
     var selDirty = selIdx < combos.length && dirtyCol(mode);
     var selDraftLabel = comboOf(d.lead, effWorker(d)) || "未配置";
-    var sig = selIdx + "|" + newLabel + "|" + (selDirty ? "1" : "0") + "|" + selDraftLabel + "|" + combos.length + "|";
+    var pending = selIdx >= combos.length;
+    var draftClash = pending || selDirty ? slotClash(mode, d) : null;
+    var chips = [];
+    var sig = selIdx + "|" + newLabel + "|" + (selDirty ? "1" : "0") + "|" + selDraftLabel + "|" + combos.length + "|" + (draftClash ? "d" + draftClash.ord : "") + "|";
     for (var i = 0; i < combos.length; i += 1) {
       var p = combos[i];
-      sig += (p.lead || "") + "|" + (p.worker || "") + "|" + (p.enabled === false ? "0" : "1") + ";";
+      var on = i === selIdx;
+      var changed = on && selDirty;
+      var label = changed ? selDraftLabel : comboOf(p.lead, p.worker || p.lead) || "未配置";
+      var dup = changed ? draftClash : null;
+      if (!changed && shadowAt(combos, i)) dup = { kind: "dup-id", ord: dupOrdinal(combos, i, derivedId(p)) };
+      chips.push({ on: on, changed: changed, label: label, dup: dup });
+      sig += (p.lead || "") + "|" + (p.worker || "") + "|" + (p.enabled === false ? "0" : "1") + "|" + (dup ? "d" + dup.ord : "") + ";";
     }
     if (combosEl._sig === sig) return;
     combosEl._sig = sig;
@@ -489,31 +513,31 @@
     hd.appendChild(el("span", "sec-x", combos.length ? "共 " + combos.length + " 个组合，点选切换" : "还没有组合"));
     combosEl.appendChild(hd);
     var strip = el("div", "combos");
-    for (var j = 0; j < combos.length; j += 1) {
-      var row = combos[j];
-      var on = j === selIdx;
-      var changed = on && selDirty;
-      var label = changed ? selDraftLabel : comboOf(row.lead, row.worker || row.lead) || "未配置";
-      var b = el("button", "chip" + (on ? " on" : ""));
+    for (var j = 0; j < chips.length; j += 1) {
+      var c = chips[j];
+      var dupNote = c.dup ? "第 " + c.dup.ord + " 条重复，引擎只认更早的第一条；这一行会被引擎丢弃" : "";
+      var b = el("button", "chip" + (c.on ? " on" : ""));
       b.type = "button";
       b.setAttribute("data-act", "pick-combo");
       b.setAttribute("data-idx", String(j));
       b.setAttribute("data-fk", "combo-" + j);
-      b.setAttribute("aria-pressed", on ? "true" : "false");
-      b.setAttribute("aria-label", "组合 " + label + (on ? (changed ? "（当前，已改未应用）" : "（当前）") : ""));
-      b.setAttribute("title", "swarm/" + label + (changed ? "（已改，未应用）" : ""));
-      b.appendChild(el("span", "ct", label));
+      b.setAttribute("aria-pressed", c.on ? "true" : "false");
+      b.setAttribute("aria-label", "组合 " + c.label + (c.on ? (c.changed ? "（当前，已改未应用）" : "（当前）") : "") + (dupNote ? "（" + dupNote + "）" : ""));
+      b.setAttribute("title", "swarm/" + c.label + (dupNote ? " · " + dupNote : "") + (c.changed ? "（已改，未应用）" : ""));
+      b.appendChild(el("span", "ct", c.label + (c.dup ? " · 重复" : "")));
       strip.appendChild(b);
     }
-    if (selIdx >= combos.length) {
+    if (pending) {
       var bp = el("button", "chip on");
       bp.type = "button";
       bp.setAttribute("data-act", "pick-combo");
       bp.setAttribute("data-idx", String(combos.length));
+      bp.setAttribute("data-fk", "combo-pending");
       bp.setAttribute("aria-pressed", "true");
-      bp.setAttribute("aria-label", "新组合（未应用）");
-      bp.setAttribute("title", "新组合：选好协调者与工人后点「应用」");
-      bp.appendChild(el("span", "ct", newLabel));
+      var pdup = draftClash ? "第 " + draftClash.ord + " 条重复，引擎只认更早的第一条；这一行会被引擎丢弃" : "";
+      bp.setAttribute("aria-label", "新组合（未应用）" + (pdup ? "（" + pdup + "）" : ""));
+      bp.setAttribute("title", pdup ? "swarm/" + newLabel + " · " + pdup : "新组合：选好协调者与工人后点「应用」");
+      bp.appendChild(el("span", "ct", newLabel + (draftClash ? " · 重复" : "")));
       strip.appendChild(bp);
     } else {
       var add = el("button", "addc", "＋ 新建组合");
@@ -541,14 +565,60 @@
     return BY[id] ? BY[id].input.join("+") : "text";
   }
 
+  /** Whether an edit moved the combo to another derived call id. */
+  function idChangedOf(before, after) {
+    var a = before && before.lead ? comboOf(before.lead, effWorker(before)) : "";
+    var b = after && after.lead ? comboOf(after.lead, effWorker(after)) : "";
+    return !!(a && b && a !== b);
+  }
+
   /** What the host's model list needs after a column was written. The panel
    *  cannot observe the refresh, so every line says "会自动更新" — a
    *  statement about the host's behavior, never a confirmed state. */
-  function noteAfter(mode, before, after, pairs, next, locatedRow) {
-    var rb = registered(before);
-    var ra = registered(after);
-    if (rb !== ra) {
-      if (ra) {
+  function noteAfter(mode, before, after, pairs, next, locatedRow, written) {
+    var p = pairs || [];
+    var nx = next || [];
+    var servedBefore = servedIds(p);
+    var servedAfter = servedIds(nx);
+    var idBefore = before.lead ? comboOf(before.lead, effWorker(before)) : "";
+    var idAfter = after.lead ? comboOf(after.lead, effWorker(after)) : "";
+    var idChanged = !!(idBefore && idAfter && idBefore !== idAfter);
+    if (idChanged) {
+      // One save can remove the old id and register the new one at once: the
+      // remark names both so "照常可用" is never claimed for a moved id.
+      var oldGone = !!servedBefore[idBefore] && !servedAfter[idBefore];
+      var newServed = !!servedAfter[idAfter];
+      if (newServed && oldGone) {
+        return {
+          kind: "must",
+          head: "调用 id 已变更",
+          text:
+            callIdOfSlot(before) +
+            " 已移除，" +
+            callIdOfSlot(after) +
+            " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到新 id，旧 id 的调用会收到明确的报错。",
+        };
+      }
+      if (newServed) {
+        return {
+          kind: "must",
+          head: "调用 id 刚注册",
+          text: callIdOfSlot(after) + " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。",
+        };
+      }
+      if (oldGone) {
+        return {
+          kind: "must",
+          head: "调用 id 已移除",
+          text: callIdOfSlot(before) + " 已移除；这一行改成了停用，新组合不会注册。模型列表会自动更新；在那之前调用会收到明确的报错。",
+        };
+      }
+      return null;
+    }
+    var wasServed = rowServed(p, locatedRow);
+    var willServe = rowServed(nx, written);
+    if (wasServed !== willServe) {
+      if (willServe) {
         return {
           kind: "must",
           head: "调用 id 刚注册",
@@ -562,28 +632,12 @@
           text: callIdOfSlot(after) + " 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。",
         };
       }
-      var idBefore = comboOf(before.lead, effWorker(before));
-      var servedAfter = servedIds(next || []);
       if (idBefore && servedAfter[idBefore]) {
-        var keptBefore = keptRows(pairs || []);
-        var wasKept = false;
-        for (var i = 0; i < keptBefore.length; i += 1) {
-          if (keptBefore[i].row === locatedRow) {
-            wasKept = true;
-            break;
-          }
-        }
-        if (wasKept) {
-          return {
-            kind: "must",
-            head: "调用 id 仍在线",
-            text: callIdOfSlot(before) + " 已移除先保存的这一条；调用 id 由另一行接管（仍在线）。",
-          };
-        }
+        // The cleared row was the one being served: another row takes over.
         return {
           kind: "must",
           head: "调用 id 仍在线",
-          text: callIdOfSlot(before) + " 已移除这一条重复行；调用 id 仍由另一行提供。",
+          text: callIdOfSlot(before) + " 已移除先保存的这一条；调用 id 由另一行接管（仍在线）。",
         };
       }
       return {
@@ -592,13 +646,18 @@
         text: callIdOfSlot(before) + " 的配置已删除。模型列表会自动更新；在那之前调用会收到明确的报错。",
       };
     }
-    if (!ra) {
+    if (!willServe) {
       // Clearing a disabled row can let another row take over its id.
       if (!after.lead && before.lead && next) {
-        var idB = comboOf(before.lead, effWorker(before));
-        var sb = servedIds(pairs || []);
-        var sa = servedIds(next);
-        if (idB && !sb[idB] && sa[idB]) {
+        var idB = idBefore;
+        if (registered(before) && servedAfter[idB]) {
+          return {
+            kind: "must",
+            head: "调用 id 仍在线",
+            text: callIdOfSlot(before) + " 已移除这一条重复行；调用 id 仍由另一行提供。",
+          };
+        }
+        if (!servedBefore[idB] && servedAfter[idB]) {
           return {
             kind: "must",
             head: "调用 id 刚注册",
@@ -625,8 +684,10 @@
    *  must-refresh is never downgraded or dropped, and a should-note also
    *  survives an apply with nothing to say: the panel cannot observe the
    *  host's model-list refresh, so "the list will update shortly" stays
-   *  until the next apply that has something to say replaces it. */
-  function mergeNote(old, next) {
+   *  until the next apply that has something to say replaces it. A changed
+   *  derived id makes any earlier remark stale, so it is dropped. */
+  function mergeNote(old, next, idChanged) {
+    if (idChanged) return next;
     if (old && old.kind === "must" && (!next || next.kind === "should")) return old;
     if (!next && old && old.kind === "should") return old;
     return next;
@@ -649,7 +710,7 @@
     return {
       kind: "must",
       head: "工作流会按 swarm 保存",
-      text: "这一行的 workflow 不是 swarm 规范值：点应用会按 swarm 规范保存（点列头「应用」即可，workflow 缺省即 swarm）。请先选一次「在线」/「停用」或改一格，再点「应用」。",
+      text: "这一行的工作流（workflow）不是 swarm 规范值：点列头「应用」会按 swarm 规范保存（workflow 缺省即 swarm）。",
     };
   }
   /** The remark for a draft the engine would refuse to serve (or a 清空 the
@@ -724,21 +785,29 @@
       return {
         kind: "must",
         head: "工作流选项格式不对",
-        text: "workflowOptions 必须是对象，不能是数组或别的值。请改选一次「验证者」或「并发工人」，再点「应用」。",
+        text: "工作流选项（workflowOptions）必须是对象，不能是数组或别的值。请改选一次「验证者」或「并发工人」，再点「应用」。",
+      };
+    }
+    if (bad === "bad-workflow") {
+      return {
+        kind: "must",
+        head: "工作流不是 swarm 规范值",
+        text: "这一行的工作流（workflow）不是 swarm 规范值，引擎会整行丢弃；点列头「应用」会按 swarm 规范保存（workflow 缺省即 swarm）。请先在「状态」里重新选「在线」或「停用」，再点「应用」。",
       };
     }
     if (bad === "bad-worker") {
       return {
         kind: "must",
         head: "工人没有写出模型",
-        text: "这一行的 worker 在文件里是空的（〃 只是界面写法），引擎会整行丢弃。请选一个具体工人（或重选一次「〃 跟随」确认跟随）后再点「应用」。",
+        text: "这一行的工人（worker）在文件里是空的（〃 只是界面写法），引擎会整行丢弃。请先选一个具体工人，再选回「〃 跟随」确认跟随（或点「确认跟随」），再点「应用」。",
+        act: "confirm-follow",
       };
     }
     if (bad === "bad-enabled") {
       return {
         kind: "must",
         head: "状态值不对",
-        text: "这一行的 enabled 不是布尔值，引擎会整行丢弃。请在「状态」里重新选「在线」或「停用」，再点「应用」。",
+        text: "这一行的状态（enabled）不是布尔值，引擎会整行丢弃。请在「状态」里重新选「在线」或「停用」，再点「应用」。",
       };
     }
     if (bad === "dup-displace") {
@@ -770,7 +839,7 @@
       if (d.clearArm) return false; // a pending 清空确认 stages nothing yet
       // A hand-cleared Lead falls back to the saved word: the state itself is
       // not changing, so the status cell carries no dot for it.
-      return (stateWord(d) || stateWord(s)) !== stateWord(s) || !!d.stTouched !== !!s.stTouched;
+      return (stateWord(mode, d) || stateWord(mode, s)) !== stateWord(mode, s) || !!d.stTouched !== !!s.stTouched;
     }
     if (d.cleared) return false; // a staged 清空 is carried by the 状态 cell alone
     if (k === "lead") return d.lead !== s.lead || !!d.storedBad.lead !== !!s.storedBad.lead;
@@ -820,6 +889,76 @@
     }
     return "";
   }
+  /** How the engine's first-wins dedupe would treat slot `s` as the selected
+   *  combo: null when it is kept and displaces nothing, otherwise
+   *  { kind: "dup-id", shadow: { index, enabled } | null } or
+   *  { kind: "dup-displace", displaced: { index, id } | null }. */
+  function slotVerdict(mode, s) {
+    var raw = selIdx < combos.length ? combos[selIdx] : null;
+    var cand = pairFor(mode, s, raw);
+    if (!cand) return null;
+    var next = combos.slice();
+    if (selIdx < combos.length) next[selIdx] = cand;
+    else next.push(cand);
+    var v = dupVerdict(cand, combos, next, raw);
+    if (!v) return null;
+    if (v === "dup-id") {
+      var id = derivedId(cand);
+      var kept = keptRows(next);
+      for (var i = 0; i < kept.length; i += 1) {
+        if (kept[i].id === id && kept[i].index < selIdx) {
+          return { kind: "dup-id", shadow: { index: kept[i].index, enabled: kept[i].row && kept[i].row.enabled !== false } };
+        }
+      }
+      return { kind: "dup-id", shadow: null };
+    }
+    var keptBefore = keptRows(combos);
+    var keptAfter = keptRows(next);
+    for (var j = 0; j < keptBefore.length; j += 1) {
+      if (keptBefore[j].row === raw) continue;
+      var still = false;
+      for (var k = 0; k < keptAfter.length; k += 1) {
+        if (keptAfter[k].row === keptBefore[j].row) {
+          still = true;
+          break;
+        }
+      }
+      if (!still) return { kind: "dup-displace", displaced: { index: keptBefore[j].index, id: keptBefore[j].id } };
+    }
+    return { kind: "dup-displace", displaced: null };
+  }
+  /** The earlier kept row that shadows rows[idx] (same derived id, first wins),
+   *  or null when rows[idx] is not a dropped duplicate. */
+  function shadowAt(rows, idx) {
+    var row = rows[idx];
+    if (!row || !admits(row)) return null;
+    var id = derivedId(row);
+    var kept = keptRows(rows);
+    var first = null;
+    for (var i = 0; i < kept.length; i += 1) {
+      if (kept[i].index === idx) return null; // this row is the kept one
+      if (kept[i].id === id && kept[i].index < idx && !first) first = kept[i];
+    }
+    return first;
+  }
+  /** 1-based occurrence number of `id` among the admitted rows up to and
+   *  including the row at `idx` (rows[idx] itself counted as one). */
+  function dupOrdinal(rows, idx, id) {
+    var n = 0;
+    for (var i = 0; i < rows.length && i <= idx; i += 1) {
+      if (i === idx) continue;
+      if (admits(rows[i]) && derivedId(rows[i]) === id) n += 1;
+    }
+    return n + 1;
+  }
+  /** For the selected dirty draft / pending new combo: its duplicate clash
+   *  with an earlier kept row, if any. Only an earlier kept row can shadow the
+   *  selected combo (a later same-id row is displaced, not a duplicate). */
+  function slotClash(mode, d) {
+    var v = slotVerdict(mode, d);
+    if (!v || v.kind !== "dup-id" || !v.shadow || v.shadow.index >= selIdx) return null;
+    return { kind: "dup-id", ord: dupOrdinal(combos, selIdx, comboOf(d.lead, effWorker(d))) };
+  }
   /** "" when the column may be applied; otherwise why not. */
   function invalidCol(mode) {
     var d = draft[mode];
@@ -829,6 +968,7 @@
     if (!d.lead) return "empty-lead";
     if (d.storedBad.options) return "bad-options";
     if (d.storedBad.worker) return "bad-worker";
+    if (d.storedBad.workflow && !d.stTouched) return "bad-workflow";
     if (d.worker !== undefined && d.worker !== null && d.worker !== "" && typeof d.worker !== "string") return "bad-id";
     var vm = d.options.verifierModel;
     if (vm !== undefined && vm !== null && typeof vm !== "string") return "bad-id";
@@ -878,6 +1018,16 @@
       return !!key;
     }
     return false;
+  }
+  /** True when `n` can no longer hold focus: body, disabled, hidden (itself or
+   *  an ancestor) or detached from the panel. In a real browser !offsetParent
+   *  catches the rest (panel.html has no position:fixed elements); a layout-less
+   *  fake DOM reports undefined, which reads as lost as well. */
+  function focusLost(n) {
+    if (!n || n === document.body || n.disabled || n.hidden) return true;
+    if (!app.contains(n)) return true;
+    for (var x = n; x && x.nodeType === 1; x = x.parentNode) if (x.hidden) return true;
+    return !n.offsetParent;
   }
 
   // ---- build once; paint() only rewrites each cell's .box ----
@@ -1053,7 +1203,7 @@
       ROWS.forEach(function (k) {
         paintCell(m.id, k);
       });
-      var n = noteFor(m.id);
+      var n = lock ? null : noteFor(m.id);
       if (n) anyNote = true;
       paintNote(m.id, n);
       if (draft[m.id].clearArm) anyArm = true;
@@ -1069,8 +1219,9 @@
     });
     hintEl.hidden = !providerConfirmed || !none;
     if (none) hintEl.textContent = "Swarm 还没配置。先选协调者，再选工人/验证者，选好后点列头的「应用」。";
-    if (fk && (!document.activeElement || document.activeElement === document.body)) {
+    if (fk && focusLost(document.activeElement)) {
       var again = app.querySelector('[data-fk="' + fk + '"]');
+      if (!again) again = app.querySelector('[data-fk="hd-' + MODES[0].id + '"]');
       if (again) again.focus();
     }
     if (armed) {
@@ -1169,14 +1320,16 @@
     else if (lock === "error-ready") view = { kind: "alert", text: "与 Magpie 握手失败：" + errorReason };
     else if (lock === "error-load") view = { kind: "alert", text: "读取 Swarm 模式失败：" + errorReason + "。", act: "retry-load", actText: "重试加载" };
     else if (lock === "loading") view = { kind: "info", text: "正在读取 Swarm 模式与模型清单…" };
-    else if (!lock && NO_CAT) {
+    else if (!lock && conflict) {
+      // A refused write outranks the no-catalog hint: reload re-reads the
+      // catalog too, so the retry entry returns once the conflict clears.
+      view = { kind: "alert", text: conflict, act: anySaving() ? "" : "reload", actText: "重新加载（会放弃草稿）" };
+    } else if (!lock && NO_CAT) {
       var catText =
         NO_CAT_REASON === "empty"
           ? "模型清单里还没有可用模型。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。"
           : "模型清单还没生成。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。";
       view = { kind: "info", text: catText, act: "retry-catalog", actText: "重试" };
-    } else if (!lock && conflict) {
-      view = { kind: "alert", text: conflict, act: anySaving() ? "" : "reload", actText: "重新加载（会放弃草稿）" };
     }
     var sig = view ? view.kind + "|" + view.text + "|" + (view.act || "") : "";
     if (bannerEl._sig !== sig) {
@@ -1214,9 +1367,10 @@
         else if (bad === "empty-id") title = "模型短名里没有可用的字符，派生不出调用 id";
         else if (bad === "dup-id" || bad === "dup-displace") title = "调用 id 和另一个组合撞号，引擎只认先保存的那个";
         else if (bad === "last-combo") title = "这是最后一个组合，清空会被拒，请改用停用";
-        else if (bad === "bad-options") title = "workflowOptions 必须是对象，先改选一次「验证者」或「并发工人」";
-        else if (bad === "bad-worker") title = "工人是空的（〃 只是界面写法），先选具体工人或重选跟随";
-        else if (bad === "bad-enabled") title = "状态值不是布尔值，请重新选「在线」或「停用」";
+        else if (bad === "bad-options") title = "工作流选项（workflowOptions）必须是对象，先改选一次「验证者」或「并发工人」";
+        else if (bad === "bad-workflow") title = "工作流（workflow）不是 swarm 规范值，先在「状态」里选「在线」或「停用」";
+        else if (bad === "bad-worker") title = "工人（worker）是空的（〃 只是界面写法），先选具体工人再选回「〃 跟随」确认跟随";
+        else if (bad === "bad-enabled") title = "状态（enabled）不是布尔值，请重新选「在线」或「停用」";
         else if (bad) title = "这一行还没通过引擎的准入检查";
         else if (anySaving() || cooling()) title = "每秒最多保存 1 次";
         acts = "apply:" + (title ? "off:" + title : "on");
@@ -1277,9 +1431,11 @@
     var cls = [];
     if ((d.lead || saved[mode].lead) && (d.enabled === false || d.cleared) && k !== "st") cls.push("off");
     if (k === "id") {
-      var idText = callIdOf(d.lead, effWorker(d));
-      var idCls = cls.slice();
-      if (dirtyCol(mode)) idCls.push("dirty");
+      // While loading (a reload after a conflict) the old draft must not leak
+      // into the skeleton frame: show the same placeholder as the first frame.
+      var idText = lock ? "swarm/…" : callIdOf(d.lead, effWorker(d));
+      var idCls = lock ? [] : cls.slice();
+      if (!lock && dirtyCol(mode)) idCls.push("dirty");
       var hasLead = typeof d.lead === "string" && d.lead.trim() !== "";
       var combo = hasLead ? comboOf(d.lead, effWorker(d)) : "";
       var canCopy = !lock && hasLead && !!combo;
@@ -1293,7 +1449,7 @@
               : !combo
                 ? "这个模型短名派生不出调用 id，请换一个含字母或数字的模型"
                 : "";
-      setBox(cell, idCls.join(" "), mode + "|id|" + idText + "|" + (copied[mode] ? "1" : "0") + "|" + idCls.join(",") + "|" + (canCopy ? "1" : "0") + "|" + copyTitle, function (box) {
+      setBox(cell, idCls.join(" "), mode + "|id|" + idText + "|" + (!lock && copied[mode] ? "1" : "0") + "|" + idCls.join(",") + "|" + (canCopy ? "1" : "0") + "|" + copyTitle, function (box) {
         var b = el("button", "cid");
         b.type = "button";
         b.disabled = !canCopy;
@@ -1307,7 +1463,7 @@
         // manual selection copies exactly the id.
         var t = el("span", "t", idText);
         b.appendChild(t);
-        if (copied[mode]) {
+        if (!lock && copied[mode]) {
           var ok = el("span", "ok", "已复制");
           ok.setAttribute("role", "status");
           b.appendChild(ok);
@@ -1381,9 +1537,9 @@
       }
     } else if (k === "worker") {
       if (!d.worker && d.storedBad && d.storedBad.worker) {
-        view = { cap: cap, main: "〃", mainCls: "ditto", pv: "这一行引擎不接纳：请选具体工人，或重选「〃 跟随」确认跟随", bad: true };
+        view = { cap: cap, main: "〃", mainCls: "ditto", pv: "这一行引擎不接纳：请先选一个具体工人，再选回「〃 跟随」确认跟随", bad: true };
         bad = true;
-        label += "〃 " + tong(m.roles.lead) + "（这一行引擎不接纳：请选具体工人，或重选跟随）";
+        label += "〃 " + tong(m.roles.lead) + "（这一行引擎不接纳：请先选一个具体工人，再选回「〃 跟随」确认跟随）";
       } else if (!d.worker) {
         view = { cap: cap, ditto: true, pv: tong(m.roles.lead) };
         label += "〃 " + tong(m.roles.lead) + (d.lead ? "，现在是 " + d.lead : "");
@@ -1441,11 +1597,27 @@
     // A hand-cleared Lead shows the saved word (the registration is still
     // there until applied) and keeps the cell clickable — 清空 stays the
     // sanctioned way out.
-    var cur = stateWord(d) || stateWord(saved[mode]);
+    var cur = stateWord(mode, d) || stateWord(mode, saved[mode]);
+    var shown = d.lead ? d : saved[mode];
     var hint = null;
     if (d.clearArm) hint = "点「确认清空」才会移除，点列头「应用」前不会删除。";
     else if (!saved[mode].lead && savedRow) hint = "这一行引擎不接纳，请先修复并「应用」";
     else if (!saved[mode].lead && d.lead) hint = "还没保存：先点列头「应用」，保存后才能清空";
+    else if (cur === "需修复" && !slotBad(shown) && shown.enabled === true) {
+      // Explain why a valid-looking row is not served: shadowed by an earlier
+      // kept combo (first wins) or displacing a later one on save.
+      var clash = slotVerdict(mode, shown);
+      if (clash && clash.kind === "dup-id" && clash.shadow) {
+        hint =
+          "调用 id 由更早的第 " +
+          (clash.shadow.index + 1) +
+          " 个组合占位（" +
+          (clash.shadow.enabled ? "那一行在线，调用 id 由它提供" : "该行已停用，调用 id 当前未提供") +
+          "）；这一行会被引擎丢弃，请改模型组合或清空这一行。";
+      } else if (clash && clash.kind === "dup-displace" && clash.displaced) {
+        hint = "调用 id 撞号：保存后第 " + (clash.displaced.index + 1) + " 个组合会被引擎静默丢弃，请换一个模型组合。";
+      }
+    }
     if (!cur && !d.clearArm) {
       setBox(cell, "", mode + "|st|none|" + (hint || ""), function (box) {
         var v = el("div", "v");
@@ -1492,23 +1664,26 @@
     var cell = cells[mode + ".arm"];
     var d = draft[mode];
     var on = !!d.clearArm;
-    var last = admittedOthers() === 0;
     var idHere = comboOf(saved[mode].lead, effWorker(saved[mode]));
     var rest = combos.slice();
     if (selIdx < rest.length) rest.splice(selIdx, 1);
     var stillServed = !!(idHere && servedIds(rest)[idHere]);
-    setBox(cell, "", mode + "|arm|" + (on ? "1" : "0") + "|" + (last ? "last" : "") + "|" + (stillServed ? "still" : ""), function (box) {
+    var servedBefore = !!(idHere && servedIds(combos)[idHere]);
+    setBox(cell, "", mode + "|arm|" + (on ? "1" : "0") + "|" + (stillServed ? "still" : "") + "|" + (servedBefore ? "before" : ""), function (box) {
       if (!on) return;
       var s = el("span", "nt arm");
       s.appendChild(el("b", null, "确认清空这个组合？"));
-      if (last) s.appendChild(el("b", null, "这是最后一个组合，清空会被拒，请改用停用。"));
-      s.appendChild(
-        document.createTextNode(
-          stillServed
-            ? "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除；调用 id 仍由另一行提供。选其它状态或点「取消」都不动它。"
-            : "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除，调用 id 注销。选其它状态或点「取消」都不动它。",
-        ),
-      );
+      var line;
+      if (stillServed && servedBefore) {
+        line = "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除；调用 id 仍由另一行提供。选其它状态或点「取消」都不动它。";
+      } else if (stillServed) {
+        line = "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除；移除后由另一行提供（将重新注册）。选其它状态或点「取消」都不动它。";
+      } else if (servedBefore) {
+        line = "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除，调用 id 注销。选其它状态或点「取消」都不动它。";
+      } else {
+        line = "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除，调用 id 保持未注册。选其它状态或点「取消」都不动它。";
+      }
+      s.appendChild(document.createTextNode(line));
       var acts = el("span", "nt-acts");
       var yes = el("button", "nt-btn danger", "确认清空（移除这个组合）");
       yes.type = "button";
@@ -1529,11 +1704,22 @@
 
   function paintNote(mode, n) {
     var cell = cells[mode + ".nt"];
-    setBox(cell, "", n ? n.kind + "|" + n.head + "|" + n.text : mode + "|none", function (box) {
+    var sig = n ? n.kind + "|" + n.head + "|" + n.text + "|" + (n.act || "") : mode + "|none";
+    setBox(cell, "", sig, function (box) {
       if (!n) return;
       var s = el("span", "nt " + n.kind);
       s.appendChild(el("b", null, n.head));
       s.appendChild(document.createTextNode(n.text));
+      if (n.act === "confirm-follow") {
+        var acts = el("span", "nt-acts");
+        var btn = el("button", "nt-btn", "确认跟随");
+        btn.type = "button";
+        btn.setAttribute("data-act", "confirm-follow");
+        btn.setAttribute("data-mode", mode);
+        btn.setAttribute("data-fk", "confirm-follow-" + mode);
+        acts.appendChild(btn);
+        s.appendChild(acts);
+      }
       box.appendChild(s);
     });
   }
@@ -1546,11 +1732,11 @@
   var armed = null;
   var listKind = "";
   var catGroups = null;
-  var catOpt = {};
+  var catOpt = Object.create(null);
   var marked = [];
   function catalogGroups() {
     if (catGroups) return catGroups;
-    var byProv = {};
+    var byProv = Object.create(null);
     var order = [];
     CAT.forEach(function (r) {
       var g = r.provider === "group" || r.provider === "auto" ? "路由组" : r.provider;
@@ -1598,7 +1784,7 @@
       var badWorker = !!(d.storedBad && d.storedBad.worker);
       spec.head.push({
         v: "",
-        t: "〃 跟随" + (/^[A-Za-z]/.test(leadCap) ? " " : "") + leadCap + (d.lead ? "（" + short(d.lead) + "）" : "") + (badWorker ? "（这一行引擎不接纳，请选具体工人）" : ""),
+        t: "〃 跟随" + (/^[A-Za-z]/.test(leadCap) ? " " : "") + leadCap + (d.lead ? "（" + short(d.lead) + "）" : "") + (badWorker ? "（这一行引擎不接纳，请先选一个具体工人，再选回「〃 跟随」确认跟随）" : ""),
         off: badWorker,
       });
       if (d.lead) spec.marks[d.lead] = "（= " + leadCap + "，记为 〃，之后跟着它变）";
@@ -1735,10 +1921,7 @@
     if (k === "lead") {
       if (value === d.lead) return;
       d.lead = value;
-      if (d.storedBad) {
-        d.storedBad.lead = false;
-        d.storedBad.worker = false; // changing the lead confirms a follow worker
-      }
+      if (d.storedBad) d.storedBad.lead = false;
       if (d.worker === value) d.worker = "";
       if (!d.worker) follows.push("worker");
       if (mode === "swarm") {
@@ -1778,6 +1961,13 @@
           paint();
           return;
         }
+        if (admittedOthers() === 0) {
+          // The last combo can never be cleared (the empty-table guard refuses
+          // it): stop before arming instead of offering a doomed confirmation.
+          statusLine("这是最后一个组合，清空会被拒，请改用停用。");
+          paint();
+          return;
+        }
         d.clearArm = true; // arms the confirmation, stages nothing
       } else {
         d.clearArm = false;
@@ -1806,12 +1996,20 @@
     d.cleared = true;
     if (phase[mode] === "applied") phase[mode] = "";
     paint();
+    if (focusLost(document.activeElement)) {
+      var hd = app.querySelector('[data-fk="hd-' + mode + '"]');
+      if (hd) hd.focus();
+    }
   }
   function cancelClear(mode) {
     var d = draft[mode];
     if (!d.clearArm) return;
     d.clearArm = false;
     paint();
+    if (focusLost(document.activeElement)) {
+      var hd = app.querySelector('[data-fk="hd-' + mode + '"]');
+      if (hd) hd.focus();
+    }
   }
 
   // ---- apply one column (the ONLY write path) ----
@@ -1844,8 +2042,7 @@
     disarm();
     paint();
     var hd = app.querySelector('[data-fk="hd-' + mode + '"]');
-    var focusNow = document.activeElement;
-    if (hd && (!focusNow || focusNow === document.body || focusNow.disabled || focusNow.hidden)) hd.focus();
+    if (hd && focusLost(document.activeElement)) hd.focus();
     (async function () {
       var current;
       var next;
@@ -1882,9 +2079,11 @@
             if (matches.length === 1) {
               located = matches[0];
             } else if (matches.length > 1) {
+              // Only same-content twins count toward this combo's rank: a
+              // same-id row with different content is not this combo's twin.
               var rank = 0;
               for (var r0 = 0; r0 < selIdx && r0 < combos.length; r0 += 1) {
-                if (derivedId(combos[r0]) === rowId) rank += 1;
+                if (derivedId(combos[r0]) === rowId && sameValue(combos[r0], row)) rank += 1;
               }
               if (rank < matches.length) located = matches[rank];
             }
@@ -1957,41 +2156,58 @@
         }
         return; // the draft stays as it was; never retried automatically
       }
-      cooldownUntil = Date.now() + 1100;
-      combos = swarmRows(next);
-      var at = -1;
-      for (var q = 0; q < combos.length; q += 1) {
-        if (combos[q] === written) {
-          at = q;
-          break;
+      try {
+        cooldownUntil = Date.now() + 1100;
+        combos = swarmRows(next);
+        var at = -1;
+        for (var q = 0; q < combos.length; q += 1) {
+          if (combos[q] === written) {
+            at = q;
+            break;
+          }
         }
-      }
-      selIdx = at >= 0 ? at : Math.min(sel, Math.max(0, combos.length - 1));
-      var afterSlot = written ? slotFromPair(written, mode) : after;
-      if (!written) {
-        // the current combo was removed: show the combo now at selIdx and
-        // keep the 调用 id 已移除 remark that was computed for this apply.
-        var removedNote = noteAfter(mode, before, afterSlot, pairs, next, located >= 0 ? pairs[located] : null);
-        loadSel(mode);
-        notes[mode] = removedNote;
-      } else {
-        saved[mode] = afterSlot;
-        draft[mode] = clone(afterSlot);
-        savedRow = written;
-        notes[mode] = mergeNote(notes[mode], noteAfter(mode, before, afterSlot, pairs, next, located >= 0 ? pairs[located] : null));
-      }
-      conflict = "";
-      phase[mode] = "applied";
-      statusLine("已保存，模型列表会自动更新，下一条请求生效。");
-      paint();
-      setTimeout(function () {
-        if (phase[mode] !== "applied") return;
-        phase[mode] = "";
+        selIdx = at >= 0 ? at : Math.min(sel, Math.max(0, combos.length - 1));
+        var afterSlot = written ? slotFromPair(written, mode) : after;
+        var idChanged = idChangedOf(before, afterSlot);
+        if (!written) {
+          // the current combo was removed: show the combo now at selIdx and
+          // keep the 调用 id 已移除 remark that was computed for this apply.
+          // loadSel runs first so a throwing remark cannot leave the old combo's
+          // saved state behind ("保留已保存状态" must hold).
+          loadSel(mode);
+          notes[mode] = noteAfter(mode, before, afterSlot, pairs, next, located >= 0 ? pairs[located] : null, written);
+        } else {
+          saved[mode] = afterSlot;
+          draft[mode] = clone(afterSlot);
+          savedRow = written;
+          notes[mode] = mergeNote(
+            notes[mode],
+            noteAfter(mode, before, afterSlot, pairs, next, located >= 0 ? pairs[located] : null, written),
+            idChanged,
+          );
+        }
+        conflict = "";
+        phase[mode] = "applied";
+        statusLine("已保存，模型列表会自动更新，下一条请求生效。");
         paint();
-      }, 2400);
-      setTimeout(function () {
-        paint(); // the 每秒最多保存 1 次 cooldown lifts the disabled 应用s
-      }, 1150);
+        setTimeout(function () {
+          if (phase[mode] !== "applied") return;
+          phase[mode] = "";
+          paint();
+        }, 2400);
+        setTimeout(function () {
+          paint(); // the 每秒最多保存 1 次 cooldown lifts the disabled 应用s
+        }, 1150);
+      } catch (e) {
+        // The write already succeeded: a throwing refresh step must never
+        // leave the column stuck on 应用中… or a stale conflict banner.
+        phase[mode] = "";
+        conflict = "";
+        statusLine("已保存，但界面刷新失败，请重新加载。");
+        try {
+          paint();
+        } catch (e2) {}
+      }
     })();
   }
   function undo(mode) {
@@ -2003,7 +2219,7 @@
     statusLine("");
     paint();
     var hd = app.querySelector('[data-fk="hd-' + mode + '"]');
-    if (hd && (document.activeElement === document.body || !document.activeElement)) hd.focus();
+    if (hd && focusLost(document.activeElement)) hd.focus();
     changed.forEach(function (k) {
       flash(mode, k);
     });
@@ -2056,7 +2272,7 @@
       // not the whole story when another kept row serves the same id.
       if (!servedIds(combos)[combo]) {
         var bad = invalidCol(mode);
-        var draftBad = !!bad && bad !== "dup-id" && bad !== "dup-displace" && bad !== "last-combo";
+        var draftBad = !!bad && bad !== "dup-id" && bad !== "dup-displace" && bad !== "last-combo" && dirtyCol(mode);
         if (draftBad) {
           statusLine("草稿还不能用：" + id + " 还没通过引擎的准入检查，已复制，但保存后也调不到它。");
         } else {
@@ -2140,6 +2356,7 @@
       else if (act === "add-combo") addCombo();
       else if (act === "confirm-clear") confirmClear(mode);
       else if (act === "cancel-clear") cancelClear(mode);
+      else if (act === "confirm-follow") commit(mode, "worker", "");
       else if (act === "retry-load" || act === "reload") startLoad();
       else if (act === "retry-catalog") retryCatalog();
       return;
@@ -2271,13 +2488,13 @@
           var rows = window.MAGPIE_SWARM_MODELS;
           if (!Array.isArray(rows)) throw new Error("models.js 没有清单");
           CAT = normalizeCatalog(rows);
-          BY = {};
+          BY = Object.create(null);
           CAT.forEach(function (r) {
             BY[r.id] = r;
           });
           // A reload must rebuild the option groups from the new catalog.
           catGroups = null;
-          catOpt = {};
+          catOpt = Object.create(null);
           listKind = "";
           marked = [];
           if (CAT.length === 0) {

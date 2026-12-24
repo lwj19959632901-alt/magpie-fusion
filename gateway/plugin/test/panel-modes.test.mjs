@@ -18,6 +18,7 @@ import {
   choose,
   click,
   confirmClearButtonOf,
+  deferred,
   fireChange,
   fireKey,
   noteTextOf,
@@ -35,7 +36,15 @@ const CALL_ID = "swarm/" + pairComboId(LEAD, WORKER);
 // ---- 清空: arm in the list, confirm with a VISIBLE button -------------------
 
 test("清空 arms in the status list and is confirmed by a visible button; the option text never changes", async () => {
-  const env = runPanel({ models: CATALOG, options: swarmOnly() });
+  const env = runPanel({
+    models: CATALOG,
+    options: {
+      pairs: [
+        { id: "swarm", lead: LEAD, worker: WORKER },
+        { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+      ],
+    },
+  });
   await settle();
   armCell(env, "swarm", "st");
   const roam = roamOf(env);
@@ -105,7 +114,9 @@ test("清空 on an unsaved column is disabled in the list and explains why inste
 });
 
 test("after a new combo is saved, 清空 becomes enabled and asks for confirmation", async () => {
-  const env = runPanel({ models: CATALOG, options: { pairs: [] } });
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: WORKER }] } });
+  await settle();
+  click(walk(env.nodes.get("combos"), (n) => n.getAttribute && n.getAttribute("data-act") === "add-combo")[0]);
   await settle();
   armCell(env, "swarm", "lead");
   choose(env, "glm/glm-5.3");
@@ -115,7 +126,7 @@ test("after a new combo is saved, 清空 becomes enabled and asks for confirmati
   armCell(env, "swarm", "st");
   const roam = roamOf(env);
   assert.equal(roam.children[2].value, "清空");
-  assert.equal(roam.children[2].disabled, false, "a saved combo can be cleared");
+  assert.equal(roam.children[2].disabled, false, "a saved combo can be cleared when another combo remains");
   choose(env, "清空");
   assert.ok(confirmClearButtonOf(env, "swarm"), "the confirm button appears");
 });
@@ -225,7 +236,7 @@ test("must remarks for 停用/上线/移除 fire on registration changes", async
   // that refusal is pinned in panel.test.mjs, not here.)
 });
 
-test("a model-only edit is a should listing the changed facets; an options-only edit leaves no remark", async () => {
+test("a model edit that changes the derived id is a must naming both ids; a same-id edit is a should listing the changed facets", async () => {
   const clock = { value: 100_000 };
   const env = runPanel({
     models: CATALOG,
@@ -238,8 +249,33 @@ test("a model-only edit is a should listing the changed facets; an options-only 
   choose(env, LEAD);
   applyTo(env, "swarm");
   await settle();
-  assert.match(noteTextOf(env, "swarm"), /清单稍后更新/);
-  assert.match(noteTextOf(env, "swarm"), /显示名、上下文窗口（131K→1M）、输入模态会自动更新/, "the should lists every changed facet");
+  assert.match(noteTextOf(env, "swarm"), /调用 id 已变更/);
+  assert.ok(
+    noteTextOf(env, "swarm").includes(
+      "swarm/glm-5.3 已移除，swarm/kimi-k31 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到新 id，旧 id 的调用会收到明确的报错。",
+    ),
+    "the remark names both the removed and the new call id",
+  );
+  assert.doesNotMatch(noteTextOf(env, "swarm"), /照常可用/);
+  clock.value += 1200;
+
+  // Same short name, another provider: the derived id stays the same, so the
+  // model-list facets change in place (a should).
+  const sameId = runPanel({
+    models: [...CATALOG, { id: "alt/glm-5.3", provider: "alt", model: "glm-5.3", context: 200_000, output: 64_000, input: ["text", "image"] }],
+    clock,
+    options: { pairs: [{ id: "swarm", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }] },
+  });
+  await settle();
+  armCell(sameId, "swarm", "lead");
+  choose(sameId, "alt/glm-5.3");
+  applyTo(sameId, "swarm");
+  await settle();
+  assert.match(noteTextOf(sameId, "swarm"), /清单稍后更新/);
+  assert.ok(
+    noteTextOf(sameId, "swarm").includes("模型列表里的上下文窗口（131K→200K）、输入模态会自动更新。"),
+    "the should lists every changed facet",
+  );
   clock.value += 1200;
 
   // An options-only edit on a fresh column (并发工人 3 -> 4): nothing in the
@@ -270,10 +306,10 @@ test("pre 待应用 shows while dirty, a pending must is never downgraded, and a
   click(walk(cellOf(env, "swarm", "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0]);
   assert.match(noteTextOf(env, "swarm"), /待应用/);
 
-  // Apply the worker edit (a model change -> a should).
+  // Apply the worker edit (a model change that moves the derived id -> a must).
   applyTo(env, "swarm");
   await settle();
-  assert.match(noteTextOf(env, "swarm"), /清单稍后更新/);
+  assert.match(noteTextOf(env, "swarm"), /调用 id 已变更/);
   clock.value += 1200;
 
   // A pending must (停用) is never downgraded by a later dirty edit.
@@ -286,6 +322,84 @@ test("pre 待应用 shows while dirty, a pending must is never downgraded, and a
   armCell(env, "swarm", "worker");
   choose(env, "glm/glm-5.3");
   assert.match(noteTextOf(env, "swarm"), /调用 id 已停用/, "must is never downgraded to pre");
+});
+
+test("changing the model and 停用 in one apply reports the old id removed, not the new id registered", async () => {
+  const clock = { value: 100_000 };
+  const env = runPanel({ models: CATALOG, clock, options: swarmOnly() });
+  await settle();
+  armCell(env, "swarm", "lead");
+  choose(env, "glm/glm-5.3");
+  armCell(env, "swarm", "st");
+  choose(env, "停用");
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /调用 id 已移除/);
+  assert.ok(
+    noteTextOf(env, "swarm").includes(
+      "swarm/kimi-k31+hy4flash 已移除；这一行改成了停用，新组合不会注册。模型列表会自动更新；在那之前调用会收到明确的报错。",
+    ),
+  );
+  assert.doesNotMatch(noteTextOf(env, "swarm"), /刚注册/);
+});
+
+test("a model edit while stopped clears the stale 已停用 remark when the id moves", async () => {
+  const clock = { value: 100_000 };
+  const env = runPanel({ models: CATALOG, clock, options: swarmOnly() });
+  await settle();
+  armCell(env, "swarm", "st");
+  choose(env, "停用");
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /调用 id 已停用/);
+  clock.value += 1200;
+  armCell(env, "swarm", "lead");
+  choose(env, "glm/glm-5.3");
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(noteTextOf(env, "swarm"), "", "the old id's remark is dropped once the id changes");
+});
+
+test("changing the first duplicate's model keeps the old id served by the twin and only reports the new id", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER }, { lead: LEAD, worker: WORKER }] },
+  });
+  await settle();
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/);
+  assert.ok(
+    noteTextOf(env, "swarm").includes(
+      "swarm/kimi-k31+glm-5.3 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。",
+    ),
+  );
+  assert.doesNotMatch(noteTextOf(env, "swarm"), /已移除/);
+});
+
+test("a later id change replaces a pending 刚注册 must instead of keeping the stale id", async () => {
+  const clock = { value: 100_000 };
+  const env = runPanel({
+    models: CATALOG,
+    clock,
+    options: { pairs: [{ lead: "glm/glm-5.3", worker: "glm/glm-5.3", enabled: false }] },
+  });
+  await settle();
+  armCell(env, "swarm", "st");
+  choose(env, "在线");
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/);
+  clock.value += 1200;
+  armCell(env, "swarm", "lead");
+  choose(env, LEAD);
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /调用 id 已变更/);
+  assert.doesNotMatch(noteTextOf(env, "swarm"), /刚注册/);
+  assert.ok(noteTextOf(env, "swarm").includes("swarm/glm-5.3 已移除，swarm/kimi-k31 已保存。"));
 });
 
 // ---- no-catalog -------------------------------------------------------------
@@ -573,4 +687,64 @@ test("an invalid verifierModel disables 应用 with a field-specific must remark
   applyTo(env, "swarm");
   await settle();
   assert.equal(env.calls.set.length, 0, "nothing written");
+});
+
+// ---- conflict vs no-catalog, and the conflict reload frame ------------------
+
+test("a conflict outranks the no-catalog hint, and the conflict reload frame hides the old draft", async () => {
+  const store = { pairs: [{ lead: LEAD, worker: WORKER }] };
+  let reads = 0;
+  const third = deferred();
+  const env = runPanel({
+    optionsGet: () => {
+      reads += 1;
+      const snap = JSON.parse(JSON.stringify(store));
+      if (reads === 2) snap.pairs[0].workflowOptions = { maxWorkers: 4 }; // changed elsewhere
+      if (reads === 3) return third.promise; // hold the reload read
+      return snap;
+    },
+    optionsSet: () => {},
+    scriptLoader: (child) => child.onerror(new Error("404")), // the catalog always fails
+  });
+  await settle(); // the retry ladder ends in NO_CAT
+  assert.match(env.nodes.get("banner").textContent, /模型清单还没生成/);
+
+  click(cellOf(env, "swarm", "worker").querySelector(".v"));
+  const typer = walk(cellOf(env, "swarm", "worker"), (n) => n.classList && n.classList.contains("typer"))[0];
+  assert.ok(typer, "the typer opened for the worker cell");
+  typer.value = "glm/glm-5.3";
+  fireKey(typer, "Enter");
+  applyTo(env, "swarm");
+  await settle();
+
+  assert.equal(env.calls.set.length, 0, "the conflicting write was refused");
+  const banner = env.nodes.get("banner");
+  assert.match(banner.textContent, /这个组合在别处发生了变化/);
+  assert.match(banner.textContent, /已拒绝保存，没有覆盖任何改动/);
+  const reload = walk(banner, (n) => n.getAttribute && n.getAttribute("data-act") === "reload")[0];
+  assert.ok(reload, "the banner offers the reload action");
+  assert.equal(reload.textContent, "重新加载（会放弃草稿）");
+  assert.equal(
+    walk(banner, (n) => n.getAttribute && n.getAttribute("data-act") === "retry-catalog").length,
+    0,
+    "the no-catalog retry is not the banner action while a conflict stands",
+  );
+
+  click(reload);
+  await settle(4);
+  assert.equal(env.nodes.get("banner").textContent, "正在读取 Swarm 模式与模型清单…");
+  assert.equal(noteTextOf(env, "swarm"), "", "the old draft's remark is cleared in the loading frame");
+  assert.equal(cellOf(env, "swarm", "nt").parentNode.hidden, true, "the remark row is hidden while loading");
+  const t = walk(cellOf(env, "swarm", "id"), (n) => n.classList && n.classList.contains("t"))[0];
+  assert.equal(t.textContent, "swarm/…", "the call id shows the loading placeholder");
+  assert.equal(cellOf(env, "swarm", "id").classList.contains("dirty"), false, "the old dirty dot is gone");
+  const copy = walk(cellOf(env, "swarm", "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
+  assert.equal(copy.disabled, true, "copy is disabled while loading");
+  assert.equal(copy.title, "读取完成前还不能复制调用 id");
+
+  third.resolve(JSON.parse(JSON.stringify(store)));
+  await settle();
+  assert.doesNotMatch(env.nodes.get("banner").textContent, /这个组合在别处发生了变化/, "the conflict is gone after the reload");
+  assert.match(env.nodes.get("banner").textContent, /模型清单还没生成/, "the no-catalog hint returns once the conflict clears");
+  assert.equal(cellOf(env, "swarm", "worker").textContent.includes("hy4flash"), true, "the reloaded row is shown");
 });

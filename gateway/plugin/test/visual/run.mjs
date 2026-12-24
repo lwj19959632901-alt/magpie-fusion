@@ -55,6 +55,7 @@ const SWARM_PAIR = { id: "swarm", lead: "dumate/kimi-k31", worker: "workbuddy/hy
 const SWARM_OFF = { ...SWARM_PAIR, enabled: false };
 const SWARM_LONG = { id: "swarm", lead: "verylongprovidername/some-extremely-long-model-identifier", worker: "verylongprovidername/some-extremely-long-model-identifier" };
 const M1_PAIRS = [SWARM_PAIR];
+const TWO_PAIRS = [SWARM_PAIR, { id: "swarm", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }];
 const M1_RECEIPTS = {
   swarm: {
     schemaVersion: 1,
@@ -79,10 +80,13 @@ const FIXTURES = {
   "s-saved": { pairs: M1_PAIRS, drive: "apply-swarm", ditto: ["swarm"] },
   "s-multi": { pairs: [SWARM_PAIR, { id: "swarm", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }], ditto: [] },
   // 0.30: the arm step of 清空 (the visible confirm row) and a refused write
-  // (the row moved under the panel: banner + 重新加载).
-  "s-arm": { pairs: M1_PAIRS, drive: "arm-clear", ditto: [] },
+  // (the row moved under the panel: banner + 重新加载). Clearing needs another
+  // admitted combo to remain, so s-arm/s-cleared use two combos; s-last pins
+  // the single-combo refusal at the list step.
+  "s-arm": { pairs: TWO_PAIRS, drive: "arm-clear", ditto: [] },
   "s-off": { pairs: [SWARM_OFF], ditto: [] },
-  "s-cleared": { pairs: M1_PAIRS, drive: "confirm-clear", ditto: [] },
+  "s-cleared": { pairs: TWO_PAIRS, drive: "confirm-clear", ditto: [] },
+  "s-last": { pairs: M1_PAIRS, drive: "last-clear", ditto: [] },
   "s-conflict": {
     pairs: M1_PAIRS,
     drive: "apply-conflict",
@@ -702,7 +706,7 @@ async function main() {
       shots.push({ fixture: "m2", width, theme });
     }
   }
-  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts", "s-multi", "s-arm", "s-off", "s-cleared", "s-conflict"]) {
+  for (const fixture of ["empty", "s-loading", "s-foreign", "s-nocatalog", "s-draft", "s-saved", "s-receipts", "s-multi", "s-arm", "s-off", "s-cleared", "s-last", "s-conflict"]) {
     for (const theme of ["light", "dark"]) shots.push({ fixture, width: 480, theme });
   }
   shots.push({ fixture: "m1", width: 480, theme: "light", gray: true, name: "m1-480-light-gray" });
@@ -1018,8 +1022,8 @@ async function main() {
         record.checks["ARM-VISIBLE"] = { pass: true, details: [] };
       }
       if (fixture.drive === "confirm-clear") {
-        // Stage 清空 and confirm it on the last combo: the column is struck,
-        // the note warns, and 应用 is disabled before any write.
+        // Stage 清空 and confirm it on a combo that is not the last one: the
+        // column is struck and 应用 appears (the write is still a separate step).
         const staged = await evalCtx(frame, `(() => {
           const td = document.querySelector('td[data-mode="swarm"][data-k="st"]');
           td.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
@@ -1034,15 +1038,37 @@ async function main() {
           return lead && lead.classList.contains("off") ? true : "not struck";
         })()`);
         if (staged !== true) throw new Error(`the confirm-clear drive failed: ${staged}`);
-        const last = await evalCtx(frame, `(() => {
+        const state = await evalCtx(frame, `(() => {
           const apply = document.querySelector('[data-fk="apply-swarm"]');
           const note = document.querySelector('td[data-mode="swarm"][data-k="nt"]');
-          return { disabled: Boolean(apply && apply.disabled), note: note ? note.textContent : "" };
+          return { enabled: Boolean(apply && !apply.disabled && apply.parentNode && !apply.parentNode.hidden), note: note ? note.textContent : "" };
         })()`);
-        record.checks["LAST-COMBO"] =
-          last.disabled && last.note.includes("这是最后一个组合，清空会被拒，请改用停用")
+        record.checks["CLEAR-STAGED"] =
+          state.enabled && state.note.includes("待应用")
             ? { pass: true, details: [] }
-            : { pass: false, details: [`apply disabled=${last.disabled}, note="${last.note.slice(0, 80)}"`] };
+            : { pass: false, details: [`apply enabled=${state.enabled}, note="${state.note.slice(0, 80)}"`] };
+      }
+      if (fixture.drive === "last-clear") {
+        // The last combo never arms a confirmation: the list step refuses it.
+        const result = await evalCtx(frame, chooseExpr("swarm", "st", "清空"));
+        if (result !== true) throw new Error(`the last-clear drive failed: ${result}`);
+        const state = await evalCtx(frame, `(() => {
+          const status = document.getElementById("status");
+          const apply = document.querySelector('[data-fk="apply-swarm"]');
+          const lead = document.querySelector('td[data-mode="swarm"][data-k="lead"]');
+          const arm = document.querySelector('td[data-mode="swarm"][data-k="arm"]');
+          return {
+            status: status ? status.textContent : "",
+            confirm: Boolean(document.querySelector('[data-act="confirm-clear"]')),
+            off: Boolean(lead && lead.classList.contains("off")),
+            applyShown: Boolean(apply && apply.parentNode && !apply.parentNode.hidden),
+            armHidden: Boolean(arm && arm.parentNode && arm.parentNode.hidden),
+          };
+        })()`);
+        record.checks["LAST-REFUSED"] =
+          state.status.includes("这是最后一个组合，清空会被拒，请改用停用。") && !state.confirm && !state.off && !state.applyShown && state.armHidden
+            ? { pass: true, details: [] }
+            : { pass: false, details: [JSON.stringify(state)] };
       }
       if (fixture.drive === "apply-conflict") {
         // The host edited the same combo between the panel's read and its

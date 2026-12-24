@@ -135,6 +135,7 @@ test("copy: a duplicate row the engine drops copies silently when another row se
   const chips = walk(env.nodes.get("combos"), (n) => n.getAttribute && n.getAttribute("data-act") === "pick-combo");
   click(chips[1]);
   await settle();
+  assert.match(cellOf(env, "swarm", "st").textContent, /需修复/, "the dropped duplicate is not shown as online");
   click(copyButtonOf(env, "swarm"));
   assert.deepEqual(env.calls.copy, [CALL_ID]);
   assert.equal(env.nodes.get("status").textContent, "", "the id is live via the first row: no warning");
@@ -157,6 +158,9 @@ test("copy: a duplicate whose only other row is disabled warns 已停用", async
   const chips = walk(env.nodes.get("combos"), (n) => n.getAttribute && n.getAttribute("data-act") === "pick-combo");
   click(chips[1]);
   await settle();
+  const st = cellOf(env, "swarm", "st").textContent;
+  assert.match(st, /需修复/, "the shadowed enabled duplicate is not shown as online");
+  assert.match(st, /该行已停用，调用 id 当前未提供/, "the hint names the stopped shadowing row");
   click(copyButtonOf(env, "swarm"));
   assert.deepEqual(env.calls.copy, [CALL_ID]);
   assert.equal(env.nodes.get("status").textContent, CALL_ID + " 还没上线（已停用）：已复制，但客户端里还调不到它。");

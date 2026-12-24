@@ -387,8 +387,10 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   划线，「应用」后该模式行从 `pairs` 里移除；取消或改选其它词即复原。清空最后
   一个已配置模式会被拒绝并解释——空表等于未配置，面板永不写出 `[]`；想停用请选
   「停用（保留配置）」。0.30.1 起未保存的组合「清空」选项禁用并说明「先选好协调者
-  并点应用，保存后才能清空」；最后一个组合的确认行预警「清空会被拒，请改用停用」，
-  行内备注与按钮 title 给出同样原因。
+  并点应用，保存后才能清空」；0.34.0 起最后一个组合（`admittedOthers() === 0`）在
+  列表步骤就由状态行拒绝，不再进入待确认态；确认行按清空前该 id 是否被服务与清空后
+  是否仍由另一行提供区分四种文案（仍由另一行提供 / 移除后由另一行提供（将重新注册）/
+  调用 id 注销 / 调用 id 保持未注册）。
 - **加载校验与准入前置（0.30.0）**：与引擎同一条承认规则——id 是 `swarm` 且
   `workflow` 缺省或等于 id 的行才显示；`workflowOptions` 必须是对象，验证者必须是
   可路由模型引用且不能指向 `swarm`/旧 `weave`/`fusion`。坏值给**行内可见错误**，
@@ -403,7 +405,12 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   会把坏 `workflow` 行标脏，保存时按 `swarm` 规范写）；重复派生 id 区分「这一条
   会被丢弃」与「保存后会挤掉另一条」并都拒写（banner 均含「重新加载（会放弃
   草稿）」）；非 ASCII 短名派生不出调用 id 时报 `empty-id`，不再误报超过 64 字符；
-  默认 `workflow` 省略不写。
+  默认 `workflow` 省略不写。0.34.0 起坏 `workflow` 行只在重选「状态」后放行
+  （`bad-workflow`），改协调者不再清空 `worker` 坏值——空 `worker` 行须先选具体
+  工人再选回「〃 跟随」，或点备注里的「确认跟随」按钮；被更早组合遮住的重复行
+  显示「需修复」并在状态格说明占位行在线与否，组合 chip 标「· 重复」；备注文案
+  统一带字段名「状态（enabled）」「工人（worker）」「工作流（workflow）」
+  「工作流选项（workflowOptions）」。
 - **渲染源只有 options**：面板经 `window.magpie.options.get` 读组合；没有
   feed、没有文件、没有控制服务（模型清单与只读回执是插件目录 `.generated/` 下的
   同源脚本，只用于展示，不参与配置写回）。`options.get` 失败或拿不到 Swarm
@@ -465,6 +472,16 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   被拒按是否存量坏行区分文案；应用时清掉待确认清空（落盘行不带 `clearArm`）；
   重复 id 清空提示按 `servedIds(next)` 区分「由另一行接管 / 仍由另一行提供」，
   停用先保存行被清后后段启用行提示「刚注册」；写前 `admits(written)` 兜底。
+- **0.34.0 前端优化**：重复派生 id 定位只把同内容行计入 `rank`，新鲜快照无同内容
+  孪生行即拒写；`slotVerdict` / `shadowAt` / `dupOrdinal` / `slotClash` 统一状态格
+  与 chip 的重复提示（停用优先，chip 标「· 重复」）；派生 id 变更时备注点名新旧 id
+  （已变更 / 刚注册 / 已移除），`mergeNote` 丢弃旧备注；`BY` / `catOpt` / `byProv`
+  改用 `Object.create(null)`，`toString` / `constructor` 等原型键名不再撞
+  `Object.prototype`；`apply` 写成功后的收尾包在 `try/catch` 里，失败提示「已保存，
+  但界面刷新失败，请重新加载。」并清掉残留冲突与「应用中…」；冲突 banner 优先于
+  无模型清单提示，重载加载帧隐藏旧草稿并显示 `swarm/…` 占位；`focusLost` 统一
+  `paint` / `apply` / `undo` / `confirmClear` / `cancelClear` 的焦点回落，新建组合
+  聚焦待新建 chip。
 - **与 DSH 的差异**：我们**没有独立的上下文压缩模型**——压缩由客户端按
   模型条目声明的上下文上限驱动，所以面板里没有那一栏，只有一行静态说明；模型也
   不声明 Magpie 的 `compaction` / `seals` 能力。
@@ -561,7 +578,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.33.0）
+## 测试（0.34.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -569,6 +586,38 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.34.0 面板前端优化（重复行精确定位与重复提示、原型键安全、冲突优先与重载
+加载帧、id 变更备注、最后一个组合列表步骤拒绝、确认行四态、坏行修复与「确认跟随」、
+焦点收口）本轮新增/扩展测试：
+
+- 插件层 `test/panel-write.test.mjs`（+12 条及既有用例更新）：同 id 不同内容行在前
+  时编辑中间 / 最后重复行都写到所选行；两行重复行都在别处被改时 `matches` 为空拒写；
+  只改中间重复行时并发改动保留且编辑写到最后一行；`toString` / `constructor` 裸路由
+  组名保存成功且收尾完成、目录 provider 名为 `toString` / `constructor` 可建
+  optgroup；`setTimeout` 抛错时清掉残留冲突、状态行提示「已保存，但界面刷新失败，
+  请重新加载。」且不停在「应用中…」；被丢弃重复行显示「需修复」与占位提示、改唯一
+  模型后草稿在线并报「刚注册」；停用首行仍遮住启用重复行；清空无人提供的停用行报
+  「调用 id 保持未注册」；无关编辑不能归一存量 `workflow:42`、改协调者不修复空
+  `worker`；undo / 确认清空 / 取消清空后焦点回到列头）；既有用例更新：空工人用例改为
+  「确认跟随」修复，位移拒写与清空让位用例补「需修复」状态格断言，最后一个组合清空
+  改为在列表步骤即拒绝且不进入确认态。
+- 插件层 `test/panel-modes.test.mjs`（+5 条及既有断言更新）：改模型并停用报旧 id
+  「已移除」；停用态改模型清掉旧「已停用」must；改重复首行模型只报新 id「刚注册」；
+  后续 id 变更替换旧「刚注册」must；冲突优先于无模型清单提示，重载加载帧隐藏旧草稿、
+  备注清空、调用 id 显示 `swarm/…`、不显示脏点与已复制，恢复后回到无清单提示；
+  既有改模型备注用例改为换派生 id 的 must 点名新旧 id、同 id 编辑仍是 should。
+- 插件层 `test/panel-combos.test.mjs`（+2 条）：重复 chip 标「· 重复」且 title /
+  aria-label 点名更早行，改草稿后标记清除，停用首行不标而启用重复行仍标，待新建 chip
+  撞号也标；「＋ 新建组合」聚焦待新建 chip，草稿改标签重建 strip 后焦点回到新 chip。
+- 插件层 `test/panel-parity.test.mjs`（+1 条）：`keptRows` / `servedIds` 与
+  `sanitizePairs` + `strictSwarmFilter` + `servedPairs` 的 16 组对拍矩阵（启用 / 停用
+  重复、坏行、非字符串 `workflow`、非对象 / 自环 `workflowOptions`、非布尔
+  `enabled`、null / 字符串 / 数组行、空白重复）。
+- 插件层 `test/panel-theme.test.mjs` 既有复制用例补状态格「需修复」与占位提示断言；
+  `test/fake-dom.mjs` 增 `confirmFollowButtonOf`；视觉新增 `s-last`（last-clear
+  drive，`LAST-REFUSED`），`s-arm` / `s-cleared` 改两组合夹具，`confirm-clear`
+  drive 改校验 `CLEAR-STAGED`。
 
 2026-12-24 0.33.0 面板前端优化（存量坏行可见与显式修复、默认 workflow 省略、清空确认态在应用时清掉、空清单退化与冲突重载刷新、重复 id 位移判定、状态格提示与复制标题、空派生 id、焦点环规则拆分）本轮新增/扩展测试：
 

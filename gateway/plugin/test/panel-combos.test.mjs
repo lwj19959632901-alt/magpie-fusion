@@ -236,3 +236,69 @@ test("reloading after a conflict keeps the selected combo when its derived id su
   assert.equal(after[1].getAttribute("aria-pressed"), "true", "the reload keeps the second combo selected");
   assert.match(cellOf(env, "swarm", "lead").textContent, /glm-5\.3/);
 });
+
+test("duplicate combo chips are marked 重复 with a title naming the earlier row, and the mark follows the draft", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER }, { lead: LEAD, worker: WORKER }] },
+  });
+  await settle();
+  let chips = comboChips(env);
+  assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+hy4flash", "a kept chip keeps its exact title");
+  assert.doesNotMatch(chips[0].textContent, /重复/);
+  assert.match(chips[1].textContent, / · 重复/);
+  assert.match(chips[1].getAttribute("title"), /第 2 条重复，引擎只认更早的第一条；这一行会被引擎丢弃/);
+  assert.match(chips[1].getAttribute("aria-label"), /重复/);
+
+  // Editing the shadowed duplicate to a unique model clears its mark.
+  click(chips[1]);
+  await settle();
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  chips = comboChips(env);
+  assert.doesNotMatch(chips[1].textContent, /重复/);
+  assert.equal(chips[1].getAttribute("title"), "swarm/kimi-k31+glm-5.3（已改，未应用）");
+
+  // A disabled first row still shadows the enabled duplicate; the stopped chip itself is not marked.
+  const stopped = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER, enabled: false }, { lead: LEAD, worker: WORKER }] },
+  });
+  await settle();
+  const stoppedChips = comboChips(stopped);
+  assert.doesNotMatch(stoppedChips[0].textContent, /重复/);
+  assert.match(stoppedChips[1].textContent, / · 重复/);
+
+  // The pending new combo that would collide with an existing combo is marked too.
+  const pending = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: LEAD }] } });
+  await settle();
+  click(addComboButton(pending));
+  await settle();
+  armCell(pending, "swarm", "lead");
+  choose(pending, LEAD);
+  const pchip = comboChips(pending)[1];
+  assert.match(pchip.textContent, / · 重复/);
+  assert.match(pchip.getAttribute("title"), /第 2 条重复，引擎只认更早的第一条；这一行会被引擎丢弃/);
+});
+
+test("新建组合 moves focus to the pending chip, and a strip rebuild puts it back on the new chip", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: WORKER }] } });
+  await settle();
+  const add = addComboButton(env);
+  add.focus();
+  click(add);
+  await settle();
+  let chip = env.activeElement();
+  assert.equal(chip.getAttribute("data-fk"), "combo-pending");
+  assert.equal(chip.getAttribute("data-idx"), "1");
+  assert.equal(comboChips(env).length, 2);
+
+  // A draft edit changes the pending label -> the strip rebuilds -> focus returns to the new pending chip.
+  armCell(env, "swarm", "lead");
+  choose(env, "glm/glm-5.3");
+  const again = env.activeElement();
+  assert.notEqual(again, chip, "the strip was rebuilt");
+  assert.equal(again.getAttribute("data-fk"), "combo-pending");
+  assert.equal(again.getAttribute("data-idx"), "1");
+  assert.match(again.textContent, /glm-5\.3/);
+});

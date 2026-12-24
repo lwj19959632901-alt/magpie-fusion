@@ -587,6 +587,9 @@ export function confirmClearButtonOf(env, mode) {
 export function cancelClearButtonOf(env, mode) {
   return walk(env.body, (n) => n.getAttribute && n.getAttribute("data-act") === "cancel-clear" && n.getAttribute("data-mode") === mode)[0] ?? null;
 }
+export function confirmFollowButtonOf(env, mode) {
+  return walk(env.body, (n) => n.getAttribute && n.getAttribute("data-act") === "confirm-follow" && n.getAttribute("data-mode") === mode)[0] ?? null;
+}
 export function noteTextOf(env, mode) {
   return cellOf(env, mode, "nt").textContent;
 }

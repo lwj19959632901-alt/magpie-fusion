@@ -268,7 +268,7 @@ test("all-disabled: an enabled:false row renders struck; applying 在线 drops e
   assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/);
 });
 
-test("clearing the last configured mode is warned before confirming and refused before any write", async () => {
+test("clearing the last configured mode is refused at the list step, before confirming or writing", async () => {
   const env = runPanel({
     models: CATALOG,
     options: { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] },
@@ -276,14 +276,14 @@ test("clearing the last configured mode is warned before confirming and refused 
   await settle();
   armCell(env, "swarm", "st");
   choose(env, "清空");
+  assert.equal(env.nodes.get("status").textContent, "这是最后一个组合，清空会被拒，请改用停用。");
+  assert.equal(confirmClearButtonOf(env, "swarm"), null, "the last combo never offers a confirm button");
   const armRow = cellOf(env, "swarm", "arm");
-  assert.match(armRow.textContent, /这是最后一个组合，清空会被拒，请改用停用/, "the confirm row warns it is the last combo");
-  click(confirmClearButtonOf(env, "swarm"));
-  assert.match(cellOf(env, "swarm", "st").textContent, /清空/, "the staged 清空 is still there");
-  assert.match(noteTextOf(env, "swarm"), /这是最后一个组合，清空会被拒，请改用停用/, "the remark row explains the refusal");
-  const apply = applyButtonOf(env, "swarm");
-  assert.equal(apply.disabled, true, "应用 is disabled for the last combo");
-  assert.equal(apply.title, "这是最后一个组合，清空会被拒，请改用停用");
+  assert.equal(armRow.parentNode.hidden, true, "the arm row stays hidden");
+  assert.doesNotMatch(armRow.textContent, /会移除/);
+  const stWord = walk(cellOf(env, "swarm", "st"), (n) => n.classList && n.classList.contains("m"))[0].textContent;
+  assert.equal(stWord, "在线", "the state cell stays 在线");
+  assert.equal(applyButtonOf(env, "swarm").parentNode.hidden, true, "no apply appears for a refused clear");
   applyTo(env, "swarm");
   await settle();
   assert.equal(env.calls.set.length, 0, "options.set never fired");

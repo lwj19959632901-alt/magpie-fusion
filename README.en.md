@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.33.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.34.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -413,6 +413,105 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.34.0 Panel front-end optimization: exact duplicate-row locating and visible hints, prototype-key safety, conflict-first banner and reload frame, id-change remarks, clear and focus cleanup (2026-12-24)
+
+- **Duplicate-row locating and visible hints**: when `panel.js` locates duplicate
+  derived-id rows, `rank` counts only rows with `r0 < selIdx`, the same
+  derived id and `sameValue(combos[r0], row)`, so an earlier same-id
+  different-content row no longer makes an edit write to the wrong row; when no
+  twin matches the fresh snapshot, `matches` is empty and the write is
+  refused (conflict hint). New `slotVerdict` (reusing `pairFor` +
+  `dupVerdict`), `shadowAt`, `dupOrdinal`, `slotClash` and
+  `rowServed`: a duplicate row shadowed by an earlier row shows 需修复,
+  `paintStatus` explains which earlier combo holds the id (that row is online
+  and serving, or stopped and not serving) or which later combo a save would
+  silently drop; `stateWord(mode, s)` applies the clash verdict (停用 takes
+  priority); `paintCombos` marks duplicate chips 「· 重复」 with an
+  `aria-label` / `title` naming the earlier duplicate row (dirty drafts and
+  pending new chips that collide are marked too), and both marks and the draft
+  clash join the signature.
+- **Id-change and clear remarks**: `noteAfter` branches on a changed derived
+  id — new online and old offline report 「调用 id 已变更」 naming both ids, only
+  new online reports 刚注册, only old offline (model change plus 停用) reports
+  已移除 and says the new combo will not register, neither online reports
+  nothing; `mergeNote(old, next, idChanged)` drops an earlier remark when the
+  id changes; otherwise `rowServed(pairs/next, locatedRow/written)` drives the
+  was-served / will-serve branches, keeping the duplicate-clear and
+  disabled-yield 刚注册 wording. `commit('st', '清空')` checks
+  `admittedOthers() === 0` after `!saved.lead` and before arming: clearing
+  the last combo is refused in the status line and never enters the
+  confirmation state; `paintArm` drops the dead `last` branch and
+  distinguishes four texts by `servedBefore` / `stillServed` (still served
+  by another row / another row takes over after removal and re-registers / call
+  id unregisters / call id stays unregistered), with `servedBefore` in the
+  `setBox` signature.
+- **Bad-row repair and wording**: `invalidCol` adds `bad-workflow` (allowed
+  only after an explicit state reselect, `stTouched`); the admission remark
+  gains a `bad-workflow` branch (with 「按 swarm 规范保存」), `workflowNote`
+  uses user-facing language, and `paintHead` gets its title;
+  `commit('lead')` no longer clears `storedBad.worker`, so changing the lead
+  does not repair an empty worker — pick a concrete worker and reselect
+  「〃 跟随」 or click the 「确认跟随」 button in the remark (`paintNote` renders it
+  when `act === 'confirm-follow'`, includes `act` in the signature, and
+  routes the click to `commit(worker, '')`); `copyId`'s `draftBad` adds
+  a `dirtyCol` condition so a stored bad row keeps its 「引擎不会接纳」 copy
+  hint; remark wording names the fields 「状态（enabled）」 / 「工人（worker）」 /
+  「工作流（workflow）」 / 「工作流选项（workflowOptions）」 and spells out the two
+  steps.
+- **Prototype-key safety and apply tail**: `BY`, `catOpt` and `byProv` are
+  all `Object.create(null)` (including the `loadCatalog` reset), so a bare
+  routing-group or catalog provider name like `toString` / `constructor` no
+  longer hits `Object.prototype`; the post-write tail of `apply` is wrapped
+  in `try/catch`, which clears `phase` and any stale conflict, sets the
+  status line to 「已保存，但界面刷新失败，请重新加载。」 and best-effort repaints
+  instead of sticking on 应用中…; the `!written` branch moves `loadSel` before
+  `noteAfter`.
+- **Conflict first and reload frame**: `paintBanner` moves the
+  `!lock && conflict` branch ahead of `NO_CAT`, so a refused write outranks
+  the no-catalog hint; while locked, `paint()` clears the remark and hides its
+  row, and the call-id cell shows the placeholder `swarm/…`, `idCls=[]` and
+  no 已复制, so the conflict reload frame does not leak the old draft.
+- **Focus cleanup**: a new `focusLost(n)` helper treats `body`, a disabled or
+  hidden node, a hidden ancestor or a detached node as lost focus; `paint`'s
+  `data-fk` restore (falling back to `hd-swarm` when the target is gone),
+  `apply`, `undo`, `confirmClear` and `cancelClear` all use it;
+  `addCombo` focuses the pending chip after painting (`paintCombos` adds
+  `data-fk="combo-pending"`).
+- **Tests**: the plugin layer adds 20 cases — `panel-write.test.mjs` 12 (a same-id
+  different-content row ahead does not skew duplicate locating; no twin in the
+  fresh snapshot refuses the write; a concurrent edit to the middle twin is kept
+  when the last twin is edited; `toString` / `constructor` bare routing-group
+  names save cleanly and finish their tail; catalog providers named `toString` /
+  `constructor` build optgroups; a throwing `setTimeout` tail clears a stale
+  conflict, sets the status line to 「已保存，但界面刷新失败，请重新加载。」 and
+  never sticks on 应用中…; a dropped duplicate shows 需修复 with a shadow hint and
+  a unique model turns the draft online with 刚注册; a stopped row still shadows
+  an enabled duplicate; clearing an unserved stopped row says 调用 id 保持未注册;
+  an unrelated edit cannot normalize a stored `workflow:42`, changing the lead
+  does not repair an empty `worker`, and 确认跟随 repairs it; undo /
+  confirm-clear / cancel-clear return focus to the column head), plus updated
+  existing cases (clearing the last combo is now refused at the list step,
+  the empty-worker case repairs via 确认跟随, and displacement / clear-yield cases
+  add 需修复 state-cell assertions); `panel-modes.test.mjs` 5 (model change
+  plus 停用 reports the old id removed; a model edit while stopped drops the stale
+  已停用 must; editing the first duplicate reports only the new id registered; a
+  later id change replaces a pending 刚注册 must; conflict outranks the no-catalog
+  hint, the reload frame hides the old draft, and the no-catalog hint returns
+  afterwards), with the existing model-edit remark case updated to a changed
+  derived id being a must naming both ids while a same-id edit stays a should;
+  `panel-combos.test.mjs` 2 (duplicate chips are marked 重复 with a
+  title naming the earlier row and the mark follows the draft; 新建组合 focuses
+  the pending chip and a strip rebuild returns focus to the new chip),
+  `panel-parity.test.mjs` 1 (a 16-case `keptRows` / `servedIds` matrix against
+  `sanitizePairs` + `strictSwarmFilter` + `servedPairs` covering enabled /
+  disabled duplicates, bad rows, non-string `workflow`, non-object / self-loop
+  `workflowOptions`, non-boolean `enabled`, null / string / array rows and
+  blank duplicates); existing `panel-theme.test.mjs` copy cases add state-cell
+  需修复 and shadow-hint assertions; visual adds `s-last` (last-clear drive,
+  `LAST-REFUSED`), `s-arm` / `s-cleared` use a two-combo fixture, and the
+  confirm-clear drive checks `CLEAR-STAGED`. See `gateway/plugin/README.md`
+  「测试（0.34.0）」.
 
 ### 0.33.0 Panel front-end optimization: visible stored bad rows and explicit repair, duplicate-id displacement refusal, empty catalog and copy hints, focus-ring fallback (2026-12-24)
 

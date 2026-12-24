@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.33.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.34.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -382,6 +382,16 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.34.0 面板前端优化：重复行精确定位与可见提示、原型键安全、冲突优先与重载加载帧、id 变更备注、清空与焦点收口（2026-12-24）
+
+- **重复行定位与可见提示**：`panel.js` 定位重复派生 id 行时 `rank` 只统计 `r0 < selIdx` 且派生 id 相同且 `sameValue(combos[r0], row)` 的同内容行，前面存在同 id 不同内容的行不再让编辑写到错误的行；新鲜快照里没有同内容孪生行时 `matches` 为空，直接拒写（冲突提示）。新增 `slotVerdict`（复用 `pairFor` + `dupVerdict`）、`shadowAt`、`dupOrdinal`、`slotClash` 与 `rowServed`：被更早行遮住的重复行状态格显示「需修复」，`paintStatus` 说明调用 id 由第 N 个组合占位（那一行在线提供 / 已停用未提供）或保存会挤掉第 N 个组合；`stateWord(mode, s)` 接入撞号判定（停用优先）；`paintCombos` 给重复 chip 标「· 重复」，`aria-label` / `title` 点名更早的重复行（选中草稿与待新建 chip 撞号同样标记），标记与草稿撞号纳入签名。
+- **id 变更与清空备注**：`noteAfter` 在派生 id 变更时走独立分支——新在线旧下线报「调用 id 已变更」并点名新旧 id、仅新在线报「刚注册」、仅旧下线（改模型并停用）报「已移除」并说明新组合不会注册、都不在线不报；`mergeNote(old, next, idChanged)` 在 id 变更时丢弃旧备注；其余情形改用 `rowServed(pairs/next, locatedRow/written)` 按前后是否被服务分支，保留清空重复行与停用让位后刚注册的文案。`commit('st', '清空')` 在 `!saved.lead` 之后、进入待确认前检查 `admittedOthers() === 0`，最后一个组合直接以状态行拒绝、不再进入确认态；`paintArm` 删除 `last` 死代码，按 `servedBefore` / `stillServed` 区分四种文案（仍由另一行提供 / 移除后由另一行提供（将重新注册）/ 调用 id 注销 / 调用 id 保持未注册），`servedBefore` 进入 `setBox` 签名。
+- **坏行修复与文案**：`invalidCol` 增加 `bad-workflow`（仅在重选状态 `stTouched` 后放行），准入备注新增 `bad-workflow` 分支（含「按 swarm 规范保存」），`workflowNote` 改为界面语言，`paintHead` 补对应 title；`commit('lead')` 不再清 `storedBad.worker`，改协调者不能修复空工人，必须选具体工人再选回「〃 跟随」或点备注里的「确认跟随」按钮（`paintNote` 在 `act === 'confirm-follow'` 时渲染按钮并把 `act` 纳入签名，点击走 `commit(worker, '')`）；`copyId` 的 `draftBad` 增加 `dirtyCol` 条件，保住存量坏行「引擎不会接纳」的复制提示；备注文案统一为「状态（enabled）」「工人（worker）」「工作流（workflow）」「工作流选项（workflowOptions）」并写清两步操作。
+- **原型键安全与保存收尾**：`BY`、`catOpt`、`byProv` 全部改为 `Object.create(null)`（含 `loadCatalog` 重置），`toString` / `constructor` 这类裸路由组名或目录 provider 名不再撞 `Object.prototype`；`apply` 写成功后的收尾整体纳入 `try/catch`，抛错时先清 `phase` 与残留冲突、状态行提示「已保存，但界面刷新失败，请重新加载。」并尽力 `paint()`，不停在「应用中…」；`!written` 分支把 `loadSel` 移到 `noteAfter` 之前。
+- **冲突优先与重载加载帧**：`paintBanner` 把 `!lock && conflict` 分支移到 `NO_CAT` 之前，拒写提示优先于无模型清单提示；`paint()` 在锁定态把备注置空并隐藏备注行，调用 id 格固定显示占位 `swarm/…`、`idCls=[]`、不显示「已复制」，重载加载帧不泄露旧草稿。
+- **焦点收口**：新增 `focusLost(n)`（`body`、禁用、隐藏、祖先隐藏或已脱离面板即视为失焦），`paint` 的 `data-fk` 恢复（目标不在时回退 `hd-swarm`）、`apply`、`undo`、`confirmClear`、`cancelClear` 统一使用；`addCombo` 在 `paint` 后聚焦待新建 chip（`paintCombos` 补 `data-fk="combo-pending"`）。
+- **测试**：插件层新增 20 条用例——`panel-write.test.mjs` 12 条（同 id 不同内容行在前时编辑中间 / 最后重复行都写到所选行；两行重复行都在别处被改时 `matches` 为空拒写；只改中间重复行时并发改动保留且写到最后一行；`toString` / `constructor` 裸路由组名保存成功且收尾完成；目录 provider 名为 `toString` / `constructor` 可建 optgroup；`setTimeout` 抛错时清掉残留冲突且不停在「应用中…」；被丢弃重复行显示「需修复」与占位提示、改唯一模型后草稿在线并报「刚注册」；停用行仍遮住启用重复行并点名停用行；清空无人提供的停用行报「调用 id 保持未注册」；无关编辑不能归一存量 `workflow:42`、改协调者不修复空 `worker`、「确认跟随」可修复空工人；undo / 确认清空 / 取消清空后焦点回到列头），并更新既有用例（最后一个组合清空改为在列表步骤即拒绝且不进入确认态、空工人用例改为「确认跟随」修复、位移拒写与清空让位用例补「需修复」状态格断言）；`panel-modes.test.mjs` 5 条（改模型并停用报旧 id 已移除；停用态改模型清掉旧「已停用」must；改重复首行模型只报新 id「刚注册」；后续 id 变更替换旧「刚注册」must；冲突优先于无模型清单提示、重载加载帧隐藏旧草稿且恢复后回到无清单提示），既有改模型备注用例改为换派生 id 的 must 点名新旧 id、同 id 编辑仍是 should）、`panel-combos.test.mjs` 2 条（重复 chip 标「· 重复」且 title 点名更早行、标记随草稿更新；新建组合聚焦待新建 chip、草稿改标签重建 strip 后焦点回到新 chip）、`panel-parity.test.mjs` 1 条（`keptRows` / `servedIds` 与 `sanitizePairs` + `strictSwarmFilter` + `servedPairs` 的 16 组对拍矩阵：启用 / 停用重复、坏行、非字符串 `workflow`、非对象 / 自环 `workflowOptions`、非布尔 `enabled`、null / 字符串 / 数组行、空白重复）；`panel-theme.test.mjs` 既有复制用例补状态格「需修复」与占位提示断言；视觉新增 `s-last`（last-clear drive，`LAST-REFUSED`），`s-arm` / `s-cleared` 改两组合夹具，`confirm-clear` drive 改校验 `CLEAR-STAGED`。详见 `gateway/plugin/README.md`「测试（0.34.0）」。
 
 ### 0.33.0 面板前端优化：存量坏行可见与显式修复、重复 id 位移拒写、空目录与复制提示、焦点环降级（2026-12-24）
 

@@ -15,6 +15,7 @@ import {
   pairShortName,
   providerSegment,
   sanitizePairs,
+  servedPairs,
   strictSwarmFilter,
   validatePair,
 } from "../pairs.mjs";
@@ -40,7 +41,7 @@ function liftFunction(name) {
 /** The panel's pure admission functions, lifted out of its IIFE by source
  *  text — the gate reads what the host actually serves. */
 function panelRules() {
-  const names = ["short", "prov", "slug", "comboOf", "derivedId", "selfRef", "validId", "admits", "sameValue"];
+  const names = ["short", "prov", "slug", "comboOf", "derivedId", "selfRef", "validId", "admits", "keptRows", "servedIds", "sameValue"];
   const src = names.map(liftFunction).join("\n\n");
   const pattern = /var ID_PATTERN = ([^;]+);/.exec(PANEL_JS);
   assert.ok(pattern, "panel.js declares ID_PATTERN");
@@ -281,4 +282,36 @@ test("parity: only an admitted row occupies its derived id (the collision rule i
   assert.equal(served[0].id, "kimi-k31");
   assert.equal(PANEL.admits(skipped), false, "the panel's collision scan ignores the skipped row");
   assert.equal(PANEL.derivedId(skipped), PANEL.derivedId(plain), "…even though both derive the same id");
+});
+
+// ---- keptRows / servedIds: the engine's kept and served sets ----------------
+
+const KEPT_CASES = [
+  [{ lead: "a/b", worker: "a/b" }],
+  [{ lead: "a/b", worker: "a/b" }, { lead: "a/b", worker: "a/b" }], // two enabled duplicates: first wins
+  [{ lead: "a/b", worker: "a/b", enabled: false }, { lead: "a/b", worker: "a/b" }], // a disabled first row still occupies the id
+  [{ lead: "a/b", worker: "a/b" }, { lead: "a/b", worker: "a/b", enabled: false }],
+  [{ lead: "a/b", worker: "a/b", enabled: false }, { lead: "a/b", worker: "a/b", enabled: false }],
+  [{ lead: "", worker: "" }, { lead: "a/b", worker: "a/b" }], // bad row + same-id good row
+  [{ lead: "a/b", worker: "swarm/a" }, { lead: "a/b", worker: "a/b" }], // a skipped row does not occupy the id
+  [{ lead: "a/b", worker: "a/b", workflow: 42 }, { lead: "a/b", worker: "a/b" }], // non-string workflow
+  [{ lead: "a/b", worker: "a/b", workflowOptions: [] }, { lead: "a/b", worker: "a/b" }], // non-object options
+  [{ lead: "a/b", worker: "a/b", workflowOptions: { verifierModel: "swarm/auto" } }, { lead: "a/b", worker: "a/b" }], // self-loop verifier
+  [{ lead: "a/b", worker: "a/b", enabled: "false" }, { lead: "a/b", worker: "a/b" }], // non-boolean enabled
+  [null, { lead: "a/b", worker: "a/b" }],
+  ["not-an-object", { lead: "a/b", worker: "a/b" }],
+  [["a"], { lead: "a/b", worker: "a/b" }],
+  [{ lead: " a/b ", worker: " a/b " }, { lead: "a/b", worker: "a/b" }], // whitespace duplicate
+  [{ lead: "glm/glm-5.3", worker: "glm/glm-5.3" }, { lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }],
+];
+
+test("parity: the panel's keptRows / servedIds === sanitizePairs + strictSwarmFilter + servedPairs", () => {
+  for (const rows of KEPT_CASES) {
+    const engineKept = strictSwarmFilter(sanitizePairs(rows));
+    const engineServed = servedPairs(engineKept);
+    const kept = [...PANEL.keptRows(rows)].map((k) => k.id);
+    assert.deepEqual(kept, engineKept.map((pair) => pair.id), `kept ids ${JSON.stringify(rows)}`);
+    const served = [...Object.keys(PANEL.servedIds(rows))].sort();
+    assert.deepEqual(served, engineServed.map((pair) => pair.id).sort(), `served ids ${JSON.stringify(rows)}`);
+  }
 });
