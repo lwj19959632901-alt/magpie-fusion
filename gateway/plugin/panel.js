@@ -431,6 +431,9 @@
   var BY = Object.create(null);
   var NO_CAT = false;
   var NO_CAT_REASON = ""; // "missing" | "empty"
+  // A catalog retry in flight: the banner swaps its 重试 button for an
+  // in-flight line and a second click is a no-op (no parallel ladders).
+  var catalogRetrying = false;
   var foreignShown = false;
   var readyDone = false;
   var cooldownUntil = 0;
@@ -473,7 +476,11 @@
   }
   function pickCombo(idx) {
     var mode = MODES[0].id;
-    if (lock || anySaving()) return;
+    if (lock) return;
+    if (anySaving()) {
+      statusLine("正在保存，请稍候再切换组合。");
+      return;
+    }
     if (!(idx >= 0 && idx <= combos.length)) return;
     disarm();
     if (idx === selIdx) return;
@@ -489,7 +496,11 @@
   }
   function addCombo() {
     var mode = MODES[0].id;
-    if (lock || anySaving()) return;
+    if (lock) return;
+    if (anySaving()) {
+      statusLine("正在保存，请稍候再新建组合。");
+      return;
+    }
     disarm();
     if (dirtyCol(mode)) {
       statusLine("当前组合有未应用的改动：先点「应用」或「还原」，再新建组合。");
@@ -752,7 +763,9 @@
     if (!dirty && savedRow && !d.clearArm && d.storedBad && d.storedBad.workflow) return workflowNote();
     var n = notes[mode];
     if (n && n.kind === "must") return n;
-    if (dirty) return PRE_NOTE;
+    // While the save runs the 应用 button is busy: the 待应用 pointer would
+    // send the user to a control that cannot fire, so the remark steps back.
+    if (dirty && phase[mode] !== "saving") return PRE_NOTE;
     return n || null;
   }
   function workflowNote() {
@@ -1378,11 +1391,17 @@
       // catalog too, so the retry entry returns once the conflict clears.
       view = { kind: "alert", text: conflict, act: anySaving() ? "" : "reload", actText: "重新加载（会放弃草稿）" };
     } else if (!lock && NO_CAT) {
-      var catText =
-        NO_CAT_REASON === "empty"
-          ? "模型清单里还没有可用模型。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。"
-          : "模型清单还没生成。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。";
-      view = { kind: "info", text: catText, act: "retry-catalog", actText: "重试" };
+      if (catalogRetrying) {
+        // No act while the retry runs: the sig only covers kind|text|act, so
+        // the text must change for the button to actually disappear.
+        view = { kind: "info", text: "正在重试读取模型清单…" };
+      } else {
+        var catText =
+          NO_CAT_REASON === "empty"
+            ? "模型清单里还没有可用模型。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。"
+            : "模型清单还没生成。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。";
+        view = { kind: "info", text: catText, act: "retry-catalog", actText: "重试" };
+      }
     }
     var sig = view ? view.kind + "|" + view.text + "|" + (view.act || "") : "";
     if (bannerEl._sig !== sig) {
@@ -2596,8 +2615,14 @@
     );
   }
   function retryCatalog() {
+    if (catalogRetrying) return;
+    catalogRetrying = true;
+    // paintBanner only runs inside paint, so the in-flight line needs an
+    // explicit paint before the first fetch lands.
+    paint();
     loadCatalog().then(
       function () {
+        catalogRetrying = false;
         if (CAT.length > 0) {
           NO_CAT = false;
           NO_CAT_REASON = "";
@@ -2605,6 +2630,7 @@
         paint();
       },
       function () {
+        catalogRetrying = false;
         NO_CAT = true;
         NO_CAT_REASON = "missing";
         paint();

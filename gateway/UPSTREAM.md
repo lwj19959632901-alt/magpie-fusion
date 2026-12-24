@@ -5,6 +5,20 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-25 (0.47.0) note.** Panel interaction catch-up: the model-catalog
+> "retry" banner entry gains in-flight feedback and double-click protection
+> (the button disappears synchronously, replaced by an in-flight line, a
+> second click starts no parallel load ladder, and the original banner is
+> restored when the retry lands); the pre-save remark pointing at 「应用」
+> collapses while a save runs (the column header already shows 「应用中…」, so
+> the panel no longer sends the user to an action that cannot fire); clicking
+> a combo chip or 「＋ 新建组合」 while a save is in flight answers on the
+> status line instead of being silently swallowed; and the fixed
+> engine-initialization-failure 400 message now points at the host log with
+> its [swarm] prefix, aligned with the 500 wording. No upstream code was
+> copied, no new dependency was added and no attribution changes; the
+> reference rows below remain records of the version at the time.
+>
 > **2026-12-25 (0.46.0) note.** Observability and lifecycle catch-up: a
 > successful swarm_finish landing on the same synchronous step that exhausts
 > the step budget no longer parks the finished session as paused (no

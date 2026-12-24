@@ -155,7 +155,7 @@ test("contract: a non-prompt engine setup failure is a fixed 400 in every dialec
     assert.equal(refusal.status, 400, dialect);
     assert.equal(refusal.headers.get("x-should-retry"), "false", dialect);
     assert.equal(refusal.headers.get("retry-after"), null, `${dialect}: no Retry-After`);
-    assert.equal(refusal.body.error.message, "Swarm 引擎初始化失败，请检查插件日志", dialect);
+    assert.equal(refusal.body.error.message, "Swarm 引擎初始化失败，请检查主机日志（[swarm] 前缀）", dialect);
     const serialized = JSON.stringify(refusal.body);
     assert.equal(serialized.includes("secret-data"), false, `${dialect}: host path leaked`);
     assert.equal(serialized.includes("gateway-swarm.db"), false, `${dialect}: database file name leaked`);

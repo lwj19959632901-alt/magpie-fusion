@@ -43,6 +43,10 @@ magpie plugin login swarm
 Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 `magpie plugin add <仓库根目录或本目录路径>` 原地运行。
 
+已装过旧版的升级路径：重跑 `magpie plugin update magpie-swarm`（或重跑上面的
+`magpie plugin add` 命令）即可拿到新版本；各版本改动见根
+[README.md](../../README.md) 的「版本记录（更新日志）」。
+
 配置并启用后，`curl http://127.0.0.1:3425/v1/models | grep swarm` 应出现
 `"id":"swarm/<模型组合>"`（如 `swarm/kimi-k3+flash`；只有已配置且已启用的组合才注册，调用 id 由模型组合短名自动派生）。
 
@@ -62,8 +66,9 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 
 配置事实是 Magpie 的 Swarm 插件选项 `options.pairs`（0.23 起唯一事实源；旧
 `~/.magpie-fusion/pairs.json`、旧 `leadModel`/`workerModel` 选项键与
-`servicePort` 均已删除且不再读取，断代声明见上）。`pairs` 是数组，0.26 起只承认
-一行 Swarm 模式槽。模型引用接受全限定 `provider/model`
+`servicePort` 均已删除且不再读取，断代声明见根 [README.md](../../README.md)
+「版本记录（更新日志）」的 0.23.0 条目）。`pairs` 是数组，多条 swarm 组合可并存
+（准入只查 `workflow`，同派生调用 id 去重、首个生效）。模型引用接受全限定 `provider/model`
 （provider 段需是 Magpie 里已有供应商；模型 id 本身可以带 `/`，按第一个 `/` 切分）、
 路由组引用 `group/<id>` / `auto/<model>`（可带 `:<effort>` / `[1m]` 后缀），或
 `GroupFor` 接受的裸组名/id（如 `opus-anywhere`、`Opus anywhere`）、裸模型 id；
@@ -647,7 +652,7 @@ dependency_failed/path_overlap 的 blocked 亦走此形）、`swarm_worker_faile
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.46.0）
+## 测试（0.47.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -655,6 +660,21 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-25 0.47.0 面板交互收尾（目录重试在途反馈与双击防护、保存中备注收起、
+保存中组合切换点击反馈、引擎初始化失败 400 文案补 [swarm] 指引）本轮新增测试：
+
+- 插件层 `test/panel-modes.test.mjs`（+1 条）：目录重试在途——点击「重试」后
+  按钮同步消失、改显「正在重试读取模型清单…」，双击（含强制派发到已分离节点）
+  不起并行加载梯；失败复位回原 banner 与按钮，成功则清单落地、banner 隐藏。
+- 插件层 `test/panel-write.test.mjs`（+1 条）：保存进行中「待应用」备注收起
+  （列头显示「应用中…」期间备注为空，不再指引点一个此刻不可用的动作），保存
+  落地后「已保存」备注出现。
+- 插件层 `test/panel-combos.test.mjs`（+1 条）：保存中点组合 chip 与「＋ 新建
+  组合」各在状态行给出「正在保存，请稍候再切换组合。」/「正在保存，请稍候再
+  新建组合。」反馈，不再静默吞掉；保存落地后回执覆盖提示。
+
+root 412 不变 / plugin 286 → 289 / 无面板视觉改动。
 
 2026-12-25 0.46.0 可观测性与生命周期收尾（finish 同步耗尽不误置暂停、返工简报不抬
 boardCursor、OpenAI 方言流式取消传播、熄火会话回到 TTL/LRU、worker/verifier/store

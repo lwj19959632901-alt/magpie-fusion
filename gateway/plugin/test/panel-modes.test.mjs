@@ -19,6 +19,7 @@ import {
   click,
   confirmClearButtonOf,
   deferred,
+  dispatch,
   fireChange,
   fireKey,
   noteTextOf,
@@ -499,6 +500,67 @@ test("an empty catalog behaves like no catalog (typer + 重试) without the retr
   armCell(env, "swarm", "lead");
   const values = walk(roamOf(env), (n) => n.tagName === "OPTION").map((n) => n.value);
   assert.ok(values.includes("glm/glm-5.3"), "the dropdown is back with the catalog");
+});
+
+test("重试 in flight: the banner drops its button, a double click starts no parallel ladder, and the landing repaints", async () => {
+  let loads = 0;
+  let mode = "fail"; // "fail" | "hold"
+  let held = null; // the pending models.js <script> while held
+  const env = runPanel({
+    options: { pairs: [] },
+    scriptLoader: (child, sandbox) => {
+      loads += 1;
+      if (mode === "hold") {
+        held = { child, sandbox };
+        return; // never lands until the test releases it
+      }
+      child.onerror(new Error("404"));
+    },
+  });
+  await settle();
+  assert.equal(loads, 5, "the initial ladder ran its 5 attempts");
+  const banner = env.nodes.get("banner");
+  const retryOf = () => walk(banner, (n) => n.getAttribute && n.getAttribute("data-act") === "retry-catalog")[0] ?? null;
+  assert.match(banner.textContent, /模型清单还没生成/);
+  assert.ok(retryOf(), "the 重试 button is offered");
+
+  // the first click swaps the button for the in-flight line synchronously
+  mode = "hold";
+  const stale = retryOf();
+  click(stale);
+  assert.match(banner.textContent, /正在重试读取模型清单…/, "the in-flight line shows");
+  assert.equal(retryOf(), null, "no 重试 button while the retry runs");
+  await settle();
+  assert.equal(loads, 6, "one retry load started");
+
+  // a double click starts no parallel ladder: the second click hits a detached
+  // node, and even forced through the delegated handler with the stale target
+  // the in-flight guard swallows it
+  click(stale);
+  dispatch(env.nodes.app, "click", { target: stale });
+  await settle();
+  assert.equal(loads, 6, "the in-flight retry swallows the second click");
+
+  // a failed retry restores the original banner with its button
+  mode = "fail";
+  held.child.onerror(new Error("404"));
+  await settle();
+  assert.equal(loads, 10, "the failed retry ran its ladder");
+  assert.match(banner.textContent, /模型清单还没生成/);
+  assert.doesNotMatch(banner.textContent, /正在重试/);
+  assert.ok(retryOf(), "the 重试 button is back after the failure");
+
+  // a successful retry hides the banner
+  mode = "hold";
+  click(retryOf());
+  await settle();
+  assert.equal(loads, 11);
+  assert.match(banner.textContent, /正在重试读取模型清单…/, "in flight again");
+  held.sandbox.MAGPIE_SWARM_MODELS = CATALOG;
+  held.child.onload();
+  await settle();
+  assert.equal(loads, 11, "the ladder's first attempt succeeded");
+  assert.equal(banner.hidden, true, "the banner clears once the catalog lands");
 });
 
 test("reloading after a conflict picks up a new catalog and rebuilds the model list", async () => {

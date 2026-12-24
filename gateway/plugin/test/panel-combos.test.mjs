@@ -16,6 +16,7 @@ import {
   choose,
   click,
   confirmClearButtonOf,
+  deferred,
   fireKey,
   noteTextOf,
   plainClone,
@@ -111,6 +112,35 @@ test("combo switching and 新建 are refused while the draft has unsaved edits",
   click(addComboButton(env));
   await settle();
   assert.equal(env.nodes.get("status").textContent, "当前组合有未应用的改动：先点「应用」或「还原」，再新建组合。");
+});
+
+test("combo switching and 新建 answer on the status line while a save is in flight", async () => {
+  const setGate = deferred();
+  const env = runPanel({
+    models: CATALOG,
+    options: {
+      pairs: [
+        { lead: LEAD, worker: WORKER },
+        { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+      ],
+    },
+    optionsSet: () => setGate.promise,
+  });
+  await settle();
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  applyTo(env, "swarm");
+  await settle(4);
+  click(comboChips(env)[1]);
+  await settle();
+  assert.equal(env.nodes.get("status").textContent, "正在保存，请稍候再切换组合。", "the chip click is answered, not swallowed");
+  assert.equal(cellOf(env, "swarm", "lead").textContent.includes("kimi-k31"), true, "still editing the first combo");
+  click(addComboButton(env));
+  await settle();
+  assert.equal(env.nodes.get("status").textContent, "正在保存，请稍候再新建组合。");
+  setGate.resolve();
+  await settle();
+  assert.equal(env.nodes.get("status").textContent, "已保存，模型列表会自动更新，下一条请求生效。", "the save lands and overwrites the hint");
 });
 
 test("清空 a combo removes only that combo when another remains; the last one is still refused", async () => {

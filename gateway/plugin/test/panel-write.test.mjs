@@ -708,6 +708,26 @@ test("the conflict banner hides 重新加载 while a save is in flight", async (
   assert.equal(env.nodes.get("banner").hidden, true, "the banner clears once the save succeeds");
 });
 
+test("the 待应用 remark collapses while a save is in flight and the after-save remark lands", async () => {
+  const setGate = deferred();
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER }] },
+    optionsSet: () => setGate.promise,
+  });
+  await settle();
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  assert.match(noteTextOf(env, "swarm"), /待应用/, "the dirty draft points at 应用");
+  applyTo(env, "swarm");
+  await settle(4);
+  assert.match(headOfText(env), /应用中…/, "the save is in flight");
+  assert.equal(noteTextOf(env, "swarm"), "", "the remark never sends the user to a busy 应用");
+  setGate.resolve();
+  await settle();
+  assert.match(noteTextOf(env, "swarm"), /已保存/, "the after-save remark lands");
+});
+
 // ---- stored invalid rows: visible, never silently rewritten ----------------
 
 test("a stored non-boolean enabled shows 需修复 and blocks an unrelated edit until 在线/停用 is chosen", async () => {

@@ -654,7 +654,7 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
       const promptError = err?.code === "prompt_unreadable" || err?.code === "prompt_empty";
       return dialectError(
         400,
-        promptError ? String(err?.message ?? err) : "Swarm 引擎初始化失败，请检查插件日志",
+        promptError ? String(err?.message ?? err) : "Swarm 引擎初始化失败，请检查主机日志（[swarm] 前缀）",
         dialect,
         { headers: { "x-should-retry": "false" } },
       );

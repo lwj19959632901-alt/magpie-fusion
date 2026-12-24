@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.46.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.47.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -57,7 +57,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 > Requires Magpie running on this machine (gateway default `http://127.0.0.1:3425`) and your client connected to Magpie.
 
 1. **Install (once)**: `magpie plugin add github:lwj19959632901-alt/magpie-swarm`
-2. **Sign in once**: `magpie plugin login swarm`, or in the Magpie UI open Swarm → "Local Swarm (no key needed)".
+2. **Sign in once**: `magpie plugin login swarm`, or in the Magpie UI open Swarm → "Local Swarm (no API key)".
 3. **Restart Magpie once** (first install only).
 4. **Configure Swarm**: open the Swarm panel in Magpie (the provider editor). There is a single Swarm column: pick a Coordinator (Lead slot) and a Worker model (they may be the same; shown as 〃 = follow), tune `maxWorkers` and the other options as needed, then click "Apply" in the column header. **Only configured and enabled modes register in the model list.** verifierMode, maxWorkerSteps, maxReverify, maxReworkRounds, maxCoordinatorSteps, workerMaxTokens and verifierMaxTokens have no panel control; edit them in Magpie's native options JSON — the panel's Apply preserves these known keys verbatim.
 5. **Call it**: pick `swarm/<model combo>` in your client's model selector (the call id derives from the Coordinator/Worker short names, e.g. `swarm/kimi-k3+flash`, display name `Swarm · kimi-k3+flash`) and chat as usual — or call the Magpie API directly with `model` set to that call id:
@@ -103,7 +103,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 | allowedPaths | Paths the Worker may write; out-of-scope writes are rejected at runtime, and repeated violations fuse the worker |
 | frozen checks | Verification commands fixed when the worker is spawned; the Worker cannot change them; the verifier runs them as-is |
 | verification result | `pass` / `fix` / `needs_human`, recorded by the Verifier |
-| routing group | A Magpie model-group reference (`group/<id>`, `auto/<model>` or a group name) usable in the Lead/Worker slots — keep swarm itself out of groups you use as routes |
+| routing group | A Magpie model-group reference (`group/<id>`, `auto/<model>` or a group name) usable in the Lead/Worker slots (a bare group name is not in the panel dropdown — hand-edit `options.pairs`, or type it into the panel's free-text field when the model catalog is missing/empty); keep swarm itself out of groups you use as routes |
 
 ## The Swarm workflow (technical details)
 
@@ -198,7 +198,7 @@ magpie plugin add github:lwj19959632901-alt/magpie-swarm
 
 # 2. Log in once (even the keyless method needs an account entry)
 magpie plugin login swarm
-# or in the Magpie UI: Swarm -> "Local Swarm (no key needed)"
+# or in the Magpie UI: Swarm -> "Local Swarm (no API key)"
 
 # 3. Restart Magpie once; mode edits after that need no restart
 ```
@@ -208,6 +208,10 @@ panel, `curl http://127.0.0.1:3425/v1/models | grep swarm` should
 list `"id":"swarm/<model combo>"` (e.g. `swarm/kimi-k3+flash`; only configured and
 enabled combos register; the call id is derived from the model combo's short names). Full documentation (Chinese) lives in
 [README.md](README.md) and [gateway/plugin/README.md](gateway/plugin/README.md).
+
+To upgrade an already-installed older version, re-run
+`magpie plugin update magpie-swarm` (or re-run the `magpie plugin add` command
+above); the per-version changes are listed under "Changelog" below.
 
 ## Configuration (options)
 
@@ -435,6 +439,29 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.47.0 Panel interaction catch-up: the catalog "Retry" gains in-flight feedback and double-click protection, the pre-save remark collapses while a save runs, combo clicks during a save answer on the status line, and the engine-init 400 points at the [swarm] host log (2026-12-25)
+
+- **The catalog "Retry" gains in-flight feedback and double-click protection**:
+  clicking 「重试」 removes the button synchronously and shows
+  「正在重试读取模型清单…」; a second click during the retry starts no parallel load
+  ladder; a failed retry restores the original banner with its button, a successful
+  one hides the banner once the catalog lands.
+- **The pre-save remark collapses while a save runs**: when the column header shows
+  「应用中…」, the 「待应用」 remark pointing at 「应用」 steps back instead of
+  sending the user to an action that cannot fire; the 「已保存」 remark lands as
+  before.
+- **Combo chips and 「＋ 新建组合」 answer on the status line while a save runs**:
+  「正在保存，请稍候再切换组合。」/「正在保存，请稍候再新建组合。」instead of
+  silently swallowing the click; the save receipt overwrites the hint once it lands.
+- **The engine-init failure 400 fixed message now points at the [swarm] host log**:
+  "请检查插件日志" becomes "请检查主机日志（[swarm] 前缀）", aligned with the 500
+  wording; `x-should-retry: "false"` and the error-body redaction discipline are
+  unchanged.
+- **Tests**: root 412 unchanged; plugin 286 → 289 (+3: panel-modes catalog-retry
+  in-flight and double-click protection, panel-write saving-remark collapse,
+  panel-combos saving click feedback). See `gateway/plugin/README.md`
+  「测试（0.47.0）」.
 
 ### 0.46.0 Observability and lifecycle catch-up: a finish landing on the same step that exhausts the step budget no longer parks the session as paused, the rework brief no longer raises boardCursor past the review window, the OpenAI-dialect stream cancel() propagates to the upstream, stalled sessions without pending entries return to TTL/LRU sweeping, the silent worker/verifier/store branches gain host log lines, and the board seq becomes a high-water mark with a fixed-length kind tag (2026-12-25)
 
@@ -1446,8 +1473,8 @@ at 0 rows during the isolated smoke.
   the single call id `weave/swarm` → `swarm/swarm` (provider `swarm` + the
   single workflow `swarm`); unreachable sentinel `http://127.0.0.1:1/weave` →
   `http://127.0.0.1:1/swarm`; error code `weave_mode_not_configured` →
-  `swarm_mode_not_configured`; auth-method label "Local Weave (no key needed)"
-  → "Local Swarm (no key needed)"; the provider `website` URL now points at
+  `swarm_mode_not_configured`; auth-method label "Local Weave (no API key)"
+  → "Local Swarm (no API key)"; the provider `website` URL now points at
   `https://github.com/lwj19959632901-alt/magpie-swarm`.
 - **Code symbols**: `FusionError`/`fusionError` → `SwarmError`/`swarmError`,
   `fusionCallerError` → `swarmCallerError`, `createFusionEngine` →

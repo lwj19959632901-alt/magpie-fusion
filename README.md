@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.46.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.47.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -106,7 +106,7 @@ A：只保存在 Magpie 的 Swarm 插件选项 `options.pairs` 里（0.23.0 起�
 | allowedPaths | 允许 Worker 写入/修改的路径；越界的写操作会被运行时整步拒绝，连续违规会熔断 |
 | 冻结 checks | spawn 工人时就固定下来的验收命令，Worker 改不了，验收器照此执行 |
 | 验收结果 | Verifier 给出的 `pass` / `fix` / `needs_human`（通过 / 返工 / 转人工） |
-| 路由组 | Magpie 的模型分组引用（`group/<id>`、`auto/<model>` 或组名），可以直接填进 Lead/Worker 槽；但别选包含 swarm 自身的组 |
+| 路由组 | Magpie 的模型分组引用（`group/<id>`、`auto/<model>` 或组名），可以填进 Lead/Worker 槽（裸组名不在面板下拉里——手改 `options.pairs` 录入，或在模型清单缺失/为空时经面板手填框录入）；但别选包含 swarm 自身的组 |
 
 ## Swarm 工作流（技术细节）
 
@@ -197,6 +197,9 @@ magpie plugin login swarm
 `"id":"swarm/<模型组合>"`（如 `swarm/kimi-k3+flash`；只有已配置且已启用的组合才注册，调用 id 由模型组合短名自动派生）。
 详细配置、面板与限制见
 [gateway/plugin/README.md](gateway/plugin/README.md)。
+
+已装过旧版的升级路径：重跑 `magpie plugin update magpie-swarm`（或重跑上面的
+`magpie plugin add` 命令）即可拿到新版本；各版本改动见下方「版本记录（更新日志）」。
 
 > **代码布局依赖（必读）**：`gateway/plugin` 目录**不自包含**。`index.mjs` /
 > `engine.mjs` / `routes.mjs` 用相对路径复用 `gateway/*.mjs`（含 `swarm.mjs`、
@@ -394,6 +397,24 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.47.0 面板交互收尾：目录「重试」在途反馈与双击防护、保存中「待应用」备注收起、保存中组合切换给状态行反馈、引擎初始化失败 400 文案补 [swarm] 日志指引（2026-12-25）
+
+- **面板目录「重试」加在途反馈与双击防护**：点击「重试」后按钮同步消失、改显
+  「正在重试读取模型清单…」，在途期间双击不起并行加载梯；失败复位回原 banner 与
+  按钮，成功则清单落地、banner 隐藏。
+- **保存进行中收起「待应用」备注**：列头已显示「应用中…」时，「点『应用』保存
+  这一列」的备注不再出现，不再指引用户去点一个此刻不可用的动作；保存落地后
+  「已保存」备注照常出现。
+- **保存中点组合 chip /「＋ 新建组合」给状态行反馈**：分别提示「正在保存，请
+  稍候再切换组合。」/「正在保存，请稍候再新建组合。」，不再静默吞掉点击；保存
+  落地后回执覆盖提示。
+- **引擎初始化失败 400 固定文案补「[swarm] 前缀」指引**：「请检查插件日志」改为
+  「请检查主机日志（[swarm] 前缀）」，与 500 文案口径对齐；`x-should-retry:
+  "false"` 与错误体脱敏纪律不变。
+- **测试**：root 412 不变；plugin 286 → 289（+3：panel-modes 目录重试在途与双击
+  防护、panel-write 保存中备注收起、panel-combos 保存中点击反馈）。详见
+  `gateway/plugin/README.md`「测试（0.47.0）」。
 
 ### 0.46.0 可观测性与生命周期收尾：finish 与步数上限同一步耗尽不再误置暂停、返工简报不抬 boardCursor、OpenAI 方言流式取消传播到上游、熄火会话回到 TTL/LRU 回收、worker/verifier/store 三层静默分支补齐宿生日志、看板 seq 高水位与 kind 定长截断（2026-12-25）
 
