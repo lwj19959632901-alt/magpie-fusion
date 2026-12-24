@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.38.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.39.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -413,6 +413,14 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.39.0 Panel front-end optimization: sentence-final punctuation on error and fallback copy with a next step on the handshake-failure banner, five wording spots registered in the touch-point list, one clash wording across remark and status cell, four dead CSS rules removed (2026-12-24)
+
+- **Copy punctuation and handshake next step**: the 「与 Magpie 握手失败：…」 banner gains a sentence-final 。 plus a next step 「请重新打开本页。」; both copy-fallback status lines (「无法写入剪贴板，已选中 … 按 Ctrl+C（Mac 为 ⌘C）复制」 / 「无法自动复制 … 请手动选中复制」) end with 。 as well.
+- **Touch-point list**: the comment registers five more user-facing wordings that name option labels — the empty-lead and bad-options notes in `noteFor`/`admissionNote`, `paintHead`'s bad-options title, the empty-state hint, the `statusLine` wordings at mousedown (「工人/验证者」 three times, 「验证者」/「并发工人」 twice) and the two help-card li about the verifier — located by greping the wording, never by line numbers (inserting into the list itself would stale them), so a new option row or state word can no longer silently miss one.
+- **Clash wording unified**: the clash remarks (`noteFor` dup-shadow / dup-id) and the status-cell hints (shadow, dup-displace) all read 「会被静默丢弃，请改模型组合或清空这一行。」 — the older 「会被引擎丢弃」 and 「请换一个模型组合」 variants are gone.
+- **Dead CSS**: panel.html drops four rules that could never match — `code` and `.nt code` (the panel creates no `code` element), `.nt+.nt` (each remark sits alone in its own row and cell) and `.help b` (the help list holds text plus one span).
+- **Tests**: the six panel suites stay at 146 (assertion syncs only) — `panel.test.mjs` syncs the handshake-failure banner (punctuation plus next step), `panel-theme.test.mjs` the two copy-fallback status lines, `panel-write.test.mjs` the three clash assertions; visual 61/61 unchanged. See `gateway/plugin/README.md` 「测试（0.39.0）」.
 
 ### 0.38.0 Panel front-end optimization: combo-chip disabled/needs-repair state words, registered touch-point list with ROWS/OPT-derived scatters, no copy cursor or hover lift on disabled copy, .banner joins the breakpoint media queries, one context-size precision, no stray space in the apply-disabled title, 验证者 wording in the README, dead commit branch removed, parity preconditions annotated, empty-ledger and bad-row 300px visual shots (2026-12-24)
 

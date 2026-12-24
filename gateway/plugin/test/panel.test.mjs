@@ -103,7 +103,7 @@ test("bridge missing: the alert banner says to reopen the page, and the ready si
 test("handshake failure: 与 Magpie 握手失败 with the reason, ready lands, ledger never renders", async () => {
   const env = runPanel({ models: CATALOG, ready: Promise.reject(new Error("boom")) });
   await settle();
-  assert.equal(env.nodes.get("banner").textContent, "与 Magpie 握手失败：boom");
+  assert.equal(env.nodes.get("banner").textContent, "与 Magpie 握手失败：boom。请重新打开本页。");
   assert.equal(env.nodes.get("banner").getAttribute("role"), "alert");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
   const ledger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];

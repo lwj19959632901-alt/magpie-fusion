@@ -55,6 +55,11 @@
   // 测试钉点：panel-write.test.mjs 的 payload 断言、panel-parity.test.mjs 的
   // ADMISSION_CASES、pairs.test.mjs 的 WORKFLOW_OPTION_SPECS 与 MODES.options 对拍、
   // test/visual/run.mjs 的 P4 词表。
+  // 用户文案中点名选项标签的措辞：noteFor/admissionNote 的 empty-lead 与
+  // bad-options 两条、paintHead 的 bad-options title、空态 hint、mousedown 处的
+  // statusLine（三处『工人/验证者』、两处『验证者』或『并发工人』），以及说明卡
+  // help 的两条 li（验证者留空表示跟随工人／验证者独立检查工人结果）。按措辞
+  // grep 定位，不写行号——本清单自身在 51-58 插行即令行号作废。
   // 新增状态词：stateWord、listSpec 的 st items、test/visual/run.mjs 的 P4 词表。
   // The two option rows: 验证者 sits right under 工人 so its 〃 literally means
   // "same as the cell above".
@@ -857,14 +862,14 @@
       return {
         kind: "must",
         head: "调用 id 撞号",
-        text: "swarm/" + id + " 和另一个组合撞号：引擎只认先保存的那一个；这一行排在前面，保存后另一个组合会被静默丢弃。请换一个模型组合。",
+        text: "swarm/" + id + " 和另一个组合撞号：引擎只认先保存的那一个；这一行排在前面，保存后另一个组合会被静默丢弃。请改模型组合或清空这一行。",
       };
     }
     if (bad === "dup-id") {
       return {
         kind: "must",
         head: "调用 id 撞号",
-        text: "swarm/" + id + " 已被另一个组合占用：引擎只认先保存的那一个，这一条会被静默丢弃。请换一个模型组合。",
+        text: "swarm/" + id + " 已被另一个组合占用：引擎只认先保存的那一个，这一条会被静默丢弃。请改模型组合或清空这一行。",
       };
     }
     return {
@@ -1364,7 +1369,7 @@
   function paintBanner() {
     var view = null;
     if (lock === "error-bridge") view = { kind: "alert", text: "页面桥接未加载。请在 Magpie 窗口里重新打开本页。" };
-    else if (lock === "error-ready") view = { kind: "alert", text: "与 Magpie 握手失败：" + errorReason };
+    else if (lock === "error-ready") view = { kind: "alert", text: "与 Magpie 握手失败：" + errorReason + "。请重新打开本页。" };
     else if (lock === "error-load") view = { kind: "alert", text: "读取 Swarm 模式失败：" + errorReason + "。", act: "retry-load", actText: "重试加载" };
     else if (lock === "loading") view = { kind: "info", text: "正在读取 Swarm 模式与模型清单…" };
     else if (!lock && conflict) {
@@ -1663,9 +1668,9 @@
           (clash.shadow.index + 1) +
           " 个组合占位（" +
           (clash.shadow.enabled ? "那一行在线，调用 id 由它提供" : "该行已停用，调用 id 当前未提供") +
-          "）；这一行会被引擎丢弃，请改模型组合或清空这一行。";
+          "）；这一行会被静默丢弃，请改模型组合或清空这一行。";
       } else if (clash && clash.kind === "dup-displace" && clash.displaced) {
-        hint = "调用 id 撞号：保存后第 " + (clash.displaced.index + 1) + " 个组合会被引擎静默丢弃，请换一个模型组合。";
+        hint = "调用 id 撞号：保存后第 " + (clash.displaced.index + 1) + " 个组合会被静默丢弃，请改模型组合或清空这一行。";
       }
     }
     if (!cur && !d.clearArm) {
@@ -2352,9 +2357,9 @@
       selected = false;
     }
     if (selected) {
-      statusLine("无法写入剪贴板，已选中 " + id + "，按 Ctrl+C（Mac 为 ⌘C）复制");
+      statusLine("无法写入剪贴板，已选中 " + id + "，按 Ctrl+C（Mac 为 ⌘C）复制。");
     } else {
-      statusLine("无法自动复制 " + id + "，请手动选中复制");
+      statusLine("无法自动复制 " + id + "，请手动选中复制。");
     }
   }
 

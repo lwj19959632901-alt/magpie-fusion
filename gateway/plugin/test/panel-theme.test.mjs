@@ -82,7 +82,7 @@ test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fa
   assert.equal(env.selection.ranges.length, 1);
   const t = walk(cellOf(env, "swarm", "id"), (n) => n.classList && n.classList.contains("t"))[0];
   assert.equal(env.selection.ranges[0].node, t, "the call id text is selected");
-  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 " + CALL_ID + "，按 Ctrl+C（Mac 为 ⌘C）复制");
+  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 " + CALL_ID + "，按 Ctrl+C（Mac 为 ⌘C）复制。");
 });
 
 test("copy: a throwing magpie.copy falls back to selection plus the 无法写入剪贴板 wording", async () => {
@@ -95,7 +95,7 @@ test("copy: a throwing magpie.copy falls back to selection plus the 无法写入
   });
   await settle();
   click(copyButtonOf(env, "swarm"));
-  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 " + CALL_ID + "，按 Ctrl+C（Mac 为 ⌘C）复制");
+  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 " + CALL_ID + "，按 Ctrl+C（Mac 为 ⌘C）复制。");
   assert.equal(env.selection.ranges.length, 1, "the id is selected for the manual copy");
 });
 

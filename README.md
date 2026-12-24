@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.38.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.39.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -382,6 +382,14 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.39.0 面板前端优化：错误与回退文案句末标点补齐与握手失败下一步指引、触点清单补登五处文案措辞点、撞号状态格提示与备注措辞去重统一、panel.html 四条死 CSS 规则删除（2026-12-24）
+
+- **句末标点与握手失败指引**：「与 Magpie 握手失败：…」横幅补句末「。」并追加下一步「请重新打开本页。」；两条复制回退状态行（「无法写入剪贴板，已选中 … 按 Ctrl+C（Mac 为 ⌘C）复制」「无法自动复制 … 请手动选中复制」）同步补句末「。」。
+- **触点清单补登**：panel.js 注释清单补登五处点名选项标签的用户文案措辞点——noteFor/admissionNote 的 empty-lead 与 bad-options 两条、paintHead 的 bad-options title、空态 hint、mousedown 处的 statusLine（三处『工人/验证者』、两处『验证者』或『并发工人』）、说明卡 help 的两条 li（验证者跟随工人／独立检查工人结果）；按措辞 grep 定位、不写行号（清单自身插行会令行号作废），新增选项/状态词不再静默漏项。
+- **撞号措辞统一**：撞号备注（noteFor 的 dup-shadow/dup-id）与状态格提示（shadow 占位、dup-displace 两条 hint）统一为「会被静默丢弃，请改模型组合或清空这一行。」——「会被引擎丢弃」与「请换一个模型组合」两种旧措辞不再并存。
+- **死 CSS 删除**：panel.html 删四条结构上不可能命中的规则——`code` 与 `.nt code`（面板不创建 code 元素）、`.nt+.nt`（备注条各自独占一行一格，不会相邻）、`.help b`（说明卡列表只有文本与一个 span）。
+- **测试**：面板六个测试文件 146 条不变（断言同步，无新增）——`panel.test.mjs` 握手失败横幅断言同步带句末「。」与下一步指引；`panel-theme.test.mjs` 两条复制回退状态行断言补「。」；`panel-write.test.mjs` 三条撞号断言同步统一措辞；视觉 61/61 不变。详见 `gateway/plugin/README.md`「测试（0.39.0）」。
 
 ### 0.38.0 面板前端优化：组合管理 chip 停用/需修复状态词、触点清单登记与 ROWS/OPT 派生散点、禁用态复制按钮光标与 hover、banner 纳入断点与左缘对齐、fmtCtx 精度统一、apply 置灰 title 空格、验收者→验证者措辞、commit 死分支清理、parity 前提标注、空清单与坏行 300px 视觉镜头（2026-12-24）
 

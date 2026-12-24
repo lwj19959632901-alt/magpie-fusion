@@ -44,7 +44,6 @@ body{font:13px/1.45 var(--magpie-font,system-ui,sans-serif);color:var(--fg)}
 [hidden]{display:none!important}
 button,select,input{font:inherit;color:inherit}
 .wrap{padding:6px 10px 12px}
-code{font-family:var(--magpie-code,ui-monospace,monospace);font-size:11.5px;color:var(--fg)}
 
 /* ---- banners: loading / error / no-catalog / write-conflict only ---- */
 /* banner text left edge = cell text left edge: padding = cell padding − 2px
@@ -160,11 +159,9 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 
 /* ---- the remarks row: what the host's model list needs, under the column it is about ---- */
 .nt{display:block;padding:7px 10px 8px;font-size:12px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere;animation:rise 220ms ease-out}
-.nt+.nt{border-top:1px solid var(--rule)}
 .nt b{display:block;font-size:11.5px;font-weight:700;color:var(--fg)}
 .nt.must b{color:var(--accent)}
 .nt.arm b{color:var(--accent)}
-.nt code{font-size:11px;overflow-wrap:anywhere}
 .nt-acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
 .nt-btn{font:inherit;font-size:12px;line-height:1.2;min-height:24px;min-width:24px;padding:4px 10px;
   border:1px solid var(--rule);border-radius:12px;background:none;color:var(--fg);cursor:pointer}
@@ -187,7 +184,6 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 .help{margin:0;padding:7px 10px 8px;font-size:11.5px;line-height:1.6;color:var(--fg-2)}
 .help li{margin:0 0 3px}
 .help ul{margin:0;padding-left:16px}
-.help b{font-weight:600;color:var(--fg)}
 
 .fl>.box>.v{animation:follow 380ms ease-out}
 @keyframes follow{from{background:var(--accent-soft)}to{background:transparent}}

@@ -929,7 +929,7 @@ test("the dropped duplicate shows 需修复 with a shadow hint; a unique model m
   await settle();
   const st = cellOf(env, "swarm", "st");
   assert.equal(walk(st, (n) => n.classList && n.classList.contains("m"))[0].textContent, "需修复");
-  assert.match(st.textContent, /调用 id 由更早的第 1 个组合占位（那一行在线，调用 id 由它提供）；这一行会被引擎丢弃，请改模型组合或清空这一行。/);
+  assert.match(st.textContent, /调用 id 由更早的第 1 个组合占位（那一行在线，调用 id 由它提供）；这一行会被静默丢弃，请改模型组合或清空这一行。/);
 
   armCell(env, "swarm", "worker");
   choose(env, "glm/glm-5.3");
@@ -961,7 +961,7 @@ test("a disabled first duplicate still shadows an enabled duplicate: the second 
   await settle();
   const st = cellOf(env, "swarm", "st").textContent;
   assert.match(st, /需修复/);
-  assert.match(st, /调用 id 由更早的第 1 个组合占位（该行已停用，调用 id 当前未提供）；这一行会被引擎丢弃，请改模型组合或清空这一行。/);
+  assert.match(st, /调用 id 由更早的第 1 个组合占位（该行已停用，调用 id 当前未提供）；这一行会被静默丢弃，请改模型组合或清空这一行。/);
 });
 
 test("an edit that would displace another kept row is refused as 撞号 with a displacement remark", async () => {
@@ -977,7 +977,7 @@ test("an edit that would displace another kept row is refused as 撞号 with a d
   choose(three.env, WORKER);
   const stThree = cellOf(three.env, "swarm", "st").textContent;
   assert.match(stThree, /需修复/, "the displacing draft is not shown as online");
-  assert.match(stThree, /调用 id 撞号：保存后第 3 个组合会被引擎静默丢弃，请换一个模型组合。/);
+  assert.match(stThree, /调用 id 撞号：保存后第 3 个组合会被静默丢弃，请改模型组合或清空这一行。/);
   const apply = applyButtonOf(three.env, "swarm");
   assert.equal(apply.disabled, true);
   assert.match(apply.title, /撞号/);

@@ -5,6 +5,21 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.39.0) note.** Panel front-end optimization only: the
+> handshake-failure banner gains a sentence-final 。 and a next step
+> （请重新打开本页。), and the two copy-fallback status lines end with 。 as
+> well; the touch-point comment registers five more wording spots that name
+> option labels (the empty-lead and bad-options notes, paintHead's
+> bad-options title, the empty-state hint, the statusLine wordings at
+> mousedown and the two help-card li), located by grep rather than line
+> numbers; the clash remark and the status-cell hint share one wording
+> （会被静默丢弃，请改模型组合或清空这一行。） instead of mixing 会被引擎丢弃 /
+> 请换一个模型组合; four CSS rules that could never match (code, .nt+.nt,
+> .nt code, .help b) leave panel.html; the panel suites stay at 146 and the
+> visual suite at 61/61. No upstream code was copied, no new dependency was
+> added and no attribution changes; the reference rows below remain records
+> of the version at the time.
+>
 > **2026-12-24 (0.38.0) note.** Panel front-end optimization only: an unselected
 > combo chip carries a 停用 / 需修复 state word (text, title and aria-label; the
 > selected combo's state stays in its 状态 cell) and the word joins the strip
