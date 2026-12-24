@@ -51,6 +51,12 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 > `src/paths.mjs|state.mjs`（不复制引擎，避免双份漂移）。根 `package.json` 的
 > `files` 已把这些引擎文件列进包，所以从 GitHub / npm 安装后相对 import 仍然
 > 有效；`magpie plugin add <本地路径>` 则原地运行（Magpie 的 `spec` 记录该路径）。
+> 两份 `package.json`（根与本目录）的 `magpie` 块保持镜像：`name` / `icon` /
+> `summary` / `maxConcurrency` / `panels.titles` 与 `options` 默认值两份一致
+> （仅 `panels.file` 因包布局不同——根为 `gateway/plugin/panel.html`、插件包为
+> `panel.html`——与 `files`/`exports` 等打包字段例外），
+> `test/gateway-plugin-skeleton.test.mjs` 逐项钉死；新增 `magpie` 键先去那里加
+> 对照断言。
 
 ## 配置（options）
 
@@ -102,6 +108,8 @@ provider 分组；裸组名/裸模型 id 不在下拉项里——可手改 `opti
 | workflow | `lead` 槽 | `worker` 槽 | 额外模型 | `workflowOptions`（默认 / 钳制范围） |
 | --- | --- | --- | --- | --- |
 | `swarm` | Coordinator：只读规划/拆片/仲裁 | 默认命名工人模型 | `verifierModel` 可空（默认 Worker 路由，shell-only） | `maxWorkers` 3 / 1–4；`verifierMode` `auto\|off` / `auto`；`verifierModel` `""`；`maxWorkerSteps` 60 / 1–150；`maxReverify` 2 / 0–5；`maxReworkRounds` 3 / 0–10；`maxCoordinatorSteps` 64 / 1–200；`workerMaxTokens` / `verifierMaxTokens` 空 / 256–65536（按角色目录窗口，缺省 8192） |
+
+verifierMode / maxWorkerSteps / maxReverify / maxReworkRounds / maxCoordinatorSteps / workerMaxTokens / verifierMaxTokens 这 7 个键面板没有控件，需在 Magpie 原生选项 JSON（设置页的原始 JSON textarea）里手改 workflowOptions；面板点「应用」会原样保留这些已知键。
 
 校验与兼容规则：
 
@@ -258,7 +266,9 @@ id 的请求得到「模式还没有配置」400，文案指向断代。面板�
 **magpie 原生设置入口的显示**：magpie 插件设置的选项编辑器是**原始
 JSON textarea**，`pairs` 数组会原文整段显示在里面。要改模式请用 Swarm
 面板（下拉选择、保存校验），不要在这里手编——手编的坏行虽然
-不会 400，但会在面板上挂着行内错误直到修正。
+不会 400，但会在面板上挂着行内错误直到修正。例外：上面 7 个面板无控件的
+workflowOptions 已知键可以在这里手编——已知键会被校验/钳制，坏值忽略
+并记日志，未知键忽略。
 
 ### Lead 路由与保险丝（内置常量）
 
@@ -625,7 +635,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.44.0）
+## 测试（0.45.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -633,6 +643,42 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-25 0.45.0 健壮性与口径收尾（引擎构造失败关自建 store、覆盖模型 output 预算
+活读目录、includeStaleOpen 修剪 opt-in、退役排空/强制关闭日志、注册条目接线与
+provider.models() 原地刷新钉点、400 重试头与词表守卫补强、清单 summary 镜像）本轮
+新增/扩展测试：
+
+- 引擎层 `test/gateway-store.test.mjs`（+2 条）：`pruneOldTasks` 的
+  `includeStaleOpen` opt-in——默认路径只清旧终态、旧 PLANNING 存活；
+  `includeStaleOpen: true` 清掉旧 PLANNING（含 `gateway_events` 子行与 session
+  映射、`loadState` 为 null），STOPPING / PAUSED / 保留期内的新开放任务全部存活；
+  与 `includePaused` 组合清 3 个（终态 + PAUSED + 开放），非 PAUSED 等待相位仍不
+  资格。
+- 插件层 `test/io-lifecycle.test.mjs`（+4 条）：引擎构造失败关自建 store
+  （swarmFactory 抛错后 dbFile 无 force 可删除；注入 `options.store` 时
+  `store.close` 计数为 0）；退役排空日志（开着响应体翻转 live.pairs 触发退役，
+  退役行恰好 1 条且含组合 id，排空后 dispose 无强制关闭行）；`disposeDrainMs: 30`
+  + 永不就绪响应体，超时强制关闭行恰好 1 条（30ms / 1 个引擎字样）。
+- 插件层 `test/workflow.test.mjs`（+1 条）：`createEngine` 入参钉点——
+  `resolveOutputLimit` 为函数、读到目录值 4000、未知 id 得 null；`writeModelsFile`
+  改写目录后同一 resolver 得 64000 且引擎未重建（captured 恒 1）。
+- 插件层 `test/models.test.mjs`（+3 条）：注册条目接线——目录快照里 Lead 的
+  context/output/maxContext/input 逐项进入注册条目的 limit/maxContext/modalities；
+  无快照回落 {200000, 8192}、无 maxContext 键、modalities.input 为 [text]；
+  `provider.models()` 原地刷新——返回值与传入对象同一引用、幽灵 id 被 delete、
+  启用组合翻转后 Object.keys 恰为新组合。
+- 插件层 `test/mode-contract.test.mjs`（条数不变）：prompt-error 与非 prompt 两个
+  400 用例补 `x-should-retry: "false"` 与无 `retry-after` 头部断言；词表守卫
+  variants 新增 5 类实际 body——setup 固定文案、loadPrompts 失败的 basename 文案、
+  body 不可读 / 非 JSON / 非对象（后三类各覆盖 anthropic/openai/responses 三方言、
+  抓取时断言 status 400）；抽取 makeSetupFailPlugin 共享夹具，MISSING_PROMPTS_DIR
+  提升模块级。
+- 引擎层 `test/gateway-plugin-skeleton.test.mjs`（条数不变）：清单用例补 summary
+  镜像断言——两份 package.json 的 magpie.summary deepEqual、en/zh 非空字符串、
+  root 侧 magpie.name 钉「Swarm」；镜像规则成文进注释。
+
+root 395 → 397 / plugin 278 → 286 / 无面板视觉改动。
 
 2026-12-24 0.44.0 插件可观测性补盲与文档口径收尾（快照命中下 Lead 裸名/路由组引用查无
 条目打一行日志、路由组成员盲点警告、裸模型 id 枚举、面板侧裸名可达路径）本轮新增/扩展

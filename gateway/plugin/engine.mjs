@@ -398,75 +398,96 @@ export function createSwarmEngine(options = {}) {
       // task and session persistence remains active in the same database.
       telemetry: options.telemetry === true,
     });
-  const prompts = options.prompts ?? loadPrompts();
-  const callLlm =
-    options.callLlm ?? createMagpieCallLlm({ callMessages: options.callMessages, fetchImpl: options.fetchImpl });
-  const log = typeof options.log === "function" ? options.log : () => {};
+  // A throw anywhere in the construction below (bad prompts, a failing
+  // swarmFactory) must not leak a SELF-BUILT store's SQLite handle: callers
+  // only ever close engines they received, so the engine closes the store it
+  // opened here and rethrows unchanged. An injected options.store belongs to
+  // the caller and stays open.
+  let log;
+  let receiptFileFor;
+  let coordinator;
+  try {
+    const prompts = options.prompts ?? loadPrompts();
+    const callLlm =
+      options.callLlm ?? createMagpieCallLlm({ callMessages: options.callMessages, fetchImpl: options.fetchImpl });
+    log = typeof options.log === "function" ? options.log : () => {};
 
-  // Per-role output budgets from the model catalog (or an injected resolver):
-  // the coordinator receives the resolved numbers through config and the
-  // resolver itself so a per-worker workerModel override can use its own
-  // model's window.
-  const catalog = options.catalog ?? null;
-  const resolveOutputLimitForRoute =
-    typeof options.resolveOutputLimit === "function"
-      ? (modelId) => {
-          try {
-            const numeric = Number(options.resolveOutputLimit(modelId));
-            return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : null;
-          } catch {
-            return null;
+    // Per-role output budgets from the model catalog (or an injected resolver):
+    // the coordinator receives the resolved numbers through config and the
+    // resolver itself so a per-worker workerModel override can use its own
+    // model's window.
+    const catalog = options.catalog ?? null;
+    const resolveOutputLimitForRoute =
+      typeof options.resolveOutputLimit === "function"
+        ? (modelId) => {
+            try {
+              const numeric = Number(options.resolveOutputLimit(modelId));
+              return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : null;
+            } catch {
+              return null;
+            }
           }
-        }
-      : (modelId) => resolveModelOutputLimit(modelId, { catalog });
-  const workerRoleLimit = resolveOutputLimitForRoute(workerRoute.modelId);
-  const verifierRoleLimit = resolveOutputLimitForRoute(verifierRoute.modelId);
-  const baseConfig = options.config && typeof options.config === "object" ? options.config : {};
-  const coordinatorConfig = {
-    ...baseConfig,
-    ...(baseConfig.workerMaxTokens === undefined && workerRoleLimit !== null ? { workerMaxTokens: workerRoleLimit } : {}),
-    ...(baseConfig.verifierMaxTokens === undefined && verifierRoleLimit !== null
-      ? { verifierMaxTokens: verifierRoleLimit }
-      : {}),
-  };
+        : (modelId) => resolveModelOutputLimit(modelId, { catalog });
+    const workerRoleLimit = resolveOutputLimitForRoute(workerRoute.modelId);
+    const verifierRoleLimit = resolveOutputLimitForRoute(verifierRoute.modelId);
+    const baseConfig = options.config && typeof options.config === "object" ? options.config : {};
+    const coordinatorConfig = {
+      ...baseConfig,
+      ...(baseConfig.workerMaxTokens === undefined && workerRoleLimit !== null
+        ? { workerMaxTokens: workerRoleLimit }
+        : {}),
+      ...(baseConfig.verifierMaxTokens === undefined && verifierRoleLimit !== null
+        ? { verifierMaxTokens: verifierRoleLimit }
+        : {}),
+    };
 
-  /**
-   * Where this engine's latest-run receipt lands: `.generated/receipt-<mode>.js`
-   * beside the panel by default; optional overrides for tests/deployments
-   * (options.receiptFile string or function(mode), options.receiptsDir).
-   * options.receipts === false turns the snapshot off entirely.
-   */
-  const receiptFileFor = (mode) => {
-    if (typeof options.receiptFile === "function") {
-      const resolved = options.receiptFile(mode);
-      if (typeof resolved === "string" && resolved) return resolved;
-    } else if (typeof options.receiptFile === "string" && options.receiptFile) {
-      return options.receiptFile;
-    }
-    if (typeof options.receiptsDir === "string" && options.receiptsDir) {
-      return path.join(path.resolve(options.receiptsDir), receiptFilename(mode));
-    }
-    return defaultReceiptFile(mode);
-  };
+    /**
+     * Where this engine's latest-run receipt lands: `.generated/receipt-<mode>.js`
+     * beside the panel by default; optional overrides for tests/deployments
+     * (options.receiptFile string or function(mode), options.receiptsDir).
+     * options.receipts === false turns the snapshot off entirely.
+     */
+    receiptFileFor = (mode) => {
+      if (typeof options.receiptFile === "function") {
+        const resolved = options.receiptFile(mode);
+        if (typeof resolved === "string" && resolved) return resolved;
+      } else if (typeof options.receiptFile === "string" && options.receiptFile) {
+        return options.receiptFile;
+      }
+      if (typeof options.receiptsDir === "string" && options.receiptsDir) {
+        return path.join(path.resolve(options.receiptsDir), receiptFilename(mode));
+      }
+      return defaultReceiptFile(mode);
+    };
 
-  // Swarm-only since 0.26.0. options.swarmFactory stays as the internal test seam.
-  const makeCoordinator = options.swarmFactory ?? createSwarmCoordinator;
-  const coordinator = makeCoordinator({
-    store,
-    leadRoute,
-    leadRoutes,
-    leadTimeoutMs,
-    workerRoute,
-    verifierRoute,
-    resolveRoute: (modelId, role = "worker") => resolveMagpieRoute(modelId, { role }),
-    prompts,
-    callLlm,
-    streamWriter: createStreamWriter,
-    config: coordinatorConfig,
-    outputLimitForRoute: resolveOutputLimitForRoute,
-    workflowOptions,
-    log,
-  });
+    // Swarm-only since 0.26.0. options.swarmFactory stays as the internal test seam.
+    const makeCoordinator = options.swarmFactory ?? createSwarmCoordinator;
+    coordinator = makeCoordinator({
+      store,
+      leadRoute,
+      leadRoutes,
+      leadTimeoutMs,
+      workerRoute,
+      verifierRoute,
+      resolveRoute: (modelId, role = "worker") => resolveMagpieRoute(modelId, { role }),
+      prompts,
+      callLlm,
+      streamWriter: createStreamWriter,
+      config: coordinatorConfig,
+      outputLimitForRoute: resolveOutputLimitForRoute,
+      workflowOptions,
+      log,
+    });
+  } catch (err) {
+    if (!options.store) {
+      try {
+        store.close();
+      } catch {
+        // Best effort only: the construction error is the one worth surfacing.
+      }
+    }
+    throw err;
+  }
 
   function jsonResponse(sse, extraHeaders = {}) {
     const status = Number.isInteger(sse.sink.status) ? sse.sink.status : 200;

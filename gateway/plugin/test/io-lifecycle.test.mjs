@@ -129,6 +129,54 @@ test("engine.close(): healthy coordinator reaches store.close()", () => {
   assert.equal(store.closed, 1);
 });
 
+// ---- engine construction failure -------------------------------------------
+
+test("engine construction failure closes a self-built store so the db file stays deletable", (t) => {
+  const dir = tempDir(t);
+  const dbFile = path.join(dir, "construction-failure.db");
+  assert.throws(
+    () =>
+      createSwarmEngine({
+        leadModel: LEAD,
+        workerModel: WORKER,
+        dbFile,
+        callLlm: async () => ({ content: [] }),
+        swarmFactory() {
+          throw new Error("swarmFactory boom");
+        },
+      }),
+    /swarmFactory boom/,
+  );
+  // A leaked SQLite handle keeps the db file locked (Windows): the delete must
+  // succeed right here, without force — the tempDir force:true cleanup would
+  // otherwise mask the leak.
+  fs.rmSync(dbFile);
+  assert.equal(fs.existsSync(dbFile), false, "store handle was released on construction failure");
+});
+
+test("engine construction failure leaves an injected options.store open (the caller owns it)", () => {
+  const store = {
+    closed: 0,
+    close() {
+      this.closed += 1;
+    },
+  };
+  assert.throws(
+    () =>
+      createSwarmEngine({
+        leadModel: LEAD,
+        workerModel: WORKER,
+        store,
+        callLlm: async () => ({ content: [] }),
+        swarmFactory() {
+          throw new Error("swarmFactory boom");
+        },
+      }),
+    /swarmFactory boom/,
+  );
+  assert.equal(store.closed, 0, "an injected store is never closed by a failed construction");
+});
+
 // ---- plugin.dispose() engine cleanup --------------------------------------
 
 test("dispose: closes retired engines still draining even after a newer generation replaced the cache entry", async (t) => {
@@ -174,6 +222,92 @@ test("dispose: closes retired engines still draining even after a newer generati
   await plugin.dispose();
   assert.equal(closes.get(1), 1);
   assert.equal(closes.get(2), 1);
+});
+
+test("retire: an engine retired with in-flight requests logs one drain line naming the id and count", async (t) => {
+  const logs = [];
+  const streams = [];
+  const { plugin, live } = await makePlugin(t, {
+    input: {
+      magpie: {
+        log(line) {
+          logs.push(line);
+        },
+      },
+    },
+    createEngine() {
+      return {
+        async respond() {
+          const encoder = new TextEncoder();
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                streams.push(() => {
+                  controller.enqueue(encoder.encode("ok"));
+                  controller.close();
+                });
+              },
+            }),
+            { status: 200, headers: { "content-type": "text/plain" } },
+          );
+        },
+        close() {},
+      };
+    },
+  });
+  const fetchImpl = await installedFetch(plugin);
+  const active = await ask(fetchImpl, COMBO);
+  assert.equal(active.status, 200);
+
+  // The options flip retires gen 1 while its response body is still open.
+  live.pairs = pairsDoc("p/new-lead", "p/new-worker");
+  const next = await ask(fetchImpl, "new-lead+new-worker");
+  assert.equal(next.status, 200);
+  const drainLines = logs.filter((line) => /已退役，等待 1 个在途请求排空后关闭/.test(line));
+  assert.equal(drainLines.length, 1, "exactly one drain line per retirement (re-requests while draining do not repeat it)");
+  assert.ok(drainLines[0].includes(COMBO), "the line names the retired engine id");
+
+  streams[0]();
+  assert.equal(await active.text(), "ok");
+  streams[1]();
+  assert.equal(await next.text(), "ok");
+  // Everything drained before dispose: no forced-close line.
+  await plugin.dispose();
+  assert.equal(logs.filter((line) => /强制关闭/.test(line)).length, 0);
+});
+
+test("dispose: a bounded drain that expires with in-flight requests logs the forced close", async (t) => {
+  const logs = [];
+  const { plugin } = await makePlugin(t, {
+    input: {
+      disposeDrainMs: 30,
+      magpie: {
+        log(line) {
+          logs.push(line);
+        },
+      },
+    },
+    createEngine() {
+      return {
+        async respond() {
+          // Never enqueues: the body stays open, so the lease never releases.
+          return new Response(new ReadableStream({ start() {} }), {
+            status: 200,
+            headers: { "content-type": "text/plain" },
+          });
+        },
+        abortActive() {},
+        close() {},
+      };
+    },
+  });
+  const fetchImpl = await installedFetch(plugin);
+  const active = await ask(fetchImpl, COMBO);
+  assert.equal(active.status, 200);
+  await plugin.dispose();
+  const lines = logs.filter((line) => /排空等待 30ms 超时，强制关闭 1 个引擎/.test(line));
+  assert.equal(lines.length, 1, "the expired bounded drain logs the forced close once");
+  await active.body.cancel();
 });
 
 test("dispose: cancels the catalog refresher's pending timer", async (t) => {

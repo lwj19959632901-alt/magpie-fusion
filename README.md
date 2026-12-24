@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.44.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.45.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -53,7 +53,7 @@
 1. **安装（只需一次）**：`magpie plugin add github:lwj19959632901-alt/magpie-swarm`
 2. **登录一次**：`magpie plugin login swarm`；或在 Magpie UI 里点 Swarm → 使用「本机 Swarm（无需密钥）」。
 3. **重启 Magpie 一次**（仅首次安装需要）。
-4. **配置 Swarm**：打开 Magpie 里的 Swarm 面板（供应商编辑页）。只有一列 Swarm：选好 Coordinator（Lead 槽）与 Worker 模型（两者可以选同一个，显示 〃 表示跟随），按需调 `maxWorkers` 等选项，然后点列头的「应用」。**只有已配置且已启用的模式才会注册到模型列表。**
+4. **配置 Swarm**：打开 Magpie 里的 Swarm 面板（供应商编辑页）。只有一列 Swarm：选好 Coordinator（Lead 槽）与 Worker 模型（两者可以选同一个，显示 〃 表示跟随），按需调 `maxWorkers` 等选项，然后点列头的「应用」。**只有已配置且已启用的模式才会注册到模型列表。**verifierMode、maxWorkerSteps、maxReverify、maxReworkRounds、maxCoordinatorSteps、workerMaxTokens、verifierMaxTokens 面板无控件，要在 Magpie 原生选项 JSON 里手改，面板「应用」会原样保留。
 5. **开始调用**：在客户端（接 Magpie）的模型选择器里选 `swarm/<模型组合>`（调用 id 由面板里选好的 Coordinator/Worker 模型短名自动拼出，如 `swarm/kimi-k3+flash`，显示名 `Swarm · kimi-k3+flash`），然后像平时一样发消息；或者直接调 Magpie 的接口，`model` 字段填这个调用 id：
    - Anthropic Messages：`POST http://127.0.0.1:3425/v1/messages`
    - OpenAI Chat 兼容：`POST http://127.0.0.1:3425/v1/chat/completions`
@@ -394,6 +394,56 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.45.0 健壮性与口径收尾：引擎构造失败关闭自建 SQLite store 堵漏、覆盖模型 output 预算活读目录、开放相位残留任务修剪显式 opt-in、退役排空与强制关闭各一行 debug 日志、7 个无面板 workflowOptions 键手编口径登记、两份清单 summary 镜像成文（2026-12-25）
+
+- **引擎构造失败关闭自建 store**：`gateway/plugin/engine.mjs` 把 store 创建后的整段
+  构造（loadPrompts / createMagpieCallLlm → 输出预算解析 → coordinator 装配）包进
+  try/catch——构造抛错时仅当 store 是自建（未注入 `options.store`）先 `store.close()`
+  再原样重抛，堵住此前构造失败每请求 +1 的 SQLite 句柄泄漏（db 文件被占、删不掉）；
+  注入的 store 属调用方所有，保持不关。
+- **覆盖模型的 output 预算活读目录**：`ensureEngine` 不再向引擎透传构造时的目录
+  快照，改传 `resolveOutputLimit` 活读回调（每次调用经 stat 门快照读，仅一次
+  statSync）——per-worker `workerModel` 覆盖模型的 output 预算随目录改写即生效、
+  不等引擎重建；组合自身的 worker/verifier 预算仍经 config + `engineCacheKey` 冻结
+  进引擎（目录变化照旧重建）。
+- **开放相位残留任务纳入修剪资格（显式 opt-in）**：`pruneOldTasks` 新增
+  `includeStaleOpen: true` 开关，资格集在终态之外可选加入开放相位（READY /
+  PLANNING / DIRECT / WORKER_RUNNING / REVIEWING / REWORK），方便长时间运行的宿主
+  清掉崩溃/遗弃留下的半途任务；等待相位（PAUSED 之外的 STOPPING、NEEDS_DECISION、
+  `WAITING_*` 等）仍不资格；prune-on-open 与 `maybePruneOldTasks` 两条自动路径
+  不传该参，默认行为零变化。
+- **退役排空与强制关闭可观测**：引擎退役时仍有在途请求记一行 debug「engine <id>
+  已退役，等待 N 个在途请求排空后关闭」（只在退役跃迁记一次，排空期间的重复请求
+  不刷行）；`dispose` 有界等待超时仍有在途时记「dispose: 排空等待 <drainMs>ms
+  超时，强制关闭 N 个引擎」（N 为仍 active 的引擎数）。
+- **7 个无面板 workflowOptions 键手编口径登记**：`verifierMode`、`maxWorkerSteps`、
+  `maxReverify`、`maxReworkRounds`、`maxCoordinatorSteps`、`workerMaxTokens`、
+  `verifierMaxTokens` 面板没有控件，须在 Magpie 原生选项 JSON 里手改，面板点
+  「应用」会原样保留这些已知键（已知键被校验/钳制，坏值忽略并记日志，未知键
+  忽略）——四处正文登记：插件 README 配置表后新增说明、「不要在这里手编」警告
+  开例外，README.md / README.en.md 步骤 4 各补一句。
+- **两份清单 summary 镜像成文**：`gateway/plugin/package.json` 的 magpie 块补上与
+  root 相同的 `summary`（en/zh）；skeleton 测试钉两份 summary 一致（en/zh 非空）
+  并补 root 侧 `magpie.name`「Swarm」钉点；镜像规则（name / icon / summary /
+  maxConcurrency / panels.titles / options 默认值两份一致，仅 panels.file 因包
+  布局不同与 files/exports 等打包字段例外）写进测试注释与插件 README「代码布局
+  依赖」节。
+- **不成文规则写成注释（行为零变化）**：`gateway/plugin/index.mjs` 三处——
+  `readOptionArray` 扩展规则（新增第二个选项键须同步 `readOptionsSignature`、
+  两份清单 `magpie.options` 默认值、（影响引擎行为时）`pairs.mjs`
+  `engineCacheKey`）、`readOptionsSignature` 定义处一行（漏加的键永不触发
+  重载）、`config()` 的 `...was` 覆盖顺序（name/npm/api/website 让位宿主携带
+  值，`models` 是唯一例外、必须等于启用组合）。
+- **测试**：root 395 → 397（+2：`includeStaleOpen` 开放相位资格与
+  `includePaused` 组合）；plugin 278 → 286（+8：构造失败关自建 store / 注入
+  store 不关、退役排空日志、dispose 强制关闭日志、覆盖模型预算活读、注册条目
+  limit/maxContext/modalities 接线 ×2、`provider.models()` 原地刷新）；
+  `mode-contract.test.mjs` 条数不变——两个 400 用例补 `x-should-retry: "false"`
+  与无 `retry-after` 头部断言，词表守卫新增 5 类实际 body（setup 固定文案、
+  prompt basename 文案、body 不可读 / 非 JSON / 非对象，后三类覆盖三方言）；
+  skeleton 清单用例补 summary 镜像断言、不增条数。无面板视觉改动。详见
+  `gateway/plugin/README.md`「测试（0.45.0）」。
 
 ### 0.44.0 插件可观测性补盲与文档口径收尾：快照命中下 Lead 裸名/路由组引用查无条目打一行日志、自环段补路由组成员盲点警告、配置节补「裸模型 id」枚举、面板侧裸名可达路径言明、非 ASCII 组名 slug 残骸匹配钉测试（2026-12-24）
 

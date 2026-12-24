@@ -76,6 +76,15 @@ const WAITING_PHASES = new Set([
   "NEEDS_DECISION",
 ]);
 
+/**
+ * Stale-open prune eligibility (the pruneOldTasks includeStaleOpen opt-in):
+ * neither terminal nor waiting — the phases a crashed or abandoned host leaves
+ * behind mid-turn (READY / PLANNING / DIRECT / WORKER_RUNNING / REVIEWING /
+ * REWORK). Waiting phases stay out: a task parked on a user, a budget or an
+ * approval is deliberate, not stale.
+ */
+const STALE_OPEN_PHASES = PHASES.filter((phase) => !TERMINAL_PHASES.has(phase) && !WAITING_PHASES.has(phase));
+
 function waiting(state, phase) {
   return { ...state, resumePhase: WAITING_PHASES.has(state.phase) ? state.resumePhase : state.phase, phase };
 }
@@ -1071,7 +1080,12 @@ export function createGatewayStore(options = {}) {
    *     unless the caller explicitly passes `includePaused: true`, which adds
    *     PAUSED to the eligible set (the opt-in default keeps paused tasks,
    *     and every other waiting phase — STOPPING, NEEDS_DECISION, WAITING_* —
-   *     is never eligible);
+   *     is never eligible), or `includeStaleOpen: true`, which adds the
+   *     STALE_OPEN_PHASES (open but not waiting: READY / PLANNING / DIRECT /
+   *     WORKER_RUNNING / REVIEWING / REWORK) so a long-running host can clean
+   *     up tasks a crash or abandonment left mid-turn. The automatic sweep
+   *     paths (prune-on-open, maybePruneOldTasks) pass neither flag, so the
+   *     default eligible set is unchanged;
    *   * and only when its `updated_at` is strictly older than the cutoff
    *     (julianday comparison, so it does not depend on the timestamp format
    *     as long as it is a comparable ISO string);
@@ -1082,7 +1096,7 @@ export function createGatewayStore(options = {}) {
    * The session row is dropped only when it still points at a deleted task and
    * no surviving task uses that session key.
    *
-   * @param {{olderThanDays?: number, includePaused?: boolean, now?: () => string}} [options]
+   * @param {{olderThanDays?: number, includePaused?: boolean, includeStaleOpen?: boolean, now?: () => string}} [options]
    * @returns {{enabled: boolean, cutoff: string|null, tasks: number, rows: object}}
    */
   function pruneOldTasks(options = {}) {
@@ -1093,7 +1107,14 @@ export function createGatewayStore(options = {}) {
     if (!Number.isFinite(base)) return { enabled: false, cutoff: null, tasks: 0, rows: {} };
     const cutoff = new Date(base - days * 24 * 60 * 60 * 1000).toISOString();
     const includePaused = options.includePaused === true;
-    const phases = includePaused ? [...TERMINAL_PHASES, "PAUSED"] : [...TERMINAL_PHASES];
+    // includeStaleOpen is a caller opt-in (the automatic sweep paths never pass
+    // it): stale open-phase tasks join the eligible set on the same cutoff.
+    const includeStaleOpen = options.includeStaleOpen === true;
+    const phases = [
+      ...TERMINAL_PHASES,
+      ...(includePaused ? ["PAUSED"] : []),
+      ...(includeStaleOpen ? STALE_OPEN_PHASES : []),
+    ];
     let prunedTaskIds = [];
 
     const result = withTransaction(db, () => {

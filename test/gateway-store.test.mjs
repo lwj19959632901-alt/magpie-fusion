@@ -1,7 +1,7 @@
 // B3 store hardening: the appliedEventIds sliding window, the seq/state_json
 // validated loadState cache, the gateway_tasks(updated_at DESC) index, terminal
-// phases rejecting task/cancelled, the includePaused prune opt-in, and the
-// additive gateway_worker_calls.error column.
+// phases rejecting task/cancelled, the includePaused and includeStaleOpen prune
+// opt-ins, and the additive gateway_worker_calls.error column.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -560,6 +560,65 @@ test("store: includePaused prune keeps a session still used by a surviving task"
     assert.equal(store.getTask("live-shared").phase, "DIRECT");
     const sessionRow = store.db.prepare("SELECT task_id FROM gateway_sessions WHERE session_key = 'shared-paused'").get();
     assert.ok(sessionRow, "a session key still referenced by a surviving task keeps its row");
+  } finally {
+    store.close();
+  }
+});
+
+// ---- 5b. pruneOldTasks includeStaleOpen opt-in ------------------------------
+
+test("store: pruneOldTasks includeStaleOpen:true prunes stale open-phase tasks; waiting phases stay parked", () => {
+  const store = memStore();
+  try {
+    seedPausedFixture(store);
+    // A recent open-phase task: inside the retention window it must survive
+    // even the opt-in (the fixture backdates every task it seeds).
+    store.createTask({ taskId: "recent-open", sessionKey: "sess-recent-open" });
+    store.append("recent-open", "intent/chosen", { intent: "DELEGATE" });
+    assert.equal(store.getTask("recent-open").phase, "PLANNING");
+
+    // The default path (what the automatic sweeps call) never touches open
+    // phases: only the old terminal task goes.
+    const defaults = store.pruneOldTasks({ olderThanDays: 30, now: () => iso(BASE_MS) });
+    assert.equal(defaults.tasks, 1);
+    assert.equal(store.getTask("old-planning").phase, "PLANNING");
+
+    const result = store.pruneOldTasks({ olderThanDays: 30, includeStaleOpen: true, now: () => iso(BASE_MS) });
+    assert.equal(result.enabled, true);
+    assert.equal(result.tasks, 1, "only the stale open task is pruned");
+    assert.equal(store.getTask("old-planning"), null);
+    assert.equal(store.loadState("old-planning"), null);
+    assert.equal(store.taskForSession("sess-old-planning"), null);
+    assert.equal(countTaskRows(store, "gateway_events", "old-planning"), 0);
+
+    // Waiting phases are parked deliberately, and the recent open task is
+    // inside the retention window: all survive the opt-in.
+    assert.equal(store.getTask("old-stopping").phase, "STOPPING");
+    assert.equal(store.getTask("old-paused").phase, "PAUSED");
+    assert.equal(store.getTask("recent-paused").phase, "PAUSED");
+    assert.equal(store.getTask("recent-open").phase, "PLANNING");
+    assert.equal(store.taskForSession("sess-recent-open"), "recent-open");
+  } finally {
+    store.close();
+  }
+});
+
+test("store: includeStaleOpen combines with includePaused; non-PAUSED waiting phases stay ineligible", () => {
+  const store = memStore();
+  try {
+    seedPausedFixture(store);
+    const result = store.pruneOldTasks({
+      olderThanDays: 30,
+      includePaused: true,
+      includeStaleOpen: true,
+      now: () => iso(BASE_MS),
+    });
+    assert.equal(result.tasks, 3, "old terminal + old PAUSED + old open");
+    assert.equal(store.getTask("old-completed"), null);
+    assert.equal(store.getTask("old-paused"), null);
+    assert.equal(store.getTask("old-planning"), null);
+    assert.equal(store.getTask("old-stopping").phase, "STOPPING", "STOPPING is waiting, never stale-open");
+    assert.equal(store.getTask("recent-paused").phase, "PAUSED");
   } finally {
     store.close();
   }

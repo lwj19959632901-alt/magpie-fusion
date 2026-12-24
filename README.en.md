@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.44.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.45.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -59,7 +59,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 1. **Install (once)**: `magpie plugin add github:lwj19959632901-alt/magpie-swarm`
 2. **Sign in once**: `magpie plugin login swarm`, or in the Magpie UI open Swarm → "Local Swarm (no key needed)".
 3. **Restart Magpie once** (first install only).
-4. **Configure Swarm**: open the Swarm panel in Magpie (the provider editor). There is a single Swarm column: pick a Coordinator (Lead slot) and a Worker model (they may be the same; shown as 〃 = follow), tune `maxWorkers` and the other options as needed, then click "Apply" in the column header. **Only configured and enabled modes register in the model list.**
+4. **Configure Swarm**: open the Swarm panel in Magpie (the provider editor). There is a single Swarm column: pick a Coordinator (Lead slot) and a Worker model (they may be the same; shown as 〃 = follow), tune `maxWorkers` and the other options as needed, then click "Apply" in the column header. **Only configured and enabled modes register in the model list.** verifierMode, maxWorkerSteps, maxReverify, maxReworkRounds, maxCoordinatorSteps, workerMaxTokens and verifierMaxTokens have no panel control; edit them in Magpie's native options JSON — the panel's Apply preserves these known keys verbatim.
 5. **Call it**: pick `swarm/<model combo>` in your client's model selector (the call id derives from the Coordinator/Worker short names, e.g. `swarm/kimi-k3+flash`, display name `Swarm · kimi-k3+flash`) and chat as usual — or call the Magpie API directly with `model` set to that call id:
    - Anthropic Messages: `POST http://127.0.0.1:3425/v1/messages`
    - OpenAI Chat compatible: `POST http://127.0.0.1:3425/v1/chat/completions`
@@ -435,6 +435,68 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.45.0 Robustness and contract catch-up: a failed engine construction closes the self-built SQLite store, override-model output budgets read the catalog live, stale open-phase tasks become prune-eligible behind an explicit opt-in, retirement drain and forced close each log one debug line, the seven panel-less workflowOptions keys are documented as hand-edited, and the two manifests' summary is mirrored with the rule written down (2026-12-25)
+
+- **Failed construction closes a self-built store**: `gateway/plugin/engine.mjs` wraps the
+  whole post-store construction (loadPrompts / createMagpieCallLlm → output-budget
+  resolution → coordinator assembly) in try/catch — on a throw, only a self-built store
+  (no injected `options.store`) is closed before the error is rethrown unchanged, plugging
+  the per-request +1 SQLite handle leak that kept the db file undeletable; an injected
+  store belongs to the caller and stays open.
+- **Override-model output budgets read the catalog live**: `ensureEngine` no longer passes
+  the construction-time catalog snapshot into the engine; it passes a `resolveOutputLimit`
+  callback that re-reads the stat-gated snapshot per call (one statSync each) — a
+  per-worker `workerModel` override's output budget follows a catalog rewrite without
+  waiting for an engine rebuild, while the pair's own worker/verifier budgets still enter
+  frozen through config + `engineCacheKey` (a catalog change rebuilds the engine as
+  before).
+- **Stale open-phase tasks become prune-eligible (explicit opt-in)**: `pruneOldTasks`
+  gains `includeStaleOpen: true`, which adds the open phases (READY / PLANNING / DIRECT /
+  WORKER_RUNNING / REVIEWING / REWORK) to the eligible set so a long-running host can
+  clean up tasks a crash or abandonment left mid-turn; waiting phases (besides PAUSED,
+  also STOPPING, NEEDS_DECISION, `WAITING_*`) stay ineligible, and the automatic sweep
+  paths (prune-on-open, `maybePruneOldTasks`) pass neither flag — the default behavior is
+  unchanged.
+- **Retirement drain and forced close are observable**: retiring an engine while requests
+  are still in flight logs one debug line 「engine <id> 已退役，等待 N 个在途请求排空后关闭」
+  (only on the retirement transition — repeats while it drains do not re-log); a bounded
+  drain that expires inside `dispose` with requests still active logs 「dispose: 排空等待
+  <drainMs>ms 超时，强制关闭 N 个引擎」 (N = the number of still-active engines).
+- **The seven panel-less workflowOptions keys documented as hand-edited**: `verifierMode`,
+  `maxWorkerSteps`, `maxReverify`, `maxReworkRounds`, `maxCoordinatorSteps`,
+  `workerMaxTokens` and `verifierMaxTokens` have no panel control — edit them in Magpie's
+  native options JSON, and the panel's Apply preserves these known keys verbatim (known
+  keys are validated/clamped, bad values are ignored with a log line, unknown keys are
+  ignored); registered in four places: a note after the config table in
+  `gateway/plugin/README.md`, an exception appended to the "do not hand-edit" warning,
+  and one sentence at the end of step 4 in README.md and README.en.md.
+- **Manifest summary mirrored with the rule written down**: the magpie block of
+  `gateway/plugin/package.json` now carries the same `summary` (en/zh) as the root; the
+  skeleton test pins both summaries equal (deepEqual, en/zh non-empty) and adds the
+  root-side `magpie.name` "Swarm" pin; the mirror rule (name / icon / summary /
+  maxConcurrency / panels.titles / options defaults identical across both files, with
+  only panels.file — the package layouts differ — and packaging fields such as
+  files/exports excepted) is written into the test comment and the plugin README's
+  code-layout note.
+- **Unwritten rules written into comments (no behavior change)**: three spots in
+  `gateway/plugin/index.mjs` — the `readOptionArray` extension rule (a second option key
+  must sync `readOptionsSignature`, both manifests' `magpie.options` defaults, and
+  `pairs.mjs` `engineCacheKey` when it changes engine behavior), a one-liner at
+  `readOptionsSignature` (a key left out never triggers a reload), and the `...was`
+  override order in `config()` (name/npm/api/website yield to host-carried values;
+  `models` is the one exception and must equal the enabled combos).
+- **Tests**: root 395 → 397 (+2: `includeStaleOpen` open-phase eligibility and its
+  combination with `includePaused`); plugin 278 → 286 (+8: construction failure closes a
+  self-built store / leaves an injected one open, the retirement-drain log, the dispose
+  forced-close log, the live override-model budget, the registered declaration's
+  limit/maxContext/modalities wiring ×2, `provider.models()` in-place refresh);
+  `mode-contract.test.mjs` unchanged in count — the two 400 cases gain
+  `x-should-retry: "false"` / no `retry-after` header assertions, and the vocabulary
+  guard adds 5 real-body classes (the fixed setup copy, the prompt-basename copy, and
+  unreadable / non-JSON / non-object bodies, the last three across all three dialects);
+  the skeleton manifest case gains the summary-mirror assertions without new cases. No
+  panel visual change. See `gateway/plugin/README.md` 「测试（0.45.0）」.
 
 ### 0.44.0 Plugin observability and docs catch-up: a log line when a bare-name / routing-group Lead ref has no entry in a hit snapshot, routing-group member blind-spot warning, "bare model id" added to the config sections, panel-side reachability of bare refs documented, non-ASCII group-name slug-residue matching pinned in tests (2026-12-24)
 

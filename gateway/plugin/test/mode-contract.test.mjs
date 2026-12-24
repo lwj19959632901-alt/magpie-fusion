@@ -37,6 +37,22 @@ async function makePlugin(t, pairs) {
 }
 
 const DISABLED_PAIRS = [{ id: "swarm", lead: "x/b", worker: "x/w", enabled: false }];
+const MISSING_PROMPTS_DIR = path.join(os.tmpdir(), "magpie-swarm-missing-prompts-fixture");
+
+/** A plugin whose engine construction always fails (setup-failure refusals). */
+async function makeSetupFailPlugin(t, createEngine) {
+  const plugin = await SwarmPlugin(
+    {
+      magpie: { log() {} },
+      modelsCatalog: false,
+      createEngine,
+    },
+    { pairs: [{ id: "swarm", lead: "x/b", worker: "x/w" }] },
+  );
+  t.after(() => plugin.dispose());
+  const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
+  return { fetch: installed.fetch };
+}
 
 /** One refusal in each dialect: { dialect -> { status, headers, body } }. */
 async function refuseInAllDialects(fetch, model) {
@@ -110,25 +126,18 @@ test("contract: an unconfigured mode and a disabled mode refuse in every dialect
 });
 
 test("contract: an engine setup failure (unreadable prompts) is a 400 that never echoes the host path", async (t) => {
-  const fakeDir = path.join(os.tmpdir(), "magpie-swarm-missing-prompts-fixture");
-  const plugin = await SwarmPlugin(
-    {
-      magpie: { log() {} },
-      modelsCatalog: false,
-      createEngine: () => {
-        loadPrompts({ dir: fakeDir });
-      },
-    },
-    { pairs: [{ id: "swarm", lead: "x/b", worker: "x/w" }] },
-  );
-  t.after(() => plugin.dispose());
-  const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
-  const refusals = await refuseInAllDialects(installed.fetch, "swarm/b+w");
+  const { fetch } = await makeSetupFailPlugin(t, () => {
+    loadPrompts({ dir: MISSING_PROMPTS_DIR });
+  });
+  const refusals = await refuseInAllDialects(fetch, "swarm/b+w");
   for (const [dialect, refusal] of Object.entries(refusals)) {
+    // The same retry-header contract assertContract pins for mode refusals.
     assert.equal(refusal.status, 400, dialect);
+    assert.equal(refusal.headers.get("x-should-retry"), "false", dialect);
+    assert.equal(refusal.headers.get("retry-after"), null, `${dialect}: no Retry-After`);
     const serialized = JSON.stringify(refusal.body);
-    assert.equal(serialized.includes(fakeDir), false, `${dialect}: host path leaked`);
-    assert.equal(serialized.includes(path.resolve(fakeDir)), false, `${dialect}: resolved host path leaked`);
+    assert.equal(serialized.includes(MISSING_PROMPTS_DIR), false, `${dialect}: host path leaked`);
+    assert.equal(serialized.includes(path.resolve(MISSING_PROMPTS_DIR)), false, `${dialect}: resolved host path leaked`);
     assert.equal(serialized.includes("open '"), false, `${dialect}: raw fs error text leaked`);
     assert.equal("details" in refusal.body.error, false, `${dialect}: details are never echoed to the client`);
     assert.match(refusal.body.error.message, /swarm-coordinator\.md/, dialect);
@@ -138,22 +147,14 @@ test("contract: an engine setup failure (unreadable prompts) is a 400 that never
 test("contract: a non-prompt engine setup failure is a fixed 400 in every dialect and never echoes host paths", async (t) => {
   // Built piecewise so the synthetic fixture never reads as a real host path in scans.
   const fakePath = "C:" + "\\" + "secret-data" + "\\" + "gateway-swarm.db";
-  const plugin = await SwarmPlugin(
-    {
-      magpie: { log() {} },
-      modelsCatalog: false,
-      createEngine: () => {
-        throw new Error(`secret sqlite failure at ${fakePath}`);
-      },
-    },
-    { pairs: [{ id: "swarm", lead: "x/b", worker: "x/w" }] },
-  );
-  t.after(() => plugin.dispose());
-  const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
-  const refusals = await refuseInAllDialects(installed.fetch, "swarm/b+w");
+  const { fetch } = await makeSetupFailPlugin(t, () => {
+    throw new Error(`secret sqlite failure at ${fakePath}`);
+  });
+  const refusals = await refuseInAllDialects(fetch, "swarm/b+w");
   for (const [dialect, refusal] of Object.entries(refusals)) {
     assert.equal(refusal.status, 400, dialect);
     assert.equal(refusal.headers.get("x-should-retry"), "false", dialect);
+    assert.equal(refusal.headers.get("retry-after"), null, `${dialect}: no Retry-After`);
     assert.equal(refusal.body.error.message, "Swarm 引擎初始化失败，请检查插件日志", dialect);
     const serialized = JSON.stringify(refusal.body);
     assert.equal(serialized.includes("secret-data"), false, `${dialect}: host path leaked`);
@@ -219,10 +220,68 @@ const MAGPIE_WORD_LISTS = [
 test("word-list guard: no refusal body variant matches Magpie's failover/bench word lists", async (t) => {
   const disabledPlugin = await makePlugin(t, DISABLED_PAIRS);
   const emptyPlugin = await makePlugin(t, []);
+  const setupPlugin = await makeSetupFailPlugin(t, () => {
+    throw new Error("secret sqlite failure");
+  });
+  const promptPlugin = await makeSetupFailPlugin(t, () => {
+    loadPrompts({ dir: MISSING_PROMPTS_DIR });
+  });
+
+  // The three body-parse 400s (unreadable body, non-JSON body, non-object
+  // JSON body) fire before the model id is even read, so any plugin instance
+  // serves. Each is captured as the ACTUAL body in all three dialects.
+  const ANTHROPIC_URL = "http://127.0.0.1:1/swarm/v1/messages";
+  const RESPONSES_URL = "http://127.0.0.1:1/swarm/v1/responses";
+  const snapshot = async (res) => {
+    assert.equal(res.status, 400, "body-parse/setup refusals stay 400");
+    return { status: res.status, headers: res.headers, body: await res.json() };
+  };
+  const rawPost = (body) => ({
+    anthropic: emptyPlugin.fetch(ANTHROPIC_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    }).then(snapshot),
+    openai: emptyPlugin.fetch(ANTHROPIC_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-swarm-dialect": "openai" },
+      body,
+    }).then(snapshot),
+    responses: emptyPlugin.fetch(RESPONSES_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    }).then(snapshot),
+  });
+  // An already-consumed Request body makes providerFetch's clone().text()
+  // throw — the unreadable-body branch.
+  const unreadablePost = async (url, headers = {}) => {
+    const req = new Request(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: "{}",
+    });
+    await req.text();
+    return snapshot(await emptyPlugin.fetch(req));
+  };
+  const bodyParse = async (body) => {
+    const posts = rawPost(body);
+    return { anthropic: await posts.anthropic, openai: await posts.openai, responses: await posts.responses };
+  };
+
   const variants = {
     unknown: await refuseInAllDialects(disabledPlugin.fetch, "voyager-7"),
     unconfigured: await refuseInAllDialects(emptyPlugin.fetch, "swarm"),
     disabled: await refuseInAllDialects(disabledPlugin.fetch, "swarm/b+w"),
+    setupFixed: await refuseInAllDialects(setupPlugin.fetch, "swarm/b+w"),
+    promptBasename: await refuseInAllDialects(promptPlugin.fetch, "swarm/b+w"),
+    bodyUnreadable: {
+      anthropic: await unreadablePost(ANTHROPIC_URL),
+      openai: await unreadablePost(ANTHROPIC_URL, { "x-swarm-dialect": "openai" }),
+      responses: await unreadablePost(RESPONSES_URL),
+    },
+    bodyNonJson: await bodyParse("not json"),
+    bodyNonObject: await bodyParse(JSON.stringify([1, 2])),
   };
 
   const lists = MAGPIE_WORD_LISTS.map(([name, source, pattern]) => ({

@@ -47,8 +47,8 @@ function assertValidIcon(icon) {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.44.0");
-  assert.equal(rootManifest.version, "0.44.0");
+  assert.equal(manifest.version, "0.45.0");
+  assert.equal(rootManifest.version, "0.45.0");
   assert.equal(manifest.name, "magpie-swarm");
   assert.equal(
     manifest.description,
@@ -70,6 +70,12 @@ test("plugin package.json: magpie manifest, module entry and options", () => {
   assert.deepEqual(manifest.magpie.options, { pairs: [] });
   // The root manifest is the one Magpie actually reads (it is the installed
   // package root); pin its options to the same single key.
+  // Mirror rule: magpie.name / icon / summary / maxConcurrency /
+  // panels.titles and the magpie.options defaults must stay identical in both
+  // package.json files; the only exceptions are panels.file (the package
+  // layouts differ — gateway/plugin/panel.html at the root vs panel.html in
+  // the plugin package) and packaging fields such as files/exports. When a
+  // new magpie key appears, pin the cross-manifest comparison here first.
   assert.deepEqual(rootManifest.magpie.options, { pairs: [] });
   assert.equal(manifest.magpie.maxConcurrency, 2);
   assert.equal(PROVIDER_MAX_CONCURRENCY, manifest.magpie.maxConcurrency);
@@ -77,6 +83,12 @@ test("plugin package.json: magpie manifest, module entry and options", () => {
   // New Magpie manifest metadata: inline SVG icon and localized panel titles.
   assert.equal(manifest.magpie.icon, rootManifest.magpie.icon, "both manifests carry the same icon");
   assertValidIcon(manifest.magpie.icon);
+  assert.deepEqual(manifest.magpie.summary, rootManifest.magpie.summary, "both manifests carry the same summary");
+  assert.equal(typeof manifest.magpie.summary?.en, "string");
+  assert.ok(manifest.magpie.summary.en.trim().length > 0, "summary.en is a non-empty string");
+  assert.equal(typeof manifest.magpie.summary?.zh, "string");
+  assert.ok(manifest.magpie.summary.zh.trim().length > 0, "summary.zh is a non-empty string");
+  assert.equal(rootManifest.magpie.name, "Swarm", "the root manifest carries the same magpie name");
   const titles = { zh: "Swarm（蜂群）", "zh-TW": "Swarm（蜂群）", en: "Swarm" };
   assert.deepEqual(manifest.magpie.panels, [{ slot: "provider", file: "panel.html", title: "Swarm", titles }]);
   assert.deepEqual(rootManifest.magpie.panels, [

@@ -82,6 +82,7 @@ import {
   resolveLeadTools,
   resolveMaxContext,
   resolveModePair,
+  resolveModelOutputLimit,
   resolveOutputLimit,
   resolvePairWorkerTools,
   resolveRoleOutputBudgets,
@@ -244,6 +245,12 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
    * note); null when neither side holds an array — loadPairs then reports
    * "not configured". An empty array is a real value ("not configured"), not
    * "absent".
+   *
+   * Extension rule for a SECOND plugin option key: extend readOptionsSignature
+   * below with it (this reader is array-only — a non-array scalar needs its own
+   * reader), add its default to magpie.options in BOTH package.json files
+   * (root + gateway/plugin), and — when the value changes engine behavior —
+   * pairs.mjs engineCacheKey.
    */
   const readOptionArray = (name) => {
     const viaMagpie = magpie?.option?.(PROVIDER_ID, name);
@@ -273,6 +280,8 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
   let pairsState = null;
   let optionsSignature = null;
   let lastUnknownRefreshAt = -Infinity;
+  // Every plugin option key belongs in this signature (extension rule: see
+  // readOptionArray's doc above) — a key left out never triggers a reload.
   const readOptionsSignature = () => stableJson(readOptionArray("pairs") ?? null);
   const loadPairState = () => loadPairs({ pairs: readOptionArray("pairs"), log });
   const readPairs = () => {
@@ -392,10 +401,15 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
     }
   };
   const retireRecord = (id, record) => {
+    // Log only on the retirement transition: a re-retire of an already-retired
+    // record (each request while it drains) must not repeat the line.
+    const freshlyRetired = !record.retired;
     record.retired = true;
     if (record.activeRequests === 0) {
       closeRecord(record);
       if (engines.get(id) === record) engines.delete(id);
+    } else if (freshlyRetired) {
+      log(`engine ${id} 已退役，等待 ${record.activeRequests} 个在途请求排空后关闭`);
     }
   };
   const retireReplacedEngines = () => {
@@ -472,9 +486,13 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
           ...(budgets.workerMaxTokens !== null ? { workerMaxTokens: budgets.workerMaxTokens } : {}),
           ...(budgets.verifierMaxTokens !== null ? { verifierMaxTokens: budgets.verifierMaxTokens } : {}),
         },
-        // The catalog snapshot lets engine.mjs resolve per-role output budgets
-        // (workerMaxTokens / verifierMaxTokens) for the coordinator.
-        catalog: catalogSnapshot,
+        // Per-role output budgets resolve through this LIVE reader: every call
+        // re-reads the stat-gated catalog snapshot (one statSync per call), so
+        // a catalog rewrite updates an OVERRIDE model's output budget without
+        // waiting for an engine rebuild. The pair's own worker/verifier budgets
+        // still enter frozen through config + engineCacheKey above, so a
+        // catalog change for them rebuilds the engine as before.
+        resolveOutputLimit: (modelId) => resolveModelOutputLimit(modelId, { catalog: readCatalogSnapshot() }),
         // input.engineOptions: extra createSwarmEngine options (tests only);
         // a key it sets overrides the pair-derived value, including config.
         ...(input?.engineOptions ?? {}),
@@ -757,10 +775,12 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
         npm: "@ai-sdk/anthropic",
         api: SENTINEL_BASE_URL,
         website: PROVIDER_WEBSITE,
+        // name/npm/api/website deliberately precede ...was so a host-carried
+        // value wins: host-side edits to those fields survive a reload. models
+        // is the ONE exception and must follow ...was — the registered map is
+        // EXACTLY the enabled modes: ghost/legacy ids from earlier edits
+        // (including Magpie's carried-over was.models) are dropped.
         ...was,
-        // Registry rule: the registered map is EXACTLY the enabled modes —
-        // ghost/legacy ids from earlier edits (including Magpie's carried-over
-        // was.models) are dropped.
         models,
       };
       // The panel's model list is refreshed off the request path.
@@ -893,6 +913,11 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
         // failure never strands the others, and closeRecord marks the record
         // closed so a later lease release is a no-op and dispose() is safe to
         // call again or concurrently.
+        if (hasActive()) {
+          let forced = 0;
+          for (const record of liveRecords) if (record.activeRequests > 0) forced += 1;
+          log(`dispose: 排空等待 ${drainMs}ms 超时，强制关闭 ${forced} 个引擎`);
+        }
         for (const record of [...liveRecords]) {
           record.retired = true;
           closeRecord(record);

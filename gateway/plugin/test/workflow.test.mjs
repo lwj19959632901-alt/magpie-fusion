@@ -26,6 +26,7 @@ import {
   resolveWorkflowOptions,
   validatePair,
 } from "../pairs.mjs";
+import { renderModelsJs, writeModelsFile } from "../models.mjs";
 
 const LEAD = "dumate/kimi-k31";
 const WORKER = "workbuddy/hy4flash";
@@ -368,4 +369,54 @@ test("plugin: ensureEngine passes telemetry:true by default and engineOptions ca
   assert.equal(byDefault.telemetry, true, "production plugin opts into local SQLite telemetry");
   const overridden = await buildPlugin({ telemetry: false });
   assert.equal(overridden.telemetry, false, "input.engineOptions still overrides the default");
+});
+
+test("plugin: engine construction wires a LIVE catalog reader so override-model output budgets follow catalog rewrites", async (t) => {
+  const dir = tempDir(t);
+  const modelsFile = path.join(dir, "models.js");
+  writeModelsFile(modelsFile, renderModelsJs([{ id: "dumate/override", output: 4000 }]));
+  const captured = [];
+  const plugin = await SwarmPlugin(
+    {
+      magpie: {},
+      modelsCatalogFile: modelsFile,
+      modelsCatalog: false,
+      createEngine(options) {
+        captured.push(options);
+        return {
+          respond: async () =>
+            Response.json({
+              type: "message",
+              role: "assistant",
+              content: [{ type: "text", text: "ok" }],
+              usage: { input_tokens: 1, output_tokens: 1 },
+            }),
+          close() {},
+        };
+      },
+    },
+    { pairs: [{ lead: LEAD, worker: WORKER, workflow: "swarm" }] },
+  );
+  t.after(async () => {
+    await plugin.dispose();
+  });
+  const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
+  const res = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: COMBO, stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(captured.length, 1, "one engine build for the single mode");
+  const resolver = captured[0].resolveOutputLimit;
+  assert.equal(typeof resolver, "function", "index.mjs wires the engine's resolveOutputLimit seam");
+  assert.equal(resolver("dumate/override"), 4000, "the resolver reads the catalog snapshot");
+  assert.equal(resolver("p/unknown"), null, "no catalog entry -> null (engine falls back)");
+
+  // A catalog rewrite is picked up through the SAME engine's resolver (the
+  // stat-gated snapshot changes): an override model's output budget is live,
+  // no engine rebuild needed.
+  writeModelsFile(modelsFile, renderModelsJs([{ id: "dumate/override", output: 64000 }]));
+  assert.equal(resolver("dumate/override"), 64000, "override-model budget follows the rewritten catalog");
+  assert.equal(captured.length, 1, "the live read never triggered an engine rebuild");
 });

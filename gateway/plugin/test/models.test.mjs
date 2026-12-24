@@ -936,6 +936,40 @@ test("plugin wiring: modelsCatalog:false disables the refresher entirely", async
   assert.equal(calls, 0);
 });
 
+test("plugin wiring: provider.models() refreshes the map IN PLACE — ghost ids deleted, new ids defined, same reference", async (t) => {
+  const dir = tempDir(t);
+  // The live options cell: the host's options.set lands here between calls.
+  const live = { pairs: [{ lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] };
+  const plugin = await SwarmPlugin(
+    {
+      magpie: { log() {}, option: (_provider, name) => live[name] },
+      modelsCatalog: false,
+      modelsCatalogFile: path.join(dir, "models.js"),
+    },
+    {},
+  );
+  t.after(async () => {
+    await plugin.dispose();
+  });
+  const firstCombo = pairComboId("dumate/kimi-k31", "workbuddy/hy4flash");
+  const target = { models: { [firstCombo]: { stale: true }, "ghost/old-combo": { stale: true } } };
+  const first = await plugin.provider.models(target);
+  assert.equal(first, target.models, "the return value IS the passed-in models object (in-place refresh)");
+  assert.equal(Object.prototype.hasOwnProperty.call(target.models, "ghost/old-combo"), false, "a ghost id is deleted");
+  assert.equal(target.models[firstCombo].stale, undefined, "the enabled combo is redefined, not merged with the stale entry");
+  assert.equal(target.models[firstCombo].reasoning, true);
+
+  // The host flips the live options: the first combo goes away, a new one is
+  // enabled. The old id must be deleted and the new one defined — still the
+  // same object reference throughout.
+  live.pairs = [{ lead: "p/new-lead", worker: "p/new-worker" }];
+  const secondCombo = pairComboId("p/new-lead", "p/new-worker");
+  const second = await plugin.provider.models(target);
+  assert.equal(second, target.models, "still the same reference after the options flip");
+  assert.deepEqual(Object.keys(target.models), [secondCombo], "exactly the fresh enabled set remains");
+  assert.equal(target.models[secondCombo].reasoning, true);
+});
+
 // ---- config() model declarations -------------------------------------------
 
 describe("config() model declarations", () => {
@@ -994,5 +1028,50 @@ describe("config() model declarations", () => {
     const models = config.provider.swarm.models;
     assert.deepEqual(models[pairComboId("team-pol", "p/known")].limit, { context: 200_000, output: 8_192 }, "a miss still declares the defaults");
     assert.deepEqual(models[pairComboId("team-pool", "p/known")].limit, { context: 2_000_000, output: 32_000 }, "a hit still declares the catalog window");
+  });
+
+  const declaredModel = async (t, modelsCatalogFile) => {
+    const plugin = await SwarmPlugin(
+      { magpie: {}, modelsCatalog: false, modelsCatalogFile },
+      { pairs: [{ lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
+    );
+    t.after(async () => {
+      await plugin.dispose();
+    });
+    const config = {};
+    await plugin.config(config);
+    return config.provider.swarm.models[pairComboId("dumate/kimi-k31", "workbuddy/hy4flash")];
+  };
+
+  it("wires limit/maxContext/modalities from the Lead's catalog entry into the registered declaration", async (t) => {
+    const dir = tempDir(t);
+    const file = path.join(dir, "models.js");
+    writeModelsFile(
+      file,
+      renderModelsJs([
+        {
+          id: "dumate/kimi-k31",
+          provider: "dumate",
+          model: "kimi-k31",
+          name: "kimi-k31",
+          context: 1_000_000,
+          output: 64_000,
+          maxContext: 2_000_000,
+          input: ["text", "image"],
+        },
+      ]),
+    );
+    const model = await declaredModel(t, file);
+    assert.deepEqual(model.limit, { context: 1_000_000, output: 64_000 }, "limit.context/limit.output come from the Lead's catalog window");
+    assert.equal(model.maxContext, 2_000_000, "maxContext comes from the catalog entry (greater than the context limit)");
+    assert.deepEqual(model.modalities.input, ["text", "image"], "modalities.input comes from the Lead's catalog input");
+  });
+
+  it("falls back to 200000/8192, no maxContext key and text-only input without a snapshot", async (t) => {
+    const dir = tempDir(t);
+    const model = await declaredModel(t, path.join(dir, "absent.js"));
+    assert.deepEqual(model.limit, { context: 200_000, output: 8_192 }, "no snapshot -> the historical defaults");
+    assert.equal("maxContext" in model, false, "no snapshot -> the declaration carries no maxContext key");
+    assert.deepEqual(model.modalities.input, ["text"], "no snapshot -> text-only input");
   });
 });

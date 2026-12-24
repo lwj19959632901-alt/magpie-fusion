@@ -5,6 +5,26 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-25 (0.45.0) note.** Robustness and contract catch-up: a failed
+> engine construction now closes a self-built SQLite store before the error
+> is rethrown unchanged (an injected options.store stays the caller's and
+> remains open), plugging the per-request handle leak; an override worker
+> model's output budget reads the stat-gated catalog snapshot live instead
+> of the construction-time freeze, while the pair's own budgets still enter
+> frozen through config + engineCacheKey; pruneOldTasks gains an explicit
+> includeStaleOpen opt-in that adds the open-but-not-waiting phases to the
+> eligible set (the automatic sweep paths pass neither flag, so the default
+> behavior is unchanged); retiring an engine with in-flight requests and a
+> bounded drain expiring in dispose each log one debug line; the seven
+> workflowOptions keys without panel controls are documented as hand-edited
+> in Magpie's native options JSON (the panel's Apply preserves them
+> verbatim); the plugin package manifest carries the same magpie summary as
+> the root and the mirror rule is written down; and two unwritten rules
+> (the option-reader extension rule and the ...was override order) become
+> comments. No upstream code was copied, no new dependency was added and no
+> attribution changes; the reference rows below remain records of the
+> version at the time.
+>
 > **2026-12-24 (0.44.0) note.** Plugin observability and docs catch-up:
 > when the model-catalog snapshot is present but the Lead's bare name/id
 > or routing-group ref has no entry in it, the plugin logs one line
