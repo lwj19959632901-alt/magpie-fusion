@@ -85,7 +85,6 @@ test("add combo: ＋ 新建组合 opens an empty draft; apply appends the new pa
   assert.deepEqual(payload.pairs[1], {
     lead: "glm/glm-5.3",
     worker: "glm/glm-5.3",
-    workflow: "swarm",
     workflowOptions: { maxWorkers: 3 },
   });
   assert.deepEqual(comboChips(env).map((c) => c.getAttribute("aria-pressed")), ["false", "true"], "the applied new combo is selected");

@@ -355,7 +355,7 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
 - **当前组合区**：Swarm 列恒显（含未配置态），行自上而下为：列头
   （模式名 + 「应用」按钮）、调用 id（`swarm/<模型组合>`，首帧可见、点击复制）、
   两个角色槽（协调者 / 工人）、两个条件字段槽（验证者 + 并发工人）、
-  状态（在线 / 停用 / 未配置 / 草稿，外加加载中与错误两个瞬态）与一行备注。
+  状态（在线 / 停用 / 需修复 / 未配置 / 草稿，外加加载中与错误两个瞬态）与一行备注。
   行内 label 与控件一一对应（a11y）。
 - **一个游动的原生 `<select>`**：全页没有一排静态下拉，只有一个透明 select
   跟随指针悬停或焦点落在哪个格子上就接管哪个格子（格子签名命中时连 DOM 都
@@ -369,8 +369,10 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   隐藏该按钮）；其它行（其它 swarm 行与非 swarm 行）原样带过；结果里引擎会接纳的
   swarm 行数为 0 即拒（外来行在场时清空最后组合同样被拒，仅剩坏行也拒）；新建组合
   走显式 append 分支；`workflowOptions` 整份透传（引擎认识的 `verifierMode` /
-  `maxWorkerSteps` / `maxReverify` / `maxReworkRounds` / `maxCoordinatorSteps`
-  不再被吞，只覆盖 `maxWorkers` 与 `verifierModel`）。按钮旁注明「保存会重载插件，
+  `maxWorkerSteps` / `maxReverify` / `maxReworkRounds` / `maxCoordinatorSteps` /
+  `workerMaxTokens` / `verifierMaxTokens` 不再被吞，只覆盖 `maxWorkers` 与
+  `verifierModel`）；`workflow` 等于默认值 `swarm` 时省略不写（0.33.0 起），
+  `enabled` 只在停用时写 `false`。按钮旁注明「保存会重载插件，
   正在运行的请求会完成；模型列表会自动更新，下一条请求生效」。Magpie 对
   `options.set` 限速 1 次/秒：被 429 拒绝时草稿原样保留，不丢编辑（0.30.1 起只在
   带限速措辞——once a second / per second / rate limit / too many requests /
@@ -395,7 +397,13 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   → 行内备注 + 「应用」置灰 + 不触发 `options.set`；面板与引擎的准入规则由
   `test/panel-parity.test.mjs` 机械对拍，写路径由 `test/panel-write.test.mjs` 覆盖。
   0.30.1 起空协调者、非字符串 lead/worker/verifierModel 也按准入拒绝并给 must
-  备注（「先选协调者」或「模型 id 格式不对」）。
+  备注（「先选协调者」或「模型 id 格式不对」）。0.33.0 起存量行里的非布尔
+  `enabled`、非字符串 `workflow`、非普通对象 `workflowOptions` 与空 `worker`
+  显示「需修复」并阻塞无关编辑，只在显式改选对应格后修复（选「在线」/「停用」
+  会把坏 `workflow` 行标脏，保存时按 `swarm` 规范写）；重复派生 id 区分「这一条
+  会被丢弃」与「保存后会挤掉另一条」并都拒写（banner 均含「重新加载（会放弃
+  草稿）」）；非 ASCII 短名派生不出调用 id 时报 `empty-id`，不再误报超过 64 字符；
+  默认 `workflow` 省略不写。
 - **渲染源只有 options**：面板经 `window.magpie.options.get` 读组合；没有
   feed、没有文件、没有控制服务（模型清单与只读回执是插件目录 `.generated/` 下的
   同源脚本，只用于展示，不参与配置写回）。`options.get` 失败或拿不到 Swarm
@@ -415,9 +423,13 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   两档重排间距与字号，300px 窄面板不横向溢出。0.30.1 起深色与暗壁纸的次级
   文字回落到 `fg-2`、亮壁纸 accent 向 `fg` 混合以过 4.5:1；分区/band 标题
   11.5px、cap/pv 12px，调用 id 不折行。每个可聚焦元素都有焦点环规则（含列头
-  `.hd`、0.30.1 补 `.typer`，`:has()` 缺失时以 `.focused` 类兜底）。复制用
+  `.hd`、0.30.1 补 `.typer`，`:has()` 缺失时以 `.focused` 类兜底；0.33.0 起
+  `:has(>.roam:focus-visible)` 与 `.focused` 拆成独立规则，`change` 重绘后保留
+  `.focused`，指针 arming 不加该类）。复制用
   `magpie.copy`，失败退化为选中该 id 并提示手动复制（兜底不再往 `.t` 插
-  `<wbr>`；加载中或未选协调者时禁用并提示）。就绪/错误/外来三个终态都会置
+  `<wbr>`；加载中、读取失败、未选协调者或派生不出调用 id 时禁用并给出对应 title；
+  复制提示区分引擎不会接纳 / 未保存 / 草稿还不能用 / 已停用，停用行保留原文案）。
+  就绪/错误/外来三个终态都会置
   `data-swarm-ready="1"`（验收探针用）。
 - **模型清单从哪来**：面板沙箱 `connect-src 'none'`，读不到网关；宿主侧
   `models.mjs` 定时（TTL 60 秒，失败后 1s/2s/4s/8s/16s 退避再每 30s
@@ -446,6 +458,13 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   待新建态隐藏「新建组合」，冲突重载后按派生 id 恢复选中，清空后保留「调用 id 已
   移除」备注；空态锁定格点击给提示，`undo` 重置 cleared/clearArm/conflict/status，
   `sameValue` 键序无关。
+- **0.33.0 前端优化**：空模型清单与「还没生成」分开提示并保留重试，`usesTyper`
+  按 `NO_CAT || CAT.length === 0` 退化为手填，重试只在拿到非空清单后恢复下拉；
+  冲突重载重新读取目录并重建模型 option；状态格原因前置（待确认清空 / 存量坏行
+  「这一行引擎不接纳」/ 未保存新组合），状态选项在保存后按 `off` 标志重建；清空
+  被拒按是否存量坏行区分文案；应用时清掉待确认清空（落盘行不带 `clearArm`）；
+  重复 id 清空提示按 `servedIds(next)` 区分「由另一行接管 / 仍由另一行提供」，
+  停用先保存行被清后后段启用行提示「刚注册」；写前 `admits(written)` 兜底。
 - **与 DSH 的差异**：我们**没有独立的上下文压缩模型**——压缩由客户端按
   模型条目声明的上下文上限驱动，所以面板里没有那一栏，只有一行静态说明；模型也
   不声明 Magpie 的 `compaction` / `seals` 能力。
@@ -542,7 +561,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.32.0）
+## 测试（0.33.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -550,6 +569,30 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.33.0 面板前端优化（存量坏行可见与显式修复、默认 workflow 省略、清空确认态在应用时清掉、空清单退化与冲突重载刷新、重复 id 位移判定、状态格提示与复制标题、空派生 id、焦点环规则拆分）本轮新增/扩展测试：
+
+- 插件层 `test/panel-write.test.mjs`（+14 条）：存量非布尔 `enabled` / 非字符串
+  `workflow` / 畸形 `workflowOptions` / 空 `worker` / 自环显示「需修复」并阻塞
+  无关编辑，显式修复后可保存；`workflow` 为 null 或空串、`workflowOptions` 为
+  null 仍是合法默认；默认 `workflow` 省略写出的组合通过 `validatePair` 与
+  `strictSwarmFilter`；应用时清掉待确认清空；重复派生 id 首条可编辑（改并发工人 /
+  停用）、`[A4,A3,B2]` 与 `[坏行,A]` 位移拒写、清空第二 / 第一条重复行、停用重复
+  行接管与新鲜快照位移拒写。
+- 插件层 `test/panel-theme.test.mjs`（+7 条及既有焦点环断言加强）：复制提示区分
+  引擎不会接纳 / 未保存 / 草稿还不能用 / 另一行已停用 / 非 ASCII 派生不出 id，
+  另一行提供同一 id 时重复行或坏行静默复制；既有焦点环用例改为断言 `panel.html`
+  中 `:has(>.roam:focus-visible)` 与 `.focused` 为独立规则，且任何 `:has(`
+  选择器列表不含 `.focused`。
+- 插件层 `test/panel-modes.test.mjs`（+5 条及既有断言加强）：未保存组合状态格
+  提示；新建组合保存后「清空」可用并出确认按钮；存量坏行提示「这一行引擎不接纳」
+  且清空禁用；空模型清单走手填 + 重试恢复下拉且无重试阶梯；冲突重载拿到新目录
+  并重建模型 option；非 ASCII 短名报「派生不出调用 id」而非超过 64 字符；既有
+  焦点用例断言 `change` 重绘后 `.focused` 仍在、指针 arming 不带 `.focused`。
+- 插件层 `test/panel-parity.test.mjs`（+1 条）：非 ASCII 短名两侧均派生空 id；
+  `test/panel.test.mjs` 补加载 / 错误态复制按钮 title 断言，`panel-combos` /
+  `panel.test` / `panel-write` 既有期望随默认 `workflow` 省略更新；视觉 `P4`
+  允许状态词「需修复」。
 
 2026-12-24 0.32.0 后端优化（并行写路径互斥、lead 错误映射、工人失败可见化、事件溯源
 与冻结需求持久化、步数上限暂停续跑、工具面/schema 路径键补盲、按角色输出预算、usage

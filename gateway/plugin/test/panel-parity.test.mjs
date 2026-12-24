@@ -82,6 +82,12 @@ test("parity: the panel's comboOf / derivedId === pairs.mjs pairComboId on bound
   }
 });
 
+test("parity: a non-ASCII short name derives no call id on both sides", () => {
+  assert.equal(pairComboId("模型/中文", "模型/中文"), "");
+  assert.equal(PANEL.comboOf("模型/中文", "模型/中文"), "");
+  assert.equal(PANEL.derivedId({ lead: "模型/中文", worker: "模型/中文" }), "");
+});
+
 test("parity: the panel's id pattern is the engine's PAIR_ID_PATTERN (1-64 of [A-Za-z0-9._+-])", () => {
   assert.equal(String(PANEL.idPattern), String(PAIR_ID_PATTERN), "the two patterns are the same regex");
   for (const id of ["k3", "k3+hy4", "a".repeat(64), "a".repeat(65), "kimi k31", "", "k3+hy4+", "a.b_c+d-e"]) {

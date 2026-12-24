@@ -6,6 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { sanitizePairs, strictSwarmFilter, validatePair } from "../pairs.mjs";
 import {
   CATALOG,
   LEAD,
@@ -22,10 +23,14 @@ import {
   noteTextOf,
   plainClone,
   receiptRowOf,
+  roamOf,
   runPanel,
   settle,
   walk,
 } from "./fake-dom.mjs";
+
+const comboChips = (env) =>
+  walk(env.nodes.get("combos"), (n) => n.getAttribute && n.getAttribute("data-act") === "pick-combo");
 
 const swarmOnly = () => ({ pairs: [{ lead: LEAD, worker: WORKER }] });
 
@@ -199,6 +204,7 @@ test("a derived id that collides with another combo blocks the apply (must remar
   assert.match(apply.title, /撞号/);
   assert.match(noteTextOf(env, "swarm"), /调用 id 撞号/);
   assert.match(noteTextOf(env, "swarm"), /引擎只认先保存的那一个/);
+  assert.match(noteTextOf(env, "swarm"), /另一个组合会被静默丢弃/);
   applyTo(env, "swarm");
   await settle();
   assert.equal(env.calls.set.length, 0, "nothing was written");
@@ -225,6 +231,9 @@ test("a stored row with no derivable id (the engine already drops it) is repaire
   const { env } = harness({ pairs: [{ lead: "", worker: "" }] });
   await settle();
   assert.equal(env.nodes.get("hint").hidden, true, "the broken row is shown as a combo, not as an empty panel");
+  const stBefore = cellOf(env, "swarm", "st").textContent;
+  assert.doesNotMatch(stBefore, /在线/, "the broken stored row is not shown as online");
+  assert.match(stBefore, /这一行引擎不接纳/);
   armCell(env, "swarm", "lead");
   choose(env, LEAD);
   applyTo(env, "swarm");
@@ -232,7 +241,8 @@ test("a stored row with no derivable id (the engine already drops it) is repaire
   assert.equal(env.calls.set.length, 1);
   const payload = plainClone(env.calls.set[0]);
   assert.equal(payload.pairs.length, 1, "the broken row was repaired, not appended next to itself");
-  assert.deepEqual(payload.pairs[0], { lead: LEAD, worker: LEAD, workflow: "swarm", workflowOptions: { maxWorkers: 3 } });
+  assert.deepEqual(payload.pairs[0], { lead: LEAD, worker: LEAD, workflowOptions: { maxWorkers: 3 } });
+  assert.match(cellOf(env, "swarm", "st").textContent, /在线/, "after the repair the row is online");
 });
 
 test("a derived id longer than 64 characters blocks the apply (the engine would drop the row)", async () => {
@@ -287,7 +297,7 @@ test("a new combo appends and leaves the rows the host added meanwhile alone", a
   const payload = plainClone(env.calls.set[0]);
   assert.equal(payload.pairs.length, 3, "existing + the host's + the appended new one");
   assert.deepEqual(payload.pairs[1], { lead: "workbuddy/hy4flash", worker: "workbuddy/hy4flash" });
-  assert.deepEqual(payload.pairs[2], { lead: "glm/glm-5.3", worker: "glm/glm-5.3", workflow: "swarm", workflowOptions: { maxWorkers: 3 } });
+  assert.deepEqual(payload.pairs[2], { lead: "glm/glm-5.3", worker: "glm/glm-5.3", workflowOptions: { maxWorkers: 3 } });
 });
 
 // ---- the 429 wording ------------------------------------------------------
@@ -565,4 +575,355 @@ test("the conflict banner hides 重新加载 while a save is in flight", async (
   setGate.resolve();
   await settle();
   assert.equal(env.nodes.get("banner").hidden, true, "the banner clears once the save succeeds");
+});
+
+// ---- stored invalid rows: visible, never silently rewritten ----------------
+
+test("a stored non-boolean enabled shows 需修复 and blocks an unrelated edit until 在线/停用 is chosen", async () => {
+  const { env } = harness({ pairs: [{ lead: LEAD, worker: WORKER, enabled: "false" }] });
+  await settle();
+  assert.match(cellOf(env, "swarm", "st").textContent, /需修复/);
+  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /在线|停用/);
+  armCell(env, "swarm", "b");
+  choose(env, "4");
+  const apply = applyButtonOf(env, "swarm");
+  assert.equal(apply.disabled, true, "an unrelated edit cannot silently rewrite enabled");
+  assert.match(noteTextOf(env, "swarm"), /enabled 不是布尔值/);
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 0, "nothing was written");
+  armCell(env, "swarm", "st");
+  choose(env, "在线");
+  assert.equal(applyButtonOf(env, "swarm").disabled, false, "choosing 在线 repairs the state");
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  const payload = plainClone(env.calls.set[0]);
+  assert.equal("enabled" in payload.pairs[0], false);
+  assert.deepEqual(payload.pairs[0], { lead: LEAD, worker: WORKER, workflowOptions: { maxWorkers: 4 } });
+  assert.match(cellOf(env, "swarm", "st").textContent, /在线/);
+  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /需修复/);
+});
+
+test("stored null/blank workflow and null workflowOptions are valid defaults, not 需修复", async () => {
+  for (const row of [
+    { lead: LEAD, worker: WORKER, workflow: null },
+    { lead: LEAD, worker: WORKER, workflow: "" },
+    { lead: LEAD, worker: WORKER, workflowOptions: null },
+  ]) {
+    const { env } = harness({ pairs: [row] });
+    await settle();
+    assert.match(cellOf(env, "swarm", "st").textContent, /在线/, JSON.stringify(row));
+    assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /需修复/);
+    assert.equal(applyButtonOf(env, "swarm").parentNode.hidden, true);
+  }
+});
+
+test("a stored malformed workflowOptions shows 需修复 and blocks unrelated edits until 验证者/并发工人 is touched", async () => {
+  const { env } = harness({ pairs: [{ lead: LEAD, worker: WORKER, workflowOptions: [] }] });
+  await settle();
+  assert.match(cellOf(env, "swarm", "st").textContent, /需修复/);
+  assert.match(noteTextOf(env, "swarm"), /workflowOptions 必须是对象/);
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  assert.equal(applyButtonOf(env, "swarm").disabled, true, "an unrelated edit cannot silently drop the bad options");
+  assert.match(noteTextOf(env, "swarm"), /workflowOptions 必须是对象/);
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 0);
+  armCell(env, "swarm", "b");
+  choose(env, "4");
+  assert.equal(applyButtonOf(env, "swarm").disabled, false, "touching an option row repairs the options");
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  const payload = plainClone(env.calls.set[0]);
+  assert.deepEqual(payload.pairs[0].workflowOptions, { maxWorkers: 4 });
+  assert.equal(payload.pairs[0].worker, "glm/glm-5.3");
+  assert.match(cellOf(env, "swarm", "st").textContent, /在线/);
+});
+
+test("a stored non-string workflow shows 需修复; selecting 在线 makes it dirty and the save normalizes it to swarm", async () => {
+  const { env } = harness({ pairs: [{ lead: LEAD, worker: WORKER, workflow: 42 }] });
+  await settle();
+  assert.match(cellOf(env, "swarm", "st").textContent, /需修复/);
+  assert.match(noteTextOf(env, "swarm"), /按 swarm 规范保存/);
+  assert.equal(applyButtonOf(env, "swarm").parentNode.hidden, true, "not dirty yet: no apply");
+  armCell(env, "swarm", "st");
+  choose(env, "在线");
+  const apply = applyButtonOf(env, "swarm");
+  assert.equal(apply.disabled, false, "an explicit state choice makes the row dirty and applicable");
+  assert.match(noteTextOf(env, "swarm"), /按 swarm 规范保存/, "the must remark stays while dirty");
+  assert.doesNotMatch(noteTextOf(env, "swarm"), /待应用/);
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  const payload = plainClone(env.calls.set[0]);
+  assert.equal("workflow" in payload.pairs[0], false, "the default workflow is omitted");
+  assert.equal(payload.pairs[0].lead, LEAD);
+  assert.equal(payload.pairs[0].worker, WORKER);
+  assert.match(cellOf(env, "swarm", "st").textContent, /在线/);
+  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /需修复/);
+});
+
+test("a stored empty worker shows a bad worker cell; picking a concrete worker or reselecting 跟随 repairs it", async () => {
+  const { env } = harness({ pairs: [{ lead: LEAD, worker: "" }] });
+  await settle();
+  assert.match(cellOf(env, "swarm", "st").textContent, /需修复/);
+  assert.equal(cellOf(env, "swarm", "worker").classList.contains("bad"), true);
+  assert.match(cellOf(env, "swarm", "worker").textContent, /这一行引擎不接纳/);
+  assert.match(noteTextOf(env, "swarm"), /工人没有写出模型/);
+  assert.equal(applyButtonOf(env, "swarm").parentNode.hidden, true, "not dirty yet");
+  armCell(env, "swarm", "worker");
+  const roam = roamOf(env);
+  assert.equal(roam.children[0].disabled, true, "the 〃 follow head is not offered as a valid choice");
+  choose(env, "glm/glm-5.3");
+  assert.equal(applyButtonOf(env, "swarm").disabled, false);
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  const payload = plainClone(env.calls.set[0]);
+  assert.deepEqual(payload.pairs[0], { lead: LEAD, worker: "glm/glm-5.3", workflowOptions: { maxWorkers: 3 } });
+  assert.match(cellOf(env, "swarm", "st").textContent, /在线/);
+
+  const follow = harness({ pairs: [{ lead: LEAD, worker: "" }] });
+  await settle();
+  armCell(follow.env, "swarm", "worker");
+  choose(follow.env, "");
+  assert.equal(applyButtonOf(follow.env, "swarm").disabled, false, "reselecting 〃 follow confirms the follow");
+  applyTo(follow.env, "swarm");
+  await settle();
+  assert.equal(follow.env.calls.set.length, 1);
+  const followPayload = plainClone(follow.env.calls.set[0]);
+  assert.deepEqual(followPayload.pairs[0], { lead: LEAD, worker: LEAD, workflowOptions: { maxWorkers: 3 } });
+});
+
+test("a stored self-loop row shows 需修复 and its bad-id remark, and cannot be saved until repaired", async () => {
+  const { env } = harness({ pairs: [{ lead: "swarm/auto", worker: WORKER }] });
+  await settle();
+  assert.match(cellOf(env, "swarm", "st").textContent, /需修复/);
+  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /在线/);
+  assert.match(noteTextOf(env, "swarm"), /不能指向 swarm 自身/);
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  assert.equal(applyButtonOf(env, "swarm").disabled, true, "an unrelated edit cannot save a self-loop row");
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 0);
+  armCell(env, "swarm", "lead");
+  choose(env, LEAD);
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  assert.equal(plainClone(env.calls.set[0]).pairs[0].lead, LEAD);
+});
+
+// ---- default workflow omitted on write --------------------------------------
+
+test("pairFor omits the default workflow; the written pair validates and stays one served combo", async () => {
+  const { env } = harness({ pairs: [{ lead: LEAD, worker: WORKER, workflow: "swarm" }] });
+  await settle();
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  const payload = plainClone(env.calls.set[0]);
+  assert.equal("workflow" in payload.pairs[0], false, "workflow equal to the default is omitted");
+  assert.equal(validatePair(payload.pairs[0]).error, undefined, "the engine validates the written row");
+  assert.equal(strictSwarmFilter(sanitizePairs(payload.pairs)).length, 1, "the engine serves the written combo");
+  const reopened = runPanel({ models: CATALOG, options: { pairs: payload.pairs } });
+  await settle();
+  assert.match(cellOf(reopened, "swarm", "lead").textContent, /kimi-k31/);
+  assert.match(cellOf(reopened, "swarm", "worker").textContent, /glm-5\.3/);
+});
+
+// ---- pending 清空 confirmation is cleared by apply ---------------------------
+
+test("apply clears a pending 清空 confirmation: the saved row is not left armed", async () => {
+  const { env } = harness({
+    pairs: [
+      { lead: LEAD, worker: WORKER },
+      { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+    ],
+  });
+  await settle();
+  armCell(env, "swarm", "st");
+  choose(env, "清空");
+  assert.ok(confirmClearButtonOf(env, "swarm"), "the clear confirmation is armed");
+  armCell(env, "swarm", "b");
+  choose(env, "4");
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  const payload = plainClone(env.calls.set[0]);
+  assert.equal(payload.pairs.length, 2, "nothing was removed");
+  assert.equal(payload.pairs[0].workflowOptions.maxWorkers, 4);
+  assert.deepEqual(payload.pairs[1], { lead: "glm/glm-5.3", worker: "glm/glm-5.3" });
+  assert.equal(confirmClearButtonOf(env, "swarm"), null, "the pending clear is gone after save");
+  assert.equal(cellOf(env, "swarm", "arm").parentNode.hidden, true, "the arm row is hidden");
+  const st = cellOf(env, "swarm", "st");
+  assert.match(st.textContent, /在线/);
+  assert.doesNotMatch(st.textContent, /清空/);
+});
+
+// ---- duplicate derived ids: first-wins kept row and displacement guards -----
+
+test("duplicate derived ids: the first kept row is editable (maxWorkers, 停用) without touching the duplicate", async () => {
+  const { env } = harness({ pairs: [{ lead: LEAD, worker: WORKER }, { lead: LEAD, worker: WORKER }] });
+  await settle();
+  armCell(env, "swarm", "b");
+  choose(env, "4");
+  const apply = applyButtonOf(env, "swarm");
+  assert.equal(apply.disabled, false, "the kept duplicate can be edited");
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  const payload = plainClone(env.calls.set[0]);
+  assert.deepEqual(payload.pairs[0], { lead: LEAD, worker: WORKER, workflowOptions: { maxWorkers: 4 } });
+  assert.deepEqual(payload.pairs[1], { lead: LEAD, worker: WORKER }, "the second duplicate stays untouched");
+  assert.equal(noteTextOf(env, "swarm"), "", "an options-only edit moves nothing in the model list");
+
+  const stop = harness({ pairs: [{ lead: LEAD, worker: WORKER }, { lead: LEAD, worker: WORKER }] });
+  await settle();
+  armCell(stop.env, "swarm", "st");
+  choose(stop.env, "停用");
+  assert.equal(applyButtonOf(stop.env, "swarm").disabled, false, "the kept duplicate can be stopped");
+  applyTo(stop.env, "swarm");
+  await settle();
+  assert.equal(stop.env.calls.set.length, 1);
+  const stopped = plainClone(stop.env.calls.set[0]);
+  assert.equal(stopped.pairs[0].enabled, false);
+  assert.deepEqual(stopped.pairs[1], { lead: LEAD, worker: WORKER });
+  assert.match(noteTextOf(stop.env, "swarm"), /调用 id 已停用/);
+  assert.match(noteTextOf(stop.env, "swarm"), /会收到明确的报错/);
+});
+
+test("an edit that would displace another kept row is refused as 撞号 with a displacement remark", async () => {
+  const three = harness({
+    pairs: [
+      { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+      { lead: LEAD, worker: LEAD },
+      { lead: WORKER, worker: WORKER },
+    ],
+  });
+  await settle();
+  armCell(three.env, "swarm", "lead");
+  choose(three.env, WORKER);
+  const apply = applyButtonOf(three.env, "swarm");
+  assert.equal(apply.disabled, true);
+  assert.match(apply.title, /撞号/);
+  assert.match(noteTextOf(three.env, "swarm"), /调用 id 撞号/);
+  assert.match(noteTextOf(three.env, "swarm"), /引擎只认先保存的那一个/);
+  assert.match(noteTextOf(three.env, "swarm"), /另一个组合会被静默丢弃/);
+  applyTo(three.env, "swarm");
+  await settle();
+  assert.equal(three.env.calls.set.length, 0);
+
+  const broken = harness({ pairs: [{ lead: "", worker: "" }, { lead: LEAD, worker: LEAD }] });
+  await settle();
+  armCell(broken.env, "swarm", "lead");
+  choose(broken.env, LEAD);
+  const applyBroken = applyButtonOf(broken.env, "swarm");
+  assert.equal(applyBroken.disabled, true);
+  assert.match(applyBroken.title, /撞号/);
+  assert.match(noteTextOf(broken.env, "swarm"), /引擎只认先保存的那一个/);
+  assert.match(noteTextOf(broken.env, "swarm"), /另一个组合会被静默丢弃/);
+  applyTo(broken.env, "swarm");
+  await settle();
+  assert.equal(broken.env.calls.set.length, 0);
+});
+
+test("clearing one duplicate reports that the call id stays served by the other row", async () => {
+  const second = harness({ pairs: [{ lead: LEAD, worker: WORKER }, { lead: LEAD, worker: WORKER }] });
+  await settle();
+  click(comboChips(second.env)[1]);
+  await settle();
+  armCell(second.env, "swarm", "st");
+  choose(second.env, "清空");
+  click(confirmClearButtonOf(second.env, "swarm"));
+  applyTo(second.env, "swarm");
+  await settle();
+  assert.equal(second.env.calls.set.length, 1);
+  assert.equal(plainClone(second.env.calls.set[0]).pairs.length, 1);
+  assert.match(noteTextOf(second.env, "swarm"), /重复行/);
+  assert.match(noteTextOf(second.env, "swarm"), /仍由另一行提供/);
+  assert.doesNotMatch(noteTextOf(second.env, "swarm"), /会收到明确的报错/);
+
+  const first = harness({ pairs: [{ lead: LEAD, worker: WORKER }, { lead: LEAD, worker: WORKER }] });
+  await settle();
+  armCell(first.env, "swarm", "st");
+  choose(first.env, "清空");
+  click(confirmClearButtonOf(first.env, "swarm"));
+  applyTo(first.env, "swarm");
+  await settle();
+  assert.equal(first.env.calls.set.length, 1);
+  assert.equal(plainClone(first.env.calls.set[0]).pairs.length, 1);
+  assert.match(noteTextOf(first.env, "swarm"), /由另一行接管/);
+  assert.match(noteTextOf(first.env, "swarm"), /仍在线/);
+  assert.doesNotMatch(noteTextOf(first.env, "swarm"), /会收到明确的报错/);
+});
+
+test("clearing a disabled duplicate lets the later enabled row take over the id (刚注册)", async () => {
+  const { env } = harness({
+    pairs: [
+      { lead: LEAD, worker: WORKER, enabled: false },
+      { lead: LEAD, worker: WORKER },
+    ],
+  });
+  await settle();
+  armCell(env, "swarm", "st");
+  choose(env, "清空");
+  assert.match(cellOf(env, "swarm", "arm").textContent, /调用 id 仍由另一行提供/);
+  click(confirmClearButtonOf(env, "swarm"));
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  const payload = plainClone(env.calls.set[0]);
+  assert.equal(payload.pairs.length, 1);
+  assert.deepEqual(payload.pairs[0], { lead: LEAD, worker: WORKER });
+  assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/);
+});
+
+test("clearing the enabled row when the other duplicate is disabled says 调用 id 注销", async () => {
+  const { env } = harness({
+    pairs: [
+      { lead: LEAD, worker: WORKER },
+      { lead: LEAD, worker: WORKER, enabled: false },
+    ],
+  });
+  await settle();
+  armCell(env, "swarm", "st");
+  choose(env, "清空");
+  const arm = cellOf(env, "swarm", "arm");
+  assert.match(arm.textContent, /调用 id 注销/);
+  assert.doesNotMatch(arm.textContent, /仍由另一行提供/);
+  click(confirmClearButtonOf(env, "swarm"));
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  const payload = plainClone(env.calls.set[0]);
+  assert.equal(payload.pairs.length, 1);
+  assert.equal(payload.pairs[0].enabled, false);
+  assert.match(noteTextOf(env, "swarm"), /调用 id 已移除/);
+  assert.match(noteTextOf(env, "swarm"), /会收到明确的报错/);
+});
+
+test("a fresh snapshot that would be displaced by the edited row refuses the write", async () => {
+  const { env, store } = harness({
+    pairs: [
+      { lead: LEAD, worker: WORKER },
+      { lead: "glm/glm-5.3", worker: "glm/glm-5.3" },
+    ],
+  });
+  await settle();
+  armCell(env, "swarm", "lead");
+  choose(env, WORKER); // worker follows -> swarm/hy4flash, not yet in the loaded table
+  store().pairs.push({ lead: WORKER, worker: WORKER }); // added behind the panel's back
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 0, "nothing was written");
+  assert.match(env.nodes.get("banner").textContent, /撞号/);
+  assert.match(env.nodes.get("banner").textContent, /重新加载（会放弃草稿）/);
+  assert.equal(cellOf(env, "swarm", "lead").classList.contains("dirty"), true, "the draft is kept");
 });

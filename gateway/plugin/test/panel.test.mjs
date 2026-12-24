@@ -67,12 +67,16 @@ test("loading: the call id is visible on the first frame, everything else is a p
     assert.equal(cellOf(env, mode, "lead").textContent.includes("…"), true, "lead cell is a placeholder");
     const copy = walk(cellOf(env, mode, "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
     assert.equal(copy.disabled, true, "copy is disabled while loading");
+    assert.equal(copy.title, "读取完成前还不能复制调用 id");
   }
   assert.equal(env.nodes.get("banner").textContent, "正在读取 Swarm 模式与模型清单…");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), null, "loading never sets the ready signal");
   gate.resolve({ pairs: [] });
   await settle();
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1", "the first full paint sets the ready signal");
+  const settledCopy = walk(cellOf(env, MODES[0], "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
+  assert.equal(settledCopy.disabled, true);
+  assert.equal(settledCopy.title, "先选协调者并点「应用」，才有可复制的调用 id", "the loading title does not stick after load");
 });
 
 test("bridge missing: the alert banner says to reopen the page, and the ready signal still lands", async () => {
@@ -106,6 +110,9 @@ test("initial options.get failure: the error banner carries 重试加载 and the
   assert.equal(banner.textContent, "读取 Swarm 模式失败：读取被拒。重试加载");
   assert.equal(banner.getAttribute("role"), "alert");
   assert.equal(cellOf(env, "swarm", "lead").textContent.includes("不可用"), true, "cells show 不可用");
+  const failedCopy = walk(cellOf(env, "swarm", "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
+  assert.equal(failedCopy.disabled, true);
+  assert.equal(failedCopy.title, "读取失败，暂时不能复制调用 id");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1", "a terminal error is still first-paint complete");
 
   gate.fail = false;
@@ -168,7 +175,6 @@ test("apply: options.set gets {...current, pairs}, non-pairs keys preserved, can
   assert.deepEqual(payload.pairs[0], {
     lead: LEAD,
     worker: "glm/glm-5.3",
-    workflow: "swarm",
     workflowOptions: { maxWorkers: 3 },
   });
   assert.deepEqual(payload.pairs[1], { id: "auto", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }, "other rows ride along untouched");
@@ -239,7 +245,7 @@ test("empty config: options.pairs missing/[] renders the unconfigured column + t
     applyTo(env, "swarm");
     await settle();
     const payload = plainClone(env.calls.set[0]);
-    assert.deepEqual(payload.pairs, [{ lead: "glm/glm-5.3", worker: "glm/glm-5.3", workflow: "swarm", workflowOptions: { maxWorkers: 3 } }]);
+    assert.deepEqual(payload.pairs, [{ lead: "glm/glm-5.3", worker: "glm/glm-5.3", workflowOptions: { maxWorkers: 3 } }]);
     assert.ok(payload.pairs.length > 0, "never writes an empty table");
   }
 });

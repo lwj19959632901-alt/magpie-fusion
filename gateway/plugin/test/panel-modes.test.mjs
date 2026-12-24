@@ -97,9 +97,45 @@ test("清空 on an unsaved column is disabled in the list and explains why inste
   assert.equal(roam.children[2].disabled, true, "the 清空 option is disabled until the combo is saved");
   choose(env, "清空");
   assert.equal(env.nodes.get("status").textContent, "这个组合还没保存：先选好协调者并点「应用」，保存后才能清空。");
+  assert.match(cellOf(env, "swarm", "st").textContent, /还没保存：先点列头「应用」，保存后才能清空/);
+  assert.doesNotMatch(cellOf(env, "swarm", "st").textContent, /确认清空/);
   assert.ok(!/点「确认清空」才会移除/.test(cellOf(env, "swarm", "st").textContent), "no confirmation for an unsaved column");
   assert.equal(confirmClearButtonOf(env, "swarm"), null, "no confirm button for an unsaved column");
   assert.match(cellOf(env, "swarm", "st").textContent, /在线/, "the draft is untouched");
+});
+
+test("after a new combo is saved, 清空 becomes enabled and asks for confirmation", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [] } });
+  await settle();
+  armCell(env, "swarm", "lead");
+  choose(env, "glm/glm-5.3");
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1);
+  armCell(env, "swarm", "st");
+  const roam = roamOf(env);
+  assert.equal(roam.children[2].value, "清空");
+  assert.equal(roam.children[2].disabled, false, "a saved combo can be cleared");
+  choose(env, "清空");
+  assert.ok(confirmClearButtonOf(env, "swarm"), "the confirm button appears");
+});
+
+test("an unsaved stored bad row explains 这一行引擎不接纳 and keeps 清空 disabled until repaired", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: "", worker: "" }] } });
+  await settle();
+  let st = cellOf(env, "swarm", "st");
+  assert.match(st.textContent, /这一行引擎不接纳/);
+  assert.doesNotMatch(st.textContent, /还没保存/);
+  armCell(env, "swarm", "lead");
+  choose(env, LEAD);
+  armCell(env, "swarm", "st");
+  st = cellOf(env, "swarm", "st");
+  assert.match(st.textContent, /这一行引擎不接纳/);
+  assert.doesNotMatch(st.textContent, /还没保存/);
+  assert.match(st.textContent, /在线/);
+  const roam = roamOf(env);
+  assert.equal(roam.children[2].value, "清空");
+  assert.equal(roam.children[2].disabled, true, "the broken row still has no saved lead");
 });
 
 // ---- 〃 follow ---------------------------------------------------------------
@@ -316,6 +352,94 @@ test("no-catalog: after the retries the typer takes over; bad ids get the red ba
   assert.doesNotMatch(cellOf(broken, "swarm", "lead").textContent, /glm-5\.3/, "Escape never commits");
 });
 
+test("an empty catalog behaves like no catalog (typer + 重试) without the retry ladder, and 重试 restores the list", async () => {
+  let loads = 0;
+  const env = runPanel({
+    options: { pairs: [] },
+    scriptLoader: (child, sandbox) => {
+      loads += 1;
+      sandbox.MAGPIE_SWARM_MODELS = loads === 1 ? [] : CATALOG;
+      child.onload();
+    },
+  });
+  await settle();
+  assert.equal(loads, 1, "an empty catalog is final: no retry ladder");
+  const banner = env.nodes.get("banner");
+  assert.equal(banner.hidden, false);
+  assert.match(banner.textContent, /模型清单里还没有可用模型。点格子直接手填 provider\/model 或路由组名，例如 dumate\/kimi-k31。/);
+  assert.match(banner.textContent, /重试/);
+  click(cellOf(env, "swarm", "lead").querySelector(".v"));
+  const typer = walk(cellOf(env, "swarm", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+  assert.ok(typer, "the roaming text field takes over");
+  typer.value = "glm/glm-5.3";
+  fireKey(typer, "Enter");
+  assert.equal(applyButtonOf(env, "swarm").disabled, false);
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 1, "a hand-typed model can be applied");
+  click(walk(banner, (n) => n.getAttribute && n.getAttribute("data-act") === "retry-catalog")[0]);
+  await settle();
+  assert.equal(loads, 2, "重试 reloads the catalog");
+  assert.equal(env.nodes.get("banner").hidden, true);
+  armCell(env, "swarm", "lead");
+  const values = walk(roamOf(env), (n) => n.tagName === "OPTION").map((n) => n.value);
+  assert.ok(values.includes("glm/glm-5.3"), "the dropdown is back with the catalog");
+});
+
+test("reloading after a conflict picks up a new catalog and rebuilds the model list", async () => {
+  const store = { pairs: [{ lead: LEAD, worker: WORKER }] };
+  let reads = 0;
+  let loads = 0;
+  const env = runPanel({
+    optionsGet: () => {
+      reads += 1;
+      const snap = JSON.parse(JSON.stringify(store));
+      if (reads === 2) snap.pairs[0].workflowOptions = { maxWorkers: 4 };
+      return snap;
+    },
+    optionsSet: () => {},
+    scriptLoader: (child, sandbox) => {
+      loads += 1;
+      sandbox.MAGPIE_SWARM_MODELS =
+        loads === 1
+          ? CATALOG
+          : [...CATALOG, { id: "fresh/new-model", provider: "fresh", model: "new-model", name: "Fresh", context: 0, output: 0, input: ["text"] }];
+      child.onload();
+    },
+  });
+  await settle();
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  applyTo(env, "swarm");
+  await settle();
+  assert.match(env.nodes.get("banner").textContent, /这个组合在别处发生了变化/);
+  click(walk(env.nodes.get("banner"), (n) => n.getAttribute && n.getAttribute("data-act") === "reload")[0]);
+  await settle();
+  assert.equal(loads, 2, "the reload re-read the catalog");
+  armCell(env, "swarm", "lead");
+  const values = walk(roamOf(env), (n) => n.tagName === "OPTION").map((n) => n.value);
+  assert.ok(values.includes("fresh/new-model"), "the reloaded catalog is offered in the dropdown");
+});
+
+test("a model short name with no ASCII identifier characters reports 派生不出调用 id, not 超过 64", async () => {
+  const env = runPanel({ options: { pairs: [] } });
+  await settle();
+  click(cellOf(env, "swarm", "lead").querySelector(".v"));
+  const typer = walk(cellOf(env, "swarm", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+  typer.value = "模型/中文";
+  fireKey(typer, "Enter");
+  const apply = applyButtonOf(env, "swarm");
+  assert.equal(apply.disabled, true);
+  assert.match(apply.title, /派生不出调用 id/);
+  assert.doesNotMatch(apply.title, /64/);
+  const note = noteTextOf(env, "swarm");
+  assert.match(note, /派生不出调用 id/);
+  assert.doesNotMatch(note, /超过 64/);
+  applyTo(env, "swarm");
+  await settle();
+  assert.equal(env.calls.set.length, 0);
+});
+
 test("empty Lead: hand-clearing the Lead disables 应用 (never writes lead:\"\"), and the status cell stays the 清空 path", async () => {
   const env = runPanel({ options: swarmOnly() });
   await settle(); // no catalog on purpose: the typer is the way to clear a Lead
@@ -358,6 +482,7 @@ test("focusin arms the cell and hands focus to the select; the armed cell leaves
   roam.value = "glm/glm-5.3";
   fireChange(roam);
   assert.equal(env.activeElement(), roam, "the change leaves focus on the select");
+  assert.equal(cellOf(env, "swarm", "lead").classList.contains("focused"), true, "the change redraw keeps .focused on the armed cell");
   const next = cellOf(env, "swarm", "worker").querySelector(".v");
   next.focus();
   assert.equal(cellOf(env, "swarm", "lead").querySelector(".v").tabIndex, 0, "the previous cell re-enters the tab order");
@@ -372,6 +497,7 @@ test("pointer arming does not move the focus (the mouse clicks for itself)", asy
   pointerOver(cellOf(env, "swarm", "lead").querySelector(".v"));
   assert.equal(roamOf(env).parentNode, cellOf(env, "swarm", "lead"), "armed");
   assert.notEqual(env.activeElement(), roamOf(env), "focus stayed put");
+  assert.equal(cellOf(env, "swarm", "lead").classList.contains("focused"), false, "pointer arming does not add the focus ring class");
 });
 
 test("catalog: self-loop providers (swarm, legacy weave/fusion) are never offered", async () => {

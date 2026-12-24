@@ -5,6 +5,20 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.33.0) note.** Panel front-end optimization only: stored rows
+> with malformed fields (non-boolean `enabled`, non-string `workflow`, non-plain
+> `workflowOptions`, empty `worker`) show 需修复 and are repaired explicitly
+> instead of silently rewritten, with a write-time `admits(written)` guard; the
+> default `workflow` is omitted on write; a pending clear arm is cleared on
+> apply; an empty catalog falls back to manual entry with its own banner and
+> retry; duplicate derived ids distinguish `dup-id` from `dup-displace` and
+> refuse displacement; state-cell hints and copy titles name loading, load
+> error, unsaved, draft-not-usable, engine-refused and disabled states; a
+> non-ASCII short name reports 派生不出调用 id; and the `.focused` focus-ring
+> fallback is split into its own CSS rule. No upstream code was copied, no new
+> dependency was added and no attribution changes; the reference rows below
+> remain records of the version at the time.
+>
 > **2026-12-24 (0.32.0) note.** Backend optimization only: parallel implement
 > workers must have disjoint `allowedPaths` across spawn, rework batches and
 > queued (verifier-fix) requeues (`findAllowedPathsOverlap`, `path_overlap`

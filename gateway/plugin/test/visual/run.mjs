@@ -269,7 +269,7 @@ function panelChecks(args) {
   // loading fixture shows the transient "…" instead, by design.
   if (tableShown) {
     const fail = fails("P4");
-    const words = ["在线", "停用", "未配置", "清空"];
+    const words = ["在线", "停用", "未配置", "清空", "需修复"];
     if (!args.loading) {
       for (const mode of ["swarm"]) {
         const td = cell(mode, "st");

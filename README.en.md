@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.32.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.33.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -413,6 +413,94 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.33.0 Panel front-end optimization: visible stored bad rows and explicit repair, duplicate-id displacement refusal, empty catalog and copy hints, focus-ring fallback (2026-12-24)
+
+- **Stored bad rows are never silently rewritten**: `slotFromPair` / `badOfPair`
+  keep a non-boolean `enabled` raw (`undefined` / `null` read as online), mark a
+  non-string `workflow` and a non-plain-object (array etc.) `workflowOptions` as
+  bad, and the state cell gains 「需修复」; `pairFor` writes `enabled: false` only
+  when `enabled === false`, and `registered` plus the state cell share the same
+  predicate. Explicit repair paths: an empty-`worker` row shows a bad cell and
+  disables the follow option; picking a concrete worker, reselecting follow, or
+  changing the lead clears the bad flag; touching verifier or max workers clears
+  the `workflowOptions` bad flag; choosing 在线 / 停用 clears the `enabled` bad
+  flag and marks a bad `workflow` row dirty with the remark 「点应用会按 swarm
+  规范保存」; after a successful apply the draft is rebuilt from the written row
+  so `storedBad` is cleared, and `admits(written)` guards the write first.
+  Admission remarks add `bad-options` / `bad-worker` / `bad-enabled` /
+  `dup-displace` and a generic must fallback.
+- **Default workflow omitted**: `pairFor` adds `DEFAULT_WORKFLOW='swarm'` and
+  writes `workflow` only when `mode !== 'swarm'`; the written row passes
+  `validatePair` and `sanitizePairs` + `strictSwarmFilter` as exactly one served
+  combo and reopens in the panel; the `pairFor` comment lists
+  `workerMaxTokens` / `verifierMaxTokens`.
+- **Pending clear arm cleared on apply**: `apply` clears `draft.clearArm` after
+  the guard and before cloning, and sets `after.clearArm=false` after cloning;
+  arming 清空, changing max workers and applying writes once with two rows (the
+  edited row and the untouched second row), no confirm button, the arm row
+  hidden, and the state cell online.
+- **Empty catalog and reload refresh**: the `loadCatalog` success branch resets
+  `catGroups` / `catOpt` / `listKind` / `marked`; an empty catalog sets
+  `NO_CAT=true`, `NO_CAT_REASON='empty'` and stops the retry ladder; `usesTyper`
+  falls back to manual entry on `NO_CAT || CAT.length === 0`; the banner
+  distinguishes an empty catalog from a missing one and keeps 重试;
+  `retryCatalog` clears `NO_CAT` only when the catalog is non-empty and records
+  `missing` on failure. Reloading after a conflict picks up a new catalog and
+  rebuilds the model dropdown options.
+- **Duplicate ids and displacement**: new `keptRows` / `servedIds` (disabled
+  rows still occupy their id, first wins) and `dupVerdict` (compares kept rows
+  before / after by row reference); `invalidCol` and `apply` share the rule,
+  distinguish `dup-id` from `dup-displace`, and give each its remark / title /
+  banner (both banners include 「重新加载（会放弃草稿）」); clearing a duplicate
+  uses `servedIds(next)` to say whether the first-saved row hands the id to
+  another row or the duplicate row is still served by another row, keeps the
+  disabled wording, and handles clearing a disabled first row so a later
+  enabled row registers (刚注册).
+- **State hints and copy titles**: `paintStatus` puts the reason first and
+  distinguishes a pending clear, a stored bad row (「这一行引擎不接纳」) and an
+  unsaved new combo; the early-return branch signature includes the hint and
+  renders `.pv`, and the `aria-label` carries the reason; the state option
+  `kindKey` includes the `off` flag so options rebuild after save; the clear
+  refusal status line distinguishes `savedRow`. The call-id title covers
+  loading / load error / no lead / no derivable id, with `copyTitle` in the
+  `setBox` signature; liveness uses `keptRows` / `servedIds` and the
+  `invalidCol` priority (`liveReason`), and copy warnings distinguish
+  engine-refused / unsaved / draft-not-usable / disabled, keeping the
+  disabled-row wording; `copyId` keeps the empty-lead guard first and then
+  refuses an underivable id.
+- **Empty call id**: `invalidCol` distinguishes `empty-id` from `long-id`; a
+  hand-typed non-ASCII short name (e.g. 「模型/中文」) with no catalog reports
+  派生不出调用 id in the remark and title instead of claiming it exceeds 64
+  characters; `canCopy` requires a non-empty `comboOf`, and both the panel and
+  `pairs.mjs` derive an empty id for a non-ASCII short name.
+- **Focus-ring rules split**: `panel.html` splits `:has(>.roam:focus-visible)`
+  and `.focused` into four independent rules; `setBox` preserves `.focused`,
+  and `paint` re-reads `document.activeElement === roam` after the armed block
+  to add the class, so the ring survives a `change` repaint while pointer
+  arming does not add `.focused`.
+- **Tests**: the plugin layer adds 27 cases — `panel-write.test.mjs` 14
+  (non-boolean `enabled` / non-string `workflow` / malformed `workflowOptions` /
+  empty `worker` / self-loop show 需修复 and block unrelated edits; null / blank
+  `workflow` and null `workflowOptions` stay valid defaults; the omitted default
+  workflow passes `validatePair` and `strictSwarmFilter`; apply clears the clear
+  arm; duplicate-id edit, `[A4,A3,B2]` and `[bad row, A]` displacement refusals,
+  duplicate clear takeover, disabled-duplicate takeover and fresh-snapshot
+  displacement), `panel-theme.test.mjs` 7 (copy warnings for engine-refused /
+  unsaved / draft-not-usable / disabled duplicate / non-ASCII underivable id,
+  and silent copy when another row serves the id — duplicate or broken stored
+  row), `panel-modes.test.mjs` 5 (saved new combo clear enabled with a confirm
+  button; stored bad row hint with clear disabled; empty catalog manual entry →
+  apply → retry restores the dropdown without the retry ladder; conflict reload
+  picks up a new model option; non-ASCII short name reports 派生不出调用 id
+  instead of over 64 characters), plus existing unsaved-clear and focus tests
+  extended with the state hint and `.focused` assertions, and the existing
+  panel-theme focus-ring test now asserts `:has(>.roam:focus-visible)` and
+  `.focused` are separate rules and no `:has(` selector list carries `.focused`; `panel-parity.test.mjs` 1 (a non-ASCII short name
+  derives an empty id on both sides); `panel.test.mjs` adds loading / error
+  copy-title assertions, existing expectations in `panel-combos` / `panel.test`
+  / `panel-write` are updated for the omitted default workflow, and visual `P4`
+  accepts the state word 「需修复」. See `gateway/plugin/README.md` 「测试（0.33.0）」.
 
 ### 0.32.0 Backend optimization: parallel-write path exclusion, lead error mapping, visible worker failures, event sourcing and resumable step-limit pauses (2026-12-24)
 

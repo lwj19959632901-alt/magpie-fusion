@@ -13,8 +13,11 @@ import {
   LEAD,
   PANEL_HTML,
   WORKER,
+  armCell,
   cellOf,
+  choose,
   click,
+  fireKey,
   runPanel,
   settle,
   walk,
@@ -93,6 +96,83 @@ test("copy: a throwing magpie.copy falls back to selection plus the 无法写入
   assert.equal(env.selection.ranges.length, 1, "the id is selected for the manual copy");
 });
 
+test("copy: a saved row the engine refuses warns 引擎不会接纳 instead of claiming it is live", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: WORKER, workflow: 42 }] } });
+  await settle();
+  assert.match(cellOf(env, "swarm", "st").textContent, /需修复/);
+  click(copyButtonOf(env, "swarm"));
+  assert.deepEqual(env.calls.copy, [CALL_ID]);
+  assert.equal(env.nodes.get("status").textContent, CALL_ID + " 还没上线（引擎不会接纳）：已复制，但客户端里还调不到它。");
+});
+
+test("copy: a draft edit that is not saved yet copies with a 未保存 warning", async () => {
+  const env = runPanel({ models: CATALOG, options: swarmOnly() });
+  await settle();
+  armCell(env, "swarm", "lead");
+  choose(env, "glm/glm-5.3");
+  click(copyButtonOf(env, "swarm"));
+  const draftId = "swarm/glm-5.3+hy4flash";
+  assert.deepEqual(env.calls.copy, [draftId]);
+  assert.equal(env.nodes.get("status").textContent, draftId + " 还没上线（未保存）：已复制，但客户端里还调不到它。");
+});
+
+test("copy: a draft that fails admission copies with a 草稿还不能用 warning", async () => {
+  const env = runPanel({ options: { pairs: [] } });
+  await settle();
+  click(cellOf(env, "swarm", "lead").querySelector(".v"));
+  const typer = walk(cellOf(env, "swarm", "lead"), (n) => n.classList && n.classList.contains("typer"))[0];
+  typer.value = "swarm/auto";
+  fireKey(typer, "Enter");
+  click(copyButtonOf(env, "swarm"));
+  assert.deepEqual(env.calls.copy, ["swarm/auto"]);
+  assert.match(env.nodes.get("status").textContent, /草稿还不能用/);
+  assert.match(env.nodes.get("status").textContent, /swarm\/auto/);
+});
+
+test("copy: a duplicate row the engine drops copies silently when another row serves the id", async () => {
+  const env = runPanel({ models: [], options: { pairs: [{ lead: LEAD, worker: WORKER }, { lead: LEAD, worker: WORKER }] } });
+  await settle();
+  const chips = walk(env.nodes.get("combos"), (n) => n.getAttribute && n.getAttribute("data-act") === "pick-combo");
+  click(chips[1]);
+  await settle();
+  click(copyButtonOf(env, "swarm"));
+  assert.deepEqual(env.calls.copy, [CALL_ID]);
+  assert.equal(env.nodes.get("status").textContent, "", "the id is live via the first row: no warning");
+});
+
+test("copy: a broken stored row copies silently when another row serves the derived id", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: "" }, { lead: LEAD, worker: LEAD }] } });
+  await settle();
+  click(copyButtonOf(env, "swarm"));
+  assert.deepEqual(env.calls.copy, ["swarm/kimi-k31"]);
+  assert.equal(env.nodes.get("status").textContent, "", "the id is live via the other row: no warning");
+});
+
+test("copy: a duplicate whose only other row is disabled warns 已停用", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER, enabled: false }, { lead: LEAD, worker: WORKER }] },
+  });
+  await settle();
+  const chips = walk(env.nodes.get("combos"), (n) => n.getAttribute && n.getAttribute("data-act") === "pick-combo");
+  click(chips[1]);
+  await settle();
+  click(copyButtonOf(env, "swarm"));
+  assert.deepEqual(env.calls.copy, [CALL_ID]);
+  assert.equal(env.nodes.get("status").textContent, CALL_ID + " 还没上线（已停用）：已复制，但客户端里还调不到它。");
+});
+
+test("copy: a non-ASCII model short name derives no id: the button is disabled and explains why", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: "dumate/中文", worker: "dumate/中文" }] } });
+  await settle();
+  const copy = copyButtonOf(env, "swarm");
+  assert.equal(copy.disabled, true);
+  assert.equal(copy.title, "这个模型短名派生不出调用 id，请换一个含字母或数字的模型");
+  click(copy);
+  assert.deepEqual(env.calls.copy, [], "the placeholder id is never copied");
+  assert.equal(env.nodes.get("status").textContent, "这个模型短名派生不出调用 id：请换一个含字母或数字的模型，再点列头「应用」。");
+});
+
 // ---- the zh-CN pin -------------------------------------------------------------
 
 test("after the host rewrites <html lang>, the panel root still says zh-CN", async () => {
@@ -141,8 +221,13 @@ test("every focusable element has a focus ring rule (column head and typer inclu
   for (const cls of ["cid", "apply", "undo", "chip", "addc", "nt-btn", "v", "typer"]) {
     assert.ok(STYLE.includes(`.${cls}:focus-visible`), `.${cls} has a focus ring rule`);
   }
-  assert.ok(STYLE.includes("td:has(>.roam:focus-visible)"), "the roaming select paints its cell ring via :has()");
-  assert.match(STYLE, /td\.focused\{outline:2px solid var\(--accent\)/, "the .focused fallback ring survives without :has()");
+  assert.match(STYLE, /td:has\(>\.roam:focus-visible\)\{outline:2px solid var\(--accent\);outline-offset:-2px\}/, "the roaming select paints its cell ring via :has() as its own rule");
+  assert.match(STYLE, /td\.focused\{outline:2px solid var\(--accent\);outline-offset:-2px\}/, "the .focused fallback ring is a separate rule that survives without :has()");
+  for (const m of STYLE_NO_COMMENTS.matchAll(/([^{}]+)\{/g)) {
+    const sel = m[1].trim();
+    if (sel.startsWith("@")) continue;
+    if (sel.includes(":has(")) assert.ok(!sel.includes(".focused"), `a :has() selector list must not also carry .focused: ${sel}`);
+  }
 });
 
 test("type scale: section/band titles are 11.5px, cap/pv are 12px, and the call-id token is nowrap", () => {

@@ -122,8 +122,10 @@ tr.r-arm td{border-top:0}
 /* the ONE native select: invisible, laid over whichever cell the pointer or focus is on */
 .roam{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;opacity:0;cursor:pointer;
   font:13px var(--magpie-font,system-ui,sans-serif)}
-td:has(>.roam:focus-visible),td.focused{outline:2px solid var(--accent);outline-offset:-2px}
-td:has(>.roam:focus-visible) .chev,td.focused .chev{opacity:1}
+td:has(>.roam:focus-visible){outline:2px solid var(--accent);outline-offset:-2px}
+td.focused{outline:2px solid var(--accent);outline-offset:-2px}
+td:has(>.roam:focus-visible) .chev{opacity:1}
+td.focused .chev{opacity:1}
 td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 /* no catalog: one roaming text field instead */
 .typer{position:absolute;left:2px;right:2px;top:2px;bottom:2px;width:calc(100% - 4px);margin:0;padding:0 6px;
