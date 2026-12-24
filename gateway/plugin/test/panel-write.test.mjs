@@ -23,6 +23,7 @@ import {
   deferred,
   fireKey,
   headOf,
+  liftVarLiteral,
   noteTextOf,
   plainClone,
   receiptRowOf,
@@ -186,6 +187,53 @@ test("editing 并发工人 updates maxWorkers and still keeps the rest of the ba
 
   const payload = plainClone(env.calls.set[0]);
   assert.deepEqual(payload.pairs[0].workflowOptions, { ...bag, maxWorkers: 4 });
+});
+
+test("every editable workflowOption slot round-trips: the choice rewrites its own key and the rest of the bag survives", async () => {
+  // Driven by the panel's own OPT/MODES literals (pinned against
+  // WORKFLOW_OPTION_SPECS by the parity gate): a newly editable key nobody
+  // wired into the write path turns this red instead of silently dropping
+  // the user's edit.
+  const opt = liftVarLiteral("OPT");
+  const modes = liftVarLiteral("MODES");
+  const swarmMode = (Array.isArray(modes) ? modes : []).find((mode) => mode && mode.id === "swarm");
+  assert.ok(swarmMode, "panel MODES has a swarm mode");
+  const rowsByKey = new Map((swarmMode.options ?? []).map((row) => [row.key, row]));
+  const slots = Object.entries(opt?.swarm ?? {});
+  assert.ok(slots.length > 0, "OPT.swarm declares at least one editable slot");
+  for (const [slot, key] of slots) {
+    const row = rowsByKey.get(key);
+    assert.ok(row, `panel MODES.swarm has an option row for ${key} (slot ${slot})`);
+    // verifierMode rides along untouched: an engine-known key no slot edits.
+    const bag = { maxWorkers: 2, verifierMode: "auto" };
+    let value;
+    let stored;
+    if (row.kind === "int") {
+      // The roam lists every integer min..max as a string, so the top of the
+      // range is always a legal pick; commit stores it back as a number.
+      value = String(row.max);
+      stored = row.max;
+    } else if (row.kind === "model") {
+      // commit normalizes verifierModel === effWorker to "" (follow), so the
+      // pick must differ from the saved worker; skipping the lead too keeps
+      // the expectation free of follow semantics.
+      value = CATALOG.map((model) => model.id).find((id) => id !== WORKER && id !== LEAD);
+      assert.ok(value, "the catalog holds a model that is neither the lead nor the worker");
+      stored = value;
+    } else {
+      assert.fail(`unknown editable option kind "${row.kind}" for ${key}: teach this round-trip how to pick a value`);
+    }
+    const { env } = harness({ pairs: [{ lead: LEAD, worker: WORKER, workflowOptions: bag }] });
+    await settle();
+    armCell(env, "swarm", slot);
+    choose(env, value);
+    applyTo(env, "swarm");
+    await settle();
+
+    assert.equal(env.calls.set.length, 1, `${key}: the apply wrote once`);
+    const payload = plainClone(env.calls.set[0]);
+    assert.deepEqual(payload.pairs[0].workflowOptions, { ...bag, [key]: stored }, `${key} (slot ${slot}) round-trips; the rest of the bag survives`);
+  }
 });
 
 // ---- admission: the engine's refusals happen before the write -------------

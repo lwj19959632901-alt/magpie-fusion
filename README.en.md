@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.40.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.41.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -144,14 +144,29 @@ tool face in place of its worktree/subprocess capabilities:
   exceed `max_tokens`. Workers/verifiers do not inherit the client value; each
   role uses its own budget (default 8192, tunable via `workflowOptions` and the
   catalog window). Response `usage` is the sum of lead + worker + verifier calls
-  inside this HTTP request, not context occupancy.
+  inside this HTTP request, not context occupancy. Cache usage: upstream-reported
+  `cache_read_input_tokens` / `cache_creation_input_tokens` are included in the
+  sum; the Anthropic dialect passes both fields through only when finite, and the
+  OpenAI dialect maps `cache_read_input_tokens` to
+  `prompt_tokens_details.cached_tokens` (cache creation has no OpenAI analogue
+  and is not passed through).
 - Step-limit pause is resumable: when a Coordinator turn hits
   `maxCoordinatorSteps` it pauses and writes `task/paused`; the next user
   message on the same session writes `task/resumed` and continues the same task
   (workers/verifier/frozen requirements/board/transcript kept). Resuming relies
   on the in-memory session: after `sessionTtlMs` (default 30 minutes) idle
-  eviction or a gateway restart, a new task starts; a new session also starts a
-  new task.
+  eviction, a gateway restart, a config change (a panel save reloads the plugin
+  and retires the old engine's in-memory sessions) or an aborted turn, the
+  paused task is unrecoverable and a new task starts — the Coordinator first
+  gets a deterministic hint that the previous paused task cannot be resumed
+  (config change, gateway restart or session eviction) and a fresh task has
+  started; a new session also starts a new task.
+- Three response signal headers are caller-readable: `x-swarm-turn: paused`
+  (the step-limit-paused turn), `x-swarm-verification` (the finishing turn,
+  carrying the latest verification verdict) and `retry-after` (when every lead
+  route has failed and the last error carried no retry header of its own, the
+  smallest positive `retryAfterMs` across the failed routes, in seconds,
+  rounded up).
 - Event sourcing and panel receipts: spawn writes `work-order/prepared` (and
   records it in `gateway_work_orders`), worker reports write `report/submitted`,
   verification writes `verification/completed` (with flattened checks rebuilt
@@ -413,6 +428,14 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.41.0 Full-stack optimization: caller reference completed in the three READMEs (unrecoverable-pause triggers, cache-usage passthrough, three response signal headers), spec-driven round-trip test for editable workflowOptions with two key-set enumeration copies removed, verifier batch failures logged and error codes passed through, verifier prompt tool face names swarm_read_state (2026-12-24)
+
+- **Caller reference completed**: the bodies of README.md, README.en.md and `gateway/plugin/README.md` now state three facts that previously lived only in the 0.36.0 changelog — the unrecoverable-pause triggers (config change, gateway restart, session eviction, aborted turn; the Coordinator gets a deterministic hint before a fresh task starts), the cache-usage passthrough semantics (the aggregate carries `cache_read_input_tokens` / `cache_creation_input_tokens`; the Anthropic dialect passes them through when finite, the OpenAI dialect maps cache reads to `prompt_tokens_details.cached_tokens` and has no cache-creation analogue), and the three response signal headers (`x-swarm-turn: paused`, `x-swarm-verification`, `retry-after`).
+- **Spec-driven round-trip**: `gateway/plugin/test/panel-write.test.mjs` gains a test driven by the panel's own OPT/MODES literals (the parity gate pins those literals against WORKFLOW_OPTION_SPECS): every editable slot is edited and the write must rewrite only its own key while the rest of the bag survives (int slots pick the range top, model slots pick a catalog model that is neither lead nor worker, an unknown kind fails loudly with a teach-me message). Two silently-staling key-set enumeration copies are gone: `liftVarLiteral` moved from panel-parity.test.mjs into fake-dom.mjs for both suites to share, and pairFor's hand-maintained engine key list now points at `WORKFLOW_OPTION_SPECS.swarm` in pairs.mjs.
+- **Verifier batch failure observability**: `gateway/swarm.mjs` now logs `swarm verifier error: <message>[task tag]` when the batch outcome is an error (same shape as the worker-failure and frozen-mismatch logs, greppable by task tag), and the stable `code` of a swarmError rejection passes through into `extra.code` — the `swarm_wait` summary's `verification.code`, `stateInfo`, the `swarm_verdict` receipt's `payload.code` and the verdict board post (`code: <code>` line) are matchable by code, not just by message text.
+- **Verifier prompt tool face**: `gateway/prompts/swarm-verifier.md` now names the read-only state tool `swarm_read_state` (re-read the frozen checklist after context compaction); the prompt-loader contract test pins it.
+- **Tests**: root 387 unchanged (the existing verifier-LLM-failure case gains code/host-log/board-post assertions, the prompt contract +1 assertion); plugin 275 → 276 (the new round-trip test); no panel visual change (61/61 confirmed by the unified gate rerun). See `gateway/plugin/README.md` 「测试（0.41.0）」.
 
 ### 0.40.0 Full-stack optimization: verifier passed checks need verbatim frozen-command execution evidence, panel option specs pinned against WORKFLOW_OPTION_SPECS, worker_failures dialect asymmetry pinned as contract, per-item retryAfterMs assertions, README telemetry wording rewritten, UPSTREAM supersession note (2026-12-24)
 

@@ -113,7 +113,14 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 - 步数上限暂停与续跑：Coordinator 单轮达到 `maxCoordinatorSteps` 时暂停
   （`task/paused`），同会话的下一条用户消息会写 `task/resumed` 并继续原任务
   （保留 worker/verifier/requirements/board 与转录）；续跑依赖内存 session，
-  空闲超过 `sessionTtlMs`（默认 30 分钟）被回收或网关重启后会另起新任务。
+  空闲超过 `sessionTtlMs`（默认 30 分钟）被回收、网关重启、配置变更（面板保存
+  触发宿主重载、内存 session 随旧引擎退役）或回合被中止后，暂停的任务不可
+  恢复、另起新任务（另起前向 Coordinator 注入确定提示「上次暂停的任务已不可
+  恢复（配置变更、网关重启或会话已回收），已另起新任务。」）。
+- 调用方可读的响应信号头有三个：`x-swarm-turn: paused`（步数上限暂停的回合）、
+  `x-swarm-verification`（finish 回合，取最近验证结论）、`retry-after`（lead
+  全路由失败且最后一个错误自身无 retry 头时，按各失败路由最小正 `retryAfterMs`
+  聚合成秒、向上取整）。
 - 模型显示名按工作流前缀生成：`Swarm · lead+worker`（两角色同模型时折叠为
   `Swarm · lead`；0.22.0 起删除自定义 `name` 字段，显示名永远是计算值）；
   只有已配置且已启用的模式才注册模型。
@@ -281,7 +288,10 @@ Magpie 里 `swarm/<id>` 模型条目的 `limit`：客户端按声明的上下文
   在目录快照里的输出窗口取值（缺省 8192），`workflowOptions.workerMaxTokens` /
   `verifierMaxTokens` 可显式下调（与目录窗口取较小值），`config.maxTokens` 仅作
   上限/测试覆盖。响应的 `usage` 是本次 HTTP 请求内 lead + worker + verifier 调用的
-  合计，不是上下文占用。
+  合计，不是上下文占用。cache 用量口径：上游报告的 `cache_read_input_tokens` /
+  `cache_creation_input_tokens` 一并计入合计；Anthropic 方言仅在值有限时原样透传
+  这两个字段，OpenAI 方言把 `cache_read_input_tokens` 映射为
+  `prompt_tokens_details.cached_tokens`（cache creation 无 OpenAI 对应字段，不透传）。
 
 ### 输入模态与图片
 
@@ -580,7 +590,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.40.0）
+## 测试（0.41.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -588,6 +598,26 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.41.0 全栈优化（三份 README 补全调用者参考、可编辑 workflowOption 规格驱动
+round-trip 测试与两处键集枚举拷贝消除、verifier 批次失败补主机日志与错误码透传、
+verifier prompt 工具面穷举补 swarm_read_state）本轮新增/扩展测试：
+
+- 引擎层 `test/gateway-swarm.test.mjs`（既有用例扩展，无新增条数）：verifier LLM 失败用例的
+  拒绝错误改为携带 `code`，新增断言——`swarm_wait` 摘要 `verification.code`、`stateInfo`、
+  `swarm_verdict` 回执 `payload.code` 与 verdict 看板帖含 `code: <code>` 行四处可按 code
+  对拍；并断言主机日志出现 `swarm verifier error: <消息>[task 短码]`。
+- 引擎层 `test/gateway-verification-primitives.test.mjs`（既有用例 +1 断言）：prompt loader
+  契约断言 swarm-verifier.md 点名 `swarm_read_state`。
+- 插件层 `test/panel-write.test.mjs`（+1 条）：规格驱动 round-trip——由 panel.js 自身
+  OPT/MODES 字面量驱动，逐可编辑槽位改值并断言只重写对应键、袋内其余键原样保留
+  （int 槽取区间上限、model 槽取既非 lead 也非 worker 的目录模型，未知 kind 直接失败
+  并提示补课）。
+- 插件层 `test/panel-parity.test.mjs`（无新增条数）：`liftVarLiteral` 移入 fake-dom.mjs
+  供 parity 与 write 两个套件共享（本地拷贝删除）；OPT.swarm 可编辑键集断言消息不再
+  硬写个数。
+
+root 387 不变 / plugin 275 → 276 / 视觉无面板视觉改动（61/61 由统一门禁复跑确认）。
 
 2026-12-24 0.40.0 全栈优化（验收器 passed 须绑定冻结命令逐字执行证据、面板选项规格对拍、
 worker_failures 方言不对称钉契约、retryAfterMs 逐项断言、README 遥测口径改写、UPSTREAM

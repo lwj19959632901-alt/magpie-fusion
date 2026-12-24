@@ -8,6 +8,7 @@
 // document.activeElement with focus()/blur() and a selection stub for the
 // copy fallback. The bridge answers ready/context/options.get/set/copy; the
 // fake setTimeout fires on a microtask so backoffs and holds settle fast.
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
@@ -16,6 +17,30 @@ import { fileURLToPath } from "node:url";
 export const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const PANEL_HTML = fs.readFileSync(path.join(PLUGIN_DIR, "panel.html"), "utf8");
 export const PANEL_JS = fs.readFileSync(path.join(PLUGIN_DIR, "panel.js"), "utf8");
+
+/** Lift one top-level `var NAME = <array/object literal>;` out of the panel
+ *  source by bracket matching — the same counter trick as the parity gate's
+ *  liftFunction; the MODES/OPT literals hold only plain data, no brackets
+ *  inside their strings. Lives here so the parity and write tests share the
+ *  one bracket matcher instead of copying it per file. */
+export function liftVarLiteral(name) {
+  const marker = `var ${name} = `;
+  const start = PANEL_JS.indexOf(marker);
+  assert.ok(start >= 0, `panel.js declares var ${name}`);
+  const first = start + marker.length;
+  const open = PANEL_JS[first];
+  const close = open === "[" ? "]" : open === "{" ? "}" : null;
+  assert.ok(close, `var ${name} starts an array or object literal`);
+  let depth = 0;
+  for (let i = first; i < PANEL_JS.length; i += 1) {
+    if (PANEL_JS[i] === open) depth += 1;
+    else if (PANEL_JS[i] === close) {
+      depth -= 1;
+      if (depth === 0) return vm.runInNewContext(`(${PANEL_JS.slice(first, i + 1)})`, {}, { filename: "panel.js (literal)" });
+    }
+  }
+  assert.fail(`var ${name} literal never closes`);
+}
 
 const MODES = ["swarm"];
 

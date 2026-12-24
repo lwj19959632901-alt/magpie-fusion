@@ -284,9 +284,9 @@
    *  fields are dropped, never passed through). worker is written explicitly
    *  (follow is stored as worker === lead and read back as 〃). The stored
    *  workflowOptions ride along whole: the engine knows keys this panel does
-   *  not edit (verifierMode / maxWorkerSteps / maxReverify / maxReworkRounds /
-   *  maxCoordinatorSteps / workerMaxTokens / verifierMaxTokens), and dropping
-   *  them would silently rewrite a configuration the user never touched.
+   *  not edit (pairs.mjs WORKFLOW_OPTION_SPECS.swarm beyond this panel's OPT
+   *  slots), and dropping them would silently rewrite a configuration the
+   *  user never touched.
    *  workflow equal to the default is omitted (README: 等于默认值时省略不写). */
   function pairFor(mode, s, raw) {
     if (!s || typeof s.lead !== "string" || typeof s.worker !== "string" || !s.lead || s.cleared) return null;

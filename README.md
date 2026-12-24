@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.40.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.41.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -149,10 +149,18 @@ A：只保存在 Magpie 的 Swarm 插件选项 `options.pairs` 里（0.23.0 起�
   `maxCoordinatorSteps`（默认 64）个 lead 步骤，回合总 output 可远超 `max_tokens`。
   worker/verifier 不继承客户端值，使用各自角色预算（默认 8192，可由 `workflowOptions` 与目录
   窗口调整）；响应 `usage` 是本次 HTTP 请求内 lead+worker+verifier 调用的合计，不是上下文占用。
+  cache 用量口径：上游报告的 `cache_read_input_tokens` / `cache_creation_input_tokens` 一并计入
+  合计；Anthropic 方言仅在值有限时原样透传这两个字段，OpenAI 方言把 `cache_read_input_tokens`
+  映射为 `prompt_tokens_details.cached_tokens`（cache creation 无 OpenAI 对应字段，不透传）。
 - 步数上限暂停可续：一轮 Coordinator 达到 `maxCoordinatorSteps` 时暂停并写 `task/paused`；
   同会话的下一条用户消息会写 `task/resumed` 并继续原任务（保留 worker/验收器/冻结清单/看板/
-  会话转录），不另起新任务。续跑依赖内存 session：空闲超过 `sessionTtlMs`（默认 30 分钟）被回收
-  或网关重启后会另起新任务；如需新任务也可直接新开会话。
+  会话转录），不另起新任务。续跑依赖内存 session：空闲超过 `sessionTtlMs`（默认 30 分钟）被回收、
+  网关重启、配置变更（面板保存触发宿主重载、内存 session 随旧引擎退役）或回合被中止后，暂停的
+  任务不可恢复、另起新任务——另起前会向 Coordinator 注入确定提示「上次暂停的任务已不可恢复
+  （配置变更、网关重启或会话已回收），已另起新任务。」；如需新任务也可直接新开会话。
+- 调用方可读的响应信号头有三个：`x-swarm-turn: paused`（步数上限暂停的回合）、
+  `x-swarm-verification`（finish 回合，取最近验证结论）、`retry-after`（lead 全路由失败且
+  最后一个错误自身无 retry 头时，按各失败路由最小正 `retryAfterMs` 聚合成秒、向上取整）。
 - 事件溯源与面板回执：spawn 写 `work-order/prepared`（并记入 `gateway_work_orders`），
   工人报告写 `report/submitted`，验收写 `verification/completed`（含扁平化 checks，按 worker
   最新 verification 重建），`fix` 写 `work-order/reworked`，`swarm_finish` 写
@@ -382,6 +390,14 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.41.0 全栈优化：三份 README 补全调用者参考（暂停不可恢复触发源、cache 用量透传口径、三个响应信号头）、可编辑 workflowOption 规格驱动 round-trip 测试与两处键集枚举拷贝消除、verifier 批次失败补主机日志与错误码透传、verifier prompt 工具面穷举补 swarm_read_state（2026-12-24）
+
+- **调用者参考补全**：README.md / README.en.md / `gateway/plugin/README.md` 正文补三块此前只在 0.36.0 changelog 出现的口径——暂停不可恢复触发源（配置变更、网关重启、会话回收、回合中止；另起新任务前向 Coordinator 注入确定提示）、cache 用量透传口径（合计含 `cache_read_input_tokens` / `cache_creation_input_tokens`；Anthropic 方言有限值原样透传，OpenAI 方言映射 `prompt_tokens_details.cached_tokens`、cache creation 无对应字段）、三个响应信号头（`x-swarm-turn: paused`、`x-swarm-verification`、`retry-after`）。
+- **规格驱动 round-trip**：`gateway/plugin/test/panel-write.test.mjs` 新增用例，由 panel.js 自身的 OPT/MODES 字面量驱动（parity 门已把字面量钉到 WORKFLOW_OPTION_SPECS），逐可编辑槽位改值并断言只重写对应键、袋内其余键原样保留（int 槽取区间上限、model 槽取既非 lead 也非 worker 的目录模型，未知 kind 直接失败并提示补课）；两处会静默过期的键集枚举拷贝消除——`liftVarLiteral` 从 panel-parity.test.mjs 移入 fake-dom.mjs 供两个套件共享，panel.js pairFor 注释手维护的引擎键清单改为指向 pairs.mjs `WORKFLOW_OPTION_SPECS.swarm`。
+- **verifier 批次失败可观测**：`gateway/swarm.mjs` 在批次 outcome 为 error 时补主机日志 `swarm verifier error: <消息>[task 短码]`（与 worker 失败、frozen-mismatch 日志同形，可按 task 短码 grep）；swarmError 拒绝携带的稳定 `code` 透传进 `extra.code`——`swarm_wait` 摘要 `verification.code`、`stateInfo`、`swarm_verdict` 回执 `payload.code` 与 verdict 看板帖（`code: <code>` 行）四处可按 code 对拍，不再只靠消息文本。
+- **verifier prompt 工具面穷举**：`gateway/prompts/swarm-verifier.md` 补上只读状态工具 `swarm_read_state`（压缩上下文后可重读冻结清单）；prompt loader 契约测试同步钉住。
+- **测试**：root 387 不变（既有 verifier LLM 失败用例扩展 code/主机日志/看板帖断言，prompt 契约 +1 断言）；plugin 275 → 276（新增 round-trip 用例）；视觉无面板视觉改动（61/61 由统一门禁复跑确认）。详见 `gateway/plugin/README.md`「测试（0.41.0）」。
 
 ### 0.40.0 全栈优化：验收器 passed 须绑定冻结命令逐字执行证据、面板选项规格对拍、worker_failures 方言不对称钉契约、retryAfterMs 逐项断言、README 遥测口径改写、UPSTREAM 断代注记（2026-12-24）
 

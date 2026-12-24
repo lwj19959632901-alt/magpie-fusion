@@ -5,6 +5,26 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.41.0) note.** Full-stack optimization, caller docs and
+> tests: the three READMEs' bodies now carry the caller reference that
+> previously lived only in the 0.36.0 changelog — the unrecoverable-pause
+> triggers (config change, gateway restart, session eviction, aborted
+> turn), the cache-usage passthrough semantics, and the three response
+> signal headers (`x-swarm-turn: paused`, `x-swarm-verification`,
+> `retry-after`). The panel-write suite gains a spec-driven round-trip
+> test over every editable workflowOption slot, driven by the panel's own
+> OPT/MODES literals; two silently-staling key-set enumeration copies are
+> gone (`liftVarLiteral` moved into fake-dom.mjs for the parity and write
+> suites to share, and pairFor's hand-maintained engine key list now
+> points at `WORKFLOW_OPTION_SPECS.swarm`). A verifier batch failure now
+> writes a greppable host log line, and a swarmError rejection's stable
+> `code` passes through into the swarm_wait summary, stateInfo, the
+> verdict receipt payload and the verdict board post. The verifier
+> prompt's tool-face enumeration names `swarm_read_state`. No upstream
+> code was copied, no new dependency was added and no attribution
+> changes; the reference rows below remain records of the version at the
+> time.
+>
 > **2026-12-24 (0.40.0) note.** Full-stack optimization: a passed
 > verification check now needs verbatim execution evidence —
 > `advanceVerifier` records every shell call whose command text equals a

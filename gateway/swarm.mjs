@@ -2601,6 +2601,9 @@ export function createSwarmCoordinator(options = {}) {
       summary,
       verdicts,
       workers: owner.batch ?? [],
+      // The receipt spread below already carries extra.code as a field; this
+      // line keeps the same code greppable in the board transcript.
+      extra: extra.code ? `code: ${extra.code}` : undefined,
     });
     recordReceiptBestEffort(session, "swarm_verdict", {
       batch: owner.batch ?? [],
@@ -2763,6 +2766,13 @@ export function createSwarmCoordinator(options = {}) {
     let extra = {};
     if (outcome.kind === "error") {
       extra = { error: String(outcome.message ?? outcome.error?.message ?? "verifier error") };
+      // A swarmError rejection carries a stable code: pass it through so the
+      // receipt payload and the verdict board are matchable by code, not just
+      // by message text.
+      const code = outcome.error?.code;
+      if (typeof code === "string" && code) extra.code = code;
+      // Same shape as the worker-failure and frozen-mismatch logs: greppable by taskTag.
+      log(`swarm verifier error: ${extra.error}${taskTag(session)}`);
     } else if (outcome.kind === "incomplete") {
       // The verifier's last words never become a verdict, but the summary
       // must not silently swallow a partial check output either: carry it

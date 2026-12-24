@@ -4161,7 +4161,9 @@ test("partial tool_results across a multi-worker wave return 400 and leave the p
 
 test("a verifier LLM failure marks the batch unverified/verifier_error and still lets the coordinator finish truthfully", async () => {
   const state = { lead: 0, worker: 0, verifierCalls: 0, waitSummary: null, finishResult: null };
+  const logs = [];
   const h = makeHarness({
+    extra: { log: (line) => logs.push(String(line)) },
     handler: async (entry) => {
       if (entry.role === "lead") {
         state.lead += 1;
@@ -4200,7 +4202,9 @@ test("a verifier LLM failure marks the batch unverified/verifier_error and still
       }
       if (entry.role === "verifier") {
         state.verifierCalls += 1;
-        throw new Error("verifier exploded");
+        const boom = new Error("verifier exploded");
+        boom.code = "verifier_boom";
+        throw boom;
       }
       throw new Error("unexpected role");
     },
@@ -4213,6 +4217,7 @@ test("a verifier LLM failure marks the batch unverified/verifier_error and still
   assert.equal(state.waitSummary.workers[0].verification.outcome, "unverified");
   assert.equal(state.waitSummary.workers[0].verification.reason, "verifier_error");
   assert.equal(state.waitSummary.workers[0].verification.error, "verifier exploded");
+  assert.equal(state.waitSummary.workers[0].verification.code, "verifier_boom", "the rejection code rides the swarm_wait summary");
   assert.deepEqual(state.finishResult, {
     status: "completed",
     verification: "unverified",
@@ -4221,9 +4226,11 @@ test("a verifier LLM failure marks the batch unverified/verifier_error and still
   const info = h.coordinator.stateInfo("sess-swarm");
   assert.equal(info.workers[0].state, "completed");
   assert.equal(info.workers[0].verification.reason, "verifier_error");
+  assert.equal(info.workers[0].verification.code, "verifier_boom", "stateInfo exposes the code");
   assert.equal(h.store.loadState(info.taskId).verification, "unverified");
   const verdictReceipt = h.store.listReceipts(info.taskId, 100).find((receipt) => receipt.kind === "swarm_verdict");
   assert.equal(verdictReceipt.payload.reason, "verifier_error");
+  assert.equal(verdictReceipt.payload.code, "verifier_boom", "the receipt payload carries the code");
   assert.equal(verdictReceipt.payload.outcome, "unverified");
   assert.deepEqual(verdictReceipt.payload.batch, ["w"]);
   const calls = h.store.listWorkerCalls(info.taskId, 100);
@@ -4231,6 +4238,11 @@ test("a verifier LLM failure marks the batch unverified/verifier_error and still
   const verdictPost = h.store.listSwarmPosts(info.taskId).find((post) => post.kind === "verdict");
   assert.match(verdictPost.content, /verifier_error/);
   assert.match(verdictPost.content, /verifier exploded/);
+  assert.match(verdictPost.content, /code: verifier_boom/, "the verdict board names the code");
+  assert.ok(
+    logs.some((line) => line.includes(`swarm verifier error: verifier exploded [${info.taskId.slice(5, 13)}]`)),
+    "the host log names the error next to the task tag",
+  );
   assert.equal(pendingCount(h.coordinator), 0);
   h.coordinator.close();
   h.store.close();
