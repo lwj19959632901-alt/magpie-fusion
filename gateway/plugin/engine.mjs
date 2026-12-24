@@ -397,6 +397,10 @@ export function createSwarmEngine(options = {}) {
       // Local telemetry (usage / worker_calls / receipts) is off by default;
       // task and session persistence remains active in the same database.
       telemetry: options.telemetry === true,
+      // Store operational warnings (schema_version mismatch, retention sweep
+      // failures) ride the host [swarm] log when the plugin host gave one;
+      // without it the store keeps its console.warn fallback.
+      ...(typeof options.log === "function" ? { log: options.log } : {}),
     });
   // A throw anywhere in the construction below (bad prompts, a failing
   // swarmFactory) must not leak a SELF-BUILT store's SQLite handle: callers

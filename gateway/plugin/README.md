@@ -557,8 +557,9 @@ SQLite schema、未新增迁移版本（数据库文件随 0.27.0 改名新建�
 ## 状态在哪看
 
 Swarm 插件挂在 Magpie 宿主里，没有独立状态页：任务/工单/事件、Swarm 看板消息与
-verdict 在数据库 `~/.magpie-swarm/gateway-swarm.db`，运行日志（含
-`[swarm-plugin]` 前缀行）写入 Magpie 自己的日志。面板台账下方有一行只读的
+verdict 在数据库 `~/.magpie-swarm/gateway-swarm.db`，运行日志写入 Magpie 自己的
+日志，前缀 `[swarm]`（gateway/plugin/index.mjs:205 宿主日志挂钩统一加的前缀；
+`[swarm-plugin]` 仅宿主无 log 挂钩时的 console 回落前缀）。面板台账下方有一行只读的
 「最近一次」运行回执条，来自插件目录 `.generated/receipt-swarm.js` 的元数据快照
 （无快照则隐藏；只含 phase、验证状态、检查通过/失败计数、审查结论、返工轮数与
 updatedAt，不含 goal/summary/sessionKey）。0.23 起
@@ -566,6 +567,17 @@ updatedAt，不含 goal/summary/sessionKey）。0.23 起
 workers/verifier/board、验证状态与返工轮数；分角色 usage
 见本地统计表（0.36.0 起默认写入；0.20.1-0.35.x 默认关闭时为全零/空））。旧的 3426
 `/admin` 页面属于已弃用的独立网关，插件里不存在。
+
+信号地图：lead 层看 `lead_error` / `lead_failover` / `lead_degraded` 回执与
+`swarm coordinator LLM error`、截断日志；worker 层看
+`swarm worker <name>: <state> (<reason>)` 日志行（failWorker 统一出口，激活期
+dependency_failed/path_overlap 的 blocked 亦走此形）、`swarm_worker_failed` /
+`swarm_worker_blocked` 回执与看板 worker_failed / blocked 帖；verifier 层看
+`swarm verifier error` / `ended without submitting a batch report` /
+`reached the step limit` / `batch interrupted` / `report invalid` 日志行、
+`swarm_verdict` 回执与看板 verdict 帖；store 层看 schema_version 不一致与保留清理
+失败警告（有宿主挂钩时经 `[swarm]` 日志输出，无挂钩时 console.warn 回落）及
+`swarm session evicted` 回收日志。
 
 ## 已知限制
 
@@ -635,7 +647,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.45.0）
+## 测试（0.46.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -643,6 +655,36 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-25 0.46.0 可观测性与生命周期收尾（finish 同步耗尽不误置暂停、返工简报不抬
+boardCursor、OpenAI 方言流式取消传播、熄火会话回到 TTL/LRU、worker/verifier/store
+三层静默分支补日志、blocked reason 定值、degraded usage 双通道、kind 定长截断、
+看板 seq 高水位）本轮新增/扩展测试：
+
+- 引擎层 `test/gateway-swarm.test.mjs`（105 → 115，+10 条、扩写 3 处既有断言）：
+  finish 与步数上限同一步耗尽时关闭任务（无暂停文案、无 `pausedByStepLimit`、无
+  `task/paused`，收尾文案带验证状态与 finish 摘要）；返工简报不抬 cursor 越过
+  评审窗口（@name 与 @all 帖各恰好投递一次）；无挂起 bridge 条目的中途熄火会话
+  被 `sessionTtlMs` 清扫（不被其 queued worker 钉住）；verifier 批次失败
+  `report_invalid` / `step_limit` / `interrupted` 各写一行宿生日志（既有
+  incomplete 用例扩写补「ended without submitting a batch report」日志断言）；
+  自报 blocked 的 worker 在 stateInfo 与 `worker_failures` 中 reason 为固定
+  `"blocked"`；degraded 兜底回答的 lead usage 同时计入回合响应与 store
+  `usageByRole`；`swarm_post` 的 kind trim 后截到 64 字符定长（content/寻址纪律
+  不变）；会话内删帖后新帖不复用 seq、后续提及仍送达。既有 dependency_failed /
+  path_overlap 两个 blocked 用例扩写补 failWorker 同形日志断言
+  （dependency_failed 另钉看板帖）。
+- 引擎层 `test/gateway-client-dialect.test.mjs`（30 → 32，+2 条）：OpenAI 方言
+  流式取消传播——空闲上游上的下游 cancel 恰好到达 source 一次且不 reject；EOF 后
+  的 cancel 不 reject 也不重复 cancel。
+- 引擎层 `test/gateway-store.test.mjs`（17 → 18，+1 条）：schema_version 与保留
+  清理警告经 `options.log` 输出，无宿主 log 时才 `console.warn`。
+- 引擎层 `test/gateway-swarm-store.test.mjs`（14 → 15，+1 条）：stale-open prune
+  删帖后 board seq 不再复用。
+- 引擎层 `test/gateway-plugin-engine.test.mjs`（17 → 18，+1 条）：自建 store 的
+  schema_version 警告经 engine 透传的 log 输出、不走 `console.warn`。
+
+root 397 → 412 / plugin 286 不变 / 无面板视觉改动。
 
 2026-12-25 0.45.0 健壮性与口径收尾（引擎构造失败关自建 store、覆盖模型 output 预算
 活读目录、includeStaleOpen 修剪 opt-in、退役排空/强制关闭日志、注册条目接线与

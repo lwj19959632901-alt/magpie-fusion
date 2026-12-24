@@ -5,6 +5,36 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-25 (0.46.0) note.** Observability and lifecycle catch-up: a
+> successful swarm_finish landing on the same synchronous step that exhausts
+> the step budget no longer parks the finished session as paused (no
+> pausedByStepLimit, no pause hint, no task/paused — the gateway writes a
+> truthful closing message with the verification status and finish summary,
+> and the resume-path boundaries are unchanged); postBriefBoard gains a
+> raiseCursor switch so the rework brief no longer raises boardCursor past
+> the review window and @worker/@all mentions inside it are delivered again
+> (the coordinator's brief posts stay out of the mention stream); the
+> OpenAI-dialect streaming writer's cancel() now propagates through the pump
+> reader to the upstream, aligned with the Responses dialect; a session that
+> stalls mid-turn with no pending bridge entries (lead 502, host crash)
+> returns to TTL/LRU sweeping instead of being pinned forever by
+> sessionProtected; the activation-path dependency_failed / path_overlap
+> blocked transitions log the failWorker-shaped host line (dependency_failed
+> also gains a board post) with the receipt kinds unchanged; the four silent
+> verifier batch-failure branches (step_limit / incomplete / report_invalid /
+> interrupted) each log one host line; a self-reported blocked worker carries
+> the fixed machine-readable reason "blocked" in worker_failures; the
+> degraded pass-through lead usage is counted in both channels (the turn
+> response and the store usageByRole); swarm_post's kind is trimmed then
+> truncated to MAX_BOARD_KIND_CHARS = 64; the store layer's three warning
+> lines (schema_version mismatch, retention-cleanup failure) ride the host
+> [swarm] log the engine passes down, with the console.warn fallback
+> unchanged; and board seq allocation becomes a high-water mark so posts
+> deleted by a prune are never re-issued and stay visible to existing
+> readers. No upstream code was copied, no new dependency was added and no
+> attribution changes; the reference rows below remain records of the
+> version at the time.
+>
 > **2026-12-25 (0.45.0) note.** Robustness and contract catch-up: a failed
 > engine construction now closes a self-built SQLite store before the error
 > is rethrown unchanged (an injected options.store stays the caller's and

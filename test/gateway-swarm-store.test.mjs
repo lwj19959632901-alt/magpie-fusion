@@ -360,6 +360,34 @@ test("store: retention prunes swarm posts of old terminal tasks only", () => {
   }
 });
 
+test("store: board seq is never re-issued after a stale-open prune deleted the posts", () => {
+  const store = createGatewayStore({ file: ":memory:", pruneOnOpen: false, now: () => T0 });
+  try {
+    store.createTask({ taskId: "stale-open", sessionKey: "s-stale-open" });
+    store.append("stale-open", "intent/chosen", { intent: "DIRECT" });
+    const p1 = store.appendSwarmPost({ taskId: "stale-open", sender: "coordinator", recipients: ["@w1"], kind: "brief", content: "first" });
+    const p2 = store.appendSwarmPost({ taskId: "stale-open", sender: "coordinator", recipients: ["@all"], content: "second" });
+    assert.deepEqual([p1.seq, p2.seq], [1, 2]);
+
+    // A stale-open prune deletes the task and its posts while an in-memory
+    // session may still hold board cursors (worker.boardCursor, boardLatestSeq)
+    // at seq 2 — the scenario this guard exists for.
+    store.db.prepare("UPDATE gateway_tasks SET updated_at = ? WHERE task_id = 'stale-open'").run("2020-01-01T00:00:00.000Z");
+    const result = store.pruneOldTasks({ olderThanDays: 30, includeStaleOpen: true, now: () => T0 });
+    assert.equal(result.tasks, 1);
+    assert.deepEqual(store.listSwarmPosts("stale-open"), [], "the prune deleted every post");
+
+    const p3 = store.appendSwarmPost({ taskId: "stale-open", sender: "coordinator", recipients: ["@w1"], content: "after prune" });
+    assert.equal(p3.seq, 3, "seq allocation survives post deletion (was: re-issued seq 1, invisible to every reader)");
+    assert.deepEqual(store.listSwarmPosts("stale-open", { sinceSeq: 2 }).map((post) => post.seq), [3], "a reader at the old cursor sees the new post");
+    assert.deepEqual(store.listSwarmPosts("stale-open", { sinceSeq: 1 }).map((post) => post.seq), [3]);
+    const p4 = store.appendSwarmPost({ taskId: "stale-open", sender: "coordinator", recipients: ["@all"], content: "third after prune" });
+    assert.equal(p4.seq, 4, "allocation stays monotonic after the gap");
+  } finally {
+    store.close();
+  }
+});
+
 // ---- usageByRole -------------------------------------------------------------
 
 test("store: usageByRole groups by role without changing usageForTask", () => {

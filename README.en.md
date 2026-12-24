@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.45.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.46.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -435,6 +435,56 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.46.0 Observability and lifecycle catch-up: a finish landing on the same step that exhausts the step budget no longer parks the session as paused, the rework brief no longer raises boardCursor past the review window, the OpenAI-dialect stream cancel() propagates to the upstream, stalled sessions without pending entries return to TTL/LRU sweeping, the silent worker/verifier/store branches gain host log lines, and the board seq becomes a high-water mark with a fixed-length kind tag (2026-12-25)
+
+- **Finish on the budget-exhausting step no longer misparks as paused**: when the same
+  synchronous step that records a successful `swarm_finish` also exhausts the step
+  budget, the finished session is no longer marked `pausedByStepLimit`, gets no pause
+  hint appended and writes no `task/paused`; instead the gateway generates a truthful
+  closing message (with the verification status and the finish summary), and the next
+  turn naturally starts a fresh task. The resume-path boundaries are unchanged.
+- **The rework brief no longer raises boardCursor past the review window**:
+  `postBriefBoard` gains a `raiseCursor` switch — the spawn brief raises it by default
+  and the rework brief explicitly does not, so @worker/@all mentions inside the review
+  window are delivered again; the coordinator's brief posts stay out of the mention
+  stream.
+- **OpenAI-dialect stream cancel() propagates through the pump reader**: aligned with
+  the Responses dialect — when the client disconnects or cancels, the cancel signal
+  actually reaches the upstream instead of dying on the locked stream and burning
+  tokens.
+- **Stalled sessions without pending entries return to TTL/LRU sweeping**: a session
+  that dies mid-turn (lead 502, host crash) with no pending bridge entries is no
+  longer pinned forever by `sessionProtected` (sessions that do hold pending entries
+  keep their protection).
+- **Activation-path blocked transitions gain the failWorker-shaped host log**:
+  `dependency_failed` / `path_overlap` blockages now log the same
+  `swarm worker <name>: blocked (<reason>)` line as failWorker (`dependency_failed`
+  also gains a board post); the receipt kinds are unchanged.
+- **The four silent verifier batch-failure branches each log one host line**:
+  `step_limit` / `incomplete` / `report_invalid` / `interrupted`.
+- **Plugin README log wording corrected, plus a signal map**: the 状态在哪看 section
+  now states the host log prefix is `[swarm]` (`[swarm-plugin]` is only the console
+  fallback prefix when the host has no log hook), and gains a four-layer
+  lead / worker / verifier / store signal map.
+- **A self-reported blocked worker gets a fixed machine-readable reason**: the
+  `worker_failures` reason is the fixed value `"blocked"`.
+- **Degraded pass-through lead usage counted in both channels**: the turn response
+  and the store `usageByRole` now agree.
+- **swarm_post kind trimmed then truncated to a fixed length**:
+  `MAX_BOARD_KIND_CHARS = 64`, completing the board truncation discipline.
+- **The store layer's three warning lines ride the host [swarm] log**: the
+  schema_version mismatch and retention-cleanup failure warnings go through the log
+  the engine passes down; without a host hook the `console.warn` fallback is
+  unchanged.
+- **Board seq allocation becomes a high-water mark**: after a prune deletes posts,
+  new posts never re-issue their seqs, so they stay visible to existing readers
+  (fixes the 0.45.0 `includeStaleOpen` interaction defect).
+- **Tests**: root 397 → 412 (+15: gateway-swarm 105 → 115, client-dialect 30 → 32,
+  gateway-store 17 → 18, gateway-swarm-store 14 → 15, gateway-plugin-engine 17 → 18;
+  the dependency_failed / path_overlap log assertions and the incomplete-verifier log
+  assertion extend three existing cases); plugin 286 unchanged; no panel visual
+  change. See `gateway/plugin/README.md` 「测试（0.46.0）」.
 
 ### 0.45.0 Robustness and contract catch-up: a failed engine construction closes the self-built SQLite store, override-model output budgets read the catalog live, stale open-phase tasks become prune-eligible behind an explicit opt-in, retirement drain and forced close each log one debug line, the seven panel-less workflowOptions keys are documented as hand-edited, and the two manifests' summary is mirrored with the rule written down (2026-12-25)
 

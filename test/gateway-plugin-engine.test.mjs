@@ -954,3 +954,44 @@ test("B4 engine: x-swarm-turn=paused and x-swarm-verification headers; worker_fa
     finishEngine.close();
   }
 });
+
+test("B11 engine: a self-built store's schema_version warning rides the engine log, not console.warn", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-engine-log-"));
+  try {
+    const dbFile = path.join(dir, "swarm.db");
+    // Seed a database stamped by a "newer" gateway.
+    const seeded = createGatewayStore({ file: dbFile, pruneOnOpen: false });
+    seeded.db.prepare("UPDATE gateway_meta SET value = ? WHERE key = 'schema_version'").run("999");
+    seeded.close();
+
+    const logs = [];
+    const consoleWarnings = [];
+    const originalWarn = console.warn;
+    console.warn = (line) => consoleWarnings.push(String(line));
+    let engine;
+    try {
+      // No options.store: the engine builds the store itself and must thread
+      // its log through for the store's operational warnings.
+      engine = createSwarmEngine({
+        leadModel: LEAD,
+        workerModel: WORKER,
+        dbFile,
+        callLlm: textLlm(),
+        log: (line) => logs.push(String(line)),
+      });
+    } finally {
+      console.warn = originalWarn;
+    }
+    try {
+      assert.ok(
+        logs.some((line) => line.includes("schema_version 是 999")),
+        "the self-built store's schema_version warning rides the engine log",
+      );
+      assert.deepEqual(consoleWarnings, [], "console.warn is only the no-host fallback");
+    } finally {
+      engine.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

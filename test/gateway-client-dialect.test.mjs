@@ -825,6 +825,77 @@ test("openAiStreamFromAnthropic: a complete stream emits [DONE] exactly once at 
   assert.ok(out.trimEnd().endsWith("data: [DONE]"), "[DONE] is the final frame");
 });
 
+// ---- downstream cancel: reaches the locked source through the pump reader ----
+
+test("openAiStreamFromAnthropic: a downstream cancel on an idle upstream reaches the source exactly once, without rejecting", async () => {
+  const cancelReasons = [];
+  const source = new ReadableStream({
+    start() {
+      // Idle upstream: never enqueues (only the client disconnect ends it).
+    },
+    cancel(reason) {
+      cancelReasons.push(reason);
+    },
+  });
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const transformed = openAiStreamFromAnthropic(source);
+    const reader = transformed.getReader();
+    const pending = reader.read();
+    // Let the pump take its reader lock on the source before the cancel lands.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await assert.doesNotReject(reader.cancel("client-disconnect"), "cancel must not reject on the pump-locked source");
+    assert.deepEqual(cancelReasons, ["client-disconnect"], "the reason reached the source exactly once (via the pump reader)");
+    await pending;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(unhandled, [], "no unhandled rejection from the cancel race");
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+  }
+});
+
+test("openAiStreamFromAnthropic: a cancel after EOF neither rejects nor re-cancels the source", async () => {
+  const frames = [
+    { type: "message_start", message: { id: "msg_eof", model: "auto", usage: { input_tokens: 4 } } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "whole" } },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } },
+    { type: "message_stop" },
+  ];
+  let sourceCancels = 0;
+  const source = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join("")));
+      controller.close();
+    },
+    cancel() {
+      sourceCancels += 1;
+    },
+  });
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const transformed = openAiStreamFromAnthropic(source);
+    const reader = transformed.getReader();
+    const decoder = new TextDecoder();
+    let out = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      out += decoder.decode(value);
+    }
+    assert.equal(out.split("data: [DONE]").length - 1, 1, "EOF through the reader-plumbed pump still emits exactly one [DONE]");
+    await assert.doesNotReject(reader.cancel("late-cancel"), "cancel after EOF is a no-op");
+    assert.equal(sourceCancels, 0, "a closed source is not cancelled again");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(unhandled, [], "no unhandled rejection after the EOF cancel");
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+  }
+});
+
 test("adaptResponse: Anthropic stop_reason max_tokens maps to OpenAI finish_reason length and Responses incomplete", async () => {
   const message = {
     id: "msg_trunc",

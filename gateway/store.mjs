@@ -542,6 +542,10 @@ export function createGatewayStore(options = {}) {
   // new rows and read back empty. Direct store callers keep the historical
   // telemetry:true default.
   const telemetry = options.telemetry !== false;
+  // Operational warnings (schema_version mismatch, retention sweep failures)
+  // ride the host log when one is injected (the plugin passes its [swarm]
+  // log); without a host hook they keep the historical console.warn fallback.
+  const warn = typeof options.log === "function" ? options.log : (line) => console.warn(line);
   // Bounded parsed-state cache: every loadState/getTask read and every write
   // touches it, so both hit and miss paths must keep it at or below the cap.
   const stateCacheMax =
@@ -577,9 +581,7 @@ export function createGatewayStore(options = {}) {
   db.prepare("INSERT OR IGNORE INTO gateway_meta (key, value) VALUES ('schema_version', ?)").run(currentVersion);
   const versionRow = db.prepare("SELECT value FROM gateway_meta WHERE key = 'schema_version'").get();
   if (versionRow && String(versionRow.value) !== currentVersion) {
-    console.warn(
-      `[swarm-gateway] 数据库 ${file} 的 schema_version 是 ${versionRow.value}，本代码为 ${currentVersion}；保留原值，不覆盖`,
-    );
+    warn(`[swarm-gateway] 数据库 ${file} 的 schema_version 是 ${versionRow.value}，本代码为 ${currentVersion}；保留原值，不覆盖`);
   }
 
   const statements = new Map();
@@ -918,10 +920,24 @@ export function createGatewayStore(options = {}) {
     }
   }
 
+  // In-memory per-task board-seq high-water mark. pruneOldTasks
+  // (includeStaleOpen) can delete a live session's posts; MAX(seq)+1 alone
+  // would then re-issue seqs the session's readers (worker.boardCursor,
+  // session.boardLatestSeq) already passed, making every new post invisible
+  // to them. The mark keeps allocation monotonic for the store instance's
+  // lifetime. It deliberately needs no persistence: those cursors are
+  // in-memory too and never outlive the store that issued the seqs (a gateway
+  // restart drops the sessions, and a fresh session always starts a fresh
+  // task). Entries are never removed — forgetting one would reopen the reuse
+  // window for a live session, and the map grows only by one small entry per
+  // task that ever posts.
+  const postSeqHighWater = new Map();
+
   /**
    * Append one public swarm-board post. The per-task sequence number is
-   * allocated atomically inside the transaction (MAX(seq)+1), so concurrent
-   * appends never collide on the UNIQUE(task_id, seq) constraint.
+   * allocated atomically inside the transaction (MAX(seq)+1, floored by the
+   * in-memory high-water mark above so deleted posts are never re-issued), so
+   * concurrent appends never collide on the UNIQUE(task_id, seq) constraint.
    */
   function appendSwarmPost(post = {}) {
     const source = post && typeof post === "object" ? post : {};
@@ -942,9 +958,9 @@ export function createGatewayStore(options = {}) {
       }
       kind = source.kind;
     }
-    return withTransaction(db, () => {
+    const appended = withTransaction(db, () => {
       const nextRow = sql("SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM gateway_swarm_posts WHERE task_id = ?").get(taskId);
-      const seq = Number(nextRow?.next_seq) || 1;
+      const seq = Math.max(Number(nextRow?.next_seq) || 1, (postSeqHighWater.get(taskId) ?? 0) + 1);
       const id = randomUUID();
       const at = now();
       sql(
@@ -953,6 +969,10 @@ export function createGatewayStore(options = {}) {
       ).run(id, taskId, seq, sender, JSON.stringify(recipients), kind, content, at);
       return { id, taskId, seq, sender, recipients, kind, content, at };
     });
+    // Advance the mark only after the insert committed: a rolled-back
+    // transaction allocated nothing, so its seq stays available.
+    postSeqHighWater.set(taskId, appended.seq);
+    return appended;
   }
 
   /** List board posts for one task in ascending seq order (seq > sinceSeq). */
@@ -1165,8 +1185,7 @@ export function createGatewayStore(options = {}) {
       if (days === null) return;
       pruneOldTasks({ olderThanDays: days });
     } catch (err) {
-      const log = typeof options.log === "function" ? options.log : (line) => console.warn(line);
-      log(`[swarm-gateway] 保留清理失败（不影响本次请求）：${err?.message ?? err}`);
+      warn(`[swarm-gateway] 保留清理失败（不影响本次请求）：${err?.message ?? err}`);
     }
   }
 
@@ -1187,8 +1206,7 @@ export function createGatewayStore(options = {}) {
       const days = resolveRetentionDays({ days: options.retentionDays, env: options.env });
       if (days !== null) pruneOldTasks({ olderThanDays: days });
     } catch (err) {
-      const log = typeof options.log === "function" ? options.log : (line) => console.warn(line);
-      log(`[swarm-gateway] 保留清理失败（不影响本次请求）：${err?.message ?? err}`);
+      warn(`[swarm-gateway] 保留清理失败（不影响本次请求）：${err?.message ?? err}`);
     }
   }
 

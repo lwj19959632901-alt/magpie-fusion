@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.45.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.46.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -394,6 +394,41 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.46.0 可观测性与生命周期收尾：finish 与步数上限同一步耗尽不再误置暂停、返工简报不抬 boardCursor、OpenAI 方言流式取消传播到上游、熄火会话回到 TTL/LRU 回收、worker/verifier/store 三层静默分支补齐宿生日志、看板 seq 高水位与 kind 定长截断（2026-12-25）
+
+- **finish 成功与步数上限同一步耗尽不再误置暂停**：`swarm_finish` 成功落账的
+  同一同步步恰好耗尽步数上限时，finished 会话不再置 `pausedByStepLimit`、
+  不追加暂停提示、不写 `task/paused`，改发网关生成的如实收尾文案（带验证状态
+  与 finish 摘要），次轮自然开新任务；恢复路径边界不动。
+- **返工简报不再抬 boardCursor 越过评审窗口**：`postBriefBoard` 新增
+  `raiseCursor` 开关——spawn 简报默认抬、返工简报显式不抬，评审窗口内的
+  @worker/@all 提及恢复投递；coordinator 的 brief 帖不进提及流。
+- **OpenAI 方言流式 cancel() 经泵 reader 传播**：对齐 Responses 方言——客户端
+  断开/取消时取消信号真正到达上游，不再打在加锁流上白烧 token。
+- **无挂起条目的中途熄火会话回到 TTL/LRU 回收**：lead 502、宿主崩溃等留下的
+  无挂起条目会话不再被 `sessionProtected` 永久钉住（有挂起条目的会话保护不变）。
+- **激活路径 blocked 转换补齐 failWorker 同形宿生日志**：`dependency_failed` /
+  `path_overlap` 的 blocked 转换补 `swarm worker <name>: blocked (<reason>)` 同形
+  日志（`dependency_failed` 另补看板帖），回执 kind 不动。
+- **verifier 批次失败四种静默分支各补一行宿生日志**：`step_limit` / `incomplete` /
+  `report_invalid` / `interrupted`。
+- **plugin README 日志口径订正与信号地图**：「状态在哪看」宿生日志前缀订正为
+  `[swarm]`（`[swarm-plugin]` 仅是宿主无 log 挂钩时的 console 回落前缀），并补
+  lead / worker / verifier / store 四层信号地图。
+- **自报 blocked 的 worker_failures reason 固定机读值**：reason 给固定值 `"blocked"`。
+- **degraded 兜底回答的 lead usage 双通道取齐**：同时计入回合响应与 store
+  `usageByRole`。
+- **swarm_post 的 kind trim 后定长截断**：`MAX_BOARD_KIND_CHARS = 64`，补齐看板
+  截断纪律。
+- **store 层三行警告接入宿主 [swarm] 日志**：schema_version 不一致与保留清理失败
+  经 engine 透传 log 输出，无挂钩时 `console.warn` 兜底不变。
+- **看板 seq 改高水位分配**：prune 删帖后新帖 seq 不复用、对现存读者仍可见（修
+  0.45.0 `includeStaleOpen` 的交互缺陷）。
+- **测试**：root 397 → 412（+15：gateway-swarm 105 → 115、client-dialect 30 → 32、
+  gateway-store 17 → 18、gateway-swarm-store 14 → 15、gateway-plugin-engine 17 → 18；
+  扩写 dependency_failed / path_overlap 与 incomplete verifier 三处既有断言）；
+  plugin 286 不变；无面板视觉改动。详见 `gateway/plugin/README.md`「测试（0.46.0）」。
 
 ### 0.45.0 健壮性与口径收尾：引擎构造失败关闭自建 SQLite store 堵漏、覆盖模型 output 预算活读目录、开放相位残留任务修剪显式 opt-in、退役排空与强制关闭各一行 debug 日志、7 个无面板 workflowOptions 键手编口径登记、两份清单 summary 镜像成文（2026-12-25）
 

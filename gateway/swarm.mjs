@@ -130,6 +130,10 @@ const RESERVED_WORKER_NAMES = new Set(["verifier", "coordinator", "all", "monito
 const WORKER_NAME_PATTERN = /^[a-z][a-z0-9-]{0,20}$/;
 const MAX_RECIPIENTS = 32;
 const MAX_BOARD_CONTENT = 4000;
+// Board truncation discipline covers the tag too: kind is a short type label
+// (brief/report/question/answer/…), bounded like the other model-controlled
+// board fields so a runaway coordinator cannot park unbounded text in it.
+const MAX_BOARD_KIND_CHARS = 64;
 // swarm_spawn input limits (aligned with the requirement/check normalizers):
 // a compromised or runaway coordinator must not be able to push unbounded
 // briefs, checks or worker counts into a session.
@@ -944,7 +948,14 @@ export function createSwarmCoordinator(options = {}) {
     // A step-limit pause is resumable from the next user message; its queued
     // workers are idle work, not a live turn, so an idle paused session may be
     // swept like any other (idle sessions past sessionTtlMs are evicted).
-    return !session.pausedByStepLimit && hasNonTerminalWorkers(session);
+    if (session.pausedByStepLimit) return false;
+    // Non-terminal workers only anchor the session while something is actually
+    // in flight for it (a worker/lead tool_use waiting on the client). A turn
+    // that died mid-way (lead error 502, host crash between turns) can leave
+    // queued/running-but-idle workers with NO pending bridge entries; without
+    // this conjunct they pinned the session forever, immune to both TTL and
+    // the maxSessions LRU.
+    return hasNonTerminalWorkers(session) && bridge.forSession(session.key).length > 0;
   }
 
   function evictSession(sessionKey, session, reason) {
@@ -1020,6 +1031,7 @@ export function createSwarmCoordinator(options = {}) {
         leadStickyRoute: null,
         pausedByStepLimit: false,
         lastVerification: null,
+        lastFinishSummary: null,
         activeEmit: null,
       };
       sessions.set(sessionKey, session);
@@ -1210,7 +1222,9 @@ export function createSwarmCoordinator(options = {}) {
     let kind = null;
     if (input?.kind !== undefined && input?.kind !== null) {
       if (typeof input.kind !== "string") throw swarmError("swarm_post_invalid", "swarm_post.kind 必须是字符串");
-      kind = input.kind.trim() || null;
+      // Bounded like content (MAX_BOARD_CONTENT): the tag is truncated, not
+      // refused — a long kind is a sloppy label, not an invalid post.
+      kind = input.kind.trim().slice(0, MAX_BOARD_KIND_CHARS) || null;
     }
     const to = input?.to;
     const { recipients, dropped } = normalizeRecipients(to);
@@ -1269,7 +1283,7 @@ export function createSwarmCoordinator(options = {}) {
     return lines.join("\n");
   }
 
-  function postBriefBoard(session, worker, feedback) {
+  function postBriefBoard(session, worker, feedback, { raiseCursor = true } = {}) {
     try {
       const post = pushBoardPost(session, {
         sender: "coordinator",
@@ -1277,7 +1291,14 @@ export function createSwarmCoordinator(options = {}) {
         kind: "brief",
         content: formatBriefPost(worker, feedback),
       });
-      worker.boardCursor = Math.max(worker.boardCursor ?? 0, post.seq);
+      // Spawn raises the cursor past its own brief (the worker saw it in its
+      // opening brief anyway). A REWORK brief must not: posts addressed to the
+      // worker that landed in the review window (after its report, before the
+      // rework) sit between the old cursor and this brief, and raising the
+      // cursor here would skip them forever. The rework brief itself stays
+      // out of the mention stream via the sender+kind filter in
+      // collectUnreadBoardMentions.
+      if (raiseCursor) worker.boardCursor = Math.max(worker.boardCursor ?? 0, post.seq);
     } catch (err) {
       log(`swarm brief board post failed: ${err?.message ?? err}`);
     }
@@ -1304,9 +1325,17 @@ export function createSwarmCoordinator(options = {}) {
     const scannedMax = Math.max(...posts.map((post) => Number(post.seq) || 0));
     worker.boardCursor = Math.max(cursor, scannedMax);
     const nameTag = `@${worker.name}`;
+    // Coordinator briefs are never mentions: the spawn brief is already in
+    // the worker's opening message and the rework brief's feedback arrives
+    // through pendingFeedback — delivering either again would duplicate it.
+    // The producer is unique (postBriefBoard, recipients fixed to [@name]), so
+    // any brief that passes the recipient filter is this worker's own; a lead
+    // hand-writing kind:"brief" via swarm_post would be filtered too, which is
+    // accepted (documented here, not worth a second channel).
     const mentions = posts.filter(
       (post) =>
         post.sender !== worker.name &&
+        !(post.sender === "coordinator" && post.kind === "brief") &&
         Array.isArray(post.recipients) &&
         (post.recipients.includes(nameTag) || post.recipients.includes("@all")),
     );
@@ -2050,7 +2079,9 @@ export function createSwarmCoordinator(options = {}) {
         worker.truncated = false;
         worker.pathRejections = 0;
         worker.advanceTick = 0;
-        postBriefBoard(session, worker, plan.feedback);
+        // Rework briefs keep the cursor: mentions posted during the review
+        // window must still reach the worker on its next step.
+        postBriefBoard(session, worker, plan.feedback, { raiseCursor: false });
         spawned.push({ name: worker.name, state: "queued", dependsOn: [...worker.dependsOn] });
         recordReceiptBestEffort(session, "swarm_rework", {
           name: worker.name,
@@ -2140,7 +2171,32 @@ export function createSwarmCoordinator(options = {}) {
           worker.state = "blocked";
           worker.reason = "dependency_failed";
           worker.needsHuman = false;
+          // Same host channels as failWorker (log line + board post); the
+          // receipt kind stays swarm_worker_blocked for this activation-time
+          // transition.
+          const readable = workerReasonText(worker.reason);
+          try {
+            log(
+              `swarm worker ${worker.name}: blocked (${worker.reason}${readable && readable !== worker.reason ? ` / ${readable}` : ""})${taskTag(session)}`,
+            );
+          } catch {
+            // Logging must never break failure handling.
+          }
           recordReceiptBestEffort(session, "swarm_worker_blocked", { name: worker.name, reason: "dependency_failed" });
+          try {
+            pushBoardPost(session, {
+              sender: "coordinator",
+              recipients: ["@coordinator"],
+              kind: "worker_failed",
+              content: `worker ${worker.name} blocked：${worker.reason}${readable && readable !== worker.reason ? `（${readable}）` : ""}`,
+            });
+          } catch (err) {
+            try {
+              log(`swarm worker_failed board post failed: ${err?.message ?? err}`);
+            } catch {
+              // Logging must never break failure handling.
+            }
+          }
           continue;
         }
         if (waitForDep) continue;
@@ -2167,6 +2223,15 @@ export function createSwarmCoordinator(options = {}) {
           worker.reason = "path_overlap";
           worker.needsHuman = false;
           worker.loop = null;
+          // Same host log line as failWorker; the board post below is this
+          // branch's existing one (kind "blocked" to @all, not worker_failed).
+          try {
+            log(
+              `swarm worker ${worker.name}: blocked (path_overlap): allowedPaths 与运行中的 worker ${conflict.other.name} 重叠（${conflict.overlap.a} ↔ ${conflict.overlap.b}）${taskTag(session)}`,
+            );
+          } catch {
+            // Logging must never break failure handling.
+          }
           recordReceiptBestEffort(session, "swarm_worker_blocked", {
             name: worker.name,
             paths: [...worker.allowedPaths],
@@ -2361,7 +2426,11 @@ export function createSwarmCoordinator(options = {}) {
       if (report.status === "completed") worker.verification = null;
       worker.state = report.status === "completed" ? "completed" : report.status === "blocked" ? "blocked" : "needs_decision";
       worker.needsHuman = worker.state === "needs_decision";
-      worker.reason = worker.state === "needs_decision" ? "needs_decision" : null;
+      // A self-reported blocked carries the fixed machine-readable reason
+      // "blocked" (symmetric with needs_decision) so the turn's
+      // worker_failures {name, reason} never reports a terminal failure with
+      // reason null.
+      worker.reason = worker.state === "needs_decision" ? "needs_decision" : worker.state === "blocked" ? "blocked" : null;
       worker.error = null;
       const reportState = taskState(session);
       const currentOrder = reportState?.currentWorkOrder;
@@ -2765,6 +2834,9 @@ export function createSwarmCoordinator(options = {}) {
       try {
         report = normalizeBatchVerificationReport(outcome.report, owner.batchSpec);
       } catch (err) {
+        // Same visibility as the error branch below: one host log line per
+        // failed batch, then the shared failVerifierBatch channels.
+        log(`swarm verifier report invalid: ${String(err?.message ?? err)}${taskTag(session)}`);
         failVerifierBatch(session, owner, "verifier_report_invalid", { error: String(err?.message ?? err) });
         return;
       }
@@ -2862,6 +2934,14 @@ export function createSwarmCoordinator(options = {}) {
         lastText: lastWords,
         truncated,
       };
+      // Same visibility as the worker's ended-without-report failure: one
+      // host log line, not just the receipt/board channels.
+      log(
+        `swarm verifier ended without submitting a batch report (${truncated ? "truncated by max_tokens" : "not truncated"})${taskTag(session)}`,
+      );
+    } else if (outcome.kind === "limit") {
+      // Symmetric with the worker's worker_step_limit failure log.
+      log(`swarm verifier reached the step limit ${outcome.maxSteps ?? "?"}${taskTag(session)}`);
     }
     failVerifierBatch(session, owner, reason, extra);
   }
@@ -2928,6 +3008,8 @@ export function createSwarmCoordinator(options = {}) {
       }
       if (session.verifier) {
         if (session.verifier.loop && session.verifier.state !== "running") {
+          // One host log line, same as every other batch failure mode.
+          log(`swarm verifier batch interrupted: loop stalled in state ${session.verifier.state}${taskTag(session)}`);
           failVerifierBatch(session, session.verifier, "verifier_interrupted");
         } else if (!session.verifier.loop) {
           session.verifier = null;
@@ -3178,6 +3260,10 @@ export function createSwarmCoordinator(options = {}) {
       unresolved,
     });
     session.lastVerification = verification;
+    // Kept for the step-budget edge: when the finish step is also the one that
+    // exhausts maxCoordinatorSteps, the pause branch turns these into a
+    // truthful closing line instead of a pause notice (the task COMPLETED).
+    session.lastFinishSummary = String(summary);
     session.finished = true;
     if (session.taskId) {
       const state = taskState(session);
@@ -3382,7 +3468,14 @@ export function createSwarmCoordinator(options = {}) {
       durationMs: response.durationMs,
       error: null,
     });
-    if (response.usage && typeof response.usage === "object" && response.degraded !== true) {
+    // No degraded gate here: recordCoordinatorCall only ever sees the one
+    // response DELIVERED to the step (an intermediate degraded route that
+    // triggered a switch is dropped inside callCoordinatorStep and never
+    // reaches this call). The delivered response may be the last route's
+    // degraded pass-through — its usage already counts toward the turn's
+    // client-visible usage, so usageByRole must count it too (both channels
+    // report exactly the delivered responses).
+    if (response.usage && typeof response.usage === "object") {
       const identity = usageIdentity(route);
       recordUsageBestEffort({
         taskId: session.taskId,
@@ -3713,6 +3806,20 @@ export function createSwarmCoordinator(options = {}) {
       appendCoordinatorMessage(session, { role: "user", content: results });
     }
 
+    // A successful swarm_finish on the very step that exhausts the budget is
+    // a COMPLETED task, not a resumable pause: no pausedByStepLimit, no pause
+    // guidance in the transcript, no task/paused event (the store's terminal
+    // gate would reject that append anyway). The user still gets a truthful
+    // gateway-written closing line derived from the finish facts (never
+    // phrased as coordinator speech), and the next user message takes the
+    // normal finished-reset path into a fresh task.
+    if (session.finished === true) {
+      const verification = session.lastVerification ?? "unverified";
+      const summary =
+        typeof session.lastFinishSummary === "string" && session.lastFinishSummary ? `。${session.lastFinishSummary}` : "";
+      emit.texts.push(`任务已完成（验证：${verification}）${summary}`);
+      return writeResponse({ session, parsed, sink, emit });
+    }
     // Two channels (0.23.3): the pause fact reaches the USER as plain text,
     // the operation guidance rides a coordinator-transcript user block instead
     // of the client-visible answer.
@@ -3987,6 +4094,7 @@ export function createSwarmCoordinator(options = {}) {
     session.pendingLeadUnknownResults = [];
     session.finished = false;
     session.aborted = null;
+    session.lastFinishSummary = null;
     session.requirements = [];
     session.boardLatestSeq = 0;
     session.coordinatorSteps = 0;

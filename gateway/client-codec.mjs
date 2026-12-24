@@ -438,8 +438,18 @@ const sseLine = (data) => `data: ${JSON.stringify(data)}\n\n`;
  */
 export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
   const encoder = new TextEncoder();
+  // Downstream-cancel plumbing (same pattern as responsesStreamFromAnthropic):
+  // the pump reads through getReader(), so the source is LOCKED for the whole
+  // pump and cancel() on it would reject with TypeError instead of reaching
+  // the engine's SSE body. The pump hands us its reader via onReader, and
+  // cancel() below propagates through that reader (reader.cancel(reason)
+  // reaches the source exactly once), falling back to source.cancel only when
+  // no reader exists yet.
+  let activeReader = null;
+  let cancelledByDownstream = false;
   return new ReadableStream({
     async start(controller) {
+      let reader = null;
       let messageId = "chatcmpl-swarm";
       let model = "auto";
       let promptTokens = 0;
@@ -553,16 +563,61 @@ export function openAiStreamFromAnthropic(source, decoder = new TextDecoder()) {
       try {
         // Read to EOF (never stop at message_stop): the OpenAI stream always
         // terminates with exactly one [DONE], emitted below / by emitDone.
-        await pumpSseBody(source, flush, () => false, undefined, { decoder, preferReader: true });
+        await pumpSseBody(source, flush, () => false, undefined, {
+          decoder,
+          preferReader: true,
+          onReader: (value) => {
+            reader = value;
+            activeReader = value;
+          },
+        });
       } catch (err) {
+        if (cancelledByDownstream) return;
         controller.error(err);
         return;
+      } finally {
+        if (activeReader === reader) activeReader = null;
+        try {
+          reader?.releaseLock();
+        } catch {
+          // Reader already cancelled/released downstream.
+        }
       }
+      // A downstream cancel mid-pump resolves the pump's pending read as done;
+      // nothing may be enqueued or closed on a cancelled stream (both throw
+      // TypeError), and no [DONE] is owed to a cancelled reader.
+      if (cancelledByDownstream) return;
       emitDone();
       controller.close();
     },
+
     cancel(reason) {
-      return source.cancel(reason);
+      cancelledByDownstream = true;
+      const reader = activeReader;
+      activeReader = null;
+      let pending;
+      try {
+        if (reader) pending = reader.cancel(reason);
+      } catch {
+        // Ignore cancellation races.
+      }
+      try {
+        if (reader) reader.releaseLock();
+      } catch {
+        // Pending read/cancel operation still owns the lock.
+      }
+      try {
+        // No reader (pump not started or already finished): cancel the source
+        // directly. While the reader existed this throws synchronously
+        // (locked) — caught, the reader's cancel already carried the reason.
+        const sourceCancel = source.cancel(reason);
+        if (sourceCancel && typeof sourceCancel.catch === "function") {
+          sourceCancel.catch(() => {});
+        }
+      } catch {
+        // Locked/already-cancelled source: reader.cancel already propagated.
+      }
+      return pending && typeof pending.catch === "function" ? pending.catch(() => {}) : undefined;
     },
   });
 }

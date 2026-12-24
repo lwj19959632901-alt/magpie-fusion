@@ -1458,6 +1458,38 @@ test("board post reports unknown recipients but keeps @all/@coordinator/worker n
   h.store.close();
 });
 
+test("board post kind is trimmed and truncated to the fixed 64-char tag bound (content/addressing discipline unchanged)", async () => {
+  const state = { lead: 0, postResult: null };
+  const longKind = `  ${"k".repeat(100)}  `;
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role !== "lead") throw new Error(`unexpected role ${entry.role}`);
+      state.lead += 1;
+      if (state.lead === 1) {
+        return reply(tu("swarm_post", { to: ["@all"], content: "kind 截断测试", kind: longKind }, "post-1"));
+      }
+      if (state.lead === 2) {
+        state.postResult = JSON.parse(toolResultBlocksOf(entry)[0].content);
+        return reply(tu("swarm_finish", { summary: "kind 已截断" }, "fin"));
+      }
+      if (state.lead === 3) return reply("完成。");
+      throw new Error(`unexpected lead ${state.lead}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "kind 截断测试。" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.equal(state.postResult.status, "posted");
+    const info = h.coordinator.stateInfo("sess-swarm");
+    const stored = h.store.listSwarmPosts(info.taskId).find((post) => post.seq === state.postResult.seq);
+    assert.equal(stored.kind, "k".repeat(64), "kind is trimmed then capped at the 64-char tag bound, not refused");
+    assert.deepEqual(state.postResult.recipients, ["@all"], "addressing keeps working on a truncated kind");
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
 test("board post reports droppedRecipients when the recipient cap truncates the deduped list", async () => {
   const state = { lead: 0, postResult: null };
   const many = Array.from({ length: 40 }, (_, index) => `w${String(index + 1).padStart(2, "0")}`);
@@ -2178,6 +2210,133 @@ test("worker sees unread @name and @all board mentions once before its next step
   assert.equal(info.workers[0].state, "completed");
   h.coordinator.close();
   h.store.close();
+});
+
+test("rework brief does not raise the cursor past review-window mentions: @name and @all posts each delivered exactly once", async () => {
+  const state = { lead: 0, worker: 0, notesSeen: [] };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(tu("swarm_spawn", { name: "w1", mode: "explore", goal: "调查", brief: "只看源码" }, "sp"));
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait-1"));
+        if (state.lead === 3) {
+          // Review window: the worker has reported, the rework has not been
+          // spawned yet. Both mentions must survive the rework brief.
+          return reply(
+            tu("swarm_post", { to: ["@w1"], content: "窗口内给 w1 的提醒", kind: "note" }, "post-1"),
+            tu("swarm_post", { to: ["@all"], content: "窗口内全体提醒", kind: "note" }, "post-2"),
+            tu("swarm_spawn", { name: "w1", reworkFeedback: "再查一遍接口兼容" }, "rework"),
+          );
+        }
+        if (state.lead === 4) return reply(tu("swarm_wait", {}, "wait-2"));
+        if (state.lead === 5) return reply(tu("swarm_finish", { summary: "两轮完成" }, "fin"));
+        if (state.lead === 6) return reply("完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        if (state.worker === 1) {
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "第一次调查完成" }, "w-sub-1"));
+        }
+        if (state.worker === 2) {
+          // The rework round's first step: the unread-mention note must carry
+          // BOTH window posts, and the rework brief itself is not a mention.
+          const first = entry.messages[0];
+          const notes = Array.isArray(first?.content)
+            ? first.content
+                .filter((block) => block?.type === "text" && block.text.startsWith("Shared board unread mentions"))
+                .map((block) => block.text)
+            : [];
+          assert.equal(notes.length, 1, "the rework step gets one unread-mention note");
+          const note = notes[0];
+          assert.match(note, /\[seq \d+\] coordinator \(note\): 窗口内给 w1 的提醒/, "the @w1 window post is delivered");
+          assert.match(note, /\[seq \d+\] coordinator \(note\): 窗口内全体提醒/, "the @all window post is delivered");
+          assert.doesNotMatch(note, /\(brief\)/, "the rework brief itself is not delivered as a mention");
+          state.notesSeen.push(note);
+          return reply(tu("Read", { path: "src/api.js" }, "w-read"));
+        }
+        if (state.worker === 3) {
+          assert.equal(
+            (JSON.stringify(entry.messages).match(/Shared board unread mentions/g) ?? []).length,
+            1,
+            "each window mention is delivered exactly once across the transcript",
+          );
+          return reply(tu("swarm_submit_result", { status: "completed", summary: "返工调查完成" }, "w-sub-2"));
+        }
+        throw new Error("worker too many");
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  const messages = [{ role: "user", content: "调查并在返工后继续。" }];
+  const t1 = await sendTurn(h, { messages });
+  assert.equal(t1.sink.status, 200);
+  const blocks = toolUseBlocks(t1);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].name, "Read");
+  const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(blocks[0].id, "api ok")]) });
+  assert.equal(t2.sink.status, 200);
+  assert.deepEqual(t2.assistant.content, [{ type: "text", text: "完成。" }]);
+  assert.equal(state.notesSeen.length, 1);
+  const info = h.coordinator.stateInfo("sess-swarm");
+  assert.equal(info.workers[0].state, "completed");
+  assert.equal(info.workers[0].reworkRounds, 1);
+  h.coordinator.close();
+  h.store.close();
+});
+
+test("board seq is not re-issued after posts are deleted mid-session: a later mention still reaches the worker", async () => {
+  const state = { lead: 0, worker: 0, notes: [] };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(tu("swarm_spawn", { name: "w1", mode: "explore", goal: "调查", brief: "只看源码" }, "sp"));
+        }
+        if (state.lead === 2) {
+          // The spawn brief (seq 1) is deleted while the worker's boardCursor
+          // already sits at 1 — a re-issued seq 1 would be invisible to it.
+          const taskId = h.coordinator.session("sess-swarm").taskId;
+          h.store.db.prepare("DELETE FROM gateway_swarm_posts WHERE task_id = ?").run(taskId);
+          return reply(tu("swarm_post", { to: ["@w1"], content: "删帖后的提醒", kind: "note" }, "post-1"), tu("swarm_wait", {}, "wait"));
+        }
+        if (state.lead === 3) {
+          return reply(tu("swarm_finish", { summary: "完成" }, "fin"));
+        }
+        if (state.lead === 4) return reply("完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        const first = entry.messages[0];
+        state.notes = Array.isArray(first?.content)
+          ? first.content
+              .filter((block) => block?.type === "text" && block.text.startsWith("Shared board unread mentions"))
+              .map((block) => block.text)
+          : [];
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "调查完成" }, "w-sub"));
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "删帖后继续投递测试。" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.deepEqual(turn.assistant.content, [{ type: "text", text: "完成。" }]);
+    assert.equal(state.worker, 1);
+    // Asserted after the turn: a failing in-handler check would be swallowed
+    // into a step_exception worker failure by the wave, not fail the test.
+    assert.equal(state.notes.length, 1, "the post-delete mention is still delivered");
+    assert.match(state.notes[0], /\[seq 2\] coordinator \(note\): 删帖后的提醒/, "the new post got a fresh seq, not the deleted seq 1");
+    assert.equal(h.coordinator.stateInfo("sess-swarm").workers[0].state, "completed");
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
 });
 
 test("unread mentions flood shows the latest 20 and marks how many earlier ones were cut", async () => {
@@ -3479,7 +3638,9 @@ test("dependsOn unlocks a dependent worker only after its dependency completes a
 
 test("a non-completed dependency blocks the dependent worker with dependency_failed without calling it", async () => {
   const state = { lead: 0, workerBriefs: [], waitSummary: null };
+  const logs = [];
   const h = makeHarness({
+    extra: { log: (line) => logs.push(String(line)) },
     handler: async (entry) => {
       if (entry.role === "lead") {
         state.lead += 1;
@@ -3536,11 +3697,59 @@ test("a non-completed dependency blocks the dependent worker with dependency_fai
   const blocked = receipts.find((receipt) => receipt.kind === "swarm_worker_blocked");
   assert.equal(blocked.payload.name, "b");
   assert.equal(blocked.payload.reason, "dependency_failed");
+  // The activation-time blocked transition carries the same host channels as
+  // failWorker: one log line and one worker_failed board post (the receipt
+  // kind stays swarm_worker_blocked).
+  assert.ok(
+    logs.some((line) => line.includes("swarm worker b: blocked (dependency_failed")),
+    "the dependency_failed activation branch writes a host log line",
+  );
+  const blockedPost = h.store
+    .listSwarmPosts(info.taskId)
+    .find((post) => post.kind === "worker_failed" && /worker b/.test(String(post.content)));
+  assert.ok(blockedPost, "the dependency_failed activation branch posts a worker_failed board note");
+  assert.match(blockedPost.content, /dependency_failed/);
   h.coordinator.close();
   h.store.close();
 });
 
 // ---- worker failure isolation / abort ---------------------------------------
+
+test("a self-reported blocked worker carries the fixed machine-readable reason \"blocked\" in stateInfo and worker_failures", async () => {
+  const state = { lead: 0, worker: 0, waitSummary: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) return reply(tu("swarm_spawn", { name: "w", mode: "explore", goal: "调查", brief: "只读" }, "sp"));
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) {
+          state.waitSummary = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_finish", { summary: "记录阻塞" }, "fin"));
+        }
+        if (state.lead === 4) return reply("已如实告知阻塞。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        return reply(tu("swarm_submit_result", { status: "blocked", summary: "缺少访问权限，无法继续" }, "w-sub"));
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "调查。" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.equal(state.waitSummary.workers[0].state, "blocked");
+    assert.equal(state.waitSummary.workers[0].reason, "blocked", "self-reported blocked gets the fixed machine-readable reason");
+    const info = h.coordinator.stateInfo("sess-swarm");
+    assert.equal(info.workers[0].reason, "blocked");
+    assert.deepEqual(turn.json.workerFailures, [{ name: "w", reason: "blocked" }], "worker_failures never reports a terminal failure with reason null");
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
 
 test("worker failure is isolated: one worker fails while a sibling still emits a tool, resumes and completes", async () => {
   const state = { lead: 0, worker: {}, waitSummary: null };
@@ -4136,6 +4345,37 @@ test("lead degraded responses fail over without poisoning sticky; all-degraded p
   h4.store.close();
 });
 
+test("degraded pass-through lead usage counts in BOTH channels: the turn response and store usageByRole", async () => {
+  // A degraded last-route answer (empty content, real usage) is delivered to
+  // the step like any other response: its usage must not diverge between the
+  // client-visible turn usage and the store's usageByRole.
+  const degradedWithUsage = () => ({
+    content: [],
+    text: "",
+    toolUses: [],
+    usage: { input_tokens: 7, output_tokens: 0 },
+    stopReason: "end_turn",
+    degraded: true,
+    durationMs: 1,
+  });
+  const h = makeHarness({ handler: async () => degradedWithUsage() });
+  try {
+    const t1 = await sendTurn(h, { messages: [{ role: "user", content: "hello" }] });
+    assert.equal(t1.sink.status, 200);
+    assert.deepEqual(t1.json.content, [], "the empty answer is passed through, not fabricated");
+    assert.deepEqual(t1.json.usage, { input_tokens: 7, output_tokens: 0 }, "the degraded answer's usage rides the turn response");
+    const info = h.coordinator.stateInfo("sess-swarm");
+    assert.deepEqual(
+      info.usage.lead,
+      { calls: 1, input: 7, output: 0, cacheRead: 0, cacheWrite: 0 },
+      "the same usage is recorded in store usageByRole (was: dropped by the degraded gate)",
+    );
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
 test("coordinator refusal: the gateway HTTP status and retry headers reach the response", async () => {
   const h = makeHarness({
     handler: async () => {
@@ -4728,7 +4968,9 @@ test("incomplete worker: last text, truncated flag and a default-visible log sur
 
 test("incomplete verifier: its unsubmitted last output, marked possibly truncated, lands in the unverified verdict summary", async () => {
   const state = { lead: 0, worker: 0, verifier: 0, waitSummary: null };
+  const logs = [];
   const h = makeHarness({
+    extra: { log: (line) => logs.push(String(line)) },
     handler: async (entry) => {
       if (entry.role === "lead") {
         state.lead += 1;
@@ -4777,6 +5019,196 @@ test("incomplete verifier: its unsubmitted last output, marked possibly truncate
     const verdictPost = posts.find((post) => post.kind === "verdict" && String(post.content).includes("第一条 check 通过了"));
     assert.ok(verdictPost, "the board verdict post carries the verifier's last words");
     assert.doesNotMatch(String(verdictPost.content), /max_tokens/);
+    // The verifier's ended-without-report failure writes one host log line,
+    // symmetric with the worker's worker_ended_without_report log.
+    assert.ok(
+      logs.some((line) => line.includes("swarm verifier ended without submitting a batch report")),
+      "the incomplete verifier batch writes a host log line",
+    );
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("verifier report_invalid batch failure writes one host log line", async () => {
+  const state = { lead: 0, worker: 0, verifier: 0, waitSummary: null };
+  const logs = [];
+  const h = makeHarness({
+    extra: { log: (line) => logs.push(String(line)) },
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu(
+              "swarm_spawn",
+              { workers: [{ name: "w", goal: "实现", brief: "只改 src", allowedPaths: ["src"], checks: [{ id: "check-1", command: "npm test" }] }] },
+              "sp",
+            ),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) {
+          state.waitSummary = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_finish", { summary: "验证报告非法" }, "fin"));
+        }
+        if (state.lead === 4) return reply("交付完成。");
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "worker 完成" }, "w-sub"));
+      }
+      if (entry.role === "verifier") {
+        state.verifier += 1;
+        if (state.verifier === 1) return reply(tu("Bash", { command: "npm test" }, "v-bash"));
+        // The loop's own normalizeSubmit passes this report against the
+        // original batchSpec; corrupt the LIVE owner batchSpec so the
+        // advanceVerifier re-normalization (its defensive second check) is
+        // what rejects — that is the verifier_report_invalid branch.
+        const owner = h.coordinator.session("sess-swarm").verifier;
+        owner.batchSpec = [...owner.batchSpec, { name: "ghost", checks: [] }];
+        return reply(
+          tu(
+            "swarm_submit_verification",
+            {
+              summary: "通过",
+              workers: [{ name: "w", checks: [{ id: "check-1", status: "passed", exitCode: 0, summary: "ok" }], verdict: "pass" }],
+            },
+            "v-sub",
+          ),
+        );
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const messages = [{ role: "user", content: "实现功能" }];
+    const t1 = await sendTurn(h, { messages });
+    assert.equal(t1.sink.status, 200);
+    const bash = toolUseBlocks(t1)[0];
+    assert.equal(bash.name, "Bash");
+    const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(bash.id, "1 test passed")]) });
+    assert.equal(t2.sink.status, 200);
+    assert.deepEqual(t2.assistant.content, [{ type: "text", text: "交付完成。" }]);
+    const verification = state.waitSummary.workers[0].verification;
+    assert.equal(verification.outcome, "unverified");
+    assert.equal(verification.reason, "verifier_report_invalid");
+    assert.ok(
+      logs.some((line) => line.includes("swarm verifier report invalid:")),
+      "the report_invalid batch failure writes a host log line",
+    );
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("verifier step-limit batch failure writes one host log line", async () => {
+  const state = { lead: 0, worker: 0, verifier: 0, waitSummary: null };
+  const logs = [];
+  const h = makeHarness({
+    workflowOptions: { maxWorkerSteps: 1 },
+    extra: { log: (line) => logs.push(String(line)) },
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu(
+              "swarm_spawn",
+              { workers: [{ name: "w", goal: "实现", brief: "只改 src", allowedPaths: ["src"], checks: [{ id: "check-1", command: "npm test" }] }] },
+              "sp",
+            ),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) {
+          state.waitSummary = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_finish", { summary: "验收器步数耗尽" }, "fin"));
+        }
+        if (state.lead === 4) return reply("交付完成。");
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        // One step is within the budget: submit immediately.
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "worker 完成" }, "w-sub"));
+      }
+      if (entry.role === "verifier") {
+        state.verifier += 1;
+        // Step 1 runs the frozen check; the resume's step 2 exceeds
+        // maxWorkerSteps:1 and the loop returns kind "limit".
+        return reply(tu("Bash", { command: "npm test" }, "v-bash"));
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const messages = [{ role: "user", content: "实现功能" }];
+    const t1 = await sendTurn(h, { messages });
+    assert.equal(t1.sink.status, 200);
+    const bash = toolUseBlocks(t1)[0];
+    assert.equal(bash.name, "Bash");
+    const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(bash.id, "1 test passed")]) });
+    assert.equal(t2.sink.status, 200);
+    assert.deepEqual(t2.assistant.content, [{ type: "text", text: "交付完成。" }]);
+    const verification = state.waitSummary.workers[0].verification;
+    assert.equal(verification.outcome, "unverified");
+    assert.equal(verification.reason, "verifier_step_limit");
+    assert.ok(
+      logs.some((line) => line.includes("swarm verifier reached the step limit 1")),
+      "the step-limit batch failure writes a host log line",
+    );
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("verifier_interrupted (defensive stalled-loop path) writes one host log line", async () => {
+  const state = { lead: 0, waitSummary: null };
+  const logs = [];
+  const h = makeHarness({
+    extra: { log: (line) => logs.push(String(line)) },
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) return reply(tu("swarm_spawn", { workers: [{ name: "w", mode: "text", goal: "写", brief: "只写文本" }] }, "sp"));
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait-1"));
+        if (state.lead === 3) {
+          // Defensive branch (same poke convention as the B11 scheduler test):
+          // a verifier whose loop stalled in a non-running state with every
+          // worker terminal must fail its batch instead of wedging the wave.
+          h.coordinator.session("sess-swarm").verifier = { batch: ["w"], loop: {}, state: "waiting_tool" };
+          return reply(tu("swarm_wait", {}, "wait-2"));
+        }
+        if (state.lead === 4) {
+          state.waitSummary = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_finish", { summary: "记录防御路径" }, "fin"));
+        }
+        if (state.lead === 5) return reply("完成。");
+        throw new Error(`unexpected lead call ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "写完" }, "w-sub"));
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写" }] });
+    assert.equal(turn.sink.status, 200);
+    assert.deepEqual(turn.assistant.content, [{ type: "text", text: "完成。" }]);
+    const verification = state.waitSummary.workers[0].verification;
+    assert.equal(verification.outcome, "unverified");
+    assert.equal(verification.reason, "verifier_interrupted");
+    assert.ok(
+      logs.some((line) => line.includes("swarm verifier batch interrupted: loop stalled in state waiting_tool")),
+      "the interrupted batch failure writes a host log line",
+    );
+    assert.equal(h.coordinator.session("sess-swarm").verifier, null, "the stalled verifier owner is cleared");
   } finally {
     h.coordinator.close();
     h.store.close();
@@ -5347,7 +5779,9 @@ test("B1 rework spawn rejects overlapping paths against active or same-batch rew
 
 test("B1 activateQueuedWorkers blocks an overlapping verifier-fix requeue with reason path_overlap", async () => {
   const state = { lead: 0, worker: {}, verifier: 0, verifyResult: null, finishResult: null };
+  const logs = [];
   const h = makeHarness({
+    extra: { log: (line) => logs.push(String(line)) },
     handler: async (entry) => {
       if (entry.role === "lead") {
         state.lead += 1;
@@ -5529,6 +5963,12 @@ test("B1 activateQueuedWorkers blocks an overlapping verifier-fix requeue with r
     assert.match(blockedPost.content, /worker b/);
     assert.match(blockedPost.content, /worker a/);
     assert.match(blockedPost.content, /src\/shared/);
+    // The path_overlap activation branch also writes the failWorker-shaped
+    // host log line (its board post is the kind "blocked" one above).
+    assert.ok(
+      logs.some((line) => line.includes("swarm worker b: blocked (path_overlap)") && line.includes("worker a")),
+      "the path_overlap activation branch writes a host log line naming the conflict",
+    );
     assert.equal(state.finishResult.status, "completed");
   } finally {
     h.coordinator.close();
@@ -6228,6 +6668,47 @@ test("B5 pause -> resume -> pause -> resume keeps the same task and appends task
     assert.equal(types.filter((type) => type === "task/paused").length, 2);
     assert.equal(types.filter((type) => type === "task/resumed").length, 2);
     assert.equal(h.store.loadState(taskId).phase, "DIRECT", "the resumed direct task stays open after a pure-text answer");
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("finish on the same step that exhausts the step budget closes the task: no pause text, no pausedByStepLimit, no task/paused", async () => {
+  const state = { lead: 0 };
+  const h = makeHarness({
+    workflowOptions: { maxCoordinatorSteps: 1 },
+    handler: async (entry) => {
+      if (entry.role !== "lead") throw new Error("unexpected role");
+      state.lead += 1;
+      if (state.lead === 1) return reply(tu("swarm_finish", { summary: "一步交付完成" }, "fin"));
+      return reply("第二轮答复。");
+    },
+  });
+  try {
+    const messages = [{ role: "user", content: "直接完成。" }];
+    const t1 = await sendTurn(h, { messages });
+    assert.equal(t1.sink.status, 200);
+    const text = t1.json.content[0].text;
+    assert.equal(text, "任务已完成（验证：unverified）。一步交付完成", "the user gets the truthful closing line, not the pause text");
+    assert.doesNotMatch(text, /内部步骤达到上限后暂停/, "STEP_LIMIT_TEXT must not answer a finished task");
+    const session = h.coordinator.session("sess-swarm");
+    assert.equal(session.finished, true);
+    assert.notEqual(session.pausedByStepLimit, true, "a finished session is never marked pausedByStepLimit");
+    const taskId = h.coordinator.stateInfo("sess-swarm").taskId;
+    assert.equal(h.store.loadState(taskId).phase, "COMPLETED");
+    const types = h.store.listEvents(taskId, 200).map((event) => event.type);
+    assert.equal(types.filter((type) => type === "task/paused").length, 0, "no task/paused event on a completed task");
+    assert.equal(types.filter((type) => type === "task/completed").length, 1);
+
+    // The next user message takes the normal finished-reset path: a fresh
+    // task, not a resume of the completed one.
+    const t2 = await sendTurn(h, { messages: [...messages, t1.assistant, { role: "user", content: "再做一个任务" }] });
+    assert.equal(t2.sink.status, 200);
+    assert.deepEqual(t2.assistant.content, [{ type: "text", text: "第二轮答复。" }]);
+    const info = h.coordinator.stateInfo("sess-swarm");
+    assert.notEqual(info.taskId, taskId, "a fresh task is started after a finished turn");
+    assert.equal(h.store.loadState(info.taskId).phase, "DIRECT");
   } finally {
     h.coordinator.close();
     h.store.close();
@@ -7096,6 +7577,44 @@ test("step-limit paused session with queued workers is evicted by sessionTtlMs a
     assert.equal(session.workers.get("w").state, "cancelled", "the queued worker is cancelled on eviction");
     assert.equal(h.coordinator.sessions.has("sess-swarm"), false);
     assert.equal(h.store.stateCacheSize(), 0, "eviction dropped the task state cache entry");
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("a session stalled mid-way with no pending bridge entries is swept by sessionTtlMs (not pinned by its queued worker)", async () => {
+  let clock = 1_000_000;
+  const state = { lead: 0 };
+  const h = makeHarness({
+    extra: { now: () => clock, sessionTtlMs: 5000 },
+    handler: async (entry) => {
+      if (entry.role !== "lead") throw new Error(`no worker should run, got ${entry.role}`);
+      state.lead += 1;
+      if (state.lead === 1) {
+        return reply(tu("swarm_spawn", { workers: [{ name: "w", mode: "text", goal: "写", brief: "只写文本" }] }, "sp"));
+      }
+      // The second lead step dies: the turn ends 502 with the worker still
+      // queued — nothing is waiting on the client (no bridge entries).
+      throw swarmError("llm_upstream_unreachable", "connect ECONNREFUSED");
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写点文本。" }] });
+    assert.equal(turn.sink.status, 502);
+    const session = h.coordinator.sessions.get("sess-swarm");
+    assert.ok(session, "the stalled session is in memory");
+    assert.equal(session.workers.get("w").state, "queued");
+    assert.equal(session.activeTurns, 0);
+    assert.equal(session.verifier, null);
+    assert.equal(session.pendingSuspend, null);
+    assert.equal(pendingCount(h.coordinator), 0, "no pending bridge entries anchor this session");
+    assert.notEqual(session.pausedByStepLimit, true);
+    clock += 1000;
+    assert.equal(h.coordinator.session("sess-swarm"), session, "within TTL the stalled session stays");
+    clock += 5000;
+    assert.equal(h.coordinator.session("sess-swarm"), null, "past TTL the stalled session is swept (was: pinned forever)");
+    assert.equal(session.workers.get("w").state, "cancelled", "the queued worker is cancelled on eviction");
   } finally {
     h.coordinator.close();
     h.store.close();

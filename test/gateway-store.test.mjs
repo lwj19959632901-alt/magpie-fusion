@@ -874,3 +874,66 @@ test("store: createTask prunes old terminal tasks at most once per pruneInterval
     disabled.close();
   }
 });
+
+// ---- operational warnings ride options.log ---------------------------------
+
+test("store: schema_version and retention warnings ride options.log, console.warn only without a host log", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-store-log-"));
+  const file = path.join(dir, "gateway.db");
+  try {
+    // Seed a database stamped by a "newer" gateway.
+    const seeded = createGatewayStore({ file, pruneOnOpen: false });
+    seeded.db.prepare("UPDATE gateway_meta SET value = ? WHERE key = 'schema_version'").run("999");
+    seeded.close();
+
+    const warnings = [];
+    const consoleWarnings = [];
+    const originalWarn = console.warn;
+    console.warn = (line) => consoleWarnings.push(String(line));
+    let store;
+    try {
+      // pruneIntervalMs: 0 makes the retention sweep due on every createTask.
+      store = createGatewayStore({ file, pruneOnOpen: false, pruneIntervalMs: 0, log: (line) => warnings.push(String(line)) });
+    } finally {
+      console.warn = originalWarn;
+    }
+    try {
+      assert.equal(warnings.length, 1, "the schema_version warning rides the injected log");
+      assert.match(warnings[0], /schema_version 是 999/);
+      assert.deepEqual(consoleWarnings, [], "console.warn is only the no-host fallback");
+      // The stored value is still never overwritten.
+      assert.equal(store.db.prepare("SELECT value FROM gateway_meta WHERE key = 'schema_version'").get().value, "999");
+
+      // The retention-sweep failure line shares the same warn helper: a prune
+      // that throws behind a successful createTask is logged, not rethrown.
+      store.db.prepare("DROP TABLE gateway_receipts").run();
+      assert.throws(() => store.db.prepare("SELECT * FROM gateway_receipts").all(), "receipts table is really gone");
+      const before = warnings.length;
+      store.createTask({ taskId: "t-after-drop", sessionKey: "s-after-drop" });
+      assert.equal(warnings.length, before + 1, "the failed prune behind createTask logs one warning");
+      assert.match(warnings[warnings.length - 1], /保留清理失败/);
+      assert.deepEqual(consoleWarnings, [], "the retention warning also stays off console.warn");
+    } finally {
+      store.close();
+    }
+
+    // Without an injected log the console.warn fallback stays.
+    const consoleWarnings2 = [];
+    const originalWarn2 = console.warn;
+    console.warn = (line) => consoleWarnings2.push(String(line));
+    let fallback;
+    try {
+      fallback = createGatewayStore({ file, pruneOnOpen: false });
+    } finally {
+      console.warn = originalWarn2;
+    }
+    try {
+      assert.equal(consoleWarnings2.length, 1, "without options.log the warning keeps the console.warn fallback");
+      assert.match(consoleWarnings2[0], /schema_version 是 999/);
+    } finally {
+      fallback.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
