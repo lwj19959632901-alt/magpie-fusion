@@ -149,16 +149,38 @@ test("shell classifier split: isShellTool covers shell names/aliases, never file
     "code_execution",
     "shell_exec",
     "execute_command",
+    "run_terminal_cmd",
+    "RunTerminalCmd",
     "RunCommand",
     "ExecuteCommand",
     "mcp__x__bash",
     "mcp__x__shell",
+    "mcp__x__run_terminal_cmd",
     "mcp__srv__RunCommand",
     "mcp__srv__execute_command",
   ]) {
     assert.equal(isShellTool(name), true, `${name} should classify as a shell tool`);
   }
-  for (const name of ["Edit", "Write", "MultiEdit", "apply_patch", "create_file", "Read", "Grep", "Glob", "WebFetch", "swarm_submit_result", "BashTool", "BashOutput", "mcp__x__other_tool", "", null]) {
+  for (const name of [
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "write_to_file",
+    "apply_patch",
+    "create_file",
+    "Read",
+    "Grep",
+    "Glob",
+    "WebFetch",
+    "swarm_submit_result",
+    "BashTool",
+    "BashOutput",
+    "my_run_terminal_cmd",
+    "run_terminal_cmd_v2",
+    "mcp__x__other_tool",
+    "",
+    null,
+  ]) {
     assert.equal(isShellTool(name), false, `${String(name)} should not classify as a shell tool`);
   }
   // isWriteTool keeps its historical union (file writes OR shell tools).
@@ -166,6 +188,8 @@ test("shell classifier split: isShellTool covers shell names/aliases, never file
     "Edit",
     "Write",
     "MultiEdit",
+    "write_to_file",
+    "mcp__x__write_to_file",
     "apply_patch",
     "str_replace_based_edit_tool",
     "StrReplaceBasedEditTool",
@@ -173,6 +197,8 @@ test("shell classifier split: isShellTool covers shell names/aliases, never file
     "Bash",
     "run_command",
     "execute_command",
+    "run_terminal_cmd",
+    "mcp__x__run_terminal_cmd",
     "RunCommand",
     "mcp__srv__execute_command",
     "mcp__srv__RunCommand",
@@ -180,7 +206,19 @@ test("shell classifier split: isShellTool covers shell names/aliases, never file
   ]) {
     assert.equal(isWriteTool(name), true, `${name} should stay a write tool`);
   }
-  for (const name of ["Read", "Grep", "Glob", "WebFetch", "BashTool", "BashOutput", "mcp__x__other_tool"]) {
+  for (const name of [
+    "Read",
+    "Grep",
+    "Glob",
+    "WebFetch",
+    "BashTool",
+    "BashOutput",
+    "my_write_to_file",
+    "write_to_file_v2",
+    "mcp__x__my_write_to_file",
+    "mcp__x__write_to_file_v2",
+    "mcp__x__other_tool",
+  ]) {
     assert.equal(isWriteTool(name), false, `${name} should not be a write tool`);
   }
 });

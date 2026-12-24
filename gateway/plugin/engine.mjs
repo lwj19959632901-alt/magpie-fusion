@@ -37,7 +37,7 @@ import { createStreamWriter, deriveSessionKey } from "../session-bridge.mjs";
 import { createSwarmCoordinator } from "../swarm.mjs";
 import { loadPrompts } from "../prompts.mjs";
 import { createGatewayStore } from "../store.mjs";
-import { DEFAULT_WORKFLOW, WORKFLOWS, swarmDataDir, normalizeWorkflowOptions, resolveLeadTimeoutMs } from "./pairs.mjs";
+import { DEFAULT_WORKFLOW, WORKFLOWS, resolveModelOutputLimit, swarmDataDir, normalizeWorkflowOptions, resolveLeadTimeoutMs } from "./pairs.mjs";
 import { createMagpieCallLlm, resolveMagpieRoute } from "./routes.mjs";
 import { defaultReceiptFile, receiptFilename, writeReceiptForTask } from "./receipts.mjs";
 
@@ -398,6 +398,33 @@ export function createSwarmEngine(options = {}) {
     options.callLlm ?? createMagpieCallLlm({ callMessages: options.callMessages, fetchImpl: options.fetchImpl });
   const log = typeof options.log === "function" ? options.log : () => {};
 
+  // Per-role output budgets from the model catalog (or an injected resolver):
+  // the coordinator receives the resolved numbers through config and the
+  // resolver itself so a per-worker workerModel override can use its own
+  // model's window.
+  const catalog = options.catalog ?? null;
+  const resolveOutputLimitForRoute =
+    typeof options.resolveOutputLimit === "function"
+      ? (modelId) => {
+          try {
+            const numeric = Number(options.resolveOutputLimit(modelId));
+            return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : null;
+          } catch {
+            return null;
+          }
+        }
+      : (modelId) => resolveModelOutputLimit(modelId, { catalog });
+  const workerRoleLimit = resolveOutputLimitForRoute(workerRoute.modelId);
+  const verifierRoleLimit = resolveOutputLimitForRoute(verifierRoute.modelId);
+  const baseConfig = options.config && typeof options.config === "object" ? options.config : {};
+  const coordinatorConfig = {
+    ...baseConfig,
+    ...(baseConfig.workerMaxTokens === undefined && workerRoleLimit !== null ? { workerMaxTokens: workerRoleLimit } : {}),
+    ...(baseConfig.verifierMaxTokens === undefined && verifierRoleLimit !== null
+      ? { verifierMaxTokens: verifierRoleLimit }
+      : {}),
+  };
+
   /**
    * Where this engine's latest-run receipt lands: `.generated/receipt-<mode>.js`
    * beside the panel by default; optional overrides for tests/deployments
@@ -430,7 +457,8 @@ export function createSwarmEngine(options = {}) {
     prompts,
     callLlm,
     streamWriter: createStreamWriter,
-    config: options.config,
+    config: coordinatorConfig,
+    outputLimitForRoute: resolveOutputLimitForRoute,
     workflowOptions,
     log,
   });

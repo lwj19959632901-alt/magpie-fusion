@@ -117,6 +117,8 @@ export const WORKFLOW_OPTION_SPECS = Object.freeze({
     maxReverify: Object.freeze({ kind: "int", min: 0, max: 5 }),
     maxReworkRounds: Object.freeze({ kind: "int", min: 0, max: 10 }),
     maxCoordinatorSteps: Object.freeze({ kind: "int", min: 1, max: 200 }),
+    workerMaxTokens: Object.freeze({ kind: "int", min: 256, max: 65_536 }),
+    verifierMaxTokens: Object.freeze({ kind: "int", min: 256, max: 65_536 }),
   }),
 });
 
@@ -412,6 +414,28 @@ export function resolveOutputLimit(pair, { catalog } = {}) {
 }
 
 /**
+ * The catalog output window for one model id (worker/verifier role budget),
+ * clamped [256, 65536]; null when the catalog has no positive output window.
+ */
+export function resolveModelOutputLimit(modelId, { catalog } = {}) {
+  const window = Number(catalogEntryFor(catalog, modelId)?.output);
+  return Number.isFinite(window) && window > 0 ? normalizeOutputLimit(window) : null;
+}
+
+/**
+ * Per-role output budgets for a pair: the worker model's catalog window and
+ * the verifier model's (defaults to the worker model) catalog window.
+ */
+export function resolveRoleOutputBudgets(pair, { catalog } = {}) {
+  const workerModel = String(pair?.worker || pair?.lead || "").trim();
+  const verifierModel = resolveVerifierModel(pair) || workerModel;
+  return {
+    workerMaxTokens: workerModel ? resolveModelOutputLimit(workerModel, { catalog }) : null,
+    verifierMaxTokens: verifierModel ? resolveModelOutputLimit(verifierModel, { catalog }) : null,
+  };
+}
+
+/**
  * The advertised maxContext for a pair: the PRIMARY Lead's catalog maxContext
  * only when it is a positive finite number GREATER than the pair's resolved
  * context limit (pairs.mjs resolveContextLimit), clamped into the context
@@ -697,13 +721,15 @@ export function resolvePairWorkerTools() {
  * 0.26.2: the historical lead step/cooldown/context-budget constants left the
  * key with their removed legacy lanes.)
  */
-export function engineCacheKey(pair, { log, routes } = {}) {
+export function engineCacheKey(pair, { log, routes, budgets } = {}) {
   const list = Array.isArray(routes) ? routes : resolveLeadRoutes(pair, { log });
   const leadTools = JSON.stringify(resolveLeadTools(pair));
   const workerTools = JSON.stringify(resolvePairWorkerTools(pair));
   const workflow = resolveWorkflow(pair);
   const workflowOptions = JSON.stringify(resolveWorkflowOptions(pair));
-  return `${JSON.stringify(list)}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${leadTools}\n${workerTools}\n${workflow}\n${workflowOptions}`;
+  const base = `${JSON.stringify(list)}\n${String(pair?.worker ?? "").trim()}\n${resolveLeadTimeoutMs(pair)}\n${leadTools}\n${workerTools}\n${workflow}\n${workflowOptions}`;
+  if (budgets === undefined) return base;
+  return `${base}\n${JSON.stringify(budgets)}`;
 }
 
 /**

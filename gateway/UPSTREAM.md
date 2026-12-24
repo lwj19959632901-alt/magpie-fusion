@@ -5,6 +5,25 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.32.0) note.** Backend optimization only: parallel implement
+> workers must have disjoint `allowedPaths` across spawn, rework batches and
+> queued (verifier-fix) requeues (`findAllowedPathsOverlap`, `path_overlap`
+> blocked state + board post); lead terminal failures share one message prefix,
+> single- vs multi-route wording, a ≤300-char body summary, status-derived error
+> types (`errorTypeForStatus`) and a 404/model-not-found → 400 +
+> `invalid_request_error` + `x-should-retry:false` rewrite so outer Magpie does
+> not bench the account; worker failures flow through `failWorker` (log, receipt,
+> coordinator board post) and expose `error`/`reasonText` in `swarm_wait` /
+> `swarm_read_state`; spawn/report/verification/rework/finish write the existing
+> task event-sourcing reducer events and `gateway_work_orders` rows; a
+> step-limit pause is resumable by the next user message on the same in-memory
+> session (`task/resumed`); tool-face gains `write_to_file` / `run_terminal_cmd`
+> aliases and per-tool schema-derived path keys (`schemaPathKeys` /
+> `uncoveredPathKeys`); worker/verifier output budgets resolve per role from the
+> catalog window and `workflowOptions.workerMaxTokens` / `verifierMaxTokens`;
+> and worker/verifier token usage is summed into the per-request response
+> `usage`. No upstream code was copied, no new dependency was added.
+>
 > **2026-12-24 (0.31.0) note.** Backend optimization only: tool-face
 > classification gains `str_replace_based_edit_tool` / `execute_command` and
 > camelCase variants tested against the anchored exact-name patterns (the generic

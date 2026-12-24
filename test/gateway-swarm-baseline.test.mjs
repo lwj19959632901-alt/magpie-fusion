@@ -100,7 +100,7 @@ function gatedLlm(gateFor) {
   return fn;
 }
 
-function makeCoordinator({ callLlm, workflowOptions, config, now, log } = {}) {
+function makeCoordinator({ callLlm, workflowOptions, config, now, log, sessionTtlMs } = {}) {
   const store = createGatewayStore({ file: ":memory:" });
   const coordinator = createSwarmCoordinator({
     store,
@@ -113,6 +113,7 @@ function makeCoordinator({ callLlm, workflowOptions, config, now, log } = {}) {
     ...(config ? { config } : {}),
     ...(now ? { now } : {}),
     ...(log ? { log } : {}),
+    ...(sessionTtlMs !== undefined ? { sessionTtlMs } : {}),
   });
   return { store, coordinator };
 }
@@ -266,7 +267,7 @@ test("baseline swarm latch: activeTurns is >0 mid-turn, 0 after, and pins the se
   const llm = gatedLlm(() => gate);
   const { store, coordinator } = makeCoordinator({
     callLlm: llm,
-    config: { sessionTtlMs: 1 },
+    sessionTtlMs: 1,
   });
   try {
     const turn = coordinator.handleTurn({ parsed: freshParsed("长任务"), sink: fakeRes(), sessionKey: "swarm-latch" });
@@ -298,7 +299,7 @@ test("baseline swarm latch: an idle session past the TTL is evicted once activeT
   const { store, coordinator } = makeCoordinator({
     callLlm: async () => ({ content: [], text: "ok", toolUses: [], usage: { input_tokens: 1, output_tokens: 1 }, durationMs: 1 }),
     now: () => clock,
-    config: { sessionTtlMs: 5000 },
+    sessionTtlMs: 5000,
   });
   try {
     const turn = await coordinator.handleTurn({ parsed: freshParsed("任务"), sink: fakeRes(), sessionKey: "swarm-ttl" });

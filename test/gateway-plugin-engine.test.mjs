@@ -392,3 +392,340 @@ test("engine-created store disables local telemetry by default (opt-in telemetry
   assert.ok(on.tasks > 0);
   assert.ok(on.usage > 0, "telemetry:true opts back into usage rows");
 });
+
+test("B8 engine: lead max_tokens passes through and JSON/SSE usage includes worker and verifier tokens", async () => {
+  const state = { lead: 0, worker: 0, verifier: 0 };
+  const usage = { input_tokens: 10, output_tokens: 5 };
+  const reply = (blockOrBlocks, extra = {}) => {
+    const content = Array.isArray(blockOrBlocks) ? blockOrBlocks : [blockOrBlocks];
+    return {
+      message: { content },
+      content,
+      text: content.filter((block) => block.type === "text").map((block) => block.text).join(""),
+      toolUses: content.filter((block) => block.type === "tool_use"),
+      usage,
+      stopReason: content.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn",
+      durationMs: 1,
+      ...extra,
+    };
+  };
+  const tu = (name, input, id) => ({ type: "tool_use", id, name, input });
+  const tr = (toolUseId, content) => ({ type: "tool_result", tool_use_id: toolUseId, content });
+  const llm = async (request) => {
+    const names = (request.tools ?? []).map((tool) => tool.name);
+    if (names.includes("swarm_spawn")) {
+      assert.equal(request.maxTokens, 777, "the client max_tokens reaches every lead step unchanged");
+      state.lead += 1;
+      if (state.lead === 1) {
+        return reply(
+          tu(
+            "swarm_spawn",
+            {
+              workers: [
+                {
+                  name: "w",
+                  goal: "实现",
+                  brief: "只改 src",
+                  allowedPaths: ["src"],
+                  checks: [{ id: "check-1", command: "npm test" }],
+                },
+              ],
+            },
+            "sp",
+          ),
+        );
+      }
+      if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+      if (state.lead === 3) return reply(tu("swarm_finish", { summary: "完成" }, "fin"));
+      return reply([{ type: "text", text: "最终答复。" }]);
+    }
+    if (names.includes("swarm_submit_verification")) {
+      assert.equal(request.maxTokens, 8192, "the verifier keeps the gateway default budget");
+      state.verifier += 1;
+      if (state.verifier === 1) return reply(tu("Bash", { command: "npm test" }, "v-bash"));
+      return reply(
+        tu(
+          "swarm_submit_verification",
+          {
+            summary: "通过",
+            workers: [
+              {
+                name: "w",
+                checks: [{ id: "check-1", status: "passed", exitCode: 0, summary: "ok" }],
+                verdict: "pass",
+              },
+            ],
+          },
+          "v-sub",
+        ),
+      );
+    }
+    assert.equal(request.maxTokens, 8192, "the worker keeps the gateway default budget");
+    state.worker += 1;
+    if (state.worker === 1) return reply(tu("Edit", { file_path: "src/a.js", old_string: "a", new_string: "b" }, "w-edit"));
+    return reply(tu("swarm_submit_result", { status: "completed", summary: "实现完成" }, "w-sub"));
+  };
+  const engine = engineWith(llm);
+  const tools = [
+    { name: "Edit", description: "edit", input_schema: { type: "object", properties: {} } },
+    { name: "Bash", description: "bash", input_schema: { type: "object", properties: {} } },
+  ];
+  try {
+    const first = await engine.respond({
+      body: {
+        model: "auto",
+        stream: false,
+        max_tokens: 777,
+        tools,
+        messages: [{ role: "user", content: "实现并验证。" }],
+      },
+      sessionKey: "b8-engine",
+    });
+    assert.equal(first.status, 200);
+    const message1 = await first.json();
+    assert.equal(message1.usage.input_tokens, 30, "lead x2 + worker x1");
+    assert.equal(message1.usage.output_tokens, 15);
+    const edit = message1.content.find((block) => block.type === "tool_use");
+    assert.equal(edit.name, "Edit");
+
+    const second = await engine.respond({
+      body: {
+        model: "auto",
+        stream: true,
+        max_tokens: 777,
+        tools,
+        messages: [
+          { role: "user", content: "实现并验证。" },
+          { role: "assistant", content: message1.content },
+          { role: "user", content: [tr(edit.id, "edited")] },
+        ],
+      },
+      sessionKey: "b8-engine",
+    });
+    assert.equal(second.status, 200);
+    assert.match(second.headers.get("content-type"), /text\/event-stream/);
+    const events2 = parseSse(await second.text());
+    const start2 = JSON.parse(events2.find((event) => event.event === "message_start").data);
+    const delta2 = JSON.parse(events2.find((event) => event.event === "message_delta").data);
+    assert.equal(start2.message.usage.input_tokens, 20, "worker x1 + verifier x1");
+    assert.equal(delta2.usage.output_tokens, 10);
+    const bash = events2
+      .map((event) => event.data && JSON.parse(event.data))
+      .find((data) => data.type === "content_block_start" && data.content_block?.name === "Bash");
+    assert.ok(bash, "the verifier's shell tool_use reached the SSE stream");
+
+    const third = await engine.respond({
+      body: {
+        model: "auto",
+        stream: false,
+        max_tokens: 777,
+        tools,
+        messages: [
+          { role: "user", content: "实现并验证。" },
+          { role: "assistant", content: message1.content },
+          { role: "user", content: [tr(edit.id, "edited")] },
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool_use",
+                id: bash.content_block.id,
+                name: "Bash",
+                input: JSON.parse(bash.delta?.partial_json ?? "{}"),
+              },
+            ],
+          },
+          { role: "user", content: [tr(bash.content_block.id, "1 test passed")] },
+        ],
+      },
+      sessionKey: "b8-engine",
+    });
+    assert.equal(third.status, 200);
+    const message3 = await third.json();
+    assert.deepEqual(message3.content, [{ type: "text", text: "最终答复。" }]);
+    assert.equal(message3.usage.input_tokens, 30, "verifier x1 + lead x2");
+    assert.equal(message3.usage.output_tokens, 15);
+    assert.equal(state.lead, 4);
+    assert.equal(state.worker, 2);
+    assert.equal(state.verifier, 2);
+  } finally {
+    engine.close();
+  }
+});
+
+test("B4 telemetry:false engine still writes events/work orders and the panel receipt carries checks/review/reworkRounds", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-b4-"));
+  const dbFile = path.join(dir, "gateway-swarm.db");
+  const receiptFile = path.join(dir, "receipt-swarm.js");
+  const state = { lead: 0, worker: 0, verifier: 0 };
+  const reply = (content) => {
+    const blocks = Array.isArray(content) ? content : [content];
+    return {
+      message: { content: blocks },
+      content: blocks,
+      text: blocks.filter((block) => block.type === "text").map((block) => block.text).join(""),
+      toolUses: blocks.filter((block) => block.type === "tool_use"),
+      usage: { input_tokens: 3, output_tokens: 2 },
+      stopReason: blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn",
+      durationMs: 1,
+    };
+  };
+  const tu = (name, input, id) => ({ type: "tool_use", id, name, input });
+  const tr = (toolUseId, content) => ({ type: "tool_result", tool_use_id: toolUseId, content });
+  const llm = async (request) => {
+    const names = (request.tools ?? []).map((tool) => tool.name);
+    if (names.includes("swarm_spawn")) {
+      state.lead += 1;
+      if (state.lead === 1) {
+        return reply(
+          tu(
+            "swarm_spawn",
+            {
+              workers: [
+                {
+                  name: "w",
+                  goal: "实现",
+                  brief: "只改 src",
+                  allowedPaths: ["src"],
+                  checks: [{ id: "check-1", command: "npm test" }],
+                },
+              ],
+            },
+            "sp",
+          ),
+        );
+      }
+      if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+      if (state.lead === 3) return reply(tu("swarm_finish", { summary: "返工后完成" }, "fin"));
+      return reply([{ type: "text", text: "完成。" }]);
+    }
+    if (names.includes("swarm_submit_verification")) {
+      state.verifier += 1;
+      if (state.verifier === 1 || state.verifier === 3) {
+        return reply(tu("Bash", { command: "npm test" }, `v-bash-${state.verifier}`));
+      }
+      if (state.verifier === 2) {
+        return reply(
+          tu(
+            "swarm_submit_verification",
+            {
+              summary: "第一次失败",
+              workers: [
+                {
+                  name: "w",
+                  checks: [{ id: "check-1", status: "failed", exitCode: 1, summary: "fail" }],
+                  verdict: "fix",
+                  findings: "修复",
+                },
+              ],
+            },
+            "v-sub-1",
+          ),
+        );
+      }
+      return reply(
+        tu(
+          "swarm_submit_verification",
+          {
+            summary: "第二次通过",
+            workers: [
+              { name: "w", checks: [{ id: "check-1", status: "passed", exitCode: 0, summary: "ok" }], verdict: "pass" },
+            ],
+          },
+          "v-sub-2",
+        ),
+      );
+    }
+    state.worker += 1;
+    return reply(tu("swarm_submit_result", { status: "completed", summary: `v${state.worker}` }, `w-sub-${state.worker}`));
+  };
+  const engine = createSwarmEngine({
+    leadModel: LEAD,
+    workerModel: WORKER,
+    dataDir: dir,
+    receiptFile,
+    callLlm: llm,
+    log: () => {},
+  });
+  const tools = [
+    { name: "Edit", description: "edit", input_schema: { type: "object", properties: {} } },
+    { name: "Bash", description: "bash", input_schema: { type: "object", properties: {} } },
+  ];
+  try {
+    const first = await engine.respond({
+      body: { model: "auto", stream: false, max_tokens: 64, tools, messages: [{ role: "user", content: "实现并验证。" }] },
+      sessionKey: "b4-engine",
+    });
+    assert.equal(first.status, 200);
+    const m1 = await first.json();
+    const bash1 = m1.content.find((block) => block.type === "tool_use");
+    assert.equal(bash1.name, "Bash");
+    const second = await engine.respond({
+      body: {
+        model: "auto",
+        stream: false,
+        max_tokens: 64,
+        tools,
+        messages: [
+          { role: "user", content: "实现并验证。" },
+          { role: "assistant", content: m1.content },
+          { role: "user", content: [tr(bash1.id, "FAIL")] },
+        ],
+      },
+      sessionKey: "b4-engine",
+    });
+    assert.equal(second.status, 200);
+    const m2 = await second.json();
+    const bash2 = m2.content.find((block) => block.type === "tool_use");
+    assert.equal(bash2.name, "Bash");
+    const third = await engine.respond({
+      body: {
+        model: "auto",
+        stream: false,
+        max_tokens: 64,
+        tools,
+        messages: [
+          { role: "user", content: "实现并验证。" },
+          { role: "assistant", content: m1.content },
+          { role: "user", content: [tr(bash1.id, "FAIL")] },
+          { role: "assistant", content: m2.content },
+          { role: "user", content: [tr(bash2.id, "ok")] },
+        ],
+      },
+      sessionKey: "b4-engine",
+    });
+    assert.equal(third.status, 200);
+    const m3 = await third.json();
+    assert.deepEqual(m3.content, [{ type: "text", text: "完成。" }]);
+    assert.equal(state.lead, 4);
+    assert.equal(state.worker, 2);
+    assert.equal(state.verifier, 4);
+  } finally {
+    engine.close();
+  }
+  try {
+    const receiptJs = fs.readFileSync(receiptFile, "utf8");
+    const match = /= (\{.*\});/.exec(receiptJs);
+    assert.ok(match, "receipt file carries the metadata global");
+    const meta = JSON.parse(match[1]);
+    assert.equal(meta.phase, "COMPLETED");
+    assert.equal(meta.verification, "verified");
+    assert.deepEqual(meta.checks, { total: 1, passed: 1, failed: 0 });
+    assert.equal(meta.review, "accept");
+    assert.equal(meta.reworkRounds, 1);
+    const db = new DatabaseSync(dbFile);
+    const count = (table) => Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n);
+    try {
+      assert.ok(count("gateway_tasks") > 0);
+      assert.ok(count("gateway_events") > 0, "events persist even with telemetry:false");
+      assert.ok(count("gateway_work_orders") > 0, "work orders persist even with telemetry:false");
+      assert.equal(count("gateway_receipts"), 0, "telemetry:false still writes no per-receipt rows");
+      assert.equal(count("gateway_usage"), 0);
+      assert.equal(count("gateway_worker_calls"), 0);
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.31.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.32.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -100,7 +100,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 | Verifier | Independent verifier: shell tools only, runs the frozen verification commands (optional `verifierModel`, defaults to the Worker route) |
 | shared board | The board where the Coordinator and workers post messages and read progress (`swarm_post` / `swarm_read`) |
 | work order | The formal task brief from the Coordinator to a Worker (goal, allowed paths, verification commands, ...) |
-| allowedPaths | Paths the Worker may write; out-of-scope writes are rejected at runtime, and repeated violations pause the task |
+| allowedPaths | Paths the Worker may write; out-of-scope writes are rejected at runtime, and repeated violations fuse the worker |
 | frozen checks | Verification commands fixed when the worker is spawned; the Worker cannot change them; the verifier runs them as-is |
 | verification result | `pass` / `fix` / `needs_human`, recorded by the Verifier |
 | routing group | A Magpie model-group reference (`group/<id>`, `auto/<model>` or a group name) usable in the Lead/Worker slots — keep swarm itself out of groups you use as routes |
@@ -109,7 +109,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 
 | workflow | `lead` slot | `worker` slot | extra model | `workflowOptions` |
 | --- | --- | --- | --- | --- |
-| `swarm` (only) | **Coordinator**: read-only planner, splitter, board moderator, verdict owner | **Default Worker model** for named workers with isolated contexts and `allowedPaths` | optional `verifierModel` (defaults to the Worker route, shell-only tool face; a different model than the workers is recommended to stay adversarial) | `maxWorkers` 3 (clamp 1–4), `verifierMode` `auto\|off`, `maxWorkerSteps` 60 (clamp 1–150), `maxReverify` 2 (clamp 0–5), `maxReworkRounds` 3 (clamp 0–10), `maxCoordinatorSteps` 64 (clamp 1–200), `verifierModel` |
+| `swarm` (only) | **Coordinator**: read-only planner, splitter, board moderator, verdict owner | **Default Worker model** for named workers with isolated contexts and `allowedPaths` | optional `verifierModel` (defaults to the Worker route, shell-only tool face; a different model than the workers is recommended to stay adversarial) | `maxWorkers` 3 (clamp 1–4), `verifierMode` `auto\|off`, `maxWorkerSteps` 60 (clamp 1–150), `maxReverify` 2 (clamp 0–5), `maxReworkRounds` 3 (clamp 0–10), `maxCoordinatorSteps` 64 (clamp 1–200), `verifierModel`, `workerMaxTokens` / `verifierMaxTokens` (unset by default; each role's catalog window or 8192, clamp 256–65536) |
 
 A port of Antigravity's `/swarm` Coordinator / named-worker / shared-board /
 independent-verification semantics into a provider plugin, using the client
@@ -119,9 +119,11 @@ tool face in place of its worktree/subprocess capabilities:
   `swarm_verify`/`swarm_finish`/`swarm_read_state` + read-only client tools)
   spawns named workers with frozen briefs, `allowedPaths`, `checks` and
   `dependsOn` DAG validation; waves run up to `maxWorkers` concurrently with a
-  path gate rejecting out-of-scope writes (three consecutive rejections fuse the
-  task with `task/paused(path_gate_violation)`; an empty list sets no gate; shell
-  and path-less diff writes only warn via `out_of_scope_shell_warning` /
+  path gate rejecting out-of-scope writes (three consecutive rejections fail the
+  worker with `swarm_worker_failed`; `implement` workers require a non-empty
+  `allowedPaths` and the task itself is never paused by the path gate; parallel
+  implement workers must have disjoint paths, including reworks and requeues;
+  shell and path-less diff writes only warn via `out_of_scope_shell_warning` /
   `unguarded_write_warning`, leaving native client permissions as the boundary;
   parameter-level check, not an OS sandbox); workers share a board persisted in
   SQLite; an independent batch verifier runs frozen checks through shell-only
@@ -135,6 +137,30 @@ tool face in place of its worktree/subprocess capabilities:
   needs a non-empty explanation; missing/out-of-range indices are rejected with
   the frozen list echoed back). With no frozen requirement, `requirements`
   stays optional.
+- Output budget and `usage`: the client `max_tokens` (OpenAI dialects'
+  `max_completion_tokens` / `max_output_tokens` after normalization) caps each
+  lead step's single output, default 8192; one client turn runs up to
+  `maxCoordinatorSteps` (default 64) lead steps, so total turn output can far
+  exceed `max_tokens`. Workers/verifiers do not inherit the client value; each
+  role uses its own budget (default 8192, tunable via `workflowOptions` and the
+  catalog window). Response `usage` is the sum of lead + worker + verifier calls
+  inside this HTTP request, not context occupancy.
+- Step-limit pause is resumable: when a Coordinator turn hits
+  `maxCoordinatorSteps` it pauses and writes `task/paused`; the next user
+  message on the same session writes `task/resumed` and continues the same task
+  (workers/verifier/frozen requirements/board/transcript kept). Resuming relies
+  on the in-memory session: after `sessionTtlMs` (default 30 minutes) idle
+  eviction or a gateway restart, a new task starts; a new session also starts a
+  new task.
+- Event sourcing and panel receipts: spawn writes `work-order/prepared` (and
+  records it in `gateway_work_orders`), worker reports write `report/submitted`,
+  verification writes `verification/completed` (with flattened checks rebuilt
+  from each worker's latest verification), `fix` writes `work-order/reworked`,
+  and `swarm_finish` writes `review/completed` (decision=accept) plus
+  `task/completed`; a DIRECT answer writes no work order/report/review. Task-level
+  `reworkRounds` = spawn rework batches + verifier fix batches (different from
+  the per-worker `reworkRounds`); the task state projection reflects only the
+  current/most recent work order, while history lives in the event table.
 - The shared coordinator machinery lives in `gateway/shared.mjs` and the tool-face
   classification in `gateway/tool-face.mjs`: `isShellTool`/`isWriteTool` strip the
   `mcp__<server>__` prefix before classifying, so MCP file-write tools are excluded
@@ -387,6 +413,86 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.32.0 Backend optimization: parallel-write path exclusion, lead error mapping, visible worker failures, event sourcing and resumable step-limit pauses (2026-12-24)
+
+- **Parallel write-path exclusion**: a shared `findAllowedPathsOverlap` helper
+  (`gateway/path-gate.mjs`) replaces the duplicated nested loops; `spawnWorkers`'
+  rework branch compares an implement worker's `allowedPaths` with every
+  non-terminal implement worker and sibling rework plans after the
+  `reworkRounds` check, rejecting the whole batch atomically without consuming
+  rework rounds; `activateQueuedWorkers` gates queued implement workers against
+  `running/waiting_tool` implement workers after dependency checks and before
+  `prepareWorker` (`state='blocked'`, `reason='path_overlap'`, `loop=null`,
+  `swarm_worker_blocked` receipt, coordinator board post naming the conflicting
+  worker and `a ↔ b`); `advanceVerifier` keeps fix requeues as `queued` and lets
+  the next wave's `activateQueuedWorkers` enforce the gate.
+- **Lead terminal error mapping**: `gateway/llm.mjs` exports
+  `errorTypeForStatus(status)` (400/401/403/404/429/529 mapping; 499/503 stay
+  `api_error`); `gateway/swarm.mjs` keeps the `Swarm coordinator 调用失败：`
+  prefix, uses a single-route message (`lead 模型 <route> 调用失败（HTTP
+  <status>）：<summary>`) or a multi-route message (`全部 lead 路由已试尽（…）`),
+  extracts a ≤300-char summary from JSON `error.message`/`error`/`message` or
+  whitespace-flattened text, strips duplicated route prefixes; lead 404 or
+  bodies matching `model not found/served`, `not_found_error` or `未服务` are
+  rewritten to 400 + `invalid_request_error` + `x-should-retry:false` so outer
+  Magpie does not bench the whole swarm account; `gateway/plugin/index.mjs`
+  `jsonError`/`dialectError` accept `type` and default to the status mapping.
+- **Visible worker failures**: a shared `failWorker` writes the worker fields
+  then best-effort log, `swarm_worker_failed` receipt and a `kind:'worker_failed'`
+  coordinator board post (never throws), covering step limit, upstream errors,
+  step exceptions, path gate, report_invalid, tool_result_missing and
+  worker_loop_missing; `swarm_wait` and `swarm_read_state` share `workerSummary`
+  and expose `error` (≤300 chars) plus `reasonText` (readable reason, unknown
+  codes fall back to the raw code) while machine `reason` codes stay unchanged;
+  `READ_STATE_TOOL_DEF` description updated.
+- **Event sourcing and frozen requirements**: best-effort
+  `appendTaskEvent`/`taskState`/`recordWorkOrderBestEffort`; spawn writes
+  `work-order/prepared` (new `wo_` id, revision, batch allowedPaths union,
+  workers, full requirements) and `recordWorkOrder`, plus one
+  `work-order/reworked` when the batch contains reworks; worker reports write
+  `report/submitted`; verification writes `verification/completed` (top-level
+  `checks` rebuilt from every implement worker's latest verification, `workers`
+  kept) and one `work-order/reworked` when any verdict is fix; `swarm_finish`
+  writes only `task/completed` without a work order, otherwise closes a missing
+  report then writes `review/completed(accept)` and `task/completed`; panel
+  receipts' checks/review/reworkRounds are no longer empty (even with
+  telemetry:false).
+- **Resumable step-limit pause**: pausing on `maxCoordinatorSteps` sets
+  `pausedByStepLimit` and appends "start a new session for a new task" to the
+  hint; the next non-empty user message on the same session keeps
+  workers/verifier/requirements/board/transcript, resets `coordinatorSteps`,
+  merges the new text copy-on-write into the last user message, writes
+  `task/resumed` when the task phase is `PAUSED`, then continues the same task;
+  finished/aborted/orphan/empty-text/new-session still reset; resuming relies on
+  the in-memory session (after `sessionTtlMs`, default 30 minutes, idle eviction
+  or a gateway restart a new task starts).
+- **Tool-face and path-gate blind spots**: `write_to_file` and `run_terminal_cmd`
+  (and their `mcp__<server>__` wrappers) classify as write/shell tools, while
+  `my_write_to_file`/`write_to_file_v2` do not; `gateway/path-gate.mjs` adds
+  `isPathLikeKey`/`schemaPathKeys`/`uncoveredPathKeys`, deriving extra path keys
+  per tool from `input_schema.properties` (`extractWritePaths` accepts a third
+  `extraKeys` argument), and `worker.toolPathKeys` is kept per tool and wired
+  into the warning and violation loops; mixed known + uncovered path-like keys
+  also record `unguarded_write_warning`; README fixes the path-gate description
+  (consecutive violations fuse the worker, implement `allowedPaths` is required
+  non-empty, the task itself never pauses).
+- **Per-role output budgets**: `gateway/plugin/pairs.mjs` adds
+  `resolveModelOutputLimit`/`resolveRoleOutputBudgets`,
+  `WORKFLOW_OPTION_SPECS.swarm` gains `workerMaxTokens`/`verifierMaxTokens`
+  (clamp 256–65536), `engineCacheKey` accepts optional `budgets`;
+  `ensureEngine`/`retireReplacedEngines` share the catalog snapshot budgets;
+  `gateway/swarm.mjs` resolves each role as `min(workflowOptions knob, catalog
+  window)` with `config.maxTokens` as a hard cap, and a `workerModel` override
+  uses the override model's window; README/README.en/plugin README document the
+  options table and the per-step `max_tokens` semantics (client `max_tokens`
+  caps each lead step; a turn runs up to `maxCoordinatorSteps` steps).
+- **Usage totals**: `session.activeEmit` lets worker/verifier `onCall` add token
+  usage to the current HTTP response's `usage` (including a resumed turn's new
+  emit) while store records stay unchanged; response `usage` is now the sum of
+  lead + worker + verifier calls in this request, not context occupancy.
+- **Tests**: root 343 / plugin 216 / visual / diff-check all green; sanitize 75
+  files, 12 baseline hits, zero new.
 
 ### 0.31.0 Backend optimization: tool-face aliases, path gate and context budget, shared SSE pump and input limits (2026-12-24)
 

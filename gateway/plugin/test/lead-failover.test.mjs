@@ -196,8 +196,8 @@ test("(h) engineCacheKey: a pairs edit that leaves swarm's row alone never retir
   assert.equal(builds.length, 1, "the first request builds swarm's engine");
   assert.deepEqual(
     builds[0],
-    { leadTools: null, workerTools: null },
-    "the tool ceilings reach the coordinator config (no imageForward since 0.26.1; no lead step/cooldown since 0.26.2)",
+    { leadTools: null, workerTools: null, workerMaxTokens: 8_192, verifierMaxTokens: 8_192 },
+    "the tool ceilings and the catalog-derived role budgets reach the coordinator config (no imageForward since 0.26.1; no lead step/cooldown since 0.26.2)",
   );
 
   // A pairs edit that leaves this combo alone: an extra combo row (its own
@@ -214,21 +214,44 @@ test("(h) engineCacheKey: a pairs edit that leaves swarm's row alone never retir
 });
 
 test("(h) engineCacheKey: a catalog modality flip no longer rebuilds the engine (no forwarding flag since 0.26.1)", async (t) => {
-  const { plugin, builds, ask, catalogFile } = await cacheKeyPlugin(t, { pairs: KEYED_PAIRS, catalog: null });
+  const { plugin, builds, ask, catalogFile } = await cacheKeyPlugin(t, {
+    pairs: KEYED_PAIRS,
+    catalog: snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text"]]]),
+  });
 
   assert.equal((await ask("key-h-flip-1", KEYED_ID)).status, 200);
   assert.equal(builds.length, 1);
 
   // The flip changes the DECLARED modalities (provider.models) but not the
-  // engine: Swarm behavior never depended on the worker's modality, and the
-  // forwarding flag is gone from the cache key.
+  // engine: Swarm behavior never depended on the worker's modality, the
+  // forwarding flag is gone from the cache key, and the output windows (the
+  // role budgets) stay unchanged.
   fs.writeFileSync(catalogFile, snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text", "image"]]]), "utf8");
   assert.equal((await ask("key-h-flip-2", KEYED_ID)).status, 200);
-  assert.equal(builds.length, 1, "the catalog flip does not rebuild the engine");
+  assert.equal(builds.length, 1, "the catalog modality flip does not rebuild the engine");
 
   assert.equal((await ask("key-h-flip-3", KEYED_ID)).status, 200);
   assert.equal(builds.length, 1);
 
+  await plugin.dispose();
+});
+
+test("(h) engineCacheKey: a catalog output-window change rebuilds the engine (role budgets participate)", async (t) => {
+  const { plugin, builds, ask, catalogFile } = await cacheKeyPlugin(t, {
+    pairs: KEYED_PAIRS,
+    catalog: snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text", "image"]]]),
+  });
+  assert.equal((await ask("key-budget-1", KEYED_ID)).status, 200);
+  assert.equal(builds.length, 1);
+  const nextSnapshot = snapshotWith([["x/text-lead", ["text"]], ["x/vision-worker", ["text", "image"]]]).replace(
+    /"output":8192/g,
+    '"output":16384',
+  );
+  fs.writeFileSync(catalogFile, nextSnapshot, "utf8");
+  assert.equal((await ask("key-budget-2", KEYED_ID)).status, 200);
+  assert.equal(builds.length, 2, "a changed output window rebuilds the cached engine");
+  assert.equal(builds[1].workerMaxTokens, 16_384);
+  assert.equal(builds[1].verifierMaxTokens, 16_384);
   await plugin.dispose();
 });
 

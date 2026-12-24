@@ -141,6 +141,30 @@ export function gatewayRetryHints(headers, { nowMs = Date.now() } = {}) {
 }
 
 /**
+ * Anthropic error `type` for an HTTP status (shared by the coordinator's lead
+ * terminal mapping and the plugin's pre-body error responses). 499/503 keep
+ * api_error so the plugin's historical refusals do not change shape.
+ */
+export function errorTypeForStatus(status) {
+  switch (status) {
+    case 400:
+      return "invalid_request_error";
+    case 401:
+      return "authentication_error";
+    case 403:
+      return "permission_error";
+    case 404:
+      return "invalid_request_error";
+    case 429:
+      return "rate_limit_error";
+    case 529:
+      return "overloaded_error";
+    default:
+      return "api_error";
+  }
+}
+
+/**
  * The HTTP outcome a failed upstream call should present to its client: the
  * real upstream status when it is an HTTP error, else fallbackStatus, plus the
  * whitelisted retry headers (never arbitrary headers from another hop).

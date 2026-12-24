@@ -192,14 +192,112 @@ export function allowedPathsOverlap(allowedPaths) {
 }
 
 /**
+ * Derive extra path-carrying input keys from a tool's input_schema.
+ *
+ * Property names are split into words (snake_case / camelCase) and kept only
+ * when every word is path-ish and at least one is a core path word, so
+ * schema-declared fields like `target`, `new_path` or `output_file` are
+ * checked without guessing from arbitrary tool inputs. Keys already in
+ * PATH_KEYS are omitted. Accepts a tool object, an input_schema object or a
+ * raw schema ({type:"object", properties:{...}}).
+ */
+const PATH_KEY_CORE_WORDS = new Set([
+  "path",
+  "paths",
+  "file",
+  "files",
+  "filename",
+  "filepath",
+  "source",
+  "destination",
+  "dest",
+  "target",
+]);
+const PATH_KEY_MODIFIER_WORDS = new Set([
+  "new",
+  "old",
+  "to",
+  "from",
+  "dir",
+  "directory",
+  "folder",
+  "output",
+  "absolute",
+  "relative",
+]);
+
+function pathKeyTokens(key) {
+  const text = String(key ?? "");
+  const snake = text.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  return snake
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/** True when a key name looks like it carries a filesystem path. */
+export function isPathLikeKey(key) {
+  const tokens = pathKeyTokens(key);
+  if (!tokens.length) return false;
+  if (!tokens.every((token) => PATH_KEY_CORE_WORDS.has(token) || PATH_KEY_MODIFIER_WORDS.has(token))) return false;
+  return tokens.some((token) => PATH_KEY_CORE_WORDS.has(token));
+}
+
+function schemaPropertiesOf(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  if (input.input_schema && typeof input.input_schema === "object") return schemaPropertiesOf(input.input_schema);
+  if (input.schema && typeof input.schema === "object" && !input.properties) return schemaPropertiesOf(input.schema);
+  const properties = input.properties;
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return null;
+  return properties;
+}
+
+/** Schema-derived extra path keys for one tool / input_schema, in declaration order. */
+export function schemaPathKeys(toolOrSchema) {
+  const properties = schemaPropertiesOf(toolOrSchema);
+  if (!properties) return [];
+  const keys = [];
+  for (const key of Object.keys(properties)) {
+    if (PATH_KEYS.includes(key)) continue;
+    if (!isPathLikeKey(key)) continue;
+    const field = properties[key];
+    const type = field && typeof field === "object" ? field.type : undefined;
+    if (type !== undefined && type !== "string" && type !== "array") continue;
+    keys.push(key);
+  }
+  return keys;
+}
+
+/**
+ * Input keys that look path-like but are not covered by PATH_KEYS/extraKeys
+ * (and carry a non-empty string or string-array value). Callers use this to
+ * warn that the path gate cannot guard a write tool's extra fields.
+ */
+export function uncoveredPathKeys(input, extraKeys = []) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return [];
+  const covered = new Set([...PATH_KEYS, ...(Array.isArray(extraKeys) ? extraKeys : [])]);
+  const out = [];
+  for (const key of Object.keys(input)) {
+    if (covered.has(key)) continue;
+    if (!isPathLikeKey(key)) continue;
+    const value = input[key];
+    const hasValue =
+      (typeof value === "string" && value.trim() !== "") ||
+      (Array.isArray(value) && value.some((item) => typeof item === "string" && item.trim() !== ""));
+    if (hasValue) out.push(key);
+  }
+  return out;
+}
+
+/**
  * Extract likely target path strings from a tool call's input (shallow scan).
  *
- * Looks only at the common top-level keys in PATH_KEYS; string values and
+ * Looks at the common top-level keys in PATH_KEYS plus any caller-supplied
+ * `extraKeys` (typically schema-derived via schemaPathKeys); string values and
  * arrays of strings contribute, non-strings are ignored, and the result is
- * deduplicated in first-seen order. `toolName` is accepted for call-site
- * symmetry/future tool-specific rules and is not consulted today.
+ * deduplicated in first-seen order.
  */
-export function extractWritePaths(toolName, input) {
+export function extractWritePaths(toolName, input, extraKeys = []) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return [];
   const out = [];
   const seen = new Set();
@@ -210,7 +308,11 @@ export function extractWritePaths(toolName, input) {
     seen.add(trimmed);
     out.push(trimmed);
   };
-  for (const key of PATH_KEYS) {
+  const keys = [...PATH_KEYS];
+  for (const key of Array.isArray(extraKeys) ? extraKeys : []) {
+    if (typeof key === "string" && key && !keys.includes(key)) keys.push(key);
+  }
+  for (const key of keys) {
     if (!Object.prototype.hasOwnProperty.call(input, key)) continue;
     const value = input[key];
     if (typeof value === "string") add(value);
@@ -219,4 +321,19 @@ export function extractWritePaths(toolName, input) {
     }
   }
   return out;
+}
+
+/**
+ * Return the first overlapping pair between two allowedPaths lists as
+ * `{ a, b }` (original entries), or null when none overlap.
+ */
+export function findAllowedPathsOverlap(pathsA, pathsB) {
+  const left = Array.isArray(pathsA) ? pathsA : [];
+  const right = Array.isArray(pathsB) ? pathsB : [];
+  for (const a of left) {
+    for (const b of right) {
+      if (pathsOverlap(a, b)) return { a, b };
+    }
+  }
+  return null;
 }

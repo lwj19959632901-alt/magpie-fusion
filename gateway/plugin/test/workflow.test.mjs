@@ -11,6 +11,7 @@ import path from "node:path";
 import { createSwarmEngine } from "../engine.mjs";
 import SwarmPlugin from "../index.mjs";
 import { createGatewayStore } from "../../store.mjs";
+import { normalizeSwarmOptions } from "../../swarm.mjs";
 import {
   DEFAULT_WORKFLOW,
   WORKFLOWS,
@@ -220,6 +221,21 @@ test("engine dispatch: swarm is the default and hands the Swarm coordinator the 
     () => options.resolveRoute("swarm/auto", "swarm-worker"),
     (err) => err.code === "swarm_self_route" && /swarm 自身/.test(err.message),
   );
+});
+
+test("WORKFLOW_OPTION_SPECS.swarm and normalizeSwarmOptions share one key set and clamp range", () => {
+  const specKeys = Object.keys(WORKFLOW_OPTION_SPECS.swarm).sort();
+  const normalized = normalizeSwarmOptions({});
+  assert.deepEqual(specKeys, Object.keys(normalized).sort());
+  for (const [key, field] of Object.entries(WORKFLOW_OPTION_SPECS.swarm)) {
+    if (field.kind === "int") {
+      assert.equal(normalizeSwarmOptions({ [key]: field.min - 1 })[key], field.min, `${key} min clamp`);
+      assert.equal(normalizeSwarmOptions({ [key]: field.max + 1 })[key], field.max, `${key} max clamp`);
+    }
+    if (field.kind === "enum") {
+      assert.ok(field.values.includes(normalized[key]), `${key} default ${normalized[key]} is in spec values`);
+    }
+  }
 });
 
 test("engine dispatch: swarm routes the optional verifier model through the self-loop sentinel", (t) => {

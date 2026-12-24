@@ -97,7 +97,7 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 
 | workflow | `lead` 槽 | `worker` 槽 | 额外模型 | `workflowOptions`（默认 / 钳制范围） |
 | --- | --- | --- | --- | --- |
-| `swarm` | Coordinator：只读规划/拆片/仲裁 | 默认命名工人模型 | `verifierModel` 可空（默认 Worker 路由，shell-only） | `maxWorkers` 3 / 1–4；`verifierMode` `auto\|off` / `auto`；`verifierModel` `""`；`maxWorkerSteps` 60 / 1–150；`maxReverify` 2 / 0–5；`maxReworkRounds` 3 / 0–10；`maxCoordinatorSteps` 64 / 1–200 |
+| `swarm` | Coordinator：只读规划/拆片/仲裁 | 默认命名工人模型 | `verifierModel` 可空（默认 Worker 路由，shell-only） | `maxWorkers` 3 / 1–4；`verifierMode` `auto\|off` / `auto`；`verifierModel` `""`；`maxWorkerSteps` 60 / 1–150；`maxReverify` 2 / 0–5；`maxReworkRounds` 3 / 0–10；`maxCoordinatorSteps` 64 / 1–200；`workerMaxTokens` / `verifierMaxTokens` 空 / 256–65536（按角色目录窗口，缺省 8192） |
 
 校验与兼容规则：
 
@@ -110,6 +110,10 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
   写出；`enabled` 只在停用时写 `false`。
 - 工作流、归一化选项与解析出的 verifier 路由都进入 `engineCacheKey`；改动后保存
   （宿主重载插件）或下一条请求重建 engine，在途请求继续旧 engine 直到流结束。
+- 步数上限暂停与续跑：Coordinator 单轮达到 `maxCoordinatorSteps` 时暂停
+  （`task/paused`），同会话的下一条用户消息会写 `task/resumed` 并继续原任务
+  （保留 worker/verifier/requirements/board 与转录）；续跑依赖内存 session，
+  空闲超过 `sessionTtlMs`（默认 30 分钟）被回收或网关重启后会另起新任务。
 - 模型显示名按工作流前缀生成：`Swarm · lead+worker`（两角色同模型时折叠为
   `Swarm · lead`；0.22.0 起删除自定义 `name` 字段，显示名永远是计算值）；
   只有已配置且已启用的模式才注册模型。
@@ -267,6 +271,16 @@ Magpie 里 `swarm/<id>` 模型条目的 `limit`：客户端按声明的上下文
   1s/2s/4s/8s/16s 退避再每 30s 重试）维护，所以成员窗口变化后，声明值要等
   **目录刷新 + Magpie 下次重读 `provider.models()`**（启动、每小时、保存
   options 触发的插件重载，或手动刷新模型列表）才更新。
+
+- **单次输出上限 vs 回合合计**：客户端 `max_tokens`（OpenAI 方言的
+  `max_completion_tokens` / `max_output_tokens` 经归一）只限制每个 lead 步骤的
+  单次输出，缺省 8192；一个客户端回合最多 `maxCoordinatorSteps`（默认 64）个
+  lead 步骤，所以回合总 output 可以远超 `max_tokens`。worker/verifier 不继承
+  客户端值，使用各自角色预算：按各自角色模型（`workerModel` 覆盖时按覆盖模型）
+  在目录快照里的输出窗口取值（缺省 8192），`workflowOptions.workerMaxTokens` /
+  `verifierMaxTokens` 可显式下调（与目录窗口取较小值），`config.maxTokens` 仅作
+  上限/测试覆盖。响应的 `usage` 是本次 HTTP 请求内 lead + worker + verifier 调用的
+  合计，不是上下文占用。
 
 ### 输入模态与图片
 
@@ -445,7 +459,12 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
 
 - `gateway-swarm.db`（SQLite 任务状态、事件溯源记录与 Swarm board；本地
   `gateway_usage`/`gateway_worker_calls`/`gateway_receipts` 统计表在 0.20.1 起默认
-  不写入、读模型返回空/全零，历史行保留；可用 `SWARM_MAGPIE_DATA_DIR` 覆盖目录）
+  不写入、读模型返回空/全零，历史行保留；可用 `SWARM_MAGPIE_DATA_DIR` 覆盖目录）。
+  spawn/报告/验收/收尾会写 `work-order/prepared`、`report/submitted`、
+  `verification/completed`、`work-order/reworked`、`review/completed` 与
+  `task/completed` 事件，面板回执的 checks/review/reworkRounds 从任务状态读出；
+  任务级 `reworkRounds` = spawn 返工批次数 + verifier fix 批次数，状态投影只反映
+  当前/最近一个 work order，历史以事件表为准。
 - `gateway-samples/`（保留位，插件不写样本）
 
 除此之外插件不读写任何其他数据目录（插件目录 `.generated/` 下的 `models.js` 与
@@ -523,7 +542,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.31.0）
+## 测试（0.32.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -531,6 +550,29 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.32.0 后端优化（并行写路径互斥、lead 错误映射、工人失败可见化、事件溯源
+与冻结需求持久化、步数上限暂停续跑、工具面/schema 路径键补盲、按角色输出预算、usage
+合计）本轮新增/扩展测试：
+
+- 引擎层 `test/gateway-swarm.test.mjs`：返工重叠原子拒绝、同路径双 fix 激活闸
+  `path_overlap` 阻塞与回执/看板/投影、lead 404→400 + `x-should-retry:false`、
+  429/401/400 类型与头、JSON/非 JSON 摘要与单/多路由文案、worker 429 与
+  `maxWorkerSteps:1` 的失败日志/看板/回执与 `error`/`reasonText`、事件 seq 连续与
+  reduceAll 重放、fix→reworked→重报→二次验收、`swarm_finish` 收尾事件、暂停续跑与
+  五类重置边界/二次暂停、schema 路径键与混合键告警、角色预算优先级（目录窗口/旋钮/
+  `config.maxTokens` 上限/`workerModel` 覆盖）、3 请求精确 usage 合计。
+- 引擎层 `test/gateway-plugin-engine.test.mjs`：B4 `telemetry:false` 仍写
+  `gateway_events`/`gateway_work_orders` 且面板回执 checks/review/reworkRounds 非空
+  （`gateway_receipts` 仍为 0）；B8 JSON/SSE 响应 usage 含 worker/verifier token 与
+  lead `max_tokens` 原样透传。
+- 引擎层 `test/gateway-path-gate.test.mjs` / `test/gateway-tool-face-alias.test.mjs`：
+  `isPathLikeKey`/`schemaPathKeys`/`uncoveredPathKeys`/`findAllowedPathsOverlap`、
+  `extractWritePaths` 的 `extraKeys`、`write_to_file`/`run_terminal_cmd` 及 MCP 正负例。
+- 插件层 `test/workflow.test.mjs` / `test/pairs.test.mjs` / `test/lead-failover.test.mjs`：
+  `WORKFLOW_OPTION_SPECS.swarm` 与 `normalizeSwarmOptions` 键集/钳制对拍、
+  `resolveModelOutputLimit`/`resolveRoleOutputBudgets`、`engineCacheKey` budgets、
+  目录 output 变化触发引擎重建。
 
 2026-12-24 0.31.0 后端优化（工具面别名、路径门补键与 win32 重叠检测、提示词装载错误
 脱敏、连续越界计数、上下文预算省略、SSE 泵共用、spawn 输入上限、citations 线性追加）

@@ -44,8 +44,10 @@ import {
   resolveLeadTools,
   resolveMaxContext,
   resolveModePair,
+  resolveModelOutputLimit,
   resolveOutputLimit,
   resolvePairWorkerTools,
+  resolveRoleOutputBudgets,
   resolveVerifierModel,
   resolveWorkflow,
   resolveWorkflowOptions,
@@ -380,6 +382,8 @@ test("WORKFLOW_OPTION_SPECS: the public swarm option surface", () => {
   assert.deepEqual(Object.keys(WORKFLOW_OPTION_SPECS), ["swarm"]);
   assert.ok(Object.keys(WORKFLOW_OPTION_SPECS.swarm).includes("maxWorkers"));
   assert.deepEqual(WORKFLOW_OPTION_SPECS.swarm.maxWorkers, { kind: "int", min: 1, max: 4 });
+  assert.deepEqual(WORKFLOW_OPTION_SPECS.swarm.workerMaxTokens, { kind: "int", min: 256, max: 65_536 });
+  assert.deepEqual(WORKFLOW_OPTION_SPECS.swarm.verifierMaxTokens, { kind: "int", min: 256, max: 65_536 });
   assert.deepEqual(WORKFLOW_OPTION_SPECS.swarm.verifierModel, { kind: "model" });
   assert.deepEqual(WORKFLOW_OPTION_SPECS.swarm.verifierMode, { kind: "enum", values: ["auto", "off"] });
 });
@@ -484,6 +488,35 @@ test("resolveContextLimit/resolveOutputLimit: Lead's catalog window, then the de
   assert.equal(resolveOutputLimit({ lead: "p/lead-1m" }, { catalog: undefined }), 8_192);
   assert.equal(resolveContextLimit({ lead: "group/team-pool:high" }, { catalog: LIMITS_CATALOG }), 2_000_000);
   assert.equal(resolveOutputLimit({ lead: "team-pool" }, { catalog: LIMITS_CATALOG }), 32_000);
+});
+
+test("resolveModelOutputLimit/resolveRoleOutputBudgets: per-model catalog windows, clamped, null when missing", () => {
+  assert.equal(resolveModelOutputLimit("p/lead-1m", { catalog: LIMITS_CATALOG }), 64_000);
+  assert.equal(resolveModelOutputLimit("p/tiny", { catalog: LIMITS_CATALOG }), MIN_OUTPUT_LIMIT);
+  assert.equal(resolveModelOutputLimit("p/huge", { catalog: LIMITS_CATALOG }), MAX_OUTPUT_LIMIT);
+  assert.equal(resolveModelOutputLimit("p/unknown", { catalog: LIMITS_CATALOG }), null);
+  assert.equal(resolveModelOutputLimit("p/missing", { catalog: LIMITS_CATALOG }), null);
+  assert.equal(resolveModelOutputLimit("p/lead-1m", { catalog: null }), null);
+  assert.equal(resolveModelOutputLimit("team-pool", { catalog: LIMITS_CATALOG }), 32_000);
+  assert.deepEqual(
+    resolveRoleOutputBudgets({ lead: "p/lead-1m", worker: "p/huge" }, { catalog: LIMITS_CATALOG }),
+    { workerMaxTokens: MAX_OUTPUT_LIMIT, verifierMaxTokens: MAX_OUTPUT_LIMIT },
+  );
+  assert.deepEqual(
+    resolveRoleOutputBudgets(
+      { lead: "p/lead-1m", worker: "p/lead-1m", workflowOptions: { verifierModel: "p/tiny" } },
+      { catalog: LIMITS_CATALOG },
+    ),
+    { workerMaxTokens: 64_000, verifierMaxTokens: MIN_OUTPUT_LIMIT },
+  );
+  assert.deepEqual(resolveRoleOutputBudgets({ lead: "p/lead-1m", worker: "p/unknown" }, { catalog: LIMITS_CATALOG }), {
+    workerMaxTokens: null,
+    verifierMaxTokens: null,
+  });
+  assert.deepEqual(resolveRoleOutputBudgets({ lead: "p/lead-1m", worker: "p/lead-1m" }, { catalog: null }), {
+    workerMaxTokens: null,
+    verifierMaxTokens: null,
+  });
 });
 
 test("catalogEntryFor: exact id, routing-group suffixes, bare alias tiers, ambiguous yields undefined", () => {
@@ -620,6 +653,14 @@ test("engineCacheKey: resolved routes + worker + constants + workflow(Options)",
   const withOpts = { id: "swarm", lead: LEAD, worker: WORKER, workflowOptions: { maxWorkers: 2 } };
   assert.ok(engineCacheKey(withOpts).endsWith('\nswarm\n{"maxWorkers":2}'));
   assert.ok(engineCacheKey({ lead: "a|b", worker: WORKER }).startsWith('["a|b"]\n'));
+  // budgets are optional: absent keeps the historical key; present appends a line.
+  assert.equal(engineCacheKey(pair, { budgets: undefined }), expected);
+  assert.notEqual(engineCacheKey(pair, { budgets: { workerMaxTokens: 64_000, verifierMaxTokens: null } }), expected);
+  assert.ok(
+    engineCacheKey(pair, { budgets: { workerMaxTokens: 64_000, verifierMaxTokens: null } }).endsWith(
+      '\n{"workerMaxTokens":64000,"verifierMaxTokens":null}',
+    ),
+  );
 });
 
 // ---- misc ---------------------------------------------------------------------------

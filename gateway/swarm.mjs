@@ -46,7 +46,7 @@
 import { randomUUID } from "node:crypto";
 
 import { swarmError } from "../src/paths.mjs";
-import { callMessages, gatewayErrorResponse } from "./llm.mjs";
+import { callMessages, errorTypeForStatus, gatewayErrorResponse } from "./llm.mjs";
 import { loadPrompts } from "./prompts.mjs";
 import {
   INTERNAL_TOOL_NAMES,
@@ -62,9 +62,11 @@ import {
 import {
   allowedPathsOverlap,
   extractWritePaths,
+  findAllowedPathsOverlap,
   isPathAllowed,
   normalizePath,
-  pathsOverlap,
+  schemaPathKeys,
+  uncoveredPathKeys,
 } from "./path-gate.mjs";
 import { elideOldToolResults } from "./context-budget.mjs";
 import {
@@ -361,11 +363,54 @@ const SWITCHABLE_ERROR_CODES = new Set([
 
 const OVERRIDE_PLACEHOLDER_PATTERN = /^(placeholder|todo|tbd|ok|done|n\/a|待定|占位)$/i;
 
+const WORKER_REASON_TEXT = Object.freeze({
+  worker_step_limit: "步数上限",
+  llm_upstream_status: "上游返回错误",
+  internal_step_limit: "单波内部续步超限",
+  step_exception: "步骤异常",
+  worker_ended_without_report: "未提交报告即结束",
+  path_gate_violation: "越界写操作",
+  report_invalid: "提交报告非法",
+  tool_result_missing: "缺少 tool_result",
+  dependency_failed: "依赖失败",
+  scheduler_stuck: "调度卡住",
+});
+
+function workerReasonText(reason) {
+  if (reason === null || reason === undefined || reason === "") return null;
+  return WORKER_REASON_TEXT[reason] ?? String(reason);
+}
+
+function workerErrorText(error) {
+  if (typeof error !== "string" || !error.trim()) return null;
+  const flat = error.replace(/\s+/g, " ").trim();
+  return flat.length > 300 ? flat.slice(0, 300) : flat;
+}
+
+/** Common worker projection shared by waitSummary and stateInfo. */
+function workerSummary(worker) {
+  return {
+    name: worker.name,
+    state: worker.state,
+    verification: worker.verification ?? null,
+    needsHuman: worker.needsHuman === true,
+    reason: worker.reason ?? null,
+    reasonText: workerReasonText(worker.reason ?? null),
+    error: workerErrorText(worker.error),
+  };
+}
+
 function clampInt(value, min, max, fallback) {
   const numeric =
     typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value.trim()) : NaN;
   if (!Number.isFinite(numeric)) return fallback;
   return Math.min(max, Math.max(min, Math.round(numeric)));
+}
+
+function normalizeBudget(value) {
+  const numeric =
+    typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value.trim()) : NaN;
+  return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : null;
 }
 
 function isPlainObject(value) {
@@ -394,6 +439,8 @@ export function normalizeSwarmOptions(raw = {}) {
     maxReverify: clampInt(source.maxReverify, 0, 5, 2),
     maxReworkRounds: clampInt(source.maxReworkRounds, 0, 10, 3),
     maxCoordinatorSteps: clampInt(source.maxCoordinatorSteps, 1, 200, 64),
+    workerMaxTokens: clampInt(source.workerMaxTokens, 256, 65_536, null),
+    verifierMaxTokens: clampInt(source.verifierMaxTokens, 256, 65_536, null),
   };
 }
 
@@ -452,6 +499,62 @@ export function selfRouteProblem(route) {
 
 function routeLabel(route) {
   return `${route?.providerId ?? "-"}/${route?.modelId ?? "-"}`;
+}
+
+const MODEL_NOT_FOUND_PATTERN = /model\s*not\s*(found|served)|not_found_error|未服务/i;
+
+function flattenLeadMessage(text) {
+  return String(text ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Bounded readable summary of an upstream error body (JSON or plain text). */
+function leadErrorSummary(err) {
+  const details = isPlainObject(err?.details) ? err.details : {};
+  const rawBody = typeof details.body === "string" ? details.body : "";
+  if (!rawBody.trim()) return "";
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    parsed = null;
+  }
+  if (isPlainObject(parsed)) {
+    const nested = parsed.error;
+    if (isPlainObject(nested) && typeof nested.message === "string" && nested.message.trim()) {
+      return flattenLeadMessage(nested.message).slice(0, 300);
+    }
+    if (typeof nested === "string" && nested.trim()) return flattenLeadMessage(nested).slice(0, 300);
+    if (typeof parsed.message === "string" && parsed.message.trim()) {
+      return flattenLeadMessage(parsed.message).slice(0, 300);
+    }
+  }
+  return flattenLeadMessage(rawBody).slice(0, 300);
+}
+
+function stripRoutePrefix(message, route) {
+  let text = flattenLeadMessage(message);
+  const candidates = [routeLabel(route), typeof route?.modelId === "string" ? route.modelId.trim() : ""].filter(Boolean);
+  for (const prefix of candidates) {
+    if (text.startsWith(prefix)) {
+      text = text.slice(prefix.length).replace(/^[\s:：-]+/, "");
+      break;
+    }
+  }
+  return text;
+}
+
+function describeLeadFailure(err, route) {
+  const summary = leadErrorSummary(err);
+  const stripped = stripRoutePrefix(err?.message ?? err, route) || "lead 调用失败";
+  const status = Number.isInteger(err?.details?.status) ? err.details.status : 502;
+  const rawBody = typeof err?.details?.body === "string" ? err.details.body : "";
+  const notFound =
+    status === 404 ||
+    MODEL_NOT_FOUND_PATTERN.test(rawBody) ||
+    MODEL_NOT_FOUND_PATTERN.test(String(err?.message ?? ""));
+  return { route: routeLabel(route), message: stripped, summary: summary || stripped, status, notFound };
 }
 
 function sendAnthropicError(sink, status, type, message, headers = {}) {
@@ -647,13 +750,20 @@ export function createSwarmCoordinator(options = {}) {
   const nowMs = typeof options.now === "function" ? options.now : () => Date.now();
   const resolveRoute = typeof options.resolveRoute === "function" ? options.resolveRoute : null;
   const swarmOptions = normalizeSwarmOptions(options.workflowOptions ?? options.config ?? {});
+  // config carries leadTools/workerTools and the role output budgets resolved
+  // by the plugin from the catalog (workerMaxTokens/verifierMaxTokens); the
+  // remaining keys are internal/test overrides only.
+  const configMaxTokens =
+    Number.isFinite(options.config?.maxTokens) && options.config.maxTokens > 0 ? Math.floor(options.config.maxTokens) : null;
   const config = {
-    maxTokens: options.config?.maxTokens ?? 8192,
+    maxTokens: configMaxTokens ?? 8192,
     workerTools: options.config?.workerTools ?? null,
     leadTools: options.config?.leadTools ?? null,
-    pendingTimeoutMs: options.config?.pendingTimeoutMs,
-    sessionTtlMs: clampInt(options.config?.sessionTtlMs ?? options.sessionTtlMs, 0, 86_400_000, 1_800_000),
-    maxSessions: clampInt(options.config?.maxSessions ?? options.maxSessions, 1, 100_000, 500),
+    workerMaxTokens: normalizeBudget(options.config?.workerMaxTokens),
+    verifierMaxTokens: normalizeBudget(options.config?.verifierMaxTokens),
+    pendingTimeoutMs: options.pendingTimeoutMs,
+    sessionTtlMs: clampInt(options.sessionTtlMs, 0, 86_400_000, 1_800_000),
+    maxSessions: clampInt(options.maxSessions, 1, 100_000, 500),
   };
 
   let verifierRoute = options.verifierRoute && typeof options.verifierRoute === "object" ? options.verifierRoute : null;
@@ -675,6 +785,41 @@ export function createSwarmCoordinator(options = {}) {
     verifierRoute = resolved;
   }
   verifierRoute = verifierRoute ?? workerRoute;
+
+  const outputLimitForRoute =
+    typeof options.outputLimitForRoute === "function" ? options.outputLimitForRoute : null;
+
+  function routeOutputLimit(modelId) {
+    if (!outputLimitForRoute || !modelId) return null;
+    try {
+      return normalizeBudget(outputLimitForRoute(modelId));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Effective per-role output budget: min(explicit workflowOptions knob,
+   * catalog window) when both exist, whichever exists when only one does,
+   * else config.maxTokens / 8192; an explicit config.maxTokens also caps a
+   * knob/window-derived budget. A per-worker workerModel override resolves its
+   * own model's catalog window (falling back to the role window).
+   */
+  function roleBudget(role, { overrideModelId = null } = {}) {
+    const knob = role === "worker" ? swarmOptions.workerMaxTokens : swarmOptions.verifierMaxTokens;
+    const configuredWindow = role === "worker" ? config.workerMaxTokens : config.verifierMaxTokens;
+    const defaultModelId = role === "worker" ? workerRoute?.modelId : verifierRoute?.modelId;
+    const window = overrideModelId
+      ? (routeOutputLimit(overrideModelId) ?? configuredWindow)
+      : (configuredWindow ?? routeOutputLimit(defaultModelId));
+    let budget;
+    if (knob !== null && window !== null) budget = Math.min(knob, window);
+    else if (knob !== null) budget = knob;
+    else if (window !== null) budget = window;
+    else budget = configMaxTokens ?? 8192;
+    if (configMaxTokens !== null && (knob !== null || window !== null)) budget = Math.min(budget, configMaxTokens);
+    return budget;
+  }
 
   const sessions = new Map();
   const coordinatorRef = { current: null };
@@ -770,6 +915,8 @@ export function createSwarmCoordinator(options = {}) {
         coordinatorSteps: 0,
         abortController: new AbortController(),
         leadStickyRoute: null,
+        pausedByStepLimit: false,
+        activeEmit: null,
       };
       sessions.set(sessionKey, session);
       if (sessions.size > config.maxSessions) sweepSessions(sessionKey);
@@ -816,11 +963,86 @@ export function createSwarmCoordinator(options = {}) {
     }
   }
 
+  function taskState(session) {
+    if (!session?.taskId) return null;
+    try {
+      return store.loadState(session.taskId);
+    } catch (err) {
+      log(`swarm task state read failed: ${err?.message ?? err}`);
+      return null;
+    }
+  }
+
+  /** Best-effort event-sourcing write: reducer rejections are logged only. */
+  function appendTaskEvent(session, type, payload = {}, meta = {}) {
+    if (!session?.taskId) return null;
+    try {
+      return store.append(session.taskId, type, payload, meta);
+    } catch (err) {
+      log(`swarm ${type} event failed: ${err?.message ?? err}`);
+      return null;
+    }
+  }
+
+  function recordWorkOrderBestEffort(order) {
+    try {
+      store.recordWorkOrder(order);
+    } catch (err) {
+      log(`swarm work order record failed: ${err?.message ?? err}`);
+    }
+  }
+
   function recordWorkerCallBestEffort(entry) {
     try {
       store.recordWorkerCall(entry);
     } catch (err) {
       log(`swarm worker call record failed: ${err?.message ?? err}`);
+    }
+  }
+
+  /**
+   * Unified worker failure sink: state fields first, then best-effort log,
+   * receipt and board post (never throws, safe from a Promise.catch handler).
+   * `truncated` is written to the receipt payload only when explicitly passed
+   * so historical payload shapes (path gate has no truncated key; step limit /
+   * error carry truncated:false) stay intact.
+   */
+  function failWorker(session, worker, { state = "failed", reason, error, truncated, needsHuman = false } = {}) {
+    worker.state = state;
+    worker.reason = reason ?? null;
+    worker.error = error ?? null;
+    worker.needsHuman = needsHuman;
+    const errorText = workerErrorText(worker.error);
+    const readable = workerReasonText(worker.reason);
+    try {
+      log(
+        `swarm worker ${worker.name}: ${worker.state} (${worker.reason ?? "unknown"}${readable && readable !== worker.reason ? ` / ${readable}` : ""})${errorText ? `: ${errorText}` : ""}`,
+      );
+    } catch {
+      // Logging must never break failure handling.
+    }
+    recordReceiptBestEffort(session, "swarm_worker_failed", {
+      name: worker.name,
+      state: worker.state,
+      reason: worker.reason,
+      error: worker.error,
+      ...(truncated !== undefined ? { truncated } : {}),
+    });
+    try {
+      pushBoardPost(session, {
+        sender: "coordinator",
+        recipients: ["@coordinator"],
+        kind: "worker_failed",
+        content: `worker ${worker.name} ${worker.state}：${worker.reason ?? "unknown"}${
+          readable && readable !== worker.reason ? `（${readable}）` : ""
+        }${errorText ? `：${errorText}` : ""}`,
+      });
+    } catch (err) {
+      try {
+        log(`swarm worker_failed board post failed: ${err?.message ?? err}`);
+      } catch {
+        // Logging must never break failure handling.
+      }
     }
   }
 
@@ -1097,13 +1319,24 @@ export function createSwarmCoordinator(options = {}) {
     const clientTools = swarmWorkerClientTools(parsed, worker.mode);
     const tools = [...clientTools, WORKER_SUBMIT_TOOL_DEF, SWARM_POST_TOOL_DEF, SWARM_READ_TOOL_DEF, READ_STATE_TOOL_DEF];
     const route = worker.route ?? workerRoute;
+    const overrideModelId = worker.route && worker.route !== workerRoute ? worker.route.modelId : null;
+    // Extra path-carrying keys declared by each client tool's input_schema
+    // (e.g. a tool whose schema names a `target` property), so the path gate
+    // checks them alongside the static PATH_KEYS table. Kept per tool so one
+    // tool's schema never widens the gate for another tool.
+    const pathKeys = new Map();
+    for (const tool of clientTools) {
+      const keys = schemaPathKeys(tool);
+      if (keys.length) pathKeys.set(tool.name, keys);
+    }
+    worker.toolPathKeys = pathKeys;
     return createWorkerLoop({
       route,
       system: prompts.swarmWorker,
       tools,
       callLlm: (request) => guardedCallLlm(request, worker, "worker"),
       maxSteps: swarmOptions.maxWorkerSteps,
-      maxTokens: config.maxTokens,
+      maxTokens: roleBudget("worker", { overrideModelId }),
       temperature: parsed.temperature,
       topP: parsed.top_p,
       thinking: parsed.thinking,
@@ -1127,6 +1360,7 @@ export function createSwarmCoordinator(options = {}) {
           error: call.error ?? null,
         });
         if (call.usage && typeof call.usage === "object") {
+          if (session.activeEmit) addUsage(session.activeEmit.usage, call.usage);
           const identity = usageIdentity(call.route ?? route);
           recordUsageBestEffort({
             taskId: session.taskId,
@@ -1256,6 +1490,36 @@ export function createSwarmCoordinator(options = {}) {
         if ((existing.reworkRounds ?? 0) >= swarmOptions.maxReworkRounds) {
           errors.push(`worker "${name}" 返工轮数已达上限 ${swarmOptions.maxReworkRounds}`);
           continue;
+        }
+        if (existing.mode === "implement") {
+          let conflictName = null;
+          let overlap = null;
+          for (const [otherName, other] of session.workers) {
+            if (otherName === name || other.mode !== "implement") continue;
+            if (TERMINAL_WORKER_STATES.has(other.state)) continue;
+            overlap = findAllowedPathsOverlap(existing.allowedPaths, other.allowedPaths);
+            if (overlap) {
+              conflictName = otherName;
+              break;
+            }
+          }
+          if (!overlap) {
+            for (const plan of plans) {
+              if (plan.kind !== "rework" || plan.name === name) continue;
+              if (plan.existing.mode !== "implement") continue;
+              overlap = findAllowedPathsOverlap(existing.allowedPaths, plan.existing.allowedPaths);
+              if (overlap) {
+                conflictName = plan.name;
+                break;
+              }
+            }
+          }
+          if (overlap) {
+            errors.push(
+              `worker "${name}" 与 "${conflictName}" 的 allowedPaths 重叠（${overlap.a} ↔ ${overlap.b}）；并行 implement worker 的路径必须互不重叠`,
+            );
+            continue;
+          }
         }
         plans.push({ kind: "rework", name, raw, existing, feedback });
         continue;
@@ -1475,16 +1739,7 @@ export function createSwarmCoordinator(options = {}) {
       for (let j = i + 1; j < newPlans.length; j += 1) {
         const right = newPlans[j];
         if (right.spec.mode !== "implement") continue;
-        let overlap = null;
-        for (const a of left.spec.allowedPaths) {
-          for (const b of right.spec.allowedPaths) {
-            if (pathsOverlap(a, b)) {
-              overlap = { a, b };
-              break;
-            }
-          }
-          if (overlap) break;
-        }
+        const overlap = findAllowedPathsOverlap(left.spec.allowedPaths, right.spec.allowedPaths);
         if (overlap) {
           errors.push(
             `worker "${left.name}" 与 "${right.name}" 的 allowedPaths 重叠（${overlap.a} ↔ ${overlap.b}）；并行 implement worker 的路径必须互不重叠`,
@@ -1503,16 +1758,7 @@ export function createSwarmCoordinator(options = {}) {
       if (plan.spec.mode !== "implement") continue;
       for (const other of occupied) {
         if (other.name === plan.name) continue;
-        let overlap = null;
-        for (const a of plan.spec.allowedPaths) {
-          for (const b of other.paths) {
-            if (pathsOverlap(a, b)) {
-              overlap = { a, b };
-              break;
-            }
-          }
-          if (overlap) break;
-        }
+        const overlap = findAllowedPathsOverlap(plan.spec.allowedPaths, other.paths);
         if (overlap) {
           errors.push(
             `worker "${plan.name}" 的 allowedPaths 与现有 worker "${other.name}" 重叠（${overlap.a} ↔ ${overlap.b}）`,
@@ -1542,6 +1788,52 @@ export function createSwarmCoordinator(options = {}) {
       }
     }
     const requirementsView = session.requirements.map((text, index) => ({ index: index + 1, text }));
+
+    const stateBeforeSpawn = taskState(session);
+    const batchAllowedPaths = [];
+    for (const plan of plans) {
+      const paths =
+        plan.kind === "rework" ? plan.existing.allowedPaths : plan.spec.mode === "implement" ? plan.spec.allowedPaths : [];
+      for (const path of paths) {
+        if (!batchAllowedPaths.includes(path)) batchAllowedPaths.push(path);
+      }
+    }
+    const order = {
+      id: `wo_${randomUUID()}`,
+      taskId: session.taskId,
+      revision: Number.isFinite(stateBeforeSpawn?.revision) ? stateBeforeSpawn.revision : 1,
+      allowedPaths: batchAllowedPaths,
+      workers: plans.map((plan) => {
+        if (plan.kind === "rework") {
+          return {
+            name: plan.existing.name,
+            mode: plan.existing.mode,
+            allowedPaths: [...plan.existing.allowedPaths],
+            checks: plan.existing.checks.map((check) => ({
+              ...check,
+              definitionPaths: [...(check.definitionPaths ?? [])],
+            })),
+            requirements: [...plan.existing.requirements],
+          };
+        }
+        return {
+          name: plan.name,
+          mode: plan.spec.mode,
+          allowedPaths: [...plan.spec.allowedPaths],
+          checks: plan.spec.checks.map((check) => ({
+            ...check,
+            definitionPaths: [...(check.definitionPaths ?? [])],
+          })),
+          requirements: [...plan.spec.requirements],
+        };
+      }),
+      requirements: [...session.requirements],
+    };
+    appendTaskEvent(session, "work-order/prepared", { order, reservedChild: null });
+    recordWorkOrderBestEffort(order);
+    if (plans.some((plan) => plan.kind === "rework")) {
+      appendTaskEvent(session, "work-order/reworked", { workOrderId: order.id });
+    }
 
     const spawned = [];
     for (const plan of plans) {
@@ -1657,6 +1949,46 @@ export function createSwarmCoordinator(options = {}) {
         }
         if (waitForDep) continue;
       }
+      if (worker.mode === "implement") {
+        // Mechanical parallel-write gate for queued workers (spawn validates
+        // new/rework batches; this is the single choke point for workers that
+        // become queued later, e.g. verifier-fix requeues). Only active
+        // implement workers count: earlier workers activated in this same
+        // loop are already "running" (prepareWorker below), so two overlapping
+        // queued workers still resolve to one active and one blocked.
+        let conflict = null;
+        for (const other of session.workers.values()) {
+          if (other === worker || other.mode !== "implement") continue;
+          if (other.state !== "running" && other.state !== "waiting_tool") continue;
+          const overlap = findAllowedPathsOverlap(worker.allowedPaths, other.allowedPaths);
+          if (overlap) {
+            conflict = { other, overlap };
+            break;
+          }
+        }
+        if (conflict) {
+          worker.state = "blocked";
+          worker.reason = "path_overlap";
+          worker.needsHuman = false;
+          worker.loop = null;
+          recordReceiptBestEffort(session, "swarm_worker_blocked", {
+            name: worker.name,
+            paths: [...worker.allowedPaths],
+            reason: "path_overlap",
+          });
+          try {
+            pushBoardPost(session, {
+              sender: "coordinator",
+              recipients: ["@all"],
+              kind: "blocked",
+              content: `worker ${worker.name} 被阻塞（path_overlap）：allowedPaths 与运行中的 worker ${conflict.other.name} 重叠（${conflict.overlap.a} ↔ ${conflict.overlap.b}）`,
+            });
+          } catch (err) {
+            log(`swarm path_overlap board post failed: ${err?.message ?? err}`);
+          }
+          continue;
+        }
+      }
       if (!worker.loop) prepareWorker(session, worker, parsed);
       else worker.state = "running";
     }
@@ -1669,9 +2001,7 @@ export function createSwarmCoordinator(options = {}) {
       return;
     }
     if (!worker.loop) {
-      worker.state = "failed";
-      worker.reason = "worker_loop_missing";
-      worker.error = "worker loop was not prepared";
+      failWorker(session, worker, { reason: "worker_loop_missing", error: "worker loop was not prepared" });
       return;
     }
     worker.guard = worker.guard ?? makeOwnerGuard();
@@ -1712,8 +2042,10 @@ export function createSwarmCoordinator(options = {}) {
         // bounded input preview instead of passing silently; never reject.
         for (const call of calls) {
           if (!isWriteTool(call.name) || isShellTool(call.name)) continue;
-          const paths = extractWritePaths(call.name, call.input ?? {});
-          if (paths.length) continue;
+          const extraKeys = worker.toolPathKeys?.get?.(call.name) ?? [];
+          const paths = extractWritePaths(call.name, call.input ?? {}, extraKeys);
+          const uncovered = uncoveredPathKeys(call.input ?? {}, extraKeys);
+          if (paths.length && !uncovered.length) continue;
           const inputPreview = toolInputPreview(call.input);
           recordReceiptBestEffort(session, "unguarded_write_warning", {
             name: worker.name,
@@ -1721,8 +2053,11 @@ export function createSwarmCoordinator(options = {}) {
             input: inputPreview,
             allowedPaths: worker.allowedPaths,
           });
+          const detail = uncovered.length
+            ? `carries uncovered path-like input keys (${uncovered.join(", ")})`
+            : "has no statically extractable path";
           log(
-            `swarm worker ${worker.name}: unguarded write tool ${call.name} has no statically extractable path; allowedPaths (${worker.allowedPaths.join(", ") || "none"}) cannot guard it, relying on client permissions (input: ${inputPreview})`,
+            `swarm worker ${worker.name}: unguarded write tool ${call.name} ${detail}; allowedPaths (${worker.allowedPaths.join(", ") || "none"}) cannot guard it, relying on client permissions (input: ${inputPreview})`,
           );
         }
         let violation = null;
@@ -1733,7 +2068,7 @@ export function createSwarmCoordinator(options = {}) {
           // structured path keys (source/destination/…) could appear as
           // ordinary command parameters.
           if (isShellTool(call.name)) continue;
-          const paths = extractWritePaths(call.name, call.input ?? {});
+          const paths = extractWritePaths(call.name, call.input ?? {}, worker.toolPathKeys?.get?.(call.name) ?? []);
           if (!paths.length) continue;
           const outside = paths.filter((candidate) => !isPathAllowed(worker.allowedPaths, candidate));
           if (outside.length) {
@@ -1770,14 +2105,9 @@ export function createSwarmCoordinator(options = {}) {
             attempts: worker.pathRejections,
           });
           if (worker.pathRejections > 2) {
-            worker.state = "failed";
-            worker.reason = "path_gate_violation";
-            worker.error = `连续 ${worker.pathRejections} 次越界写操作（${violation.outside.join(", ")}）`;
-            recordReceiptBestEffort(session, "swarm_worker_failed", {
-              name: worker.name,
-              state: worker.state,
-              reason: worker.reason,
-              error: worker.error,
+            failWorker(session, worker, {
+              reason: "path_gate_violation",
+              error: `连续 ${worker.pathRejections} 次越界写操作（${violation.outside.join(", ")}）`,
             });
           }
           return;
@@ -1816,15 +2146,7 @@ export function createSwarmCoordinator(options = {}) {
       try {
         report = normalizeWorkerReport(outcome.report);
       } catch (err) {
-        worker.state = "failed";
-        worker.reason = "report_invalid";
-        worker.error = String(err?.message ?? err);
-        recordReceiptBestEffort(session, "swarm_worker_failed", {
-          name: worker.name,
-          state: worker.state,
-          reason: worker.reason,
-          error: worker.error,
-        });
+        failWorker(session, worker, { reason: "report_invalid", error: String(err?.message ?? err) });
         return;
       }
       const reportRecord = {
@@ -1840,6 +2162,24 @@ export function createSwarmCoordinator(options = {}) {
       worker.needsHuman = worker.state === "needs_decision";
       worker.reason = worker.state === "needs_decision" ? "needs_decision" : null;
       worker.error = null;
+      const reportState = taskState(session);
+      const currentOrder = reportState?.currentWorkOrder;
+      if (currentOrder) {
+        appendTaskEvent(session, "report/submitted", {
+          report: {
+            workOrderId: currentOrder.id,
+            revision: Number.isFinite(reportState?.revision) ? reportState.revision : 1,
+            worker: worker.name,
+            status: reportRecord.status,
+            summary: String(reportRecord.summary ?? "").slice(0, 1000),
+            unresolved: Array.isArray(reportRecord.unresolved)
+              ? reportRecord.unresolved.slice(0, 30).map((item) => String(item).slice(0, 500))
+              : [],
+          },
+        });
+      } else {
+        log(`swarm report/submitted skipped for ${worker.name}: no current work order`);
+      }
       try {
         pushBoardPost(session, {
           sender: worker.name,
@@ -1876,24 +2216,28 @@ export function createSwarmCoordinator(options = {}) {
         `swarm worker ${worker.name}: ended without submitting a report (${truncated ? "truncated by max_tokens" : "not truncated"})` +
           (lastWords ? `; last output (unsubmitted, ${lastWords.length} chars): ${lastWords.slice(0, 300)}` : ""),
       );
-    } else if (outcome.kind === "limit") {
-      worker.state = "failed";
-      worker.needsHuman = false;
-      worker.reason = "worker_step_limit";
-      worker.error = `Worker 达到步数上限 ${outcome.maxSteps ?? swarmOptions.maxWorkerSteps}`;
-    } else {
-      const code = outcome.error?.code ?? null;
-      worker.state = "failed";
-      worker.needsHuman = false;
-      worker.reason = code === "swarm_internal_step_limit" ? "internal_step_limit" : code ?? "worker_error";
-      worker.error = String(outcome.message ?? outcome.error?.message ?? "Worker 调用失败");
+      recordReceiptBestEffort(session, "swarm_worker_failed", {
+        name: worker.name,
+        state: worker.state,
+        reason: worker.reason,
+        error: worker.error,
+        truncated: outcome.kind === "incomplete" && outcome.truncated === true,
+      });
+      return;
     }
-    recordReceiptBestEffort(session, "swarm_worker_failed", {
-      name: worker.name,
-      state: worker.state,
-      reason: worker.reason,
-      error: worker.error,
-      truncated: outcome.kind === "incomplete" && outcome.truncated === true,
+    if (outcome.kind === "limit") {
+      failWorker(session, worker, {
+        reason: "worker_step_limit",
+        error: `Worker 达到步数上限 ${outcome.maxSteps ?? swarmOptions.maxWorkerSteps}`,
+        truncated: false,
+      });
+      return;
+    }
+    const code = outcome.error?.code ?? null;
+    failWorker(session, worker, {
+      reason: code === "swarm_internal_step_limit" ? "internal_step_limit" : code ?? "worker_error",
+      error: String(outcome.message ?? outcome.error?.message ?? "Worker 调用失败"),
+      truncated: false,
     });
   }
 
@@ -1912,8 +2256,7 @@ export function createSwarmCoordinator(options = {}) {
     return {
       status: "workers-finished",
       workers: [...session.workers.values()].map((worker) => ({
-        name: worker.name,
-        state: worker.state,
+        ...workerSummary(worker),
         report: worker.report
           ? {
               status: worker.report.status,
@@ -1922,9 +2265,6 @@ export function createSwarmCoordinator(options = {}) {
               steps: worker.report.steps,
             }
           : null,
-        verification: worker.verification ?? null,
-        needsHuman: worker.needsHuman === true,
-        reason: worker.reason ?? null,
         lastText: typeof worker.lastText === "string" ? worker.lastText : null,
         truncated: worker.truncated === true,
       })),
@@ -1964,7 +2304,7 @@ export function createSwarmCoordinator(options = {}) {
       tools,
       callLlm: (request) => guardedCallLlm(request, owner, "verifier"),
       maxSteps: swarmOptions.maxWorkerSteps,
-      maxTokens: config.maxTokens,
+      maxTokens: roleBudget("verifier"),
       temperature: parsed.temperature,
       topP: parsed.top_p,
       thinking: parsed.thinking,
@@ -1986,6 +2326,7 @@ export function createSwarmCoordinator(options = {}) {
           error: call.error ?? null,
         });
         if (call.usage && typeof call.usage === "object") {
+          if (session.activeEmit) addUsage(session.activeEmit.usage, call.usage);
           const identity = usageIdentity(call.route ?? verifierRoute);
           recordUsageBestEffort({
             taskId: session.taskId,
@@ -2004,6 +2345,86 @@ export function createSwarmCoordinator(options = {}) {
     session.verifier = owner;
   }
 
+  function buildVerificationEventReport(session, { workOrderId, revision, verification, summary, batchWorkers }) {
+    const checks = [];
+    for (const worker of session.workers.values()) {
+      if (worker.mode !== "implement" || !worker.checks.length) continue;
+      const verificationState = worker.verification;
+      if (verificationState && Array.isArray(verificationState.checks)) {
+        for (const check of verificationState.checks) {
+          checks.push({
+            worker: worker.name,
+            id: check.id,
+            status: check.status,
+            exitCode: check.exitCode ?? null,
+            summary: String(check.summary ?? "").slice(0, 200),
+          });
+        }
+      } else {
+        for (const check of worker.checks) {
+          checks.push({
+            worker: worker.name,
+            id: check.id,
+            status: "skipped",
+            exitCode: null,
+            summary: String(verificationState?.reason ?? "未验证").slice(0, 200),
+          });
+        }
+      }
+    }
+    const workers = Array.isArray(batchWorkers)
+      ? batchWorkers.map((entry) => ({
+          name: entry.name,
+          verdict: entry.verdict,
+          findings: String(entry.findings ?? "").slice(0, 1000),
+          checks: (entry.checks ?? []).map((check) => ({
+            id: check.id,
+            status: check.status,
+            exitCode: check.exitCode ?? null,
+            summary: String(check.summary ?? "").slice(0, 200),
+          })),
+        }))
+      : [];
+    return {
+      schemaVersion: 1,
+      workOrderId,
+      revision,
+      outcome: verification,
+      reason: null,
+      summary: String(summary ?? "").slice(0, 1000),
+      checks,
+      workers,
+    };
+  }
+
+  /**
+   * Best-effort verification/completed event. The reducer only accepts it in
+   * REVIEWING for the current work order; anything else is logged and skipped.
+   * The report is rebuilt from every implement worker's latest verification so
+   * a verifier-fix reset never loses already-passed workers' checks.
+   */
+  function recordVerificationEvent(session, { verification, summary, batchWorkers }) {
+    const state = taskState(session);
+    const order = state?.currentWorkOrder;
+    if (!order) {
+      log("swarm verification/completed skipped: no current work order");
+      return false;
+    }
+    if (state.phase !== "REVIEWING") {
+      log(`swarm verification/completed skipped: phase ${state.phase}`);
+      return false;
+    }
+    const report = buildVerificationEventReport(session, {
+      workOrderId: order.id,
+      revision: Number.isFinite(state.revision) ? state.revision : 1,
+      verification,
+      summary,
+      batchWorkers,
+    });
+    const appended = appendTaskEvent(session, "verification/completed", { workOrderId: order.id, verification, report });
+    return Boolean(appended);
+  }
+
   function failVerifierBatch(session, owner, reason, extra = {}) {
     if (session.verifier === owner) session.verifier = null;
     const verdicts = {};
@@ -2014,8 +2435,10 @@ export function createSwarmCoordinator(options = {}) {
       worker.verifyRequested = false;
       verdicts[name] = "unverified";
     }
+    const summary = `verification unavailable (${reason}${extra.summary ? `: ${extra.summary}` : extra.error ? `: ${extra.error}` : ""})`;
+    recordVerificationEvent(session, { verification: "unverified", summary, batchWorkers: [] });
     postVerdictBoard(session, {
-      summary: `verification unavailable (${reason}${extra.summary ? `: ${extra.summary}` : extra.error ? `: ${extra.error}` : ""})`,
+      summary,
       verdicts,
       workers: owner.batch ?? [],
     });
@@ -2090,6 +2513,9 @@ export function createSwarmCoordinator(options = {}) {
           if (worker.reverifyCount < swarmOptions.maxReverify) {
             worker.reverifyCount += 1;
             worker.verification = { outcome: "failed", checks, verdict: "fix", findings };
+            // Re-queued for the next wave; activateQueuedWorkers owns the
+            // path_overlap gate for these queued fix workers (the batch is
+            // still terminal here, so no sibling is active yet).
             worker.state = "queued";
             worker.loop = null;
             worker.pendingFeedback = composeFixFeedback(entry);
@@ -2120,6 +2546,22 @@ export function createSwarmCoordinator(options = {}) {
         summary: report.summary.slice(0, 1000),
         checks: report.workers.map((entry) => ({ name: entry.name, verdict: entry.verdict })),
       });
+      const anyFix = report.workers.some((entry) => entry.verdict === "fix");
+      const verificationOutcome = report.workers.length
+        ? report.workers.every((entry) => entry.verdict === "pass")
+          ? "verified"
+          : "failed"
+        : "unverified";
+      const stateBeforeVerification = taskState(session);
+      const orderId = stateBeforeVerification?.currentWorkOrder?.id ?? null;
+      const appended = recordVerificationEvent(session, {
+        verification: verificationOutcome,
+        summary: report.summary,
+        batchWorkers: report.workers,
+      });
+      if (anyFix && appended && orderId) {
+        appendTaskEvent(session, "work-order/reworked", { workOrderId: orderId });
+      }
       session.verifier = null;
       return;
     }
@@ -2169,15 +2611,7 @@ export function createSwarmCoordinator(options = {}) {
         await Promise.allSettled(
           selected.map((worker) =>
             advanceWorker({ session, worker, parsed, emit, signal }).catch((err) => {
-              worker.state = "failed";
-              worker.reason = "step_exception";
-              worker.error = String(err?.message ?? err);
-              recordReceiptBestEffort(session, "swarm_worker_failed", {
-                name: worker.name,
-                state: worker.state,
-                reason: worker.reason,
-                error: worker.error,
-              });
+              failWorker(session, worker, { reason: "step_exception", error: String(err?.message ?? err) });
             }),
           ),
         );
@@ -2203,9 +2637,10 @@ export function createSwarmCoordinator(options = {}) {
         for (const worker of session.workers.values()) {
           if (TERMINAL_WORKER_STATES.has(worker.state)) continue;
           if (worker.state === "waiting_tool") {
-            worker.state = "failed";
-            worker.reason = "tool_result_missing";
-            worker.error = "等待客户端 tool_result，但本轮没有对应结果";
+            failWorker(session, worker, {
+              reason: "tool_result_missing",
+              error: "等待客户端 tool_result，但本轮没有对应结果",
+            });
           } else if (worker.state === "queued") {
             worker.state = "blocked";
             worker.reason = "dependency_failed";
@@ -2233,8 +2668,10 @@ export function createSwarmCoordinator(options = {}) {
             worker.verifyRequested = false;
             verdicts[worker.name] = "unverified";
           }
+          const summary = "verification unavailable (verifier_disabled): verifierMode=off; checks were not executed";
+          recordVerificationEvent(session, { verification: "unverified", summary, batchWorkers: [] });
           postVerdictBoard(session, {
-            summary: "verification unavailable (verifier_disabled): verifierMode=off; checks were not executed",
+            summary,
             verdicts,
             workers: candidates.map((worker) => worker.name),
           });
@@ -2253,8 +2690,10 @@ export function createSwarmCoordinator(options = {}) {
             worker.verifyRequested = false;
             verdicts[worker.name] = "unverified";
           }
+          const summary = "verification unavailable (no_shell_tool): no shell tool available; frozen checks were not executed";
+          recordVerificationEvent(session, { verification: "unverified", summary, batchWorkers: [] });
           postVerdictBoard(session, {
-            summary: "verification unavailable (no_shell_tool): no shell tool available; frozen checks were not executed",
+            summary,
             verdicts,
             workers: candidates.map((worker) => worker.name),
           });
@@ -2465,10 +2904,37 @@ export function createSwarmCoordinator(options = {}) {
     });
     session.finished = true;
     if (session.taskId) {
-      try {
-        store.append(session.taskId, "task/completed", { snapshot: "swarm", verification });
-      } catch (err) {
-        log(`swarm task/completed failed: ${err?.message ?? err}`);
+      const state = taskState(session);
+      const order = state?.currentWorkOrder ?? null;
+      if (!order) {
+        // DIRECT answer: no work order, no review.
+        appendTaskEvent(session, "task/completed", { snapshot: "swarm", verification });
+      } else {
+        const revision = Number.isFinite(state.revision) ? state.revision : 1;
+        if (!state.lastReport && !state.candidateReport) {
+          // No worker report survived (failed/cancelled worker or a cleared
+          // rework): record one closing report so review/completed is legal.
+          appendTaskEvent(session, "report/submitted", {
+            report: {
+              workOrderId: order.id,
+              revision,
+              status: unresolved.length || verification === "failed" ? "blocked" : "completed",
+              summary: String(summary).slice(0, 1000),
+              source: "finish",
+            },
+          });
+        }
+        appendTaskEvent(session, "review/completed", {
+          decision: "accept",
+          reason: unresolved.join("; ").slice(0, 1000),
+          verdicts: workers.map((worker) => ({
+            name: worker.name,
+            outcome: worker.verification?.outcome ?? null,
+            verdict: worker.verification?.verdict ?? null,
+          })),
+          verificationOverride,
+        });
+        appendTaskEvent(session, "task/completed", { snapshot: "swarm", verification });
       }
     }
     return { content: JSON.stringify({ status: "completed", verification, summary }) };
@@ -2568,29 +3034,47 @@ export function createSwarmCoordinator(options = {}) {
         return { ...response, route };
       } catch (err) {
         if (!SWITCHABLE_ERROR_CODES.has(err?.code)) throw err;
-        failures.push({ route: routeLabel(route), message: String(err?.message ?? err) });
+        const failure = describeLeadFailure(err, route);
+        failures.push({
+          route: failure.route,
+          message: failure.message,
+          summary: failure.summary,
+          status: failure.status,
+        });
         failedErrors.push(err);
         if (index === ordered.length - 1) break;
         const next = ordered[index + 1];
-        log(`swarm lead failover ${routeLabel(route)} → ${routeLabel(next)}: ${err?.message ?? err}`);
+        log(`swarm lead failover ${failure.route} → ${routeLabel(next)}: ${failure.summary}`);
         recordReceiptBestEffort(session, "lead_failover", {
-          from: routeLabel(route),
+          from: failure.route,
           to: routeLabel(next),
           code: err?.code ?? null,
+          status: failure.status,
+          summary: failure.summary,
         });
       }
     }
-    const terminal = gatewayErrorResponse(failedErrors[failedErrors.length - 1], 502);
-    const details = { failures };
-    if (terminal.status !== 502) details.status = terminal.status;
-    if (Object.keys(terminal.headers).length) details.retryHeaders = terminal.headers;
-    throw swarmError(
-      "lead_all_routes_failed",
-      `全部 lead 路由已试尽（${failures.map((failure) => failure.route).join(" → ")}）：${failures
-        .map((failure) => `${failure.route}：${failure.message}`)
-        .join("；")}`,
-      details,
-    );
+    const lastError = failedErrors[failedErrors.length - 1];
+    const lastFailure = failures[failures.length - 1];
+    const terminal = gatewayErrorResponse(lastError, 502);
+    const rawBody = typeof lastError?.details?.body === "string" ? lastError.details.body : "";
+    const notFound =
+      lastFailure.notFound || terminal.status === 404 || MODEL_NOT_FOUND_PATTERN.test(rawBody);
+    const status = notFound ? 400 : terminal.status;
+    const headers = notFound ? { ...terminal.headers, "x-should-retry": "false" } : terminal.headers;
+    const type = errorTypeForStatus(status);
+    const routes = ordered.map(routeLabel);
+    const singleRoute = ordered.length === 1;
+    const message = singleRoute
+      ? notFound
+        ? `lead 模型 ${routes[0]} 未找到或未被上游服务（HTTP 404），请检查 Swarm 面板的 lead 模型配置`
+        : `lead 模型 ${routes[0]} 调用失败（HTTP ${status}）：${lastFailure.summary}`
+      : `全部 lead 路由已试尽（${routes.join(" → ")}）：${failures
+          .map((failure) => `${failure.route}：${failure.summary}`)
+          .join("；")}`;
+    const details = { failures, status, type, notFound };
+    if (Object.keys(headers).length) details.retryHeaders = headers;
+    throw swarmError("lead_all_routes_failed", message, details);
   }
 
   function recordCoordinatorCall({ session, response, step, content }) {
@@ -2631,6 +3115,47 @@ export function createSwarmCoordinator(options = {}) {
     // (all re-fetchable); elideOldToolResults is copy-on-write, so any message
     // shared with parsed.messages keeps its bytes.
     session.coordinatorMessages = elideOldToolResults(session.coordinatorMessages).messages;
+  }
+
+  /** The last user-role message's text blocks (used to resume a paused turn). */
+  function lastUserMessageText(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const message = list[index];
+      if (!message || message.role !== "user") continue;
+      if (typeof message.content === "string") return message.content;
+      if (Array.isArray(message.content)) {
+        const texts = message.content
+          .filter((block) => block && block.type === "text" && typeof block.text === "string" && block.text.trim())
+          .map((block) => block.text);
+        return texts.length ? texts.join("\n\n") : "";
+      }
+      return "";
+    }
+    return "";
+  }
+
+  /**
+   * Merge a new user text block into the last coordinator user message
+   * (copy-on-write) instead of pushing another user message, so resuming a
+   * paused turn does not emit three consecutive user messages upstream.
+   */
+  function appendCoordinatorUserText(session, text) {
+    const block = { type: "text", text };
+    const list = session.coordinatorMessages;
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const message = list[index];
+      if (!message || message.role !== "user") continue;
+      if (typeof message.content === "string") {
+        list[index] = { ...message, content: [{ type: "text", text: message.content }, block] };
+      } else if (Array.isArray(message.content)) {
+        list[index] = { ...message, content: [...message.content, block] };
+      } else {
+        list[index] = { ...message, content: [block] };
+      }
+      return;
+    }
+    list.push({ role: "user", content: [block] });
   }
 
   function writeResponse({ session, parsed, sink, emit, stopReason = null }) {
@@ -2674,8 +3199,9 @@ export function createSwarmCoordinator(options = {}) {
     return { status, events: [], bytes: 0, aborted: false };
   }
 
-  async function driveCoordinator({ session, parsed, sink, signal }) {
-    const emit = { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
+  async function driveCoordinator({ session, parsed, sink, signal, emit: inheritedEmit }) {
+    const emit = inheritedEmit ?? { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
+    session.activeEmit = emit;
     const clientTools = stripInternalClientTools(leadToolsFor(parsed.tools, config.leadTools));
     const faceTools = [...clientTools, ...SWARM_COORDINATOR_TOOLS];
     const faceNames = new Set(faceTools.map((tool) => tool.name).filter(Boolean));
@@ -2695,13 +3221,31 @@ export function createSwarmCoordinator(options = {}) {
         });
       } catch (err) {
         if (isAborted(session, signal)) return abortTurnResult();
-        log(`swarm coordinator LLM error: ${err?.message ?? err}`);
+        const lastFailure = Array.isArray(err?.details?.failures)
+          ? err.details.failures[err.details.failures.length - 1]
+          : null;
+        const summary = leadErrorSummary(err) || (typeof lastFailure?.summary === "string" ? lastFailure.summary : "");
+        log(`swarm coordinator LLM error: ${err?.message ?? err}${summary ? ` (upstream: ${summary})` : ""}`);
         recordReceiptBestEffort(session, "lead_error", {
           message: String(err?.message ?? err),
           code: err?.code ?? null,
+          ...(summary ? { summary } : {}),
+          ...(Number.isInteger(err?.details?.status) ? { status: err.details.status } : {}),
         });
         const terminal = gatewayErrorResponse(err, 502);
-        return respondError(sink, parsed, terminal.status, "api_error", `Swarm coordinator 调用失败：${err?.message ?? err}`, terminal.headers);
+        const rawBody = typeof err?.details?.body === "string" ? err.details.body : "";
+        const notFound =
+          err?.details?.notFound === true || terminal.status === 404 || MODEL_NOT_FOUND_PATTERN.test(rawBody);
+        const status = notFound ? 400 : terminal.status;
+        const headers = notFound ? { ...terminal.headers, "x-should-retry": "false" } : terminal.headers;
+        const type = err?.details?.type ?? errorTypeForStatus(status);
+        const message =
+          err?.code === "lead_all_routes_failed"
+            ? `Swarm coordinator 调用失败：${err.message}`
+            : notFound
+              ? `Swarm coordinator 调用失败：lead 模型未找到或未被上游服务（HTTP 404），请检查 Swarm 面板的 lead 模型配置`
+              : `Swarm coordinator 调用失败：${err?.message ?? err}`;
+        return respondError(sink, parsed, status, type, message, headers);
       }
       addUsage(emit.usage, response.usage);
       const content = Array.isArray(response.content) ? response.content : [];
@@ -2824,6 +3368,7 @@ export function createSwarmCoordinator(options = {}) {
     // Two channels (0.23.3): the pause fact reaches the USER as plain text,
     // the operation guidance rides a coordinator-transcript user block instead
     // of the client-visible answer.
+    session.pausedByStepLimit = true;
     appendCoordinatorMessage(session, {
       role: "user",
       content: [
@@ -2831,7 +3376,7 @@ export function createSwarmCoordinator(options = {}) {
           type: "text",
           text:
             `[提示] 本轮 Coordinator 内部循环达到 ${swarmOptions.maxCoordinatorSteps} 步上限，已暂停。` +
-            `可用 swarm_read_state 或 swarm_read 查看状态后继续；步上限可通过工作流配置调整。`,
+            `可用 swarm_read_state 或 swarm_read 查看状态后继续；步上限可通过工作流配置调整；如需另起新任务请新开会话。`,
         },
       ],
     });
@@ -2857,6 +3402,7 @@ export function createSwarmCoordinator(options = {}) {
     session.pendingLeadIds = [];
     session.pendingLeadUnknownResults = [];
     session.aborted = reason;
+    session.pausedByStepLimit = false;
     try {
       session.abortController.abort();
     } catch {
@@ -2986,8 +3532,9 @@ export function createSwarmCoordinator(options = {}) {
       }
       const turnSignal = combineSignals([signal, session.abortController.signal]);
       let pendingResolved = false;
+      const emit = { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
       if (runtimeUpdated) {
-        const emit = { texts: [], toolUses: [], usage: { input_tokens: 0, output_tokens: 0 } };
+        session.activeEmit = emit;
         const outcome = await runWaves({ session, parsed, emit, signal: turnSignal });
         if (outcome.kind === "aborted" || isAborted(session, turnSignal)) {
           if (!session.aborted) abortSession(session.key, "client_aborted");
@@ -3008,7 +3555,7 @@ export function createSwarmCoordinator(options = {}) {
         if (!leadUpdated && !pendingResolved) return writeResponse({ session, parsed, sink, emit });
       }
       if (leadUpdated || pendingResolved) {
-        const result = await driveCoordinator({ session, parsed, sink, signal: turnSignal });
+        const result = await driveCoordinator({ session, parsed, sink, signal: turnSignal, emit });
         if (result?.aborted === true && !session.aborted) {
           abortSession(session.key, "client_aborted");
           return abortTurnResult();
@@ -3030,6 +3577,48 @@ export function createSwarmCoordinator(options = {}) {
         `swarm orphaned tool_result (${orphan.ids.length}) treated as a fresh turn: ${orphan.ids.slice(0, 3).join(", ")}`,
       );
     }
+    // Step-limit pause continuation: the next user message on the same session
+    // resumes the paused task (same taskId/workers/requirements/board) instead
+    // of aborting and resetting. Only an in-memory session can be resumed:
+    // an evicted session or a restarted gateway starts a new task.
+    const newUserText = lastUserMessageText(parsed.messages);
+    const resumablePause =
+      session.pausedByStepLimit === true &&
+      !session.finished &&
+      !session.aborted &&
+      Boolean(session.taskId) &&
+      !orphan &&
+      Boolean(newUserText.trim());
+    if (resumablePause) {
+      session.pendingSuspend = null;
+      session.pendingLeadIds = [];
+      session.pendingLeadUnknownResults = [];
+      session.coordinatorSteps = 0;
+      if (!Array.isArray(session.texts)) session.texts = [];
+      session.texts.push(newUserText);
+      appendCoordinatorUserText(session, newUserText);
+      try {
+        const state = store.loadState(session.taskId);
+        if (state?.phase === "PAUSED") {
+          try {
+            store.append(session.taskId, "task/resumed", {});
+          } catch (err) {
+            log(`swarm task/resumed failed: ${err?.message ?? err}`);
+          }
+        }
+      } catch (err) {
+        log(`swarm task state read failed: ${err?.message ?? err}`);
+      }
+      session.pausedByStepLimit = false;
+      const resumeSignal = combineSignals([signal, session.abortController.signal]);
+      const resumed = await driveCoordinator({ session, parsed, sink, signal: resumeSignal });
+      if (resumed?.aborted === true && !session.aborted) {
+        abortSession(session.key, "client_aborted");
+        return abortTurnResult();
+      }
+      return resumed;
+    }
+    session.pausedByStepLimit = false;
     if (
       session.pendingSuspend ||
       session.verifier ||
@@ -3103,14 +3692,10 @@ export function createSwarmCoordinator(options = {}) {
       sessionKey: session?.key ?? null,
       workers: session?.workers
         ? [...session.workers.values()].map((worker) => ({
-            name: worker.name,
-            state: worker.state,
+            ...workerSummary(worker),
             mode: worker.mode,
             allowedPaths: [...worker.allowedPaths],
             steps: worker.steps,
-            verification: worker.verification ?? null,
-            needsHuman: worker.needsHuman === true,
-            reason: worker.reason ?? null,
             reworkRounds: worker.reworkRounds ?? 0,
           }))
         : [],

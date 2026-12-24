@@ -8,9 +8,13 @@ import {
   PATH_KEYS,
   allowedPathsOverlap,
   extractWritePaths,
+  findAllowedPathsOverlap,
   isPathAllowed,
+  isPathLikeKey,
   normalizePath,
   pathsOverlap,
+  schemaPathKeys,
+  uncoveredPathKeys,
 } from "../gateway/path-gate.mjs";
 
 test("normalizePath: slashes, dot segments, traversal, roots and drives", () => {
@@ -129,6 +133,53 @@ test("extractWritePaths covers structured move/copy keys (source/destination/out
     extractWritePaths("rename", { old_path: "src/a", new_path: "src/b", output_path: "out/c" }),
     ["out/c", "src/b", "src/a"],
   );
+});
+
+test("schemaPathKeys derives extra path keys from input_schema properties by word whitelist", () => {
+  assert.equal(isPathLikeKey("target"), true);
+  assert.equal(isPathLikeKey("file_path"), true);
+  assert.equal(isPathLikeKey("filePath"), true);
+  assert.equal(isPathLikeKey("output_file"), true);
+  assert.equal(isPathLikeKey("new_path"), true);
+  assert.equal(isPathLikeKey("target_branch"), false);
+  assert.equal(isPathLikeKey("old_string"), false);
+  assert.equal(isPathLikeKey("command"), false);
+  assert.equal(isPathLikeKey("input"), false);
+  const schema = {
+    type: "object",
+    properties: {
+      path: { type: "string" },
+      target: { type: "string" },
+      output_file: { type: "string" },
+      target_branch: { type: "string" },
+      mode: { type: "string" },
+      count: { type: "integer" },
+    },
+  };
+  assert.deepEqual(schemaPathKeys(schema), ["target", "output_file"]);
+  assert.deepEqual(schemaPathKeys({ name: "Write", input_schema: schema }), ["target", "output_file"]);
+  assert.deepEqual(schemaPathKeys({ properties: {} }), []);
+  assert.deepEqual(schemaPathKeys(null), []);
+  // extraKeys extend extraction without changing the static PATH_KEYS table.
+  assert.deepEqual(extractWritePaths("Write", { path: "a.txt", target: "outside/b" }), ["a.txt"]);
+  assert.deepEqual(extractWritePaths("Write", { path: "a.txt", target: "outside/b" }, ["target"]), ["a.txt", "outside/b"]);
+  assert.deepEqual(extractWritePaths("Write", { target: ["x", "y"] }, ["target"]), ["x", "y"]);
+});
+
+test("uncoveredPathKeys reports path-like input keys outside PATH_KEYS/extraKeys", () => {
+  assert.deepEqual(uncoveredPathKeys({ file_path: "src/a", target: "outside/b" }), ["target"]);
+  assert.deepEqual(uncoveredPathKeys({ file_path: "src/a", target: "outside/b" }, ["target"]), []);
+  assert.deepEqual(uncoveredPathKeys({ path: "src/a", mode: "x", target_branch: "main" }), []);
+  assert.deepEqual(uncoveredPathKeys({ target: "" }), []);
+  assert.deepEqual(uncoveredPathKeys({ target: [42] }), []);
+  assert.deepEqual(uncoveredPathKeys(null), []);
+});
+
+test("findAllowedPathsOverlap returns the first overlapping pair or null", () => {
+  assert.deepEqual(findAllowedPathsOverlap(["src/a", "src/b"], ["src/c", "src/b/x"]), { a: "src/b", b: "src/b/x" });
+  assert.equal(findAllowedPathsOverlap(["src/a"], ["src/b"]), null);
+  assert.equal(findAllowedPathsOverlap(["src/a"], []), null);
+  assert.equal(findAllowedPathsOverlap(null, ["src"]), null);
 });
 
 test("pathsOverlap/allowedPathsOverlap fold host case and trailing dots/spaces only on win32", () => {

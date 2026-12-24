@@ -41,7 +41,7 @@ export function isGatewayInternalTool(name) {
 /** The read-only state tool definition appended to Worker / Verifier faces. */
 export const READ_STATE_TOOL_DEF = Object.freeze({
   name: READ_STATE_TOOL,
-  description: "只读读取当前任务状态（冻结验收清单、worker 状态/步数/验证/返工轮数、验收器批次、看板进度、用量）。压缩上下文后或不确定时再读。",
+  description: "只读读取当前任务状态（冻结验收清单、worker 状态/步数/验证/返工轮数/失败原因/错误摘要、验收器批次、看板进度、用量）。压缩上下文后或不确定时再读。",
   input_schema: { type: "object", properties: {} },
 });
 
@@ -50,12 +50,12 @@ export const READ_STATE_TOOL_DEF = Object.freeze({
 // ---------------------------------------------------------------------------
 
 const FILE_WRITE_TOOL_PATTERNS = Object.freeze([
-  /^(edit|write|multiedit|notebookedit|todowrite|str_replace_based_edit_tool)$/i,
+  /^(edit|write|multiedit|notebookedit|todowrite|str_replace_based_edit_tool|write_to_file)$/i,
   /^(strreplace|str_replace_editor|apply_patch|patch|create_file|write_file|edit_file|delete_file|delete|move|rename)$/i,
 ]);
 
 const SHELL_TOOL_PATTERNS = Object.freeze([
-  /^(bash|shell|sh|zsh|fish|pwsh|powershell|cmd|terminal|local_shell|run_command|run_shell|execute|exec|code_execution|execute_command)$/i,
+  /^(bash|shell|sh|zsh|fish|pwsh|powershell|cmd|terminal|local_shell|run_command|run_shell|run_terminal_cmd|execute|exec|code_execution|execute_command)$/i,
   /(^|_)(bash|shell|exec)(_|$)/i,
 ]);
 

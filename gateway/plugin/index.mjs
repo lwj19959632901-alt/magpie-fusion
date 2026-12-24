@@ -63,6 +63,7 @@
 import fs from "node:fs";
 
 import { adaptResponse, detectDialect, normalizeRequest, openAiErrorBody } from "../client-codec.mjs";
+import { errorTypeForStatus } from "../llm.mjs";
 import { responsesErrorBody } from "../responses-codec.mjs";
 import { createSwarmEngine, resolveClientLabel } from "./engine.mjs";
 import { createModelsCatalogRefresher, defaultModelsFile, deleteLegacyGeneratedFiles, readModelsSnapshotFile } from "./models.mjs";
@@ -81,6 +82,7 @@ import {
   resolveModePair,
   resolveOutputLimit,
   resolvePairWorkerTools,
+  resolveRoleOutputBudgets,
   resolveVerifierModel,
   resolveWorkflow,
   resolveWorkflowOptions,
@@ -137,9 +139,9 @@ export const AUTO_MODEL = Object.freeze({
   also: ["@ai-sdk/openai"],
 });
 
-function jsonError(status, message, { code, headers } = {}) {
+function jsonError(status, message, { code, headers, type } = {}) {
   return Response.json(
-    { type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message, ...(code ? { code } : {}) } },
+    { type: "error", error: { type: type ?? errorTypeForStatus(status), message, ...(code ? { code } : {}) } },
     { status, headers },
   );
 }
@@ -153,15 +155,16 @@ function jsonError(status, message, { code, headers } = {}) {
  * and no bench — a 404 or a "model not found" wording would bench the whole
  * swarm account, yetone/magpie@5674a65 internal/gateway/fallback.go:2826).
  */
-function dialectError(status, message, dialect, { code, headers } = {}) {
-  const body = { type: "error", error: { type: status === 400 ? "invalid_request_error" : "api_error", message, ...(code ? { code } : {}) } };
+function dialectError(status, message, dialect, { code, headers, type } = {}) {
+  const resolvedType = type ?? errorTypeForStatus(status);
+  const body = { type: "error", error: { type: resolvedType, message, ...(code ? { code } : {}) } };
   if (dialect === "openai") {
     return Response.json(openAiErrorBody(body), { status, headers });
   }
   if (dialect === "responses") {
     return Response.json(responsesErrorBody(body), { status, headers });
   }
-  return jsonError(status, message, { code, headers });
+  return jsonError(status, message, { code, headers, type: resolvedType });
 }
 
 /** Deterministic JSON for option values (object keys sorted, arrays ordered). */
@@ -396,6 +399,7 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
     // Only ENABLED pairs keep their engines: disabling a mode retires its
     // engine at the same refresh as removing it would.
     const pairs = servedPairs(pairsState?.pairs);
+    const catalogSnapshot = readCatalogSnapshot();
     for (const [id, record] of engines) {
       const pair = pairs.find((entry) => entry.id === id);
       if (!pair) {
@@ -404,7 +408,8 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
       }
       try {
         const info = routeInfoFor(pair);
-        const key = engineCacheKey(pair, { routes: info.routes });
+        const budgets = resolveRoleOutputBudgets(pair, { catalog: catalogSnapshot });
+        const key = engineCacheKey(pair, { routes: info.routes, budgets });
         if (key !== record.key) retireRecord(id, record);
       } catch (err) {
         retireRecord(id, record);
@@ -435,7 +440,9 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
     // through engineCacheKey.
     const leadTools = resolveLeadTools(pair);
     const workerTools = resolvePairWorkerTools(pair);
-    const key = engineCacheKey(pair, { routes: leadModels });
+    const catalogSnapshot = readCatalogSnapshot();
+    const budgets = resolveRoleOutputBudgets(pair, { catalog: catalogSnapshot });
+    const key = engineCacheKey(pair, { routes: leadModels, budgets });
     let record = engines.get(id);
     if (record && (record.retired || record.key !== key)) {
       retireRecord(id, record);
@@ -456,7 +463,12 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
         config: {
           leadTools,
           workerTools,
+          ...(budgets.workerMaxTokens !== null ? { workerMaxTokens: budgets.workerMaxTokens } : {}),
+          ...(budgets.verifierMaxTokens !== null ? { verifierMaxTokens: budgets.verifierMaxTokens } : {}),
         },
+        // The catalog snapshot lets engine.mjs resolve per-role output budgets
+        // (workerMaxTokens / verifierMaxTokens) for the coordinator.
+        catalog: catalogSnapshot,
         // input.engineOptions: extra createSwarmEngine options (tests only);
         // a key it sets overrides the pair-derived value, including config.
         ...(input?.engineOptions ?? {}),
