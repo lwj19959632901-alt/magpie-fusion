@@ -5,6 +5,26 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.40.0) note.** Full-stack optimization: a passed
+> verification check now needs verbatim execution evidence —
+> `advanceVerifier` records every shell call whose command text equals a
+> frozen check command, and the submit normalizer throws
+> `verification_check_not_executed` (the worker loop's soft reject rides
+> before the batch lands unverified, never a false verified); evidence is
+> scoped per batch. The panel-parity suite pins the panel's option rows
+> against `WORKFLOW_OPTION_SPECS.swarm` (and the touch-point comment's
+> inaccurate registration is corrected); the openai/responses codecs'
+> dropping of `worker_failures` is pinned as an intentional contract (with a
+> positive assertion that the anthropic surface carries it); the Retry-After
+> aggregation tests assert each `details.failures[]` entry's own
+> `retryAfterMs`; five README spots that said 「no telemetry / statistics
+> off」 now state that since 0.36.0 the local SQLite statistics are written
+> by default, local-only and never networked; and this file gains the
+> supersession note above the adaptation table plus the two present-tense
+> Swarm/swarm fixes. No upstream code was copied, no new dependency was
+> added and no attribution changes; the reference rows below remain records
+> of the version at the time.
+>
 > **2026-12-24 (0.39.0) note.** Panel front-end optimization only: the
 > handshake-failure banner gains a sentence-final 。 and a next step
 > （请重新打开本页。), and the two copy-fallback status lines end with 。 as
@@ -260,6 +280,14 @@ Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 
 ## Adapted from upstream (code with a source)
 
+> **2026-12-24 (0.40.0) note on the table below.** Rows whose "Where it lives
+> now" column names `gateway/coordinator.mjs`, `gateway/advisor.mjs` or
+> `gateway/server.mjs` point to files removed in 0.26.0 (the Swarm-only
+> consolidation): their semantics live on in `gateway/swarm.mjs`,
+> `gateway/worker.mjs` and `gateway/plugin/engine.mjs`. The provider id `weave`
+> those rows mention became `swarm` in 0.27.0. The rows themselves are kept as
+> the record of the version at the time.
+
 | # | Source | Version | What was taken | Where it lives now | Why | What changed |
 |---|--------|---------|----------------|--------------------|-----|--------------|
 | 1 | `aa2246740/dsh-model-fusion` (https://github.com/aa2246740/dsh-model-fusion), `src/host/native-selection.ts:11-14` | 0.2.11 (npm package == GitHub HEAD, verified 2026-11-18) | The Fusion selection constants: `FUSION_PROVIDER` / `FUSION_MODEL` / `isFusionSelection` | `gateway/plugin/routes.mjs` (provider/model split) | These three lines are the whole "Fusion is a provider named X with a model named auto" contract; copying them keeps DSH semantics as the reference point | Provider id is now `weave` (the Magpie provider id; `fusion` through 0.20.1); predicate rewritten from TS arrow to plain JS function, same semantics |
@@ -379,7 +407,8 @@ ZCode-era code (2026-12-19), the pins above remain the reference.
 - This plugin's declaration: `magpie.panels = [{ "slot": "provider", "file": "panel.html", "title": "Weave" }]`
   (title was `Fusion` through 0.13; 0.15 renamed the title to Weave while keeping
   provider id `fusion`; 0.21.0 renames provider id and model prefix to `weave` /
-  `weave/*`).
+  `weave/*`; 0.27.0 renames the title, provider id and model prefix to `Swarm` /
+  `swarm` / `swarm/*`).
   The former `magpie.page = { "title": "Fusion", "file": "page.html" }` is gone.
 
 ### Bridge / events / directory rules (source)
@@ -392,7 +421,7 @@ ZCode-era code (2026-12-19), the pins above remain the reference.
 - Provider-slot panels receive `context.provider = { id, name }`; a frame with
   no provider context is rejected by the panel gate (foreign note, no writable
   controls). The bridge exposes no page/panel mode flag; the panel is writable
-  only when `context.provider.id === "weave"`.
+  only when `context.provider.id === "weave"` (`"swarm"` since 0.27.0).
 - Sidebar mount (`internal/gui/assets/pluginpages.js`) now has no plugin page
   to mount (see the retired sidebar page above); panels mount into Magpie's own
   pages and receive `magpie:contextchange` with the row's provider.

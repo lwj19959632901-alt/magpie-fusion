@@ -442,6 +442,51 @@ test("openAiStreamFromAnthropic: a full anthropic SSE turn becomes chat.completi
   assert.deepEqual(last.usage, { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 });
 });
 
+test("openai dialect drops worker_failures by design: neither the aggregated JSON nor the SSE chunks carry it", async () => {
+  // Intended dialect trade-off (pinned, not accidental): worker_failures is an
+  // Anthropic-face signal (session-bridge.mjs); the OpenAI adapters rebuild
+  // the body/chunks from content + usage only, so the field never crosses.
+  const workerFailures = [{ name: "w2", reason: "worker_error" }];
+  const body = openAiCompletionBody({
+    id: "msg_1",
+    model: "auto",
+    content: [{ type: "text", text: "done" }],
+    stop_reason: "end_turn",
+    usage: { input_tokens: 3, output_tokens: 2 },
+    workerFailures,
+  });
+  assert.doesNotMatch(JSON.stringify(body), /worker_?[Ff]ailures/, "the aggregated chat.completion drops workerFailures");
+
+  const chunks = [];
+  const sink = {
+    writeHead() {},
+    write(chunk) {
+      chunks.push(String(chunk));
+      return true;
+    },
+    end(chunk) {
+      if (chunk !== undefined) this.write(chunk);
+    },
+  };
+  writeAssistantStream(sink, {
+    model: "auto",
+    texts: ["done"],
+    toolUses: [],
+    usage: { input_tokens: 3, output_tokens: 2 },
+    stream: true,
+    workerFailures,
+  });
+  assert.match(chunks.join(""), /"worker_failures"/, "the anthropic source stream does carry worker_failures");
+  const source = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(chunks.join("")));
+      controller.close();
+    },
+  });
+  const out = await new Response(openAiStreamFromAnthropic(source)).text();
+  assert.doesNotMatch(out, /worker_?[Ff]ailures/, "no chat.completion.chunk carries worker_failures");
+});
+
 test("adaptResponse: anthropic dialect is identity; openai rewrites JSON and SSE", async () => {
   const anthropic = new Response(JSON.stringify({ type: "message", content: [] }), {
     headers: { "content-type": "application/json" },

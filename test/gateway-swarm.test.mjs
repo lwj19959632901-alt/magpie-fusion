@@ -2134,6 +2134,12 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
           const results = toolResultBlocksOf(entry);
           assert.equal(results[0].tool_use_id, "v-bash-1");
           assert.equal(results[0].content, "3 tests passed");
+          return reply(tu("Bash", { command: "npm run lint" }, "v-bash-2"));
+        }
+        if (state.verifier === 3) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "v-bash-2");
+          assert.equal(results[0].content, "lint clean");
           return reply(
             tu(
               "swarm_submit_verification",
@@ -2189,9 +2195,28 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
     ],
   });
   assert.equal(t3.sink.status, 200);
-  assert.deepEqual(t3.assistant.content, [{ type: "text", text: "交付完成。" }]);
-  assert.equal(t3.json.stop_reason, "end_turn");
-  assert.doesNotMatch(t3.body, /全部 check 通过|swarm_finish|swarm_submit_verification|swarm_wait/);
+  const lintBlock = toolUseBlocks(t3)[0];
+  assert.equal(toolUseBlocks(t3).length, 1);
+  assert.equal(lintBlock.name, "Bash");
+  assert.ok(lintBlock.id.startsWith("toolu_swarmv_"));
+  assert.equal(lintBlock.input.command, "npm run lint");
+  assert.doesNotMatch(t3.body, /swarm_submit_verification|swarm_wait/);
+
+  const t4 = await sendTurn(h, {
+    messages: [
+      ...messages,
+      t1.assistant,
+      { role: "user", content: [tr(editBlock.id, "edited")] },
+      t2.assistant,
+      { role: "user", content: [tr(bashBlock.id, "3 tests passed")] },
+      t3.assistant,
+      { role: "user", content: [tr(lintBlock.id, "lint clean")] },
+    ],
+  });
+  assert.equal(t4.sink.status, 200);
+  assert.deepEqual(t4.assistant.content, [{ type: "text", text: "交付完成。" }]);
+  assert.equal(t4.json.stop_reason, "end_turn");
+  assert.doesNotMatch(t4.body, /全部 check 通过|swarm_finish|swarm_submit_verification|swarm_wait/);
 
   assert.deepEqual(state.finishResult, { status: "completed", verification: "verified", summary: "全部完成" });
   assert.equal(state.waitSummary.workers[0].verification.outcome, "verified");
@@ -2216,9 +2241,9 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
   assert.equal(info.finished, true);
   assert.equal(info.usage.lead.calls, 4);
   assert.equal(info.usage.worker.calls, 2);
-  assert.equal(info.usage.verifier.calls, 2);
-  assert.equal(info.usage.verifier.input, 20);
-  assert.equal(info.usage.verifier.output, 10);
+  assert.equal(info.usage.verifier.calls, 3);
+  assert.equal(info.usage.verifier.input, 30);
+  assert.equal(info.usage.verifier.output, 15);
 
   const taskState = h.store.loadState(info.taskId);
   assert.equal(taskState.phase, "COMPLETED");
@@ -2227,7 +2252,7 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
   const workerCalls = h.store.listWorkerCalls(info.taskId, 100);
   const roleCounts = {};
   for (const call of workerCalls) roleCounts[call.role] = (roleCounts[call.role] ?? 0) + 1;
-  assert.deepEqual(roleCounts, { lead: 4, worker: 2, verifier: 2 });
+  assert.deepEqual(roleCounts, { lead: 4, worker: 2, verifier: 3 });
   const verifierCalls = workerCalls.filter((call) => call.role === "verifier");
   assert.ok(verifierCalls.some((call) => call.tools.includes("Bash") && call.status === "tool_use"));
   assert.ok(verifierCalls.some((call) => call.tools.includes("swarm_submit_verification")));
@@ -2252,6 +2277,141 @@ test("verifier pass: fresh verifier runs shell via client, batch submit pass mar
   const finishPost = posts.find((post) => post.kind === "finish");
   assert.match(finishPost.content, /verification: verified/);
   assert.equal(pendingCount(h.coordinator), 0);
+  h.coordinator.close();
+  h.store.close();
+});
+
+test("verifier pass needs verbatim execution evidence: a passed check whose frozen command never ran is rejected, then accepted after it runs", async () => {
+  const state = { lead: 0, worker: 0, verifier: 0 };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu(
+              "swarm_spawn",
+              {
+                workers: [
+                  {
+                    name: "v",
+                    goal: "实现",
+                    brief: "只改 src",
+                    allowedPaths: ["src"],
+                    checks: [
+                      { id: "check-1", command: "npm test" },
+                      { id: "check-2", command: "npm run lint" },
+                    ],
+                  },
+                ],
+              },
+              "sp",
+            ),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) {
+          const summary = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          assert.equal(summary.workers[0].verification.outcome, "verified");
+          return reply(tu("swarm_finish", { summary: "验收通过" }, "fin"));
+        }
+        if (state.lead === 4) return reply("完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "实现完成" }, "w-sub"));
+      }
+      if (entry.role === "verifier") {
+        state.verifier += 1;
+        if (state.verifier === 1) return reply(tu("Bash", { command: "npm test" }, "v-bash-1"));
+        if (state.verifier === 2) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "v-bash-1");
+          return reply(
+            tu(
+              "swarm_submit_verification",
+              {
+                summary: "只跑了 check-1 就提交",
+                workers: [
+                  {
+                    name: "v",
+                    checks: [
+                      { id: "check-1", status: "passed", exitCode: 0, summary: "tests ok" },
+                      { id: "check-2", status: "passed", exitCode: 0, summary: "未运行也标过" },
+                    ],
+                    verdict: "pass",
+                  },
+                ],
+              },
+              "v-sub-early",
+            ),
+          );
+        }
+        if (state.verifier === 3) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results.length, 1);
+          assert.equal(results[0].tool_use_id, "v-sub-early");
+          assert.equal(results[0].is_error, true);
+          assert.match(results[0].content, /check "check-2"/);
+          assert.match(results[0].content, /尚未逐字执行："npm run lint"/);
+          return reply(tu("Bash", { command: "npm run lint" }, "v-bash-2"));
+        }
+        if (state.verifier === 4) {
+          const results = toolResultBlocksOf(entry);
+          assert.equal(results[0].tool_use_id, "v-bash-2");
+          return reply(
+            tu(
+              "swarm_submit_verification",
+              {
+                summary: "两个冻结命令都逐字跑过",
+                workers: [
+                  {
+                    name: "v",
+                    checks: [
+                      { id: "check-1", status: "passed", exitCode: 0, summary: "tests ok" },
+                      { id: "check-2", status: "passed", exitCode: 0, summary: "lint ok" },
+                    ],
+                    verdict: "pass",
+                  },
+                ],
+              },
+              "v-sub-ok",
+            ),
+          );
+        }
+        throw new Error("verifier too many");
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  const messages = [{ role: "user", content: "实现并验证。" }];
+  const t1 = await sendTurn(h, { messages });
+  assert.equal(t1.sink.status, 200);
+  const bash1 = toolUseBlocks(t1)[0];
+  assert.equal(bash1.name, "Bash");
+  assert.equal(bash1.input.command, "npm test");
+  assert.ok(bash1.id.startsWith("toolu_swarmv_"));
+  const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(bash1.id, "tests ok")]) });
+  assert.equal(t2.sink.status, 200);
+  const bash2 = toolUseBlocks(t2)[0];
+  assert.equal(bash2.name, "Bash");
+  assert.equal(bash2.input.command, "npm run lint");
+  const t3 = await sendTurn(h, {
+    messages: [
+      ...messages,
+      t1.assistant,
+      { role: "user", content: [tr(bash1.id, "tests ok")] },
+      t2.assistant,
+      { role: "user", content: [tr(bash2.id, "lint ok")] },
+    ],
+  });
+  assert.equal(t3.sink.status, 200);
+  assert.deepEqual(t3.assistant.content, [{ type: "text", text: "完成。" }]);
+  assert.equal(state.verifier, 4);
+  const info = h.coordinator.stateInfo("sess-swarm");
+  assert.equal(info.workers[0].verification.outcome, "verified");
+  assert.equal(info.workers[0].verification.verdict, "pass");
   h.coordinator.close();
   h.store.close();
 });
@@ -6998,6 +7158,30 @@ test("B3 task short code: client errors and host logs share one tag; a session w
 
 // ---- B4: Retry-After aggregation across failed lead routes -----------------
 
+/**
+ * Capture every Error constructed while fn runs, restoring the global in
+ * finally. lead_all_routes_failed is built and caught inside the coordinator
+ * (its details.failures never cross the public surface: the HTTP body carries
+ * only {type,message}, receipts only message/code/summary/status), so the
+ * construction itself is the only test-side observation seam.
+ */
+async function captureConstructedErrors(fn) {
+  const OriginalError = globalThis.Error;
+  const captured = [];
+  globalThis.Error = class extends OriginalError {
+    constructor(...args) {
+      super(...args);
+      captured.push(this);
+    }
+  };
+  try {
+    await fn();
+  } finally {
+    globalThis.Error = OriginalError;
+  }
+  return captured;
+}
+
 test("B4 Retry-After aggregation: smallest positive retryAfterMs rebuilds retry-after only when the last error has none", async () => {
   const secondLead = { providerId: "p-lead-b", modelId: "lead-model-b", baseUrl: "http://127.0.0.1:9/v1", apiKey: "k" };
   const h = makeHarness({
@@ -7018,10 +7202,22 @@ test("B4 Retry-After aggregation: smallest positive retryAfterMs rebuilds retry-
     },
   });
   try {
-    const turn = await sendTurn(h, { messages: [{ role: "user", content: "hello" }] });
+    let turn;
+    const constructed = await captureConstructedErrors(async () => {
+      turn = await sendTurn(h, { messages: [{ role: "user", content: "hello" }] });
+    });
     assert.equal(turn.sink.status, 429);
     assert.equal(turn.json.error.type, "rate_limit_error");
     assert.equal(turn.sink.headers["retry-after"], "2", "ceil(1500 ms / 1000)");
+    // The documented per-item diagnostic (README: retryAfterMs 随 details.failures
+    // 每项记录): each failed route's value lands on its own failures entry.
+    const aggregate = constructed.find((err) => err.code === "lead_all_routes_failed");
+    assert.ok(aggregate, "the coordinator built a lead_all_routes_failed error");
+    assert.equal(aggregate.details.failures.length, 2);
+    assert.equal(aggregate.details.failures[0].route, "p-lead/lead-model");
+    assert.equal(aggregate.details.failures[0].retryAfterMs, 3000, "failures[0] records the first route's retryAfterMs verbatim");
+    assert.equal(aggregate.details.failures[1].route, "p-lead-b/lead-model-b");
+    assert.equal(aggregate.details.failures[1].retryAfterMs, 1500, "failures[1] records the second route's retryAfterMs verbatim");
   } finally {
     h.coordinator.close();
     h.store.close();
@@ -7041,9 +7237,19 @@ test("B4 Retry-After aggregation: smallest positive retryAfterMs rebuilds retry-
     },
   });
   try {
-    const turn = await sendTurn(h2, { messages: [{ role: "user", content: "hello" }] });
+    let turn;
+    const constructed = await captureConstructedErrors(async () => {
+      turn = await sendTurn(h2, { messages: [{ role: "user", content: "hello" }] });
+    });
     assert.equal(turn.sink.status, 429);
     assert.equal(turn.sink.headers["retry-after"], "9", "the last error's own retry header wins");
+    const aggregate = constructed.find((err) => err.code === "lead_all_routes_failed");
+    assert.ok(aggregate, "the coordinator built a lead_all_routes_failed error");
+    assert.equal(aggregate.details.failures.length, 2);
+    assert.equal(aggregate.details.failures[0].route, "p-lead/lead-model");
+    assert.equal(aggregate.details.failures[0].retryAfterMs, 1000, "failures[0] records the first route's retryAfterMs verbatim");
+    assert.equal(aggregate.details.failures[1].route, "p-lead-b/lead-model-b");
+    assert.equal(aggregate.details.failures[1].retryAfterMs, 9000, "failures[1] records the second route's retryAfterMs verbatim");
   } finally {
     h2.coordinator.close();
     h2.store.close();

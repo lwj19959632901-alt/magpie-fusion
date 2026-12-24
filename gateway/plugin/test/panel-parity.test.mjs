@@ -9,6 +9,7 @@ import vm from "node:vm";
 
 import {
   PAIR_ID_PATTERN,
+  WORKFLOW_OPTION_SPECS,
   isRoutableModelId,
   isSwarmSelfRef,
   pairComboId,
@@ -54,6 +55,28 @@ return { ${names.map((name) => `${name}: ${name}`).join(", ")}, idPattern: ID_PA
   return vm.runInNewContext(lifted, {}, { filename: "panel.js (lifted)" });
 }
 const PANEL = panelRules();
+
+/** Lift one top-level `var NAME = <array/object literal>;` out of the panel
+ *  source by bracket matching — the same counter trick as liftFunction; the
+ *  MODES/OPT literals hold only plain data, no brackets inside their strings. */
+function liftVarLiteral(name) {
+  const marker = `var ${name} = `;
+  const start = PANEL_JS.indexOf(marker);
+  assert.ok(start >= 0, `panel.js declares var ${name}`);
+  const first = start + marker.length;
+  const open = PANEL_JS[first];
+  const close = open === "[" ? "]" : open === "{" ? "}" : null;
+  assert.ok(close, `var ${name} starts an array or object literal`);
+  let depth = 0;
+  for (let i = first; i < PANEL_JS.length; i += 1) {
+    if (PANEL_JS[i] === open) depth += 1;
+    else if (PANEL_JS[i] === close) {
+      depth -= 1;
+      if (depth === 0) return vm.runInNewContext(`(${PANEL_JS.slice(first, i + 1)})`, {}, { filename: "panel.js (literal)" });
+    }
+  }
+  assert.fail(`var ${name} literal never closes`);
+}
 
 // ---- the derived call id --------------------------------------------------
 
@@ -313,5 +336,26 @@ test("parity: the panel's keptRows / servedIds === sanitizePairs + strictSwarmFi
     assert.deepEqual(kept, engineKept.map((pair) => pair.id), `kept ids ${JSON.stringify(rows)}`);
     const served = [...Object.keys(PANEL.servedIds(rows))].sort();
     assert.deepEqual(served, engineServed.map((pair) => pair.id).sort(), `served ids ${JSON.stringify(rows)}`);
+  }
+});
+
+// ---- option specs: the panel's MODES rows vs WORKFLOW_OPTION_SPECS ---------
+
+test("parity: the OPT.swarm editable keys' MODES option rows mirror WORKFLOW_OPTION_SPECS.swarm (kind/min/max)", () => {
+  const modes = liftVarLiteral("MODES");
+  const opt = liftVarLiteral("OPT");
+  const swarmMode = (Array.isArray(modes) ? modes : []).find((mode) => mode && mode.id === "swarm");
+  assert.ok(swarmMode, "panel MODES has a swarm mode");
+  const editableKeys = Object.values(opt?.swarm ?? {}).sort();
+  assert.deepEqual(editableKeys, ["maxWorkers", "verifierModel"], "OPT.swarm points at the two editable keys");
+  const rowsByKey = new Map((swarmMode.options ?? []).map((row) => [row.key, row]));
+  for (const key of editableKeys) {
+    const row = rowsByKey.get(key);
+    assert.ok(row, `panel MODES.swarm has an option row for ${key}`);
+    const spec = WORKFLOW_OPTION_SPECS.swarm[key];
+    assert.ok(spec, `WORKFLOW_OPTION_SPECS.swarm has a spec for ${key}`);
+    assert.equal(row.kind, spec.kind, `${key}: kind`);
+    assert.equal(row.min, spec.min, `${key}: min`);
+    assert.equal(row.max, spec.max, `${key}: max`);
   }
 });

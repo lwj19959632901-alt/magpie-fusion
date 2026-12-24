@@ -53,8 +53,8 @@
   // editable、paintValue、listSpec、commit（新的 model 键要跟随工人重置，见 commit
   // 的 follows）、pairFor、slotBad、undo、isModelCell、bad-id 的 fields 表。
   // 测试钉点：panel-write.test.mjs 的 payload 断言、panel-parity.test.mjs 的
-  // ADMISSION_CASES、pairs.test.mjs 的 WORKFLOW_OPTION_SPECS 与 MODES.options 对拍、
-  // test/visual/run.mjs 的 P4 词表。
+  // ADMISSION_CASES 与 MODES.options ↔ WORKFLOW_OPTION_SPECS 规格对拍、pairs.test.mjs
+  // 的 WORKFLOW_OPTION_SPECS 钉点、test/visual/run.mjs 的 P4 词表。
   // 用户文案中点名选项标签的措辞：noteFor/admissionNote 的 empty-lead 与
   // bad-options 两条、paintHead 的 bad-options title、空态 hint、mousedown 处的
   // statusLine（三处『工人/验证者』、两处『验证者』或『并发工人』），以及说明卡

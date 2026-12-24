@@ -2417,6 +2417,15 @@ export function createSwarmCoordinator(options = {}) {
         parser: check.parser,
       })),
     }));
+    // Verbatim execution evidence, scoped to this batch: advanceVerifier
+    // records every shell call whose command text equals a frozen check
+    // command; a passed check without that evidence is rejected at submit.
+    const frozenByWorker = new Map(
+      batchSpec.map((spec) => [
+        spec.name,
+        new Map(spec.checks.map((check) => [check.id, { raw: check.command, key: check.command.trim() }])),
+      ]),
+    );
     const owner = {
       name: "verifier",
       batch: batchSpec.map((spec) => spec.name),
@@ -2424,6 +2433,7 @@ export function createSwarmCoordinator(options = {}) {
       guard: makeOwnerGuard(),
       state: "running",
       loop: null,
+      executedFrozenCommands: new Set(),
     };
     const tools = [...shellTools, VERIFIER_SUBMIT_TOOL_DEF, READ_STATE_TOOL_DEF];
     owner.loop = createWorkerLoop({
@@ -2438,7 +2448,29 @@ export function createSwarmCoordinator(options = {}) {
       thinking: parsed.thinking,
       readState: () => stateInfo(session),
       submitTool: SWARM_VERIFY_SUBMIT_TOOL,
-      normalizeSubmit: (input) => normalizeBatchVerificationReport(input, batchSpec),
+      normalizeSubmit: (input) => {
+        const report = normalizeBatchVerificationReport(input, batchSpec);
+        // A passed check needs verbatim execution evidence (recorded by
+        // advanceVerifier when the shell call goes out); failed/error/skipped
+        // checks carry their own summary and need none. Thrown here, this
+        // rides the worker loop's soft-reject correction rounds before the
+        // batch lands unverified — never a false verified.
+        for (const entry of report.workers) {
+          const frozenById = frozenByWorker.get(entry.name);
+          for (const check of entry.checks) {
+            if (check.status !== "passed") continue;
+            const frozen = frozenById?.get(check.id);
+            if (!frozen || owner.executedFrozenCommands.has(frozen.key)) continue;
+            throw swarmError(
+              "verification_check_not_executed",
+              `worker "${entry.name}" 的 check "${check.id}" 标为 passed，但其冻结命令尚未逐字执行：${JSON.stringify(frozen.raw)}。` +
+                "请先通过 shell 工具原样运行该命令，再把它标为 passed。",
+              { worker: entry.name, check: check.id, command: frozen.raw },
+            );
+          }
+        }
+        return report;
+      },
       requireToolCallBeforeSubmit: true,
       onCall: (call) => {
         recordWorkerCallBestEffort({
@@ -2609,10 +2641,12 @@ export function createSwarmCoordinator(options = {}) {
         }
       }
       const mismatched = [];
+      owner.executedFrozenCommands = owner.executedFrozenCommands ?? new Set();
       for (const call of calls) {
         if (!isShellTool(call.name)) continue;
         const command = extractShellCommand(call.input);
-        if (!frozenCommands.has(command)) mismatched.push({ tool: call.name, command });
+        if (frozenCommands.has(command)) owner.executedFrozenCommands.add(command);
+        else mismatched.push({ tool: call.name, command });
       }
       if (mismatched.length) {
         const commands = mismatched.map((entry) => entry.command);

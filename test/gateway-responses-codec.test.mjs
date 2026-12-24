@@ -566,6 +566,41 @@ test("responsesStreamFromAnthropic adapts a text turn (chunked UTF-8) into Respo
   assert.equal(completed.error, null);
 });
 
+test("responses dialect drops worker_failures by design: neither the response JSON nor the SSE events carry it", async () => {
+  // Intended dialect trade-off (pinned, not accidental): worker_failures is an
+  // Anthropic-face signal (session-bridge.mjs); the Responses adapters rebuild
+  // the body/events from content + usage only, so the field never crosses.
+  const workerFailures = [{ name: "w2", reason: "worker_error" }];
+  const body = responsesResponseBody({
+    id: "msg_1",
+    model: "auto",
+    content: [{ type: "text", text: "done" }],
+    stop_reason: "end_turn",
+    usage: { input_tokens: 3, output_tokens: 2 },
+    workerFailures,
+  });
+  assert.doesNotMatch(JSON.stringify(body), /worker_?[Ff]ailures/, "the aggregated response JSON drops workerFailures");
+
+  const frames = [
+    { type: "message_start", message: { id: "msg_wf", model: "auto", usage: { input_tokens: 3 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } },
+    { type: "content_block_stop", index: 0 },
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn", stop_sequence: null },
+      usage: { output_tokens: 2 },
+      worker_failures: workerFailures,
+    },
+    { type: "message_stop" },
+  ];
+  assert.match(JSON.stringify(frames[4]), /"worker_failures"/, "the anthropic source message_delta does carry worker_failures");
+  const events = await collectResponsesEvents(frames);
+  assert.doesNotMatch(JSON.stringify(events), /worker_?[Ff]ailures/, "no Responses event carries worker_failures");
+  const completed = events.find((entry) => entry.event === "response.completed");
+  assert.equal(completed.payload.response.status, "completed", "the stream still completes normally");
+});
+
 test("responsesStreamFromAnthropic adapts tool_use blocks (parallel + input_json_delta) and initial input fallback", async () => {
   const frames = [
     { type: "message_start", message: { id: "msg_t1", model: "auto", usage: { input_tokens: 9, cache_read_input_tokens: 1 } } },

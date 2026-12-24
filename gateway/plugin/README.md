@@ -495,8 +495,9 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
 `.legacy-*.bak` 备份不再读取、也不再产生。该目录只剩引擎的运行时数据：
 
 - `gateway-swarm.db`（SQLite 任务状态、事件溯源记录与 Swarm board；本地
-  `gateway_usage`/`gateway_worker_calls`/`gateway_receipts` 统计表在 0.20.1 起默认
-  不写入、读模型返回空/全零，历史行保留；可用 `SWARM_MAGPIE_DATA_DIR` 覆盖目录）。
+  `gateway_usage`/`gateway_worker_calls`/`gateway_receipts` 统计表 0.36.0 起默认写入
+  （0.20.1-0.35.x 默认不写入、读模型返回空/全零；仅本机排障、不联网），历史行保留；
+  可用 `SWARM_MAGPIE_DATA_DIR` 覆盖目录）。
   spawn/报告/验收/收尾会写 `work-order/prepared`、`report/submitted`、
   `verification/completed`、`work-order/reworked`、`review/completed` 与
   `task/completed` 事件，面板回执的 checks/review/reworkRounds 从任务状态读出；
@@ -518,7 +519,7 @@ verdict 在数据库 `~/.magpie-swarm/gateway-swarm.db`，运行日志（含
 updatedAt，不含 goal/summary/sessionKey）。0.23 起
 控制服务已删除，不再有 `GET /state` 端点（Swarm 状态看数据库与日志：
 workers/verifier/board、验证状态与返工轮数；分角色 usage
-在默认关闭的本地统计下为全零/空）。旧的 3426
+见本地统计表（0.36.0 起默认写入；0.20.1-0.35.x 默认关闭时为全零/空））。旧的 3426
 `/admin` 页面属于已弃用的独立网关，插件里不存在。
 
 ## 已知限制
@@ -579,7 +580,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.39.0）
+## 测试（0.40.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -587,6 +588,23 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.40.0 全栈优化（验收器 passed 须绑定冻结命令逐字执行证据、面板选项规格对拍、
+worker_failures 方言不对称钉契约、retryAfterMs 逐项断言、README 遥测口径改写、UPSTREAM
+断代注记）本轮新增/扩展测试：
+
+- 引擎层 `test/gateway-swarm.test.mjs`（+1 条）：passed check 的冻结命令未逐字执行 →
+  is_error 软拒绝（点名 check id 与命令原文），补跑后通过且 outcome=verified；既有 verifier
+  pass 用例适配为先跑 npm test 再跑 npm run lint（t3/t4 断言迁移、用量计数同步）；Retry-After
+  聚合约两处分组新增 details.failures[] 逐项 retryAfterMs 断言。
+- 引擎层 `test/gateway-client-dialect.test.mjs`（+1 条）：openai 聚合 JSON 与流式块均不含
+  worker_failures（先正向断言 anthropic 面携带）。
+- 引擎层 `test/gateway-responses-codec.test.mjs`（+1 条）：responses 聚合体与事件流均不含
+  worker_failures。
+- 插件层 `gateway/plugin/test/panel-parity.test.mjs`（+1 条）：OPT 字面量提取并与
+  WORKFLOW_OPTION_SPECS.swarm 逐键对拍（kind/min/max 与可编辑键集）。
+
+root 384 → 387 / plugin 274 → 275 / 视觉 61/61 不变。
 
 2026-12-24 0.39.0 面板前端优化（错误与回退文案句末标点补齐与握手失败下一步指引、
 触点清单补登五处文案措辞点、撞号状态格提示与备注措辞去重统一、panel.html 四条

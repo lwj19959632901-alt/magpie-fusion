@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.39.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.40.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -81,7 +81,7 @@ A：可以。Worker 与 Coordinator 相同时是「跟随」，面板里显示 �
 A：会——Swarm 一次对话会调用 Coordinator + 每个 Worker + Verifier。省钱配法：Coordinator 这个「动脑」的槽配擅长拆解仲裁的强模型，Worker 槽配更快更便宜的模型；验证者建议配与工人不同的模型以保持对抗。短任务别开 Swarm。
 
 **Q：Swarm 会把我的数据发到别处吗？**
-A：插件本身不联网、没有遥测；所有模型调用都走本机 Magpie 网关，发给你在面板里自己选的模型。本地状态（任务、事件、看板）存在本机 SQLite（`~/.magpie-swarm/`）。
+A：插件本身不联网、不向外部发送任何统计；所有模型调用都走本机 Magpie 网关，发给你在面板里自己选的模型。本地状态（任务、事件、看板）存在本机 SQLite（`~/.magpie-swarm/`）；0.36.0 起 usage 与回执统计默认也写入这个本地库，仅用于本机排障、不出本机（0.20.1-0.35.x 默认不写入）。
 
 **Q：支持哪些客户端和协议？**
 A：只要客户端能连 Magpie 就能用。原生支持 Anthropic Messages（默认）、OpenAI Chat Completions 兼容、OpenAI Responses（`/v1/responses`）。读写文件、跑命令这些工具是借用你客户端的原生工具执行的，Swarm 插件自己不执行命令。
@@ -136,7 +136,7 @@ A：只保存在 Magpie 的 Swarm 插件选项 `options.pairs` 里（0.23.0 起�
 - 工人完成后自动启动独立批次 verifier（`verifierMode: auto`）：每个 worker 的
   冻结 checks 返回 `pass` / `fix` / `needs_human`；`fix` 自动返工最多
   `maxReverify` 次，用尽或 `needs_human` 转人工。所有工单、报告、verdict 与
-  看板消息入 SQLite；本地 usage 统计默认关闭（见 0.20.1）。
+  看板消息入 SQLite；本地 usage 统计 0.36.0 起默认写入（0.20.1-0.35.x 默认关闭）。
 - `swarm_finish` 门禁：无活跃 worker/verifier；任何 `failed` 需实质
   `verificationOverride`（记录仍为 failed）。各 worker 的 `requirements` 在
   `swarm_spawn` 时按首次出现顺序去重冻结为任务级清单（spawn 结果与 `swarm_wait`
@@ -382,6 +382,16 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.40.0 全栈优化：验收器 passed 须绑定冻结命令逐字执行证据、面板选项规格对拍、worker_failures 方言不对称钉契约、retryAfterMs 逐项断言、README 遥测口径改写、UPSTREAM 断代注记（2026-12-24）
+
+- **验收证据绑定**：`gateway/swarm.mjs` 的 createVerifierBatch 新增按批 `frozenByWorker` 映射与 `owner.executedFrozenCommands` 集合——`advanceVerifier` 把逐字匹配冻结命令的 shell 调用记入集合；`normalizeSubmit` 闭包对 status=passed 但冻结命令未逐字执行的 check 抛 `verification_check_not_executed`（点名 check id 与命令原文），经 worker 循环既有软拒绝（is_error 回执 + 最多两轮修正）后落 unverified，绝不假 verified；failed/error/skipped 的 check 不需要执行证据，证据按批隔离（手动 swarm_verify 重验新建批次互不影响）。
+- **面板选项规格对拍**：`gateway/plugin/test/panel-parity.test.mjs` 新增用例提取 panel.js 的 OPT 字面量，逐键对拍 MODES.swarm 选项行的 kind/min/max 与 `gateway/plugin/pairs.mjs` 的 WORKFLOW_OPTION_SPECS.swarm；panel.js 触点清单的不实登记（把 pairs.test.mjs 的规格钉点误写为与 MODES.options 的对拍）已修正为 panel-parity 持对拍、pairs.test 持钉点。
+- **方言不对称钉为契约**：`test/gateway-client-dialect.test.mjs` 与 `test/gateway-responses-codec.test.mjs` 新增用例，先正向断言 anthropic 面确实携带 worker_failures，再断言 openai/responses 编解码按有意设计丢弃——防止未来被当 bug 误动公共协议面。
+- **retryAfterMs 逐项断言**：`test/gateway-swarm.test.mjs` 的 Retry-After 聚合约两处分组新增 details.failures[] 逐项 retryAfterMs 断言（该诊断字段 0.36.0 起登记在案，此前无钉点可静默退化）。
+- **README 遥测口径改写**：五处「没有遥测/统计默认关闭」的过时描述改为现行口径——0.36.0 起 usage 与回执统计默认写入本机 SQLite（`~/.magpie-swarm/`），仅本机排障、不联网（README.md Q&A 与验收小节、README.en.md Q&A、gateway/plugin/README.md 数据目录与状态两节）。
+- **UPSTREAM 断代注记**：改编表上方加断代说明（`gateway/coordinator.mjs`/`gateway/advisor.mjs`/`gateway/server.mjs` 已在 0.26.0 删除，语义并入 `gateway/swarm.mjs` 等；provider id `weave` 0.27.0 起为 `swarm`）；面板声明句与 provider 门禁 id 两处现行时态同步为 Swarm/swarm。
+- **测试**：root 384 → 387（新增验收证据绑定用例、dialect 与 responses-codec 各 1 条）、plugin 274 → 275（panel-parity 对拍用例），视觉 61/61 不变；既有 verifier pass 用例适配新证据规则（先跑 npm test 再跑 npm run lint，t3/t4 断言与用量计数同步）。详见 `gateway/plugin/README.md`「测试（0.40.0）」。
 
 ### 0.39.0 面板前端优化：错误与回退文案句末标点补齐与握手失败下一步指引、触点清单补登五处文案措辞点、撞号状态格提示与备注措辞去重统一、panel.html 四条死 CSS 规则删除（2026-12-24）
 

@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.39.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.40.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -81,7 +81,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 
 **Q: Is it slower or more expensive than a plain model?** Yes — a Swarm turn calls the Coordinator + every Worker + the Verifier. To save cost: put a strong model good at splitting and judging in the Coordinator slot and a faster, cheaper model in the Worker slot; give the verifier a different model than the workers so it stays adversarial. Skip Swarm for short tasks.
 
-**Q: Does Swarm send my data anywhere else?** No. The plugin itself makes no outbound calls and has no telemetry; model calls go through your local Magpie gateway to the models you chose in the panel. Local state (tasks, events, board) lives in local SQLite (`~/.magpie-swarm/`).
+**Q: Does Swarm send my data anywhere else?** No. The plugin itself makes no outbound calls and sends no statistics anywhere; model calls go through your local Magpie gateway to the models you chose in the panel. Local state (tasks, events, board) lives in local SQLite (`~/.magpie-swarm/`); since 0.36.0 usage and receipt statistics are also written to that local database by default — local troubleshooting only, never networked (0.20.1-0.35.x wrote none by default).
 
 **Q: Which clients and protocols are supported?** Any client connected to Magpie. Native support: Anthropic Messages (default), OpenAI Chat Completions compatible, and OpenAI Responses (`/v1/responses`). File/shell tools are executed by your client's native tools; the Swarm plugin never runs commands itself.
 
@@ -413,6 +413,16 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.40.0 Full-stack optimization: verifier passed checks need verbatim frozen-command execution evidence, panel option specs pinned against WORKFLOW_OPTION_SPECS, worker_failures dialect asymmetry pinned as contract, per-item retryAfterMs assertions, README telemetry wording rewritten, UPSTREAM supersession note (2026-12-24)
+
+- **Execution evidence**: `gateway/swarm.mjs` createVerifierBatch gains a per-batch `frozenByWorker` map and an `owner.executedFrozenCommands` set — `advanceVerifier` records every shell call whose command text equals a frozen check command; the `normalizeSubmit` closure throws `verification_check_not_executed` (naming the check id and the frozen command) for a passed check with no verbatim run, riding the worker loop's existing soft reject (an is_error tool_result plus up to two correction rounds) before the batch lands unverified — never a false verified. failed/error/skipped checks need no evidence, and evidence is scoped per batch (a manual swarm_verify re-run starts a fresh batch).
+- **Option-spec parity**: `gateway/plugin/test/panel-parity.test.mjs` adds a case that lifts panel.js's OPT literal and pins every editable key's kind/min/max against `gateway/plugin/pairs.mjs` WORKFLOW_OPTION_SPECS.swarm; the touch-point comment's inaccurate registration (it claimed pairs.test.mjs held a WORKFLOW_OPTION_SPECS × MODES.options parity) is corrected — panel-parity holds the parity, pairs.test holds the spec pin.
+- **Dialect asymmetry pinned as contract**: `test/gateway-client-dialect.test.mjs` and `test/gateway-responses-codec.test.mjs` each add a case that first asserts the anthropic surface does carry worker_failures, then asserts the openai/responses codecs drop it by design — guarding the public protocol face from a future well-meaning fix.
+- **Per-item retryAfterMs assertions**: the Retry-After aggregation groups in `test/gateway-swarm.test.mjs` now assert each details.failures[] entry's own retryAfterMs (a diagnostic field documented since 0.36.0 that had no pin and could silently rot).
+- **README telemetry wording**: five stale spots that said 「no telemetry / statistics off by default」 now state the current rule — since 0.36.0 usage and receipt statistics are written to the local SQLite (`~/.magpie-swarm/`) by default, local troubleshooting only, never networked (README.md Q&A and verification section, README.en.md Q&A, gateway/plugin/README.md data-directory and status sections).
+- **UPSTREAM supersession note**: a note above the adaptation table records that `gateway/coordinator.mjs` / `gateway/advisor.mjs` / `gateway/server.mjs` were removed in 0.26.0 (semantics live in `gateway/swarm.mjs` and friends) and that provider id `weave` became `swarm` in 0.27.0; the two present-tense spots (the panel declaration title and the provider gate id) now say Swarm/swarm.
+- **Tests**: root 384 → 387 (the execution-evidence case plus one dialect and one responses-codec case), plugin 274 → 275 (the option-spec parity case); visual 61/61 unchanged. The existing verifier-pass case adapts to the new evidence rule (runs npm test, then npm run lint, with t3/t4 assertions and usage counts in step). See `gateway/plugin/README.md` 「测试（0.40.0）」.
 
 ### 0.39.0 Panel front-end optimization: sentence-final punctuation on error and fallback copy with a next step on the handshake-failure banner, five wording spots registered in the touch-point list, one clash wording across remark and status cell, four dead CSS rules removed (2026-12-24)
 
