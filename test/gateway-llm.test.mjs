@@ -214,6 +214,28 @@ test("a thinking object with an unknown type is dropped, not forwarded", async (
   assert.equal("thinking" in seen[0], false);
 });
 
+test("outputConfig.effort is sent as output_config:{effort} beside thinking; other keys and blank efforts are not", async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push(JSON.parse(init.body));
+    return { ok: true, status: 200, text: async () => JSON.stringify({ content: [] }) };
+  };
+  await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    thinking: { type: "enabled" },
+    outputConfig: { effort: "high", format: { type: "json_schema" } },
+    fetchImpl,
+  });
+  assert.equal(seen[0].thinking.type, "enabled");
+  assert.equal(seen[0].output_config.effort, "high");
+  assert.deepEqual(seen[0].output_config, { effort: "high" }, "only effort is forwarded");
+  for (const outputConfig of [undefined, null, {}, { effort: "" }, { effort: "  " }, { effort: 3 }, ["high"], "high"]) {
+    await callMessages({ route: ROUTE, messages: MESSAGES, outputConfig, fetchImpl });
+    assert.equal("output_config" in seen.at(-1), false, `no output_config for ${JSON.stringify(outputConfig)}`);
+  }
+});
+
 // ---- body read: the fuse stays armed, read failures are not parse failures --
 
 test("a body that never arrives after the headers still trips the fuse (llm_timeout)", async () => {

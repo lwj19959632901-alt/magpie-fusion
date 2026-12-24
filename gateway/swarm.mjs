@@ -1530,6 +1530,7 @@ export function createSwarmCoordinator(options = {}) {
       temperature: parsed.temperature,
       topP: parsed.top_p,
       thinking: parsed.thinking,
+      outputConfig: parsed.output_config,
       readState: () => stateInfo(session),
       internalToolHandlers: {
         swarm_post: (input) => handleBoardPost(session, worker.name, input),
@@ -2591,6 +2592,7 @@ export function createSwarmCoordinator(options = {}) {
       temperature: parsed.temperature,
       topP: parsed.top_p,
       thinking: parsed.thinking,
+      outputConfig: parsed.output_config,
       readState: () => stateInfo(session),
       submitTool: SWARM_VERIFY_SUBMIT_TOOL,
       normalizeSubmit: (input) => {
@@ -3369,6 +3371,7 @@ export function createSwarmCoordinator(options = {}) {
           temperature: parsed.temperature,
           topP: parsed.top_p,
           thinking: parsed.thinking,
+          outputConfig: parsed.output_config,
           signal,
           timeoutMs: leadTimeoutMs,
         });

@@ -62,6 +62,20 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
 > `test/gateway-plugin-skeleton.test.mjs` 逐项钉死；新增 `magpie` 键先去那里加
 > 对照断言。
 
+**有意不声明的两项（0.48.0 起言明，Magpie 0.1.7503）**：两份 `magpie` 块都不写
+`providers`，所以没有 `providers.swarm.localFolder`，也没有 `providers.swarm.risk`；
+`index.mjs` 的 provider 注册对象（`config.provider[PROVIDER_ID]`）同样不带这两个键。
+理由写在该注册处的注释里（package.json 不能写注释）：
+
+- **不声明 `localFolder`**：宿主只认 `localFolder: true`，含义是「这个供应商在 Magpie
+  所在电脑的某个目录里干活」（像插件代跑的厂商 CLI）。对不是直连本机的 agent（来自
+  另一台电脑或经代理），路由组会跳过这类供应商，只剩它时直接回 403（`local_folder`）。
+  Swarm 的出站虽走 `127.0.0.1:3425` 回环，但 provider 本身要应答远程 agent，读写与
+  shell 也都借客户端原生工具执行，不是本机专用。
+- **不声明 `risk`**：`risk` 是封号风险标记，面向经 Magpie 使用可能被封号的风险供应商；
+  `true` 或一句纯文本说明（宿主最多显示 300 字）才会打标，缺字段、`false` 或空串都等于
+  不声明。Swarm 不属于这类供应商。
+
 ## 配置（options）
 
 配置事实是 Magpie 的 Swarm 插件选项 `options.pairs`（0.23 起唯一事实源；旧
@@ -333,6 +347,34 @@ Magpie 里 `swarm/<id>` 模型条目的 `limit`：客户端按声明的上下文
   `prompt_tokens_details.cached_tokens`（cache creation 无 OpenAI 对应字段，不透传；
   `cached_tokens` 独立携带、不并入 `prompt_tokens` / `total_tokens`，调用方不要重复累加）。
 
+### 推理档位（variants 与 X-Magpie-Effort）
+
+0.48.0 起（适配 Magpie 0.1.7503）档位分两段处理：声明哪些档位、请求用哪个档位。
+
+- **声明哪些档位（`variants`）**：模型条目仍声明 `reasoning: true`。`models.mjs` 刷新
+  目录时读每个 `/v1/models` 条目的 `reasoning_levels`，没有再读
+  `supported_reasoning_levels[].effort`（去空白、按原顺序去重），非空时写进快照条目的
+  `reasoningLevels`；注册时每个组合的 `variants` 按其 **Lead** 条目的档位顺序生成
+  `{<档位>: {}}`（例如 `{low:{}, high:{}, max:{}}`），条目匹配与窗口同一套
+  `catalogEntryFor` 规则。Lead 条目没有档位、查不到条目或没有快照时保持历史默认
+  `{max:{}}`；不借用 Worker 的档位，`AUTO_MODEL` 常量本身不改。没有档位的快照与旧
+  形状字节一致。档位声明与窗口一样，要等目录刷新 + Magpie 下次重读
+  `provider.models()` 才更新。
+- **请求用哪个档位**：宿主经请求头 `X-Magpie-Effort` 告知所选档位。`index.mjs` 在方言
+  归一之后、交给引擎之前调用 `client-codec.mjs` 的 `applyMagpieEffort`（纯函数，不改
+  入参）：档位来源依次为该请求头、原始请求体的 `reasoning_effort`、`reasoning.effort`，
+  取第一个非空字符串（去空白、转小写）。`minimal` / `low` / `medium` / `high` / `xhigh` /
+  `max` 写成 `output_config.effort` 并打开 thinking（已是 `enabled` / `adaptive` 时原样
+  保留，其它值改为 `{type:"enabled"}`）；`none` / `off` / `disabled` 写
+  `thinking: {type:"disabled"}` 并只去掉 `output_config.effort`；`output_config` 的其它
+  键两种情况都保留。没有来源或遇到未知词（如 `turbo`）时 body 原样不动，未知词也不会
+  落到后面的来源。
+- **贯穿三路出站**：`swarm.mjs` 把归一后的 `output_config` 交给 worker、verifier 与 lead
+  三处调用，`worker.mjs` 再转给 `callLlm`；`llm.mjs` 出站 `/v1/messages` 只在 `effort`
+  是非空字符串时写 `output_config: {effort}`（`format` 等其它键不转发），thinking 仍按
+  原规则只透传 `enabled` / `disabled`。GLM、DeepSeek 等只认 `output_config.effort` 的
+  供应商，所选档位因此真正生效。
+
 ### 输入模态与图片
 
 每个组合的调用 id 声明的 `modalities.input` 严格等于 **Coordinator（Lead 槽）在目录
@@ -494,7 +536,15 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   重试，单飞、fire-and-forget）从
   `<MAGPIE_ADDR>/v1/models`（默认 `http://127.0.0.1:3425`）取目录，过滤 `swarm/*` 与旧 `weave/*`/`fusion/*`（自环），按
   provider 分组排序后原子写入插件目录 `.generated/` 下的 `models.js`
-  （`window.MAGPIE_SWARM_MODELS`）。刷新**不经过** `provider.models()`
+  （`window.MAGPIE_SWARM_MODELS`；Lead 档位非空的条目另带 `reasoningLevels`，见
+  「推理档位（variants 与 X-Magpie-Effort）」）。0.48.0 起按 Magpie 0.1.7503 的分页
+  契约读取：每次请求带 `limit=1000`，响应为 `has_more: true` 时以该页 `last_id`
+  （缺省取最后一个非空 `data[].id`）作 `after_id` 续翻，最多 20 页，合并后只解析一次；
+  裸数组或没有 `has_more: true` 的响应就是完整目录，只发一次请求。第 20 页仍
+  `has_more`、或续翻页 `data` 为空 / 取不到 id 时本次刷新按失败处理（照常退避重试），
+  不写半截目录，已有 `models.js` 字节不变；所有页共用一个中止信号（同一个 8 秒超时，
+  `close()` 一并中止），多于一页时记一行「models: 模型目录已分页拉取（N 页）」日志。
+  刷新**不经过** `provider.models()`
   那条供应商列表路径，避免和网关互等。`models.js` 是运行时产物：落在
   点开头的 `.generated/` 子目录里，是因为 Magpie 的 pathsStamp 热重载
   巡检会跳过点开头目录（yetone/magpie#7198），避免 TTL 写盘触发宿主
@@ -610,7 +660,9 @@ dependency_failed/path_overlap 的 blocked 亦走此形）、`swarm_worker_faile
   模式模型请求进入/释放时以 `input.magpie.load("swarm", {<模式 id>: 百分比})`
   上报并发占用（2 个在途为 100%，空闲 0%），供 Magpie「Busy models last」路由
   读取；无该钩子或上报异常时静默降级，不影响响应。
-- **客户端方言**：Anthropic 是默认且恒等方言（字节不变）。0.20 起模型声明
+- **客户端方言**：Anthropic 是默认且恒等方言（字节不变；0.48.0 起三种方言归一后都
+  再过一道 `applyMagpieEffort`，只在给出已知档位时改写 thinking / `output_config`，见
+  「推理档位（variants 与 X-Magpie-Effort）」）。0.20 起模型声明
   `also: ["@ai-sdk/openai"]`，支持 `also` 的 Magpie（0.1.6912+/0.1.6923 实测）把
   `/v1/responses` 原样 relay 到插件原生 Responses 编解码；未声明 `also` 的旧插件/
   旧宿主或 `/v1/chat/completions` 仍由网关翻译或走 `client-codec` 防御层。
@@ -652,7 +704,7 @@ dependency_failed/path_overlap 的 blocked 亦走此形）、`swarm_worker_faile
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.47.0）
+## 测试（0.48.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -660,6 +712,39 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-25 0.48.0 Magpie 0.1.7503 适配（`/v1/models` 分页续翻、variants 跟随 Lead 目录
+档位、X-Magpie-Effort 贯穿 worker/verifier/lead 出站、有意不声明 localFolder / risk）
+本轮新增测试（网络一律假 fetch、文件一律临时目录，不起真实网关）：
+
+- 插件层 `test/models.test.mjs`（38 → 46，+8 条）：`catalogFromModelsPayload` 的
+  `reasoningLevels` 解析（`reasoning_levels` 去空白、保序、去重，缺省读
+  `supported_reasoning_levels[].effort`，无档位时省略字段、渲染结果与旧形状字节一致）；
+  三页合并（`after_id` 依次为 null / `p/beta` / `q/delta`，每页 `limit=1000`、其它查询
+  参数保留、各页共用一个 signal，写出的文件等于合并目录的渲染结果）；单对象、`has_more`
+  非 true 与裸数组都恰好一次请求、目录不变；第 20 页仍 `has_more` 时恰好 20 次请求、
+  返回 null、新文件不创建、已有文件字节不变；续翻页 `data` 为空或取不到 id 时什么都不写；
+  第 2 页前 `close()` 不再发请求、不写文件；Lead 目录档位派生的 variants 依次为
+  `{low:{},high:{},max:{}}` 且 `AUTO_MODEL` 不被改写；Lead 无档位时保持 `{max:{}}`、
+  不借用 Worker 的档位。
+- 引擎层 `test/gateway-client-dialect.test.mjs`（32 → 40，+8 条）：`applyMagpieEffort`
+  ——请求头 `high` 打开 thinking 并在新对象上写 `output_config.effort`；无请求头时体内
+  `reasoning_effort: max`（openai）与 `reasoning.effort: low`（responses）生效；请求头
+  `none` / `off` / `disabled` 关闭 thinking、只去掉 `output_config.effort`；未知词
+  `turbo` 原样返回同一对象；带 budget 的 enabled thinking 在无档位来源时不臆造档位；
+  请求头 `high` 压过体内 `low` 且保留 `output_config` 其它键；开档时 adaptive 保留、
+  disabled 或未知 thinking 改为 `{type:'enabled'}`；外加插件面往返——真实 `llm.mjs`
+  `callMessages` 经假 fetch，出站 JSON 带 `thinking.type=enabled` 与
+  `output_config: {effort:'high'}`，无档位来源时什么都不加。
+- 引擎层 `test/gateway-llm.test.mjs`（54 → 55，+1 条）：出站 JSON 带
+  `thinking.type='enabled'` 且 `output_config` 恰为 `{effort:'high'}`；空白或非法
+  `outputConfig` 不发 `output_config`。
+- 引擎层 `test/gateway-worker-retry.test.mjs`（9 → 10，+1 条）：`createWorkerLoop` 把
+  `thinking` 与 `outputConfig` 透传给 `callLlm`。
+- **适配基线**：四条契约依 Magpie 0.1.7482 锁定；7482→7513（上游最新 tag，最新 release 为 0.1.7504）逐项对账，/v1/models 分页、X-Magpie-Effort 与 variants、risk 封号声明、localFolder 四面插件契约零变化；真机验收跑在本机 0.1.7503 上。
+- **图标润色**：沿用原版黑底中心枢纽 + 六卫星布局与原配色，仅调比例——连线 2.5→3.2（圆角线帽）、不透明度 0.8→0.85、卫星 r4→r5、枢纽 r6→r7.5、环半径 18→19；16px 下亮点占比 4.9%→12.3%、轮辐中点亮度 0.08→0.13+，小尺寸可读性达标。
+
+root 412 → 422 / plugin 289 → 297 / 无面板视觉改动。
 
 2026-12-25 0.47.0 面板交互收尾（目录重试在途反馈与双击防护、保存中备注收起、
 保存中组合切换点击反馈、引擎初始化失败 400 文案补 [swarm] 指引）本轮新增测试：

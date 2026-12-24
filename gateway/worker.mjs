@@ -248,13 +248,15 @@ export function normalizeVerificationReport(input, checks = []) {
  *   route            {providerId, modelId, baseUrl, apiKey}
  *   system           Worker role prompt (prompts/model-worker.md)
  *   tools            anthropic tool array the Worker may use (already narrowed)
- *   callLlm          async ({route, messages, system, tools, maxTokens, signal, temperature, topP, thinking}) => callMessages result
+ *   callLlm          async ({route, messages, system, tools, maxTokens, signal, temperature, topP, thinking, outputConfig}) => callMessages result
  *   maxSteps         Worker-step budget (DEFAULT_POLICY.maxWorkerSteps)
  *   maxTokens        per-call max_tokens
  *   temperature      passthrough from the client body (llm.mjs drops non-finite)
  *   topP             passthrough from the client body
  *   thinking         anthropic thinking object passthrough ({type:"enabled"|"disabled"});
  *                    the client slider's low/high/max all arrive as enabled today
+ *   outputConfig     {effort} passthrough for callMessages; other keys stay here
+ *                    and are not forwarded to the worker
  *   onCall           ({step, status, tools, durationMs, usage, error}) => void
  *   readState        () => object (swarm_read_state payload)
  *   internalToolNames Set of gateway-internal tool names (submit/read_state)
@@ -288,6 +290,7 @@ export function createWorkerLoop(options = {}) {
   const temperature = options.temperature;
   const topP = options.topP;
   const thinking = options.thinking;
+  const outputConfig = options.outputConfig;
   // Bounded transport retry (0.13.0): one retry by default for transient
   // errors only; tests can set retryDelayMs: 0 to run without backoff.
   const maxTransportRetries = Number.isFinite(options.maxTransportRetries)
@@ -357,7 +360,7 @@ export function createWorkerLoop(options = {}) {
       let transportRetries = 0;
       for (;;) {
         try {
-          response = await callLlm({ route, system, messages, tools, maxTokens, signal, temperature, topP, thinking });
+          response = await callLlm({ route, system, messages, tools, maxTokens, signal, temperature, topP, thinking, outputConfig });
           break;
         } catch (err) {
           record({ status: "error", tools: [], error: String(err?.message ?? err) });

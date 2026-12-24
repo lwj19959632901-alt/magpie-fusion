@@ -8,7 +8,7 @@
 // folder (pagePolicy in magpie's pluginpage.go allows the token directory).
 // This module therefore writes that script — `models.js` — from the host side:
 //
-//   window.MAGPIE_SWARM_MODELS = [{ id, provider, model, name, context, output, input }...]
+//   window.MAGPIE_SWARM_MODELS = [{ id, provider, model, name, context, output, input, reasoningLevels? }...]
 //
 // 🔴 Where it is written: magpie's `input.directory` is magpie's SETTINGS
 // directory (host.go settings.Dir()), while a panel's files are served from
@@ -44,7 +44,11 @@
 // http://127.0.0.1:3425 — the same gateway the plugin already calls for every
 // outbound request) through routes.mjs's httpJsonFetch — node:http, NOT
 // globalThis.fetch, which magpie patches to strip x-magpie-* headers and proxy
-// per account.
+// per account. magpie 0.1.7482 pages that list (internal/catalog/live.go):
+// every request asks for limit=1000, and has_more:true is followed with
+// after_id set to that page's last id, up to 20 pages, on the same abort
+// signal. A bare array or a page without has_more:true is the whole catalog.
+// Past the page cap the refresh fails and does not write a partial file.
 //
 // Rules for the catalog itself:
 //   - keep only ids shaped `provider/model` (first "/" splits; model may
@@ -91,6 +95,14 @@ export const MODELS_RETRY_BACKOFF_MS = Object.freeze([1_000, 2_000, 4_000, 8_000
 export const MODELS_RETRY_INTERVAL_MS = 30 * 1000;
 /** Abort a catalog fetch that hangs (a loopback socket can stay open forever). */
 export const MODELS_REQUEST_TIMEOUT_MS = 8 * 1000;
+/** One /v1/models page. Matches magpie 0.1.7482 catalog.PageLimit. */
+const MODELS_PAGE_LIMIT = 1000;
+/**
+ * How many pages one refresh will follow. Matches magpie 0.1.7482 modelPages.
+ * The page after this, still marked has_more, fails the refresh: a truncated
+ * catalog must not be written and then treated as complete.
+ */
+const MODELS_MAX_PAGES = 20;
 /** The provider segment that means "this plugin" — never offered. */
 export const SWARM_PROVIDER_SEGMENT = "swarm";
 /** 0.21-0.26 provider id, also never offered. */
@@ -191,6 +203,37 @@ function inputOf(entry) {
   return input.filter((item) => typeof item === "string" && item.trim() !== "");
 }
 
+/**
+ * Non-empty trimmed strings, first occurrence wins. Empty after trim, and
+ * anything that is not a string, are dropped. Order is the payload's order.
+ */
+function uniqueTrimmedStrings(values) {
+  if (!Array.isArray(values)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const level = value.trim();
+    if (!level || seen.has(level)) continue;
+    seen.add(level);
+    out.push(level);
+  }
+  return out;
+}
+
+/**
+ * Reasoning levels the host should advertise as variants. Prefer
+ * reasoning_levels; otherwise supported_reasoning_levels[].effort. An empty
+ * result is omitted so a snapshot with no levels stays byte-identical.
+ */
+function reasoningLevelsOf(entry) {
+  const direct = uniqueTrimmedStrings(entry?.reasoning_levels);
+  if (direct.length > 0) return direct;
+  const supported = entry?.supported_reasoning_levels;
+  if (!Array.isArray(supported)) return [];
+  return uniqueTrimmedStrings(supported.map((item) => (item && typeof item === "object" ? item.effort : undefined)));
+}
+
 /** Human name for the option label: display_name, then magpie_label, then id. */
 function nameOf(entry, model) {
   for (const key of ["display_name", "magpie_label"]) {
@@ -219,6 +262,7 @@ export function catalogFromModelsPayload(payload, { swarmProvider = SWARM_PROVID
     if (split.provider === swarmProvider || SELF_PROVIDER_SEGMENTS.includes(split.provider.toLowerCase())) continue;
     if (byId.has(split.id)) continue;
     const maxContext = maxContextOf(entry);
+    const reasoningLevels = reasoningLevelsOf(entry);
     byId.set(split.id, {
       id: split.id,
       provider: split.provider,
@@ -233,6 +277,10 @@ export function catalogFromModelsPayload(payload, { swarmProvider = SWARM_PROVID
       // derives the model's declared input from the pair's Lead
       // (pairs.mjs resolveInputModalities).
       input: inputOf(entry),
+      // Only a non-empty list is carried. A missing field keeps the rendered
+      // snapshot byte-identical to the pre-reasoningLevels shape; the registrar
+      // then keeps AUTO_MODEL's single max variant.
+      ...(reasoningLevels.length > 0 ? { reasoningLevels } : {}),
     });
   }
   return [...byId.values()].sort(
@@ -356,6 +404,34 @@ export function readModelsSnapshotFile(filePath, { fsImpl = fs } = {}) {
   return value;
 }
 
+/** A trimmed non-empty string id, or "". */
+function nonEmptyId(value) {
+  if (typeof value !== "string") return "";
+  const id = value.trim();
+  return id;
+}
+
+/** Cursor pages only. A bare array, or an object without has_more:true, is the whole list. */
+function pageHasMore(payload) {
+  return Boolean(payload) && !Array.isArray(payload) && payload.has_more === true;
+}
+
+/**
+ * last_id when it is a non-empty string; otherwise the last data entry whose
+ * id is a non-empty string. "" when neither exists.
+ */
+function pageLastId(payload) {
+  const fromField = nonEmptyId(payload?.last_id);
+  if (fromField) return fromField;
+  const data = payload?.data;
+  if (!Array.isArray(data)) return "";
+  for (let index = data.length - 1; index >= 0; index -= 1) {
+    const id = nonEmptyId(data[index]?.id);
+    if (id) return id;
+  }
+  return "";
+}
+
 /** Parse an httpJsonFetch response body into the payload object. */
 async function readJson(res, url) {
   const text = await res.text();
@@ -427,15 +503,53 @@ export function createModelsCatalogRefresher({
   const run = async (controller) => {
     if (closed) return null;
     lastAttempt = now();
+    // One fuse for every page. A new timeout per page would let a large catalog
+    // stall for 20 times the budget, and close() would only abort the latest one.
     const signal =
       timeoutMs > 0 ? AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]) : controller.signal;
-    const res = await fetchImpl(url, { method: "GET", headers: { authorization: "Bearer magpie" }, signal });
+    const pageUrl = new URL(url);
+    pageUrl.searchParams.set("limit", String(MODELS_PAGE_LIMIT));
+    const chunks = [];
+    let pageCount = 0;
+    let payload = null;
+    for (;;) {
+      if (closed) return null;
+      pageCount += 1;
+      const requestUrl = pageUrl.toString();
+      const res = await fetchImpl(requestUrl, { method: "GET", headers: { authorization: "Bearer magpie" }, signal });
+      if (closed) return null;
+      payload = await readJson(res, requestUrl);
+      if (closed) return null;
+      if (!pageHasMore(payload)) break;
+      if (pageCount >= MODELS_MAX_PAGES) {
+        throw new Error(
+          `模型目录分页达到页数上限（${MODELS_MAX_PAGES} 页），has_more 仍为 true，目录被截断，拒绝写入半截目录`,
+        );
+      }
+      if (!Array.isArray(payload.data) || payload.data.length === 0) {
+        throw new Error("模型目录分页的 data 不是非空数组，拒绝写入半截目录");
+      }
+      const lastId = pageLastId(payload);
+      if (!lastId) throw new Error("模型目录分页缺少 last id，拒绝写入半截目录");
+      chunks.push(payload.data);
+      pageUrl.searchParams.set("after_id", lastId);
+      pageUrl.searchParams.set("limit", String(MODELS_PAGE_LIMIT));
+    }
+    // One page keeps the payload's own shape (a bare array stays a bare array).
+    // Later pages only ever contribute their data arrays.
+    let catalogPayload = payload;
+    if (pageCount > 1) {
+      const merged = [];
+      for (const data of chunks) merged.push(...data);
+      if (Array.isArray(payload)) merged.push(...payload);
+      else if (Array.isArray(payload?.data)) merged.push(...payload.data);
+      catalogPayload = { data: merged };
+    }
     if (closed) return null;
-    const payload = await readJson(res, url);
-    if (closed) return null;
-    const models = catalogFromModelsPayload(payload, { swarmProvider });
+    const models = catalogFromModelsPayload(catalogPayload, { swarmProvider });
     if (closed) return null;
     const { changed } = writeImpl(file, renderModelsJs(models));
+    if (pageCount > 1) emit(`models: 模型目录已分页拉取（${pageCount} 页）`);
     if (changed) emit(`models: 模型清单已更新（${models.length} 个）`);
     return { changed, count: models.length };
   };

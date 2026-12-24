@@ -12,6 +12,7 @@ import path from "node:path";
 
 import {
   adaptResponse,
+  applyMagpieEffort,
   clientLabelFor,
   detectDialect,
   normalizeClientLabel,
@@ -20,6 +21,7 @@ import {
   openAiErrorBody,
   openAiStreamFromAnthropic,
 } from "../gateway/client-codec.mjs";
+import { callMessages } from "../gateway/llm.mjs";
 import SwarmPlugin from "../gateway/plugin/index.mjs";
 import { createSwarmEngine, resolveSessionKey } from "../gateway/plugin/engine.mjs";
 import { createGatewayStore } from "../gateway/store.mjs";
@@ -784,6 +786,150 @@ test("plugin surface: an openai request round-trips chat.completion through prov
   const body2 = await res2.json();
   assert.equal(body2.type, "message", "anthropic requests keep the anthropic shape through the same code path");
   assert.equal(body2.content[0].text, "openai surface answer");
+});
+
+// ---- X-Magpie-Effort (magpie 0.1.7482) ----------------------------------------
+
+const EFFORT_MESSAGES = [{ role: "user", content: "hi" }];
+
+test("applyMagpieEffort: header high opens thinking and sets output_config.effort on a new body", () => {
+  const body = { model: "a+w", max_tokens: 64, messages: EFFORT_MESSAGES };
+  const before = structuredClone(body);
+  const out = applyMagpieEffort(body, { headers: new Headers({ "X-Magpie-Effort": " High " }) });
+  assert.notEqual(out, body, "a new object");
+  assert.deepEqual(out, { ...before, thinking: { type: "enabled" }, output_config: { effort: "high" } });
+  assert.deepEqual(body, before, "the input is not mutated");
+});
+
+test("applyMagpieEffort: raw reasoning_effort max (openai) and reasoning.effort low (responses) apply without a header", () => {
+  const chat = { model: "a+w", messages: EFFORT_MESSAGES, reasoning_effort: "MAX" };
+  const fromChat = applyMagpieEffort(normalizeRequest(chat), { headers: {}, raw: chat });
+  assert.deepEqual(fromChat.thinking, { type: "enabled" });
+  assert.deepEqual(fromChat.output_config, { effort: "max" });
+
+  const responses = { model: "a+w", input: "hi", reasoning: { effort: " low " } };
+  const fromResponses = applyMagpieEffort(normalizeRequest(responses, { dialect: "responses" }), { headers: {}, raw: responses });
+  assert.deepEqual(fromResponses.thinking, { type: "enabled" });
+  assert.deepEqual(fromResponses.output_config, { effort: "low" });
+});
+
+test("applyMagpieEffort: header none/off/disabled turns thinking off and drops only output_config.effort", () => {
+  for (const word of ["none", "Off", " disabled "]) {
+    const body = {
+      model: "a+w",
+      messages: EFFORT_MESSAGES,
+      thinking: { type: "enabled", budget_tokens: 4096 },
+      output_config: { effort: "high", format: { type: "json_schema" } },
+    };
+    const before = structuredClone(body);
+    const out = applyMagpieEffort(body, { headers: { "x-magpie-effort": word } });
+    assert.deepEqual(out.thinking, { type: "disabled" }, word);
+    assert.deepEqual(out.output_config, { format: { type: "json_schema" } }, `${word}: other output_config keys stay`);
+    assert.deepEqual(body, before, `${word}: the input is not mutated`);
+  }
+  const effortOnly = applyMagpieEffort(
+    { messages: EFFORT_MESSAGES, output_config: { effort: "high" } },
+    { headers: { "x-magpie-effort": "none" } },
+  );
+  assert.equal(effortOnly.output_config?.effort, undefined, "no effort survives a closing word");
+});
+
+test("applyMagpieEffort: an unknown token such as turbo leaves the body as it is", () => {
+  const body = { model: "a+w", messages: EFFORT_MESSAGES, reasoning_effort: "low", thinking: { type: "disabled" } };
+  const before = structuredClone(body);
+  assert.equal(applyMagpieEffort(body, { headers: { "x-magpie-effort": "turbo" } }), body, "same object back");
+  assert.deepEqual(body, before);
+  const fromBody = { messages: EFFORT_MESSAGES, reasoning_effort: "turbo" };
+  assert.equal(applyMagpieEffort(fromBody, { headers: {} }), fromBody, "an unknown body effort is ignored too");
+});
+
+test("applyMagpieEffort: thinking enabled with a budget and no effort source invents no level", () => {
+  const body = { model: "a+w", messages: EFFORT_MESSAGES, thinking: { type: "enabled", budget_tokens: 8000 } };
+  const out = applyMagpieEffort(body, { headers: new Headers({ "content-type": "application/json" }) });
+  assert.equal(out, body, "same object back");
+  assert.deepEqual(out.thinking, { type: "enabled", budget_tokens: 8000 });
+  assert.equal("output_config" in out, false);
+});
+
+test("applyMagpieEffort: header high beats body effort low and keeps the other output_config keys", () => {
+  const thinking = { type: "enabled", budget_tokens: 4096 };
+  const body = {
+    model: "a+w",
+    messages: EFFORT_MESSAGES,
+    reasoning_effort: "low",
+    thinking,
+    output_config: { effort: "low", format: { type: "json_schema" } },
+  };
+  const out = applyMagpieEffort(body, { headers: { "x-magpie-effort": "high" } });
+  assert.deepEqual(out.output_config, { effort: "high", format: { type: "json_schema" } });
+  assert.equal(out.thinking, thinking, "enabled thinking is kept as it is, budget included");
+  assert.equal(body.output_config.effort, "low", "the input is not mutated");
+});
+
+test("applyMagpieEffort: an open level keeps adaptive thinking and replaces disabled or unknown thinking with {type:'enabled'}", () => {
+  const adaptive = { type: "adaptive" };
+  assert.equal(applyMagpieEffort({ thinking: adaptive }, { headers: { "x-magpie-effort": "medium" } }).thinking, adaptive);
+  for (const thinking of [{ type: "disabled" }, { type: "weird", budget_tokens: 100 }, "on"]) {
+    const out = applyMagpieEffort({ thinking }, { headers: { "x-magpie-effort": "xhigh" } });
+    assert.deepEqual(out.thinking, { type: "enabled" }, JSON.stringify(thinking));
+    assert.deepEqual(out.output_config, { effort: "xhigh" });
+  }
+});
+
+test("plugin surface: x-magpie-effort reaches the outbound Messages body as thinking + output_config.effort", async (t) => {
+  const dir = tempDir(t);
+  const outbound = [];
+  // Fake transport under the real llm.mjs callMessages: no gateway is started.
+  const fetchImpl = async (url, init = {}) => {
+    const sent = JSON.parse(init.body);
+    outbound.push(sent);
+    const message = {
+      id: "msg_effort",
+      type: "message",
+      role: "assistant",
+      model: sent.model,
+      content: [{ type: "text", text: "effort answer" }],
+      stop_reason: "end_turn",
+      stop_sequence: null,
+      usage: { input_tokens: 1, output_tokens: 1 },
+    };
+    return { ok: true, status: 200, text: async () => JSON.stringify(message) };
+  };
+  const plugin = await SwarmPlugin(
+    {
+      magpie: { log() {} },
+      modelsCatalog: false,
+      modelsCatalogFile: path.join(dir, "models.js"),
+      createEngine: (options) => createSwarmEngine({ ...options, store: memoryStore(), callMessages, fetchImpl }),
+    },
+    { pairs: [{ lead: "x/a", worker: "x/w", workflow: "swarm" }] },
+  );
+  t.after(() => plugin.dispose());
+  const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
+  const send = (headers) =>
+    installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ model: "a+w", stream: false, max_tokens: 64, messages: EFFORT_MESSAGES }),
+    });
+
+  const res = await send({ "x-magpie-session": "effort-surface-1", "x-magpie-effort": "high" });
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).content[0].text, "effort answer");
+  assert.ok(outbound.length > 0);
+  for (const sent of outbound) {
+    assert.equal(sent.thinking?.type, "enabled", "thinking is opened for the effort");
+    assert.deepEqual(sent.output_config, { effort: "high" });
+  }
+
+  const seen = outbound.length;
+  const plain = await send({ "x-magpie-session": "effort-surface-2" });
+  assert.equal(plain.status, 200);
+  assert.ok(outbound.length > seen);
+  for (const sent of outbound.slice(seen)) {
+    assert.equal("thinking" in sent, false, "no effort source -> no thinking invented");
+    assert.equal("output_config" in sent, false, "no effort source -> no output_config");
+  }
 });
 
 // ---- stream terminator: exactly one [DONE], even on a cut-short stream ----

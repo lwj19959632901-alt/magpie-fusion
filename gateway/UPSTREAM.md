@@ -5,6 +5,25 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-25 (0.48.0) note.** Magpie 0.1.7482-baseline adaptation and
+> icon polish: the four plugin contracts were pinned from Magpie
+> v0.1.7482 — `/v1/models` paging (PageLimit 1000, modelPages 20), the
+> `X-Magpie-Effort` header, `variants` following the Lead entry's catalog
+> `reasoning_levels`, and `risk` / `localFolder` deliberately left
+> undeclared. Every commit from 7482 through 7513 (the newest upstream
+> tag; the newest release is 0.1.7504) was reconciled —
+> `internal/catalog`, `internal/provider/plugins.go`,
+> `internal/plugin/risk.go`, `local_folder.go`,
+> `internal/gui/assets/riskmark.js` and
+> `docs/subsystems/provider-plugins.md` are all untouched, so the plugin
+> contract surface did not change at all; the live check runs on the
+> local 0.1.7503 install. The icon is a proportion polish on the original
+> black-tile hub-and-six-satellites layout with the original colors kept
+> (spokes 2.5→3.2 with round caps, opacity 0.8→0.85, satellites r4→r5,
+> hub r6→r7.5, ring radius 18→19). No upstream code was copied, no new
+> dependency was added and no attribution changes; the reference rows
+> below remain records of the version at the time.
+>
 > **2026-12-25 (0.47.0) note.** Panel interaction catch-up: the model-catalog
 > "retry" banner entry gains in-flight feedback and double-click protection
 > (the button disappears synchronously, replaced by an in-flight line, a

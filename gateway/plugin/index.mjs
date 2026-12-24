@@ -62,7 +62,7 @@
 
 import fs from "node:fs";
 
-import { adaptResponse, detectDialect, normalizeRequest, openAiErrorBody } from "../client-codec.mjs";
+import { adaptResponse, applyMagpieEffort, detectDialect, normalizeRequest, openAiErrorBody } from "../client-codec.mjs";
 import { errorTypeForStatus } from "../llm.mjs";
 import { responsesErrorBody } from "../responses-codec.mjs";
 import { createSwarmEngine, resolveClientLabel } from "./engine.mjs";
@@ -622,12 +622,16 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
     // byte-identical), openai (Chat Completions) or responses (OpenAI
     // Responses API), both normalized into the internal shape.
     const dialect = detectDialect({ headers, body: parsed, path: requestUrl });
-    const body =
+    const normalized =
       dialect === "openai"
         ? normalizeRequest(parsed)
         : dialect === "responses"
           ? normalizeRequest(parsed, { dialect })
           : parsed;
+    // Effort is applied after dialect normalization and before the engine sees
+    // the body. The host's X-Magpie-Effort (then the raw body's reasoning
+    // fields) wins; an absent or unknown level leaves the body untouched.
+    const body = applyMagpieEffort(normalized, { headers, raw: parsed });
     let lease;
     let pair;
     try {
@@ -716,6 +720,15 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
       };
       if (maxContext > 0) model.maxContext = maxContext;
       if (pair?.name) model.name = pair.name;
+      // reasoning:true with no variants makes the host borrow the vendor's
+      // effort ladder, so a Lead whose catalog lists low/high/max would
+      // otherwise advertise only AUTO_MODEL's max. Levels come from that Lead
+      // entry; without them the historical {max:{}} stays. AUTO_MODEL itself
+      // is not rewritten.
+      const levels = catalogEntryFor(catalog, pair?.lead)?.reasoningLevels;
+      if (Array.isArray(levels) && levels.length > 0) {
+        model.variants = Object.fromEntries(levels.map((level) => [level, {}]));
+      }
       // A snapshot hit whose catalog has no entry for a bare name or routing-
       // group ref Lead is almost always a typo (a qualified provider/model
       // miss usually just means an absent provider row, so it stays silent —
@@ -770,6 +783,12 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
       const catalogSnapshot = readCatalogSnapshot();
       if (catalogSnapshot === null) log("models catalog snapshot unavailable; pair limits fall back to defaults");
       const models = modelsFromPairs(servedPairs(pairsState.pairs), catalogSnapshot);
+      // 这两项故意不写（magpie 0.1.7482）：
+      // - 不设 localFolder。Swarm 的出站虽是 127.0.0.1:3425 回环，但 provider 本身要应答远程 agent；
+      //   localFolder:true 会让路由组对远程 agent 跳过它，只剩它时直接回 403（local_folder）。
+      // - 不设 magpie.providers.swarm.risk。risk 封号标记面向会封号的风险供应商（TeleAgent 由宿主
+      //   强制打标，与 Swarm 无关）。缺字段等于不声明；true 或一句不超过 300 字的纯文本才会打标。
+      // package.json 不能写注释，所以记在这里，而不是往 manifest 里塞字段。
       config.provider[PROVIDER_ID] = {
         name: PROVIDER_NAME,
         npm: "@ai-sdk/anthropic",

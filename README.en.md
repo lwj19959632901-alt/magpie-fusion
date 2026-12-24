@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.47.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.48.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -151,6 +151,17 @@ tool face in place of its worktree/subprocess capabilities:
   `prompt_tokens_details.cached_tokens` (cache creation has no OpenAI analogue
   and is not passed through; `cached_tokens` rides separately and is never
   folded into `prompt_tokens` / `total_tokens`, so do not add it again).
+- Reasoning levels (since 0.48.0, for Magpie 0.1.7503): each call id's
+  `variants` follow the `reasoning_levels` of the combo's Lead in the model
+  catalog (falling back to `supported_reasoning_levels[].effort`); a Lead entry
+  without levels keeps `{max:{}}`. The host names the selected level in the
+  `X-Magpie-Effort` request header (without it, the body's `reasoning_effort`,
+  then `reasoning.effort`): `minimal`/`low`/`medium`/`high`/`xhigh`/`max` become
+  thinking on plus `output_config.effort`, `none`/`off`/`disabled` turn thinking
+  off and drop `output_config.effort`, and an unknown level leaves the request
+  alone. The normalized level rides all three outbound `/v1/messages` paths
+  (lead, worker, verifier), so vendors such as GLM/DeepSeek that need
+  `output_config.effort` now actually get the selected level.
 - Step-limit pause is resumable: when a Coordinator turn hits
   `maxCoordinatorSteps` it pauses and writes `task/paused`; the next user
   message on the same session writes `task/resumed` and continues the same task
@@ -213,6 +224,18 @@ To upgrade an already-installed older version, re-run
 `magpie plugin update magpie-swarm` (or re-run the `magpie plugin add` command
 above); the per-version changes are listed under "Changelog" below.
 
+**Two keys left undeclared on purpose (stated since 0.48.0, Magpie 0.1.7503)**:
+neither the `magpie` block of the two `package.json` files nor the provider
+registration object carries `localFolder` or `risk` (the host reads both from
+`magpie.providers.swarm.*`). `localFolder: true` marks a provider that only works
+in a folder on the computer Magpie runs on; routing groups then skip it for remote
+agents (on another computer or behind a proxy) and answer 403 (`local_folder`)
+when it is the only candidate. Swarm serves remote agents and runs file and shell
+work through the client's native tools, so it is not local-only. `risk` is the
+account-ban warning meant for vendors that may ban accounts used through Magpie;
+Swarm does not declare it. The reasons are a comment at the provider registration
+in `gateway/plugin/index.mjs` (package.json cannot hold comments).
+
 ## Configuration (options)
 
 Configuration lives only in Magpie's Swarm plugin option `options.pairs` (the
@@ -267,6 +290,13 @@ from the lead/worker short names; synthetic example data):
   to the lead alone when both roles are the same model — e.g. `kiro/kimi-k3` +
   `qwenwork/flash` → call id `swarm/kimi-k3+flash`, display name
   `Swarm · kimi-k3+flash`; only configured and enabled combos register models.
+- The model catalog (the source of the panel dropdown and of each combo's Lead
+  window and level declarations) is fetched from the local `/v1/models` on a
+  timer. Since 0.48.0 it follows Magpie 0.1.7503's paging contract: every
+  request asks for `limit=1000` and a `has_more: true` page is followed with
+  `after_id`, up to 20 pages, so a large catalog no longer keeps only its first
+  page; a 20th page still marked `has_more` fails that refresh without writing a
+  partial catalog (the existing catalog stays and the usual retry follows).
 
 **Usage (the Swarm panel, provider editor)**: a combo strip on top lists every
 configured combo (one chip each, labelled with the derived call id's suffix —
@@ -439,6 +469,65 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.48.0 Magpie 0.1.7503 adaptation: /v1/models paging (1000 per page, at most 20 pages), variants follow the Lead's catalog levels, X-Magpie-Effort becomes thinking + output_config.effort on the worker/verifier/lead outbound calls, and localFolder and the risk ban flag stay undeclared on purpose (2026-12-25)
+
+- **The model catalog follows /v1/models paging**: the catalog refresh in
+  `gateway/plugin/models.mjs` reads `/v1/models` under Magpie 0.1.7503's paging
+  contract — every request asks for `limit=1000`, and a `has_more: true` page is
+  followed with `after_id` set to that page's `last_id` (or, without one, the last
+  non-empty `data[].id`), up to 20 pages, merged into one catalog that is parsed
+  once, so a catalog of more than 1000 models no longer keeps only its first page.
+  A bare array or a response without `has_more: true` is still one request. A 20th
+  page still marked `has_more`, or a follow-up page with empty `data` or no usable
+  id, fails that refresh without writing a partial catalog (an existing `models.js`
+  stays byte-identical and the usual backoff retry applies); all pages share one
+  abort signal (the 8 s timeout and `close()`), and a refresh of more than one page
+  logs one 「模型目录已分页拉取（N 页）」 line.
+- **variants follow the Lead's catalog levels**: a catalog entry's
+  `reasoning_levels` (falling back to `supported_reasoning_levels[].effort`;
+  trimmed, in order, deduplicated) is carried into the snapshot as
+  `reasoningLevels` when non-empty, and each combo's registered `variants` are
+  built from its Lead entry's levels (e.g. `{low:{},high:{},max:{}}`). A Lead
+  without levels, a missing entry or no snapshot keeps `{max:{}}`; the Worker's
+  levels are never borrowed and the `AUTO_MODEL` constant is unchanged; a snapshot
+  without levels stays byte-identical to the old shape.
+- **X-Magpie-Effort works end to end**: the new pure function `applyMagpieEffort`
+  (`gateway/client-codec.mjs`, never mutates its input) runs in
+  `gateway/plugin/index.mjs` after dialect normalization and before the engine.
+  The level comes from the `X-Magpie-Effort` header, then the raw body's
+  `reasoning_effort`, then `reasoning.effort` (the first non-empty string, trimmed
+  and lower-cased; an unknown word does not fall through to a later source).
+  `minimal`/`low`/`medium`/`high`/`xhigh`/`max` become thinking on plus
+  `output_config.effort` (`enabled`/`adaptive` thinking is kept, anything else
+  becomes `{type:"enabled"}`; other `output_config` keys are kept);
+  `none`/`off`/`disabled` turn thinking off and drop only `output_config.effort`;
+  no source or an unknown level leaves the body as it is. `gateway/swarm.mjs` hands
+  `output_config` to the worker, verifier and lead calls, `gateway/worker.mjs`
+  passes it on to `callLlm`, and `gateway/llm.mjs` writes only
+  `output_config: {effort}` on the outbound `/v1/messages` (when the effort is a
+  non-empty string; other keys are not forwarded). Vendors such as GLM/DeepSeek
+  that need `output_config.effort` now actually get the selected level.
+- **localFolder and risk stay undeclared on purpose**: neither the `magpie` block
+  of the two `package.json` files nor the provider registration object carries
+  these keys, and the
+  reasons are now a comment at the provider registration in
+  `gateway/plugin/index.mjs` (package.json cannot hold comments): Swarm serves
+  remote agents and is not local-only — `localFolder: true` would make routing
+  groups skip it for remote agents and answer 403 (`local_folder`) when it is the
+  only candidate — and the `risk` ban flag is meant for vendors that ban accounts,
+  so Swarm does not declare it. No behavior change.
+- **Docs**: all three READMEs gain the reasoning-level description (the plugin
+  README gets a 「推理档位（variants 与 X-Magpie-Effort）」 subsection), the catalog
+  paging wording (plugin README 「模型清单从哪来」) and the two non-declarations
+  above.
+- **Tests**: root 412 → 422 (+10: client-dialect 32 → 40, gateway-llm 54 → 55,
+  gateway-worker-retry 9 → 10); plugin 289 → 297 (+8: models 38 → 46); network
+  only through a fake fetch and files only in temp dirs, no real gateway; no panel
+  visual change. See
+  `gateway/plugin/README.md` 「测试（0.48.0）」.
+- **Adaptation baseline**: the four contracts were pinned from Magpie 0.1.7482; every commit from 7482 through 7513 (the newest upstream tag; the newest release is 0.1.7504) was reconciled, and the plugin contract surfaces — /v1/models paging, X-Magpie-Effort and variants, the risk ban declaration and localFolder — did not change at all. The live check runs on the local 0.1.7503 install.
+- **Icon polish**: the original black tile with the hub-and-six-satellites layout keeps its colors; only proportions change — spokes 2.5→3.2 with round caps, opacity 0.8→0.85, satellites r4→r5, hub r6→r7.5, ring radius 18→19. At 16px the bright-pixel share goes 4.9%→12.3% and the spoke-midpoint luminance 0.08→0.13+, so the small sizes stay legible.
 
 ### 0.47.0 Panel interaction catch-up: the catalog "Retry" gains in-flight feedback and double-click protection, the pre-save remark collapses while a save runs, combo clicks during a save answer on the status line, and the engine-init 400 points at the [swarm] host log (2026-12-25)
 

@@ -661,6 +661,9 @@ async function raceAbort(promise, signal) {
  *   maxTokens  number | undefined
  *   temperature/topP  passthrough when the client sent them
  *   thinking    anthropic thinking object, passed through when well-formed
+ *   outputConfig  {effort} only. A non-empty string effort is sent as
+ *                 output_config:{effort}. Other keys (format, …) are not
+ *                 forwarded to the worker. Thinking rules are unchanged.
  *   signal     AbortSignal
  *   fetchImpl  injected for tests
  *   timeoutMs  per-call fuse (default DEFAULT_LLM_TIMEOUT_MS)
@@ -695,6 +698,16 @@ export async function callMessages(options = {}) {
   if (Number.isFinite(options.temperature)) body.temperature = options.temperature;
   if (Number.isFinite(options.topP)) body.top_p = options.topP;
   if (options.thinking && typeof options.thinking === "object" && (options.thinking.type === "enabled" || options.thinking.type === "disabled")) body.thinking = options.thinking;
+  const outputConfig = options.outputConfig;
+  if (
+    outputConfig !== null &&
+    typeof outputConfig === "object" &&
+    !Array.isArray(outputConfig) &&
+    typeof outputConfig.effort === "string" &&
+    outputConfig.effort.trim() !== ""
+  ) {
+    body.output_config = { effort: outputConfig.effort };
+  }
 
   const headers = {
     "content-type": "application/json",

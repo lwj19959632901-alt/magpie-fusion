@@ -234,3 +234,13 @@ test("worker telemetry: degraded (answered-but-empty) and normal text keep their
   assert.deepEqual(records2.map((entry) => entry.status), ["text"]);
   assert.equal(records2[0].degraded, false);
 });
+
+test("worker passthrough: thinking and outputConfig reach the callLlm request", async () => {
+  const thinking = { type: "enabled" };
+  const outputConfig = { effort: "high" };
+  const { loop, calls } = makeLoop([textResponse("ok")], { thinking, outputConfig });
+  await loop.step();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].thinking, thinking);
+  assert.equal(calls[0].outputConfig, outputConfig);
+});

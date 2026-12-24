@@ -370,6 +370,82 @@ export function normalizeRequest(body, options = {}) {
   return out;
 }
 
+const OPEN_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
+const CLOSED_EFFORTS = new Set(["none", "off", "disabled"]);
+
+/** trim + lower-case of a string effort; "" for anything else, including blank. */
+function effortToken(value) {
+  if (typeof value !== "string") return "";
+  return value.trim().toLowerCase();
+}
+
+/**
+ * First non-empty effort string, in source order. An unrecognized token still
+ * counts as the hit: it does not fall through to a later source, and the
+ * caller treats it as "no effort" so a bad header cannot be replaced by the
+ * client's reasoning_effort.
+ */
+function givenEffort(headers, raw) {
+  const body = isPlainObject(raw) ? raw : {};
+  const sources = [
+    headerValue(headers, "x-magpie-effort"),
+    body.reasoning_effort,
+    isPlainObject(body.reasoning) ? body.reasoning.effort : undefined,
+  ];
+  for (const source of sources) {
+    const token = effortToken(source);
+    if (token) return token;
+  }
+  return "";
+}
+
+/**
+ * Stamp the host's reasoning effort onto a dialect-normalized Messages body.
+ *
+ * The body a plugin receives is not what the vendor sees (magpie 0.1.7482
+ * pluginFetch). The host passes the selected variant in X-Magpie-Effort, and
+ * GLM/DeepSeek/GPT only honor output_config.effort — without thinking enabled
+ * or adaptive, that effort never turns thinking on. So an open level sets
+ * both. Returns a new object when a known level applies, and the same object
+ * otherwise. The input is never mutated.
+ *
+ * Sources, first non-empty string wins (trim + lower-case):
+ *   1. header x-magpie-effort
+ *   2. raw body reasoning_effort
+ *   3. raw body reasoning.effort
+ * No source, or an unrecognized token: return the body unchanged.
+ *
+ * `raw` is the pre-normalization body. Omit it to read effort fields from
+ * `body` itself (the anthropic path, where they are the same object).
+ */
+export function applyMagpieEffort(body, { headers, raw } = {}) {
+  if (!isPlainObject(body)) return body;
+  const token = givenEffort(headers, raw === undefined ? body : raw);
+  if (CLOSED_EFFORTS.has(token)) {
+    const next = { ...body, thinking: { type: "disabled" } };
+    if (isPlainObject(body.output_config)) {
+      const rest = {};
+      for (const [key, value] of Object.entries(body.output_config)) {
+        if (key === "effort") continue;
+        rest[key] = value;
+      }
+      if (Object.keys(rest).length > 0) next.output_config = rest;
+      else delete next.output_config;
+    }
+    return next;
+  }
+  if (!OPEN_EFFORTS.has(token)) return body;
+  const next = { ...body };
+  const thinkingType = isPlainObject(body.thinking) ? body.thinking.type : undefined;
+  // enabled/adaptive already open thinking; disabled (or anything else)
+  // conflicts with an open level and would leave the vendor on budget-only.
+  if (thinkingType === "enabled" || thinkingType === "adaptive") next.thinking = body.thinking;
+  else next.thinking = { type: "enabled" };
+  const base = isPlainObject(body.output_config) ? body.output_config : {};
+  next.output_config = { ...base, effort: token };
+  return next;
+}
+
 // ---- outbound: internal anthropic shape -> OpenAI ----------------------------
 
 function openAiFinishReason(stopReason) {

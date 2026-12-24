@@ -12,13 +12,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import SwarmPlugin from "../index.mjs";
+import SwarmPlugin, { AUTO_MODEL } from "../index.mjs";
 import {
   MODELS_FAILURE_TTL_MS,
   MODELS_GLOBAL,
   MODELS_RETRY_BACKOFF_MS,
   MODELS_RETRY_INTERVAL_MS,
   MODELS_TTL_MS,
+  MODELS_URL,
   catalogFromModelsPayload,
   createModelsCatalogRefresher,
   defaultModelsFile,
@@ -252,6 +253,33 @@ test("catalogFromModelsPayload captures modalities.input as a string array ([] w
       ["p/text", ["text"]],
       ["p/vision", ["text", "image"]],
     ],
+  );
+});
+
+test("catalogFromModelsPayload carries reasoningLevels: reasoning_levels (trimmed, ordered, deduped), else supported_reasoning_levels[].effort; none -> omitted", () => {
+  const catalog = catalogFromModelsPayload(
+    payload([
+      { id: "p/direct", reasoning_levels: [" low ", "high", "low", "", 7, null, "max"] },
+      {
+        id: "p/supported",
+        supported_reasoning_levels: [{ effort: "low" }, { effort: " high " }, null, { effort: 3 }, { effort: "high" }, { effort: "max" }],
+      },
+      { id: "p/both", reasoning_levels: ["medium"], supported_reasoning_levels: [{ effort: "low" }] },
+      { id: "p/none", context_length: 8_000 },
+      { id: "p/malformed", reasoning_levels: "high", supported_reasoning_levels: { effort: "high" } },
+    ]),
+  );
+  const byId = Object.fromEntries(catalog.map((entry) => [entry.id, entry]));
+  assert.deepEqual(byId["p/direct"].reasoningLevels, ["low", "high", "max"]);
+  assert.deepEqual(byId["p/supported"].reasoningLevels, ["low", "high", "max"]);
+  assert.deepEqual(byId["p/both"].reasoningLevels, ["medium"], "reasoning_levels wins over supported_reasoning_levels");
+  for (const id of ["p/none", "p/malformed"]) {
+    assert.equal("reasoningLevels" in byId[id], false, `${id} must omit reasoningLevels`);
+  }
+  // No levels: the rendered snapshot keeps the pre-reasoningLevels bytes.
+  assert.equal(
+    renderModelsJs(catalogFromModelsPayload(payload([{ id: "p/none", context_length: 8_000 }]))),
+    renderModelsJs([{ id: "p/none", provider: "p", model: "none", name: "none", context: 8_000, output: 0, input: [] }]),
   );
 });
 
@@ -886,6 +914,170 @@ process.stdout.write("main-done\\n");
   assert.match(stdout, /main-done/);
 });
 
+// ---- /v1/models paging (magpie 0.1.7482: limit=1000, after_id, 20 pages) ----
+
+/**
+ * A fetchImpl answering request n (1-based) with pages[n - 1], or pages(n)
+ * when pages is a function. Records each request's URL and signal.
+ */
+function pagedFetch(pages) {
+  const urls = [];
+  const signals = [];
+  const fn = async (url, init = {}) => {
+    urls.push(new URL(url));
+    signals.push(init.signal);
+    const page = typeof pages === "function" ? pages(urls.length) : pages[urls.length - 1];
+    if (page === undefined) throw new Error(`unexpected request ${urls.length}`);
+    return { ok: true, status: 200, text: async () => JSON.stringify(page) };
+  };
+  fn.urls = urls;
+  fn.signals = signals;
+  return fn;
+}
+
+test("refresher: has_more pages are followed by after_id and merged into one catalog", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  const lines = [];
+  const first = [
+    { id: "p/alpha", display_name: "Alpha", context_length: 100_000 },
+    { id: "p/beta", context_length: 200_000 },
+  ];
+  const second = [{ id: "q/gamma" }, { id: "q/delta", max_output_tokens: 8_000 }];
+  const third = [{ id: "r/epsilon" }];
+  const fetchImpl = pagedFetch([
+    { object: "list", data: first, has_more: true, last_id: "p/beta" },
+    // No last_id: the cursor is the last data entry's id.
+    { object: "list", data: second, has_more: true },
+    { object: "list", data: third, has_more: false, last_id: "r/epsilon" },
+  ]);
+  const refresher = createModelsCatalogRefresher({
+    file,
+    url: `${MODELS_URL}?scope=all`,
+    log: (line) => lines.push(line),
+    ...fakeScheduler(),
+    fetchImpl,
+  });
+  t.after(() => refresher.close());
+
+  assert.deepEqual(await refresher.refresh({ force: true }), { changed: true, count: 5 });
+  assert.deepEqual(
+    fetchImpl.urls.map((url) => url.searchParams.get("after_id")),
+    [null, "p/beta", "q/delta"],
+    "page 2 starts after last_id, page 3 after page 2's last data id",
+  );
+  assert.ok(fetchImpl.urls.every((url) => url.searchParams.get("limit") === "1000"), "every page asks for limit=1000");
+  assert.ok(fetchImpl.urls.every((url) => url.searchParams.get("scope") === "all"), "the URL's other query parameters are kept");
+  assert.ok(fetchImpl.signals[0] instanceof AbortSignal);
+  assert.equal(new Set(fetchImpl.signals).size, 1, "all pages share one abort/timeout signal");
+  assert.equal(
+    fs.readFileSync(file, "utf8"),
+    renderModelsJs(catalogFromModelsPayload({ data: [...first, ...second, ...third] })),
+    "the pages merge into one {data} and are parsed once",
+  );
+  assert.ok(lines.some((line) => /分页拉取（3 页）/.test(line)), "a multi-page refresh logs its page count");
+});
+
+test("refresher: a bare array or an object without has_more:true is still one request", async (t) => {
+  const dir = tempDir(t);
+  const cases = [
+    ["object without has_more", sample],
+    ["has_more false", { ...sample, has_more: false, last_id: "workbuddy/kimi-k3.1-pro" }],
+    ["has_more not boolean true", { ...sample, has_more: "true", last_id: "workbuddy/kimi-k3.1-pro" }],
+    ["bare array", sample.data],
+  ];
+  for (const [label, body] of cases) {
+    const file = path.join(dir, `${label.replace(/\W+/g, "-")}.js`);
+    const lines = [];
+    const fetchImpl = pagedFetch([body]);
+    const refresher = createModelsCatalogRefresher({ file, log: (line) => lines.push(line), ...fakeScheduler(), fetchImpl });
+    const result = await refresher.refresh({ force: true });
+    refresher.close();
+    assert.deepEqual(result, { changed: true, count: 4 }, label);
+    assert.equal(fetchImpl.urls.length, 1, `${label}: exactly one request`);
+    assert.equal(fetchImpl.urls[0].searchParams.get("after_id"), null, `${label}: no cursor`);
+    assert.equal(fetchImpl.urls[0].searchParams.get("limit"), "1000", `${label}: limit=1000`);
+    assert.equal(fs.readFileSync(file, "utf8"), renderModelsJs(catalogFromModelsPayload(body)), `${label}: the catalog is unchanged`);
+    assert.equal(lines.some((line) => /分页拉取/.test(line)), false, `${label}: one page logs no page count`);
+  }
+});
+
+test("refresher: still has_more on page 20 fails the refresh: null, and no file is created or changed", async (t) => {
+  const dir = tempDir(t);
+  const pageAt = (n) => ({ object: "list", data: [{ id: `p/model-${n}` }], has_more: true, last_id: `p/model-${n}` });
+  for (const existing of [null, "window.MAGPIE_SWARM_MODELS = [];\n"]) {
+    const file = path.join(dir, existing === null ? "fresh.js" : "existing.js");
+    if (existing !== null) fs.writeFileSync(file, existing, "utf8");
+    const lines = [];
+    const fetchImpl = pagedFetch(pageAt);
+    const refresher = createModelsCatalogRefresher({ file, log: (line) => lines.push(line), ...fakeScheduler(), fetchImpl });
+    assert.equal(await refresher.refresh({ force: true }), null, "a truncated catalog resolves null, never rejects");
+    refresher.close();
+    assert.equal(fetchImpl.urls.length, 20, "20 pages are asked, never a 21st");
+    assert.equal(fetchImpl.urls[19].searchParams.get("after_id"), "p/model-19");
+    if (existing === null) assert.equal(fs.existsSync(file), false, "no partial catalog is written");
+    else assert.equal(fs.readFileSync(file, "utf8"), existing, "the previous file stays byte-identical");
+    assert.ok(
+      lines.some((line) => /模型清单刷新失败/.test(line) && /页数上限（20 页）/.test(line)),
+      "the failure names the page cap",
+    );
+  }
+});
+
+test("refresher: a has_more page with empty data or no usable id fails without writing page 1", async (t) => {
+  const dir = tempDir(t);
+  const firstPage = { object: "list", data: [{ id: "p/first" }], has_more: true, last_id: "p/first" };
+  const cases = [
+    ["empty data", { object: "list", data: [], has_more: true, last_id: "p/next" }],
+    ["no usable id", { object: "list", data: [{ id: 42 }, { display_name: "id-less" }], has_more: true }],
+  ];
+  for (const [label, secondPage] of cases) {
+    const file = path.join(dir, `${label.replace(/\W+/g, "-")}.js`);
+    const lines = [];
+    const fetchImpl = pagedFetch([firstPage, secondPage]);
+    const refresher = createModelsCatalogRefresher({ file, log: (line) => lines.push(line), ...fakeScheduler(), fetchImpl });
+    assert.equal(await refresher.refresh({ force: true }), null, `${label}: resolves null`);
+    refresher.close();
+    assert.equal(fetchImpl.urls.length, 2, `${label}: paging stops at the broken page`);
+    assert.equal(fs.existsSync(file), false, `${label}: page 1 is not written as a partial catalog`);
+    assert.ok(lines.some((line) => /模型清单刷新失败/.test(line)), `${label}: the failure is logged`);
+  }
+});
+
+test("refresher: close() before page 2 sends no further request and writes nothing", async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, "models.js");
+  let releaseText;
+  const textGate = new Promise((resolve) => {
+    releaseText = resolve;
+  });
+  const urls = [];
+  const signals = [];
+  const lines = [];
+  const refresher = createModelsCatalogRefresher({
+    file,
+    log: (line) => lines.push(line),
+    ...fakeScheduler(),
+    fetchImpl: async (url, init) => {
+      urls.push(url);
+      signals.push(init.signal);
+      return { ok: true, status: 200, text: () => textGate };
+    },
+  });
+  const pending = refresher.refresh({ force: true });
+  // Let page 1's fetch resolve so the run waits on its body.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(urls.length, 1);
+  refresher.close();
+  assert.equal(signals[0].aborted, true, "close() aborts the shared paging signal");
+  releaseText(JSON.stringify({ object: "list", data: [{ id: "p/first" }], has_more: true, last_id: "p/first" }));
+  assert.equal(await pending, null, "the closed run settles null");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(urls.length, 1, "page 2 is never requested after close()");
+  assert.equal(fs.existsSync(file), false, "nothing is written after close()");
+  assert.equal(lines.some((line) => /模型清单已更新|分页拉取|模型清单刷新失败/.test(line)), false);
+});
+
 test("plugin wiring: config() touches the catalog, provider.models() does NOT fetch (P1-3)", async (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "models.js");
@@ -1073,5 +1265,51 @@ describe("config() model declarations", () => {
     assert.deepEqual(model.limit, { context: 200_000, output: 8_192 }, "no snapshot -> the historical defaults");
     assert.equal("maxContext" in model, false, "no snapshot -> the declaration carries no maxContext key");
     assert.deepEqual(model.modalities.input, ["text"], "no snapshot -> text-only input");
+  });
+
+  it("derives variants from the Lead catalog entry's reasoning levels", async (t) => {
+    const dir = tempDir(t);
+    const file = path.join(dir, "models.js");
+    // The snapshot the refresher writes from /v1/models rows.
+    writeModelsFile(
+      file,
+      renderModelsJs(
+        catalogFromModelsPayload(
+          payload([
+            { id: "dumate/kimi-k31", context_length: 1_000_000, reasoning: true, reasoning_levels: ["low", " high ", "low", "max"] },
+            { id: "workbuddy/hy4flash", reasoning: true, reasoning_levels: ["minimal"] },
+          ]),
+        ),
+      ),
+    );
+    const model = await declaredModel(t, file);
+    assert.equal(model.reasoning, true);
+    assert.deepEqual(model.variants, { low: {}, high: {}, max: {} }, "the Lead's levels become the variants");
+    assert.deepEqual(Object.keys(model.variants), ["low", "high", "max"], "in the catalog's order");
+    assert.deepEqual(AUTO_MODEL.variants, { max: {} }, "AUTO_MODEL itself is not rewritten");
+  });
+
+  it("keeps the single max variant when the Lead's catalog entry has no reasoning levels", async (t) => {
+    const dir = tempDir(t);
+    const file = path.join(dir, "models.js");
+    writeModelsFile(
+      file,
+      renderModelsJs([
+        { id: "dumate/kimi-k31", provider: "dumate", model: "kimi-k31", name: "kimi-k31", context: 1_000_000, output: 64_000, input: ["text"] },
+        {
+          id: "workbuddy/hy4flash",
+          provider: "workbuddy",
+          model: "hy4flash",
+          name: "hy4flash",
+          context: 100_000,
+          output: 8_000,
+          input: ["text"],
+          reasoningLevels: ["low", "high"],
+        },
+      ]),
+    );
+    const model = await declaredModel(t, file);
+    assert.deepEqual(model.limit, { context: 1_000_000, output: 64_000 }, "the Lead entry is a catalog hit");
+    assert.deepEqual(model.variants, { max: {} }, "no Lead levels -> {max:{}}; the Worker's levels are not used");
   });
 });
