@@ -1859,6 +1859,54 @@ test("implement worker shell calls emit only an out_of_scope_shell_warning recei
   h.store.close();
 });
 
+test("implement worker shell warning receipt extracts the cmd key (same three-key rule as the verifier)", async () => {
+  const state = { lead: 0, worker: 0 };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(tu("swarm_spawn", { name: "sh", goal: "跑命令", brief: "只改 src", allowedPaths: ["src"] }, "sp"));
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) return reply(tu("swarm_finish", { summary: "记录完成" }, "fin"));
+        if (state.lead === 4) return reply("完成。");
+        throw new Error("lead too many");
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        if (state.worker === 1) return reply(tu("Bash", { cmd: "git status --short" }, "w-bash"));
+        if (state.worker === 2) return reply(tu("swarm_submit_result", { status: "completed", summary: "执行完 shell" }, "w-sub"));
+        throw new Error("worker too many");
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  const messages = [{ role: "user", content: "执行检查。" }];
+  const t1 = await sendTurn(h, { messages });
+  assert.equal(t1.sink.status, 200);
+  const blocks = toolUseBlocks(t1);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].name, "Bash");
+  assert.deepEqual(blocks[0].input, { cmd: "git status --short" });
+  const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(blocks[0].id, "clean")]) });
+  assert.equal(t2.sink.status, 200);
+
+  const info = h.coordinator.stateInfo("sess-swarm");
+  const warnings = h.store
+    .listReceipts(info.taskId, 100)
+    .filter((receipt) => receipt.kind === "out_of_scope_shell_warning");
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(warnings[0].payload, {
+    name: "sh",
+    tool: "Bash",
+    command: "git status --short",
+    allowedPaths: ["src"],
+  });
+  h.coordinator.close();
+  h.store.close();
+});
+
 test("worker sees unread @name and @all board mentions once before its next step; brief/other recipients are skipped", async () => {
   const state = { lead: 0, worker: 0, notesSeen: [], secondLastTexts: null };
   const h = makeHarness({

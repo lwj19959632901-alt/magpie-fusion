@@ -118,9 +118,13 @@ Swarm 直接安装（仓库带 `magpie-plugin` topic）。本地开发时仍可
   恢复、另起新任务（另起前向 Coordinator 注入确定提示「上次暂停的任务已不可
   恢复（配置变更、网关重启或会话已回收），已另起新任务。」）。
 - 调用方可读的响应信号头有三个：`x-swarm-turn: paused`（步数上限暂停的回合）、
-  `x-swarm-verification`（finish 回合，取最近验证结论）、`retry-after`（lead
+  `x-swarm-verification`（finish 回合，取最近验证结论，枚举 `verified` /
+  `unverified` / `failed`）、`retry-after`（lead
   全路由失败且最后一个错误自身无 retry 头时，按各失败路由最小正 `retryAfterMs`
-  聚合成秒、向上取整）。
+  聚合成秒、向上取整）。回合内有未 completed 终态 worker 时，Anthropic 面正文
+  另带 `{name, reason}` 数组——流式 `message_delta` 加 `worker_failures`、非流式
+  JSON 加 `workerFailures`，无失败不出现；OpenAI / Responses 方言按有意设计不
+  携带（0.40.0 起钉为契约）。
 - 模型显示名按工作流前缀生成：`Swarm · lead+worker`（两角色同模型时折叠为
   `Swarm · lead`；0.22.0 起删除自定义 `name` 字段，显示名永远是计算值）；
   只有已配置且已启用的模式才注册模型。
@@ -291,7 +295,8 @@ Magpie 里 `swarm/<id>` 模型条目的 `limit`：客户端按声明的上下文
   合计，不是上下文占用。cache 用量口径：上游报告的 `cache_read_input_tokens` /
   `cache_creation_input_tokens` 一并计入合计；Anthropic 方言仅在值有限时原样透传
   这两个字段，OpenAI 方言把 `cache_read_input_tokens` 映射为
-  `prompt_tokens_details.cached_tokens`（cache creation 无 OpenAI 对应字段，不透传）。
+  `prompt_tokens_details.cached_tokens`（cache creation 无 OpenAI 对应字段，不透传；
+  `cached_tokens` 独立携带、不并入 `prompt_tokens` / `total_tokens`，调用方不要重复累加）。
 
 ### 输入模态与图片
 
@@ -590,7 +595,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.41.0）
+## 测试（0.42.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -598,6 +603,23 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.42.0 全栈优化（三份 README 补全调用者参考登记、swarm_read_state 工具面契约
+收尾、面板规格对拍补 default 与 enum 值域且 commit 按 kind 分派、shell 告警回执命令提取
+对齐 verifier 三键规则、paintValue 漏登记键可行动报错、两处不实注释登记修正）本轮
+新增/扩展测试：
+
+- 引擎层 `test/gateway-swarm.test.mjs`（+1 条）：implement worker 的 cmd 键 shell 调用按
+  verifier 同一三键规则（command / cmd / input）提取命令进 `out_of_scope_shell_warning`
+  回执，payload 四键（name / tool / command / allowedPaths）精确对拍。
+- 引擎层 `test/gateway-verification-primitives.test.mjs`（既有用例 +2 断言）：prompt loader
+  契约断言 swarm-coordinator.md 与 swarm-worker.md 点名 `swarm_read_state`。
+- 插件层 `test/panel-parity.test.mjs`（+1 条，既有 1 条扩展）：paintValue 对漏登记选项键抛
+  可行动报错（非裸 TypeError，消息指回触点清单）；规格对拍扩展——int 行 `default` 对拍
+  引擎 fallback（`normalizeSwarmOptions({})`），enum 行 `values` 对拍
+  WORKFLOW_OPTION_SPECS 值域。
+
+root 387 → 388 / plugin 276 → 277 / 无面板视觉改动。
 
 2026-12-24 0.41.0 全栈优化（三份 README 补全调用者参考、可编辑 workflowOption 规格驱动
 round-trip 测试与两处键集枚举拷贝消除、verifier 批次失败补主机日志与错误码透传、

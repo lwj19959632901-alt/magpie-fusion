@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.41.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.42.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -149,7 +149,8 @@ tool face in place of its worktree/subprocess capabilities:
   sum; the Anthropic dialect passes both fields through only when finite, and the
   OpenAI dialect maps `cache_read_input_tokens` to
   `prompt_tokens_details.cached_tokens` (cache creation has no OpenAI analogue
-  and is not passed through).
+  and is not passed through; `cached_tokens` rides separately and is never
+  folded into `prompt_tokens` / `total_tokens`, so do not add it again).
 - Step-limit pause is resumable: when a Coordinator turn hits
   `maxCoordinatorSteps` it pauses and writes `task/paused`; the next user
   message on the same session writes `task/resumed` and continues the same task
@@ -163,10 +164,15 @@ tool face in place of its worktree/subprocess capabilities:
   started; a new session also starts a new task.
 - Three response signal headers are caller-readable: `x-swarm-turn: paused`
   (the step-limit-paused turn), `x-swarm-verification` (the finishing turn,
-  carrying the latest verification verdict) and `retry-after` (when every lead
+  carrying the latest verification verdict — one of `verified` / `unverified` /
+  `failed`) and `retry-after` (when every lead
   route has failed and the last error carried no retry header of its own, the
   smallest positive `retryAfterMs` across the failed routes, in seconds,
-  rounded up).
+  rounded up). A turn with terminal workers that did not complete also carries
+  a `{name, reason}` array in the Anthropic body — `worker_failures` on the
+  streaming `message_delta`, `workerFailures` on the non-streaming JSON,
+  absent when there are none; the OpenAI/Responses dialects drop it by design
+  (pinned as contract since 0.40.0).
 - Event sourcing and panel receipts: spawn writes `work-order/prepared` (and
   records it in `gateway_work_orders`), worker reports write `report/submitted`,
   verification writes `verification/completed` (with flattened checks rebuilt
@@ -428,6 +434,16 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.42.0 Full-stack optimization: caller reference completed in the three READMEs (worker_failures signal, x-swarm-verification enum, cached_tokens mutual-exclusion), swarm_read_state tool-face contract finalized (worker/coordinator prompts, description aligned with the payload), panel spec parity gains default and enum domains with commit dispatched by kind, shell-warning receipt command extraction aligned with the verifier's three-key rule, paintValue actionable error for unregistered keys, two inaccurate comment registrations fixed (2026-12-24)
+
+- **Caller reference completed**: the bodies of README.md, README.en.md and `gateway/plugin/README.md` gain three facts — the `worker_failures` signal (a `{name, reason}` array of terminal workers that did not complete: `worker_failures` on the streaming `message_delta`, `workerFailures` on the non-streaming JSON, absent when there are none; the OpenAI/Responses dialects drop it by design), the `x-swarm-verification` enum (`verified` / `unverified` / `failed`), and the OpenAI-side `cached_tokens` mutual-exclusion rule (carried separately, never folded into `prompt_tokens` / `total_tokens` — do not add it again).
+- **swarm_read_state tool-face contract finalized**: `gateway/prompts/swarm-worker.md` and `gateway/prompts/swarm-coordinator.md` each gain a `swarm_read_state` entry (re-read after context compaction or when unsure, before deciding), and the worker brief built in `gateway/swarm.mjs` says the same; `gateway/tool-face.mjs` rewords the tool description from "frozen verification checklist" to "task requirement list" to match the actual payload, with `gateway/prompts/swarm-verifier.md` aligned (the frozen checks stay authoritative in the brief text).
+- **Panel spec parity: default and enum domains**: the parity test in `gateway/plugin/test/panel-parity.test.mjs` now pins an int row's `default` against the engine fallback (`normalizeSwarmOptions({})`) and an enum row's `values` against the WORKFLOW_OPTION_SPECS domain; panel.js `commit` dispatches on the spec `kind` (a model key stores the id, verifierModel keeps its follow-the-worker reset, an enum key stores the string, an int key stays numeric) — before, any non-verifierModel key hit `Number(value)` and mangled enum strings to NaN.
+- **Shell-warning receipt extraction aligned**: `gateway/swarm.mjs`'s `out_of_scope_shell_warning` receipt now uses `extractShellCommand` (the same command/cmd/input three-key rule the verifier checks against), so a cmd/input-key shell call no longer leaves a null command in the evidence receipt.
+- **paintValue fallback**: panel.js `paintValue` gains an else branch — a registered option key with no paint branch throws the actionable "paintValue 未登记选项键 <key>：见 panel.js 触点清单新增选项行一节" instead of a bare TypeError; the touch-point list registers the pin.
+- **Inaccurate comment registrations fixed**: the touch-point list's test pins drop the misattributed "P4 wordlist in test/visual/run.mjs"; the `gateway/swarm.mjs` header comment now notes CONTRACT-0.15-WORKFLOWS.md §2 is an upstream task-book file not checked into this repository, the contract points being the list below it.
+- **Tests**: root 387 → 388 (+1: the cmd-key shell-warning receipt extraction; the prompt-contract case +2 assertions, no new cases); plugin 276 → 277 (+1: paintValue refusing an unregistered key; the spec-parity case extended with default/enum, no new cases); no panel visual change. See `gateway/plugin/README.md` 「测试（0.42.0）」.
 
 ### 0.41.0 Full-stack optimization: caller reference completed in the three READMEs (unrecoverable-pause triggers, cache-usage passthrough, three response signal headers), spec-driven round-trip test for editable workflowOptions with two key-set enumeration copies removed, verifier batch failures logged and error codes passed through, verifier prompt tool face names swarm_read_state (2026-12-24)
 

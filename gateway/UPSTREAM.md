@@ -5,6 +5,27 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.42.0) note.** Full-stack optimization, caller docs and
+> contract cleanups: the three READMEs complete their caller reference —
+> the `worker_failures` signal (`{name, reason}` on terminal workers that
+> did not complete, anthropic surface only), the `x-swarm-verification`
+> enum (`verified` / `unverified` / `failed`) and the OpenAI-side
+> `cached_tokens` mutual-exclusion rule (never folded into
+> `prompt_tokens` / `total_tokens`). The `swarm_read_state` tool face is
+> finalized — the worker and coordinator prompts name it and its
+> description now says "task requirement list" to match the payload. The
+> panel parity test also pins int defaults and enum value domains, and
+> the panel's commit dispatches on the spec kind (enum strings no longer
+> mangled to NaN). The out-of-scope shell warning receipt extracts the
+> command with the verifier's three-key rule (command/cmd/input), and
+> paintValue throws an actionable error for a registered key with no
+> paint branch. Two comment registrations were corrected: the P4
+> wordlist attribution in the panel touch-point list, and the
+> CONTRACT-0.15-WORKFLOWS.md reference marked as an upstream task-book
+> file not checked into this repository. No upstream code was copied, no
+> new dependency was added and no attribution changes; the reference
+> rows below remain records of the version at the time.
+>
 > **2026-12-24 (0.41.0) note.** Full-stack optimization, caller docs and
 > tests: the three READMEs' bodies now carry the caller reference that
 > previously lived only in the 0.36.0 changelog — the unrecoverable-pause

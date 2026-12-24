@@ -50,11 +50,12 @@
   });
   // ---- 触点清单：加一行选项 / 加一个状态词要碰的地方（登记在此，不靠记忆兜底）----
   // 新增选项行：MODES[].options、OPT、ROWS、ORDER、keyOf、dirtyCol（DIRTY_SLOTS）、
-  // editable、paintValue、listSpec、commit（新的 model 键要跟随工人重置，见 commit
-  // 的 follows）、pairFor、slotBad、undo、isModelCell、bad-id 的 fields 表。
+  // editable、paintValue（漏加分支会抛「paintValue 未登记选项键」并指回本清单）、
+  // listSpec、commit（新的 model 键要跟随工人重置，见 commit 的 follows）、pairFor、
+  // slotBad、undo、isModelCell、bad-id 的 fields 表。
   // 测试钉点：panel-write.test.mjs 的 payload 断言、panel-parity.test.mjs 的
   // ADMISSION_CASES 与 MODES.options ↔ WORKFLOW_OPTION_SPECS 规格对拍、pairs.test.mjs
-  // 的 WORKFLOW_OPTION_SPECS 钉点、test/visual/run.mjs 的 P4 词表。
+  // 的 WORKFLOW_OPTION_SPECS 钉点。
   // 用户文案中点名选项标签的措辞：noteFor/admissionNote 的 empty-lead 与
   // bad-options 两条、paintHead 的 bad-options title、空态 hint、mousedown 处的
   // statusLine（三处『工人/验证者』、两处『验证者』或『并发工人』），以及说明卡
@@ -1620,6 +1621,11 @@
     } else if (key === "maxWorkers") {
       view = { cap: cap, main: String(d.options.maxWorkers), pv: "每个工人一路独立 token 开销" };
       label += d.options.maxWorkers + "，每个工人一路独立 token 开销";
+    } else {
+      // A registered option key without a paint branch: fail loud with a
+      // pointer to the touch-point list instead of a bare TypeError on
+      // view.cap below.
+      throw new Error("paintValue 未登记选项键 " + key + "：见 panel.js 触点清单新增选项行一节");
     }
     if (bad) cls.push("bad");
     if (dirty) label += "（已改，未应用）";
@@ -2034,7 +2040,15 @@
       var key = keyOf(mode, k);
       if (!key) return;
       if (d.storedBad && d.storedBad.options) d.storedBad.options = false;
-      if (key === "verifierModel") d.options.verifierModel = value === effWorker(d) ? "" : value;
+      // Dispatch on the registered spec kind (specOf): a model key stores the
+      // id (verifierModel keeps its 〃-follow reset), an enum key stores the
+      // string (value is already String().trim()ed above), an int key stays
+      // numeric. Before this, any non-verifierModel key hit Number(value),
+      // which mangled enum strings to NaN.
+      var o = specOf(mode, key);
+      var kind = o && o.kind ? o.kind : "";
+      if (kind === "model") d.options[key] = key === "verifierModel" && value === effWorker(d) ? "" : value;
+      else if (kind === "enum") d.options[key] = value;
       else d.options[key] = Number(value);
     }
     if (phase[mode] === "applied") phase[mode] = "";

@@ -6,6 +6,7 @@
 - swarm_post / swarm_read：读写共享看板。所有沟通公开进行：用 @name 定向提及、@all 广播，不私聊。worker 报告与验收结论会自动进入看板，你可以发补充说明或提问。
 - swarm_verify：需要手动对指定 worker 批次启动或重跑独立验收时使用（默认自动模式会在工人完成后自动验证）。
 - swarm_finish：结束交付。必须满足门禁：没有活跃或可运行的 worker、没有运行中的验收器；验证结论为 verified 或 unverified 时可直接结束（unverified 会如实记录为未验证）；只要存在 failed 验证，就必须给出实质性 override 理由（≥12 字符且非占位符，例如说明为什么接受失败结果，记录仍如实保持 failed）。任务级冻结要求清单非空时，必须为清单里的每个 index 各给出一个 {index, met, evidence} 结论：met=true 时 evidence 至少 12 字符并点名文件/行、命令输出或测试证据；met=false 时也要写非空说明；缺失或越界会被拒绝并返回冻结清单。证据不足时标 met=false 并说明；不得把未验证或失败的工作说成通过。
+- swarm_read_state：只读读取当前任务状态（任务要求清单、worker 状态/验证/返工轮数、验收器批次、看板进度、用量）。压缩上下文后或对状态不确定时先重读再裁决，不要凭记忆作答。
 
 验收裁决与数据安全：
 - 验收器对每个 worker 的 verdict 只有三种：pass（可接受）、fix（有具体问题，通过 reworkFeedback 交回对应 worker 修复）、needs_human（需要人工决定或环境阻塞，如实上报，不要假装通过）。

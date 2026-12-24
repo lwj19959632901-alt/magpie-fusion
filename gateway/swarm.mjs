@@ -11,7 +11,9 @@
 // tool_result comes back on the next request. The plugin only orchestrates:
 // prompts, state machine, validation, board, receipts and usage attribution.
 //
-// Key contracts enforced here (CONTRACT-0.15-WORKFLOWS.md §2):
+// Key contracts enforced here (CONTRACT-0.15-WORKFLOWS.md §2 — an upstream
+// task-book file, not checked into this repository; the contract points are
+// the list below):
 //   * spawn validation is atomic: names, reserved names, goal/brief, verbatim
 //     user requirement quotes, checks normalization, non-empty disjoint
 //     implement allowedPaths, DAG existence/acyclicity, workerModel routes.
@@ -1325,7 +1327,7 @@ export function createSwarmCoordinator(options = {}) {
       lines.push(`\nRework feedback (修复以下问题后重新提交报告):\n${clipText(feedback, MAX_REWORK_FEEDBACK_CHARS)}`);
     }
     lines.push(
-      `\n完成、受阻或需要决定时，用 ${SUBMIT_TOOL} 提交报告（status: completed / blocked / needs-decision），并用 swarm_post / swarm_read 在看板沟通。`,
+      `\n完成、受阻或需要决定时，用 ${SUBMIT_TOOL} 提交报告（status: completed / blocked / needs-decision），并用 swarm_post / swarm_read 在看板沟通。压缩上下文后或对任务状态不确定时，用 ${READ_STATE_TOOL} 重读当前任务状态。`,
     );
     return lines.join("\n");
   }
@@ -2150,7 +2152,12 @@ export function createSwarmCoordinator(options = {}) {
       if (worker.mode === "implement") {
         for (const call of calls) {
           if (!isShellTool(call.name)) continue;
-          const command = typeof call.input?.command === "string" ? call.input.command.slice(0, 300) : null;
+          // Same three-key rule the verifier checks against (command/cmd/input
+          // via extractShellCommand): a cmd/input-key shell call no longer
+          // leaves a null command in the evidence receipt. The {_raw}
+          // normalization yields JSON text for keyless inputs; plain
+          // truncation keeps it bounded.
+          const command = extractShellCommand(call.input).slice(0, 300);
           recordReceiptBestEffort(session, "out_of_scope_shell_warning", {
             name: worker.name,
             tool: call.name,

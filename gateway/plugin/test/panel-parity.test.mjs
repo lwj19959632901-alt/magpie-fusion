@@ -20,6 +20,7 @@ import {
   strictSwarmFilter,
   validatePair,
 } from "../pairs.mjs";
+import { normalizeSwarmOptions } from "../../swarm.mjs";
 import { PANEL_JS, liftVarLiteral } from "./fake-dom.mjs";
 
 /** Lift one top-level `function name(...) { ... }` out of the panel source by
@@ -319,7 +320,7 @@ test("parity: the panel's keptRows / servedIds === sanitizePairs + strictSwarmFi
 
 // ---- option specs: the panel's MODES rows vs WORKFLOW_OPTION_SPECS ---------
 
-test("parity: the OPT.swarm editable keys' MODES option rows mirror WORKFLOW_OPTION_SPECS.swarm (kind/min/max)", () => {
+test("parity: the OPT.swarm editable keys' MODES option rows mirror WORKFLOW_OPTION_SPECS.swarm (kind/min/max, int default, enum values)", () => {
   const modes = liftVarLiteral("MODES");
   const opt = liftVarLiteral("OPT");
   const swarmMode = (Array.isArray(modes) ? modes : []).find((mode) => mode && mode.id === "swarm");
@@ -327,6 +328,7 @@ test("parity: the OPT.swarm editable keys' MODES option rows mirror WORKFLOW_OPT
   const editableKeys = Object.values(opt?.swarm ?? {}).sort();
   assert.deepEqual(editableKeys, ["maxWorkers", "verifierModel"], "OPT.swarm points at the editable keys");
   const rowsByKey = new Map((swarmMode.options ?? []).map((row) => [row.key, row]));
+  const engineDefaults = normalizeSwarmOptions({});
   for (const key of editableKeys) {
     const row = rowsByKey.get(key);
     assert.ok(row, `panel MODES.swarm has an option row for ${key}`);
@@ -335,5 +337,38 @@ test("parity: the OPT.swarm editable keys' MODES option rows mirror WORKFLOW_OPT
     assert.equal(row.kind, spec.kind, `${key}: kind`);
     assert.equal(row.min, spec.min, `${key}: min`);
     assert.equal(row.max, spec.max, `${key}: max`);
+    // kind-limited on purpose: model rows carry no default (the panel writes
+    // "" while the engine falls back to ""), and only int rows pin a numeric
+    // default against the engine fallback.
+    if (row.kind === "int") assert.equal(row.default, engineDefaults[key], `${key}: default 与引擎 fallback`);
+    // Panel enum rows carry values as {value, label} entries (listSpec
+    // consumes e.value/e.label); the engine spec lists plain strings.
+    if (row.kind === "enum") {
+      assert.deepEqual((row.values ?? []).map((entry) => entry.value), [...spec.values], `${key}: enum 值域`);
+    }
   }
+});
+
+test("parity: paintValue refuses an unregistered option key with an actionable error, not a bare TypeError", () => {
+  // Lift the real paintValue with minimal stubs; the throw fires before any
+  // DOM touch, so editable/dirtyCell/capOf never need real behavior.
+  const lifted = `(function () {
+"use strict";
+var draft = { swarm: { options: {} } };
+var MODE = { swarm: { name: "Swarm", roles: { lead: "协调者", worker: "工人" }, options: [] } };
+function editable() { return false; }
+function dirtyCell() { return false; }
+function capOf() { return "cap"; }
+${liftFunction("paintValue")}
+return paintValue;
+})()`;
+  const paintValue = vm.runInNewContext(lifted, {}, { filename: "panel.js (lifted paintValue)" });
+  assert.throws(
+    () => paintValue({}, "swarm", "a", "futureKey", []),
+    (err) => {
+      assert.equal(err instanceof TypeError, false, "must not be the old bare TypeError");
+      assert.match(err.message, /paintValue 未登记选项键 futureKey：见 panel\.js 触点清单新增选项行一节/);
+      return true;
+    },
+  );
 });

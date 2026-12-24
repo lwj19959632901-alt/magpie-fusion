@@ -545,8 +545,10 @@ test("prompt loader: prompt files carry the key role contracts", () => {
   assert.match(prompts.swarmCoordinator, /swarm_spawn/);
   assert.match(prompts.swarmCoordinator, /swarm_wait/);
   assert.match(prompts.swarmCoordinator, /swarm_finish/);
+  assert.match(prompts.swarmCoordinator, /swarm_read_state/);
   assert.match(prompts.swarmWorker, /swarm_submit_result/);
   assert.match(prompts.swarmWorker, /swarm_post/);
+  assert.match(prompts.swarmWorker, /swarm_read_state/);
   assert.match(prompts.swarmVerifier, /swarm_submit_verification/);
   assert.match(prompts.swarmVerifier, /swarm_read_state/);
   assert.match(prompts.swarmVerifier, /needs_human/);
