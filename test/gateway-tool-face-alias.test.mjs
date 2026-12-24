@@ -322,3 +322,60 @@ test("MCP file-write aliases are write tools: excluded from the Lead face, kept 
   ];
   assert.deepEqual(verifierToolsFor(VERIFIER_CLIENT).map((tool) => tool.name), ["mcp__x__bash"]);
 });
+
+test("write aliases: move/rename/copy/replace_* and snake_case variants are writes; near-misses stay non-writes", () => {
+  for (const name of [
+    "move_file",
+    "rename_file",
+    "copy_file",
+    "copy",
+    "replace_string_in_file",
+    "multi_replace_string_in_file",
+    "replace_in_file",
+    "replace_file_content",
+    "replace_content",
+    "multi_edit",
+    "notebook_edit",
+    "create_directory",
+    "delete_directory",
+    "MoveFile",
+    "ReplaceStringInFile",
+    "MultiEdit",
+    "NotebookEdit",
+    "mcp__filesystem__move_file",
+    "mcp__x__replace_string_in_file",
+  ]) {
+    assert.equal(isWriteTool(name), true, `${name} should be a write tool`);
+  }
+  for (const name of [
+    "my_write_to_file",
+    "write_to_file_v2",
+    "my_move_file",
+    "move_file_v2",
+    "copycat",
+    "replaceable",
+    "rename_file_preview",
+    "mcp__x__my_write_to_file",
+    "mcp__x__write_to_file_v2",
+    "mcp__x__move_file_v2",
+  ]) {
+    assert.equal(isWriteTool(name), false, `${name} should not be a write tool`);
+  }
+  const CLIENT = [
+    { name: "Read", description: "read", input_schema: { type: "object", properties: {} } },
+    { name: "move_file", description: "move", input_schema: { type: "object", properties: {} } },
+    { name: "replace_string_in_file", description: "replace", input_schema: { type: "object", properties: {} } },
+    { name: "multi_edit", description: "multi", input_schema: { type: "object", properties: {} } },
+    { name: "notebook_edit", description: "notebook", input_schema: { type: "object", properties: {} } },
+    { name: "copy", description: "copy", input_schema: { type: "object", properties: {} } },
+  ];
+  assert.deepEqual(leadToolsFor(CLIENT).map((tool) => tool.name), ["Read"]);
+  assert.deepEqual(workerToolsFor(CLIENT, null).map((tool) => tool.name), [
+    "Read",
+    "move_file",
+    "replace_string_in_file",
+    "multi_edit",
+    "notebook_edit",
+    "copy",
+  ]);
+});

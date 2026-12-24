@@ -170,6 +170,7 @@ export function createSessionTurnQueue({ runTurn, abortResult }) {
     try {
       // A turn aborted while it was queued never touches session state.
       if (signal?.aborted) return abortResult();
+      args.onStarted?.();
       return await runTurn({ ...args, sessionKey });
     } finally {
       release();

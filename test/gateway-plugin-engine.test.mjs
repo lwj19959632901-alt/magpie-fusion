@@ -345,6 +345,103 @@ test("abort: signal aborts the in-flight LLM call and the pending session, not a
     engine.close();
   }
 });
+test("abort: a queued request aborted before it starts returns 499 without aborting the running turn", async () => {
+  let release = null;
+  const calls = [];
+  const slowLlm = (request) => {
+    calls.push(request);
+    return new Promise((resolve) => {
+      release = () => {
+        const content = [{ type: "text", text: "first turn done" }];
+        resolve({
+          message: { content },
+          content,
+          text: "first turn done",
+          toolUses: [],
+          usage: { input_tokens: 1, output_tokens: 1 },
+          stopReason: "end_turn",
+          durationMs: 1,
+        });
+      };
+    });
+  };
+  const engine = engineWith(slowLlm);
+  const abortCalls = [];
+  const originalAbort = engine.coordinator.abortSession;
+  engine.coordinator.abortSession = (...args) => {
+    abortCalls.push(args);
+    return originalAbort.apply(engine.coordinator, args);
+  };
+  const controller = new AbortController();
+  try {
+    const first = engine.respond({
+      body: { model: "auto", stream: false, max_tokens: 32, messages: [{ role: "user", content: "A" }] },
+      sessionKey: "queued-abort",
+    });
+    await waitFor(() => calls.length === 1, 1000);
+    const second = engine.respond({
+      body: { model: "auto", stream: false, max_tokens: 32, messages: [{ role: "user", content: "B" }] },
+      sessionKey: "queued-abort",
+      signal: controller.signal,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(calls.length, 1, "B waits behind A in the session queue");
+    controller.abort();
+    const secondResponse = await second;
+    assert.equal(secondResponse.status, 499);
+    const secondBody = await secondResponse.json();
+    assert.equal(secondBody.error.message, "请求已中止");
+    release();
+    const firstResponse = await first;
+    assert.equal(firstResponse.status, 200);
+    const firstBody = await firstResponse.json();
+    assert.deepEqual(firstBody.content, [{ type: "text", text: "first turn done" }]);
+    assert.equal(calls.length, 1, "the queued request never reached the LLM");
+    assert.equal(abortCalls.length, 0, "the queued abort never called coordinator.abortSession");
+    assert.equal(engine.coordinator.session("queued-abort")?.aborted, null);
+  } finally {
+    release?.();
+    engine.close();
+  }
+});
+test("pre-aborted request returns 499 and leaves a step-limit paused session resumable", async () => {
+  const toolLlm = async () => {
+    const content = [{ type: "tool_use", id: "r-1", name: "swarm_read", input: { sinceSeq: 0 } }];
+    return {
+      message: { content },
+      content,
+      text: "",
+      toolUses: content,
+      usage: { input_tokens: 1, output_tokens: 1 },
+      stopReason: "tool_use",
+      durationMs: 1,
+    };
+  };
+  const engine = engineWith(toolLlm, { workflowOptions: { maxCoordinatorSteps: 1 } });
+  try {
+    const first = await engine.respond({
+      body: { model: "auto", stream: false, max_tokens: 32, messages: [{ role: "user", content: "读看板" }] },
+      sessionKey: "paused-preabort",
+    });
+    assert.equal(first.status, 200);
+    const session = engine.coordinator.session("paused-preabort");
+    assert.equal(session?.pausedByStepLimit, true);
+    const controller = new AbortController();
+    controller.abort();
+    const response = await engine.respond({
+      body: { model: "auto", stream: false, max_tokens: 32, messages: [{ role: "user", content: "继续" }] },
+      sessionKey: "paused-preabort",
+      signal: controller.signal,
+    });
+    assert.equal(response.status, 499);
+    const body = await response.json();
+    assert.equal(body.error.message, "请求已中止");
+    assert.equal(session.pausedByStepLimit, true, "the pre-aborted request did not clear the resumable pause");
+    assert.equal(session.aborted, null);
+  } finally {
+    engine.close();
+  }
+});
 test("engine-created store disables local telemetry by default (opt-in telemetry:true writes usage)", async () => {
   const runTurn = async (extra = {}) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-engine-telemetry-"));

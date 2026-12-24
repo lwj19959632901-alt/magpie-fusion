@@ -533,6 +533,17 @@ export function createGatewayStore(options = {}) {
   // new rows and read back empty. Direct store callers keep the historical
   // telemetry:true default.
   const telemetry = options.telemetry !== false;
+  // Bounded parsed-state cache: every loadState/getTask read and every write
+  // touches it, so both hit and miss paths must keep it at or below the cap.
+  const stateCacheMax =
+    Number.isFinite(options.stateCacheMax) && options.stateCacheMax >= 1 ? Math.floor(options.stateCacheMax) : 256;
+  // Opportunistic retention sweep on the createTask path (no background
+  // timer). lastPruneAtMs starts at open time so a fixed injected clock does
+  // not trigger a prune on the very first createTask after pruneOnOpen.
+  const pruneIntervalMs =
+    Number.isFinite(options.pruneIntervalMs) && options.pruneIntervalMs >= 0 ? Math.floor(options.pruneIntervalMs) : 3_600_000;
+  const initialPruneMs = Date.parse(now());
+  let lastPruneAtMs = Number.isFinite(initialPruneMs) ? initialPruneMs : 0;
   const db = openDb(file);
   db.exec(SCHEMA_SQL);
   // Additive column migration (2026-12-20): `error` records the failure text of
@@ -592,12 +603,26 @@ export function createGatewayStore(options = {}) {
   const stateCache = new Map();
   const cacheKey = (taskId) => String(taskId);
 
+  function trimStateCache() {
+    while (stateCache.size > stateCacheMax) stateCache.delete(stateCache.keys().next().value);
+  }
+
+  function rememberStateEntry(key, entry) {
+    stateCache.delete(key);
+    stateCache.set(key, entry);
+    trimStateCache();
+  }
+
   function cachedState(taskId, seq, stateJson) {
     const key = cacheKey(taskId);
     const cached = stateCache.get(key);
-    if (cached && cached.seq === Number(seq) && cached.stateJson === stateJson) return cached.state;
+    if (cached && cached.seq === Number(seq) && cached.stateJson === stateJson) {
+      // Refresh LRU order while reusing the same cached entry/state object.
+      rememberStateEntry(key, cached);
+      return cached.state;
+    }
     const state = parseJson(stateJson);
-    stateCache.set(key, { seq: Number(seq), stateJson, state });
+    rememberStateEntry(key, { seq: Number(seq), stateJson, state });
     return state;
   }
 
@@ -607,7 +632,13 @@ export function createGatewayStore(options = {}) {
   // parse on the first read after a write.
   function rememberState(taskId, seq, stateJson) {
     const state = parseJson(stateJson);
-    stateCache.set(cacheKey(taskId), { seq: Number(seq), stateJson, state });
+    rememberStateEntry(cacheKey(taskId), { seq: Number(seq), stateJson, state });
+  }
+
+  /** Drop one task's cached state (session eviction / explicit cleanup). */
+  function forgetState(taskId) {
+    if (taskId === null || taskId === undefined) return;
+    stateCache.delete(cacheKey(taskId));
   }
 
   function loadState(taskId) {
@@ -704,6 +735,7 @@ export function createGatewayStore(options = {}) {
       if (sessionKey) bindSession(sessionKey, id);
     });
     rememberState(id, state.seq, stateJson);
+    maybePruneOldTasks();
     return state;
   }
 
@@ -1096,6 +1128,27 @@ export function createGatewayStore(options = {}) {
     return result;
   }
 
+  /**
+   * Opportunistic retention sweep: at most once per pruneIntervalMs, called
+   * after a task is created (never on a read path and never via a timer). The
+   * due timestamp is advanced before pruning so a persistent failure (locked
+   * database, read-only volume) cannot retry and log on every createTask.
+   */
+  function maybePruneOldTasks() {
+    const at = Date.parse(now());
+    if (!Number.isFinite(at)) return;
+    if (at - lastPruneAtMs < pruneIntervalMs) return;
+    lastPruneAtMs = at;
+    try {
+      const days = resolveRetentionDays({ days: options.retentionDays, env: options.env });
+      if (days === null) return;
+      pruneOldTasks({ olderThanDays: days });
+    } catch (err) {
+      const log = typeof options.log === "function" ? options.log : (line) => console.warn(line);
+      log(`[swarm-gateway] 保留清理失败（不影响本次请求）：${err?.message ?? err}`);
+    }
+  }
+
   function close() {
     stateCache.clear();
     try {
@@ -1142,6 +1195,8 @@ export function createGatewayStore(options = {}) {
     listReceipts,
     workOrders,
     pruneOldTasks,
+    stateCacheSize: () => stateCache.size,
+    forgetState,
     close,
   };
 }

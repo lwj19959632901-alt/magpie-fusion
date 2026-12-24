@@ -5,6 +5,28 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.35.0) note.** Backend optimization only: a queued or pre-aborted
+> request returns 499 without calling `abortSession` (only a started, unsettled
+> turn aborts its session; `onStarted` fires from the session turn queue);
+> `normalizePath` refuses drive-relative / bare-drive paths and `isPathAllowed`
+> skips `/` and `C:/` roots, while `swarm_spawn` rejects filesystem-root
+> `allowedPaths`; the streaming aggregator keeps a whole-package `message`
+> event's content when no content blocks opened, and non-object `tool_use`
+> inputs normalize to `{_raw}` in content, toolUses and message.content;
+> `swarm_spawn` rejects malformed `requirements` and verification covers every
+> completed worker with frozen checks (not only implement); client labels are
+> sanitized (control chars, line breaks, Unicode whitelist, 64-char cap) with an
+> untrusted-label disclaimer, multi-route lead not-found uses fixed 400 wording,
+> and non-prompt engine setup failures return fixed 400 wording with
+> `x-should-retry:false`; lead tool_use id collisions mint `toolu_swarml_` ids
+> and restore the upstream id; step-limit-paused sessions are evictable by TTL,
+> `stateCache` is LRU-bounded (default 256) with `forgetState`, and `createTask`
+> opportunistically prunes old tasks once per hour; worker step counts dedupe
+> transport retries; and the SSE sink encodes before counting bytes and drops
+> pre-activate chunks for non-error streams. No upstream code was copied, no new
+> dependency was added and no attribution changes; the reference rows below
+> remain records of the version at the time.
+>
 > **2026-12-24 (0.34.0) note.** Panel front-end optimization only: duplicate
 > derived-id locating counts only same-content twins ahead of the selected row
 > (no twin in the fresh snapshot refuses the write); `slotVerdict` /

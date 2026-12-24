@@ -33,6 +33,11 @@ test("normalizePath: slashes, dot segments, traversal, roots and drives", () => 
   assert.equal(normalizePath("C:\\Repo\\Src\\"), "C:/Repo/Src");
   assert.equal(normalizePath("c:/"), "C:/");
   assert.equal(normalizePath("C:\\Repo\\..\\Other"), "C:/Other");
+  assert.equal(normalizePath("C:foo"), null, "drive-relative paths are refused");
+  assert.equal(normalizePath("c:foo/bar"), null);
+  assert.equal(normalizePath("C:"), null, "a bare drive is not a path");
+  assert.equal(normalizePath("./C:foo"), "./C:foo", "a relative segment starting like a drive stays idempotent");
+  assert.equal(normalizePath("a/../C:foo"), "./C:foo");
   assert.equal(normalizePath(""), null);
   assert.equal(normalizePath("   "), null);
   assert.equal(normalizePath(null), null);
@@ -75,6 +80,8 @@ test("isPathAllowed: exact/prefix match, empty/invalid inputs are false", () => 
   assert.equal(isPathAllowed([""], "src/a"), false, "only invalid allowed entries => false");
   assert.equal(isPathAllowed(["."], "src/a"), true);
   assert.equal(isPathAllowed(["."], "/etc/passwd"), false);
+  assert.equal(isPathAllowed(["/"], "/etc/passwd"), false, "the filesystem root is never an allowed root");
+  assert.equal(isPathAllowed(["C:/"], "C:/Windows"), false, "a bare drive root is never an allowed root");
   assert.equal(isPathAllowed(["C:/repo/src"], "C:\\repo\\src\\a.mjs"), true);
   assert.equal(isPathAllowed(["c:/repo/src"], "C:/repo/src/a.mjs"), true);
   assert.equal(isPathAllowed(["C:/repo/src"], "C:/repo/other/a.mjs"), false);

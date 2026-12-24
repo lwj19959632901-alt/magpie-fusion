@@ -710,3 +710,108 @@ test("store: a fresh database creates gateway_worker_calls with error and return
     store.close();
   }
 });
+
+// ---- 7. bounded stateCache + periodic retention on createTask -------------
+
+test("store: stateCache stays bounded on read and write paths, refreshes LRU on hits and exposes forgetState", () => {
+  const store = memStore({ stateCacheMax: 2 });
+  try {
+    store.createTask({ taskId: "t-a" });
+    store.createTask({ taskId: "t-b" });
+    assert.equal(store.stateCacheSize(), 2);
+    const stateA = store.loadState("t-a");
+    assert.equal(store.loadState("t-a"), stateA, "a cache hit returns the same state object");
+    store.createTask({ taskId: "t-c" });
+    assert.equal(store.stateCacheSize(), 2, "a third task evicts the LRU entry");
+    assert.equal(store.loadState("t-a"), stateA, "the recently used task stayed cached");
+    const stateC = store.getTask("t-c").state;
+    assert.equal(store.getTask("t-c").state, stateC, "getTask reuses the cached parse");
+    assert.equal(store.stateCacheSize(), 2);
+    // A miss on the read path also trims the cache.
+    store.getTask("t-b");
+    assert.equal(store.stateCacheSize(), 2);
+    store.loadState("t-missing");
+    assert.equal(store.stateCacheSize(), 2);
+    store.forgetState("t-c");
+    assert.equal(store.stateCacheSize(), 1);
+    store.forgetState(null);
+    store.forgetState(undefined);
+    assert.equal(store.stateCacheSize(), 1, "null/undefined forgetState are no-ops");
+  } finally {
+    store.close();
+  }
+});
+
+test("store: the default stateCache cap bounds a long-lived store at 256 entries", () => {
+  const store = memStore();
+  try {
+    for (let i = 0; i < 300; i += 1) store.createTask({ taskId: `t-${i}` });
+    assert.equal(store.stateCacheSize(), 256);
+    for (let i = 0; i < 300; i += 1) store.loadState(`t-${i}`);
+    assert.equal(store.stateCacheSize(), 256);
+  } finally {
+    store.close();
+  }
+});
+
+test("store: createTask prunes old terminal tasks at most once per pruneIntervalMs using store retentionDays/env", () => {
+  let clock = BASE_MS;
+  const store = createGatewayStore({
+    file: ":memory:",
+    pruneOnOpen: false,
+    retentionDays: 30,
+    pruneIntervalMs: 60 * 60 * 1000,
+    now: () => iso(clock),
+  });
+  try {
+    const seedOld = (taskId) => {
+      store.createTask({ taskId, sessionKey: `s-${taskId}` });
+      store.append(taskId, "intent/chosen", { intent: "DIRECT" });
+      store.append(taskId, "task/completed", { snapshot: "s", verification: "unverified" });
+      store.db.prepare("UPDATE gateway_tasks SET updated_at = ? WHERE task_id = ?").run(OLD_AT, taskId);
+    };
+    seedOld("old-1");
+    seedOld("old-2");
+    // The store opened at BASE_MS: a createTask at the same instant is not due.
+    store.createTask({ taskId: "new-1", sessionKey: "s-new-1" });
+    assert.equal(store.getTask("old-1").phase, "COMPLETED", "no prune before the interval elapses");
+    // Advancing past the interval triggers one prune.
+    clock = BASE_MS + 60 * 60 * 1000 + 1;
+    store.createTask({ taskId: "new-2", sessionKey: "s-new-2" });
+    assert.equal(store.getTask("old-1"), null, "the old terminal task was pruned");
+    assert.equal(store.getTask("old-2"), null, "every old terminal task was pruned");
+    // Within the interval nothing is pruned even though old-3 is old.
+    seedOld("old-3");
+    clock += 10 * 60 * 1000;
+    store.createTask({ taskId: "new-3", sessionKey: "s-new-3" });
+    assert.equal(store.getTask("old-3").phase, "COMPLETED", "10 minutes is inside the 1-hour interval");
+    // After another interval it is pruned.
+    clock += 60 * 60 * 1000;
+    store.createTask({ taskId: "new-4", sessionKey: "s-new-4" });
+    assert.equal(store.getTask("old-3"), null);
+  } finally {
+    store.close();
+  }
+
+  // options.env drives the retention kill switch (pruneOldTasks itself reads
+  // process.env when no explicit env is passed).
+  let clock2 = BASE_MS;
+  const disabled = createGatewayStore({
+    file: ":memory:",
+    pruneOnOpen: false,
+    env: { SWARM_RETENTION_DAYS: "0" },
+    pruneIntervalMs: 1000,
+    now: () => iso(clock2),
+  });
+  try {
+    disabled.createTask({ taskId: "old-disabled", sessionKey: "s-disabled" });
+    disabled.append("old-disabled", "intent/chosen", { intent: "DIRECT" });
+    disabled.append("old-disabled", "task/completed", { snapshot: "s", verification: "unverified" });
+    disabled.db.prepare("UPDATE gateway_tasks SET updated_at = ? WHERE task_id = ?").run(OLD_AT, "old-disabled");
+    clock2 += 2000;
+    disabled.createTask({ taskId: "new-disabled", sessionKey: "s-new-disabled" });
+    assert.equal(disabled.getTask("old-disabled").phase, "COMPLETED", "retention env 0 keeps old tasks");
+  } finally {
+    disabled.close();
+  }
+});

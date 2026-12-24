@@ -183,11 +183,23 @@ export function gatewayErrorResponse(err, fallbackStatus = 502) {
   return { status, headers };
 }
 
+/**
+ * Normalize one content block: a tool_use input that is not a plain object
+ * (a non-JSON-object payload streamed or returned upstream) is wrapped under
+ * the same `{_raw}` convention the inbound client codec uses, so downstream
+ * consumers always see an object input.
+ */
+function normalizeToolUseBlock(block) {
+  if (!block || block.type !== "tool_use" || isPlainObject(block.input)) return block;
+  return { ...block, input: block.input === undefined ? {} : { _raw: block.input } };
+}
+
 /** The one return shape both the buffered and the streaming path produce. */
 function aggregateResult(message, { route, url, durationMs }) {
-  const content = Array.isArray(message.content) ? message.content : [];
+  const rawContent = Array.isArray(message.content) ? message.content : [];
+  const content = rawContent.map(normalizeToolUseBlock);
   return {
-    message,
+    message: Array.isArray(message.content) ? { ...message, content } : message,
     content,
     text: textOf(content),
     toolUses: content.filter((block) => block && block.type === "tool_use"),
@@ -366,7 +378,8 @@ function createStreamState({ route, url, onTextDelta }) {
   function finalizeBlock(entry) {
     if (entry.partial !== "") {
       try {
-        entry.block.input = JSON.parse(entry.partial);
+        const parsed = JSON.parse(entry.partial);
+        entry.block.input = isPlainObject(parsed) ? parsed : { _raw: parsed };
       } catch (err) {
         throw fail(`tool_use 入参 JSON 解析失败：${err?.message ?? err}`, { partial: entry.partial.slice(0, 2000) });
       }
@@ -488,7 +501,10 @@ function createStreamState({ route, url, onTextDelta }) {
   function finish() {
     if (!message) throw fail("流缺少 message_start");
     if (!done) throw fail("流在 message_stop 之前结束");
-    const content = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => finalizeBlock(entry));
+    const built = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => finalizeBlock(entry));
+    // A whole-package `message` event carries its content on `message` and
+    // opens no content blocks; never let the empty block list overwrite it.
+    const content = blocks.size > 0 ? built : Array.isArray(message.content) ? message.content : [];
     return {
       ...message,
       type: typeof message.type === "string" ? message.type : "message",

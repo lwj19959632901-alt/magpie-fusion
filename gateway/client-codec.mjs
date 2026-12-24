@@ -135,14 +135,36 @@ export function detectDialect({ headers, body, path } = {}) {
 }
 
 /**
+ * Sanitize a client label before it is interpolated into the Lead system
+ * prompt. Control characters and line breaks are removed first (so a header
+ * cannot inject a new prompt line), whitespace is collapsed, only Unicode
+ * letters/digits and a small punctuation set survive (CJK labels and the
+ * "客户端" default must stay valid), the result is truncated to 64 characters,
+ * and an empty result lets the caller fall back to the pair/default label.
+ */
+export function normalizeClientLabel(raw) {
+  const collapsed = String(raw ?? "")
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!collapsed) return "";
+  const cleaned = collapsed
+    .replace(/[^\p{L}\p{N}._+ -]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return [...cleaned].slice(0, 64).join("").trim();
+}
+
+/**
  * The Lead-facing client label (P1-6 input): an x-swarm-client value that is
  * a real name wins over the pair's configured clientLabel; a bare dialect
  * token in that header is not a name and does not become one.
  */
 export function clientLabelFor({ headers, pair, dialect } = {}) {
-  const fromHeader = String(headerValue(headers, CLIENT_HEADER) ?? "").trim();
+  const fromHeader = normalizeClientLabel(headerValue(headers, CLIENT_HEADER));
   if (fromHeader && !dialectToken(fromHeader)) return fromHeader;
-  const fromPair = String(pair?.clientLabel ?? "").trim();
+  const fromPair = normalizeClientLabel(pair?.clientLabel);
   if (fromPair) return fromPair;
   return dialect === DIALECT_OPENAI || dialect === DIALECT_RESPONSES ? "客户端" : "Anthropic";
 }

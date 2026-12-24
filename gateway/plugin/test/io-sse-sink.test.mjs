@@ -147,6 +147,7 @@ test("createSseSink: post-activation writes are not retained in chunks[]", async
   assert.equal(decoder.decode((await reader.read()).value), "pre-2\n");
 
   const retained = sse.sink.chunks.length;
+  assert.equal(retained, 0, "activate() drops the pre-activate text copy for SSE streams");
   for (let i = 0; i < 200; i += 1) {
     assert.equal(sse.sink.write(`delta-${i}\n`), true);
     assert.equal(decoder.decode((await reader.read()).value), `delta-${i}\n`);
@@ -155,5 +156,22 @@ test("createSseSink: post-activation writes are not retained in chunks[]", async
   assert.ok(sse.sink.bytes > 0, "byte accounting is preserved");
 
   sse.sink.end();
+  assert.equal((await reader.read()).done, true);
+});
+
+test("createSseSink: a JSON error body survives activate() in text() and streams as one error frame", async () => {
+  const body = '{"type":"error","error":{"type":"api_error","message":"bad request"}}';
+  const sse = createSseSink({ pingIntervalMs: 0 });
+  sse.sink.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+  sse.sink.write(body);
+  sse.sink.end();
+  sse.activate();
+  assert.equal(sse.text(), body, "the JSON error body stays available after activate()");
+  assert.equal(sse.sink.bytes, Buffer.byteLength(body), "bytes count the encoded UTF-8 length once");
+  const reader = sse.stream.getReader();
+  assert.equal(decoder.decode((await reader.read()).value), PING_FRAME);
+  const frame = decoder.decode((await reader.read()).value);
+  assert.match(frame, /^event: error\ndata: /);
+  assert.match(frame, /bad request/);
   assert.equal((await reader.read()).done, true);
 });

@@ -12,6 +12,8 @@
 //     supported generically. Drive letters are upper-cased; the rest of the
 //     path is compared CASE-SENSITIVELY (the helpers do not know the host
 //     filesystem's case rules, so callers should not rely on case folding).
+//     Windows drive-relative paths (`C:foo`, bare `C:`) are rejected as null:
+//     without a client cwd they must never be read as the absolute drive root.
 //     Exception: OVERLAP detection (pathsOverlap / allowedPathsOverlap) is
 //     host-aware on win32, where the filesystem is case-insensitive and strips
 //     trailing dots/spaces per segment, so `Src`/`src` and `src`/`src.` overlap
@@ -56,10 +58,14 @@ export function normalizePath(raw) {
   if (!text) return null;
 
   let prefix = "";
-  const drive = /^([A-Za-z]):\/?(.*)$/.exec(text);
+  const drive = /^([A-Za-z]):\/(.*)$/.exec(text);
   if (drive) {
     prefix = `${drive[1].toUpperCase()}:/`;
     text = drive[2];
+  } else if (/^[A-Za-z]:/.test(text)) {
+    // Drive-relative ("C:foo") or bare drive ("C:"): ambiguous without a
+    // client cwd, and must never pass as a relative path or the drive root.
+    return null;
   } else if (text.startsWith("/")) {
     prefix = "/";
     text = text.replace(/^\/+/, "");
@@ -82,14 +88,20 @@ export function normalizePath(raw) {
   if (prefix) return `${prefix}${parts.join("/")}`;
   if (!parts.length) return ".";
   const relative = parts.join("/");
-  // A relative path whose first segment looks like a drive spec ("C:") must
-  // stay relative: without the explicit "./" prefix a second normalizePath()
-  // call would re-read it as the drive root "C:/" (property-test counterexample).
-  return /^[A-Za-z]:$/.test(parts[0]) ? `./${relative}` : relative;
+  // A relative path whose first segment starts with a drive spec ("C:",
+  // "C:foo") must stay relative: without the explicit "./" prefix a second
+  // normalizePath() call would reject it as drive-relative (property-test
+  // counterexample).
+  return /^[A-Za-z]:/.test(parts[0]) ? `./${relative}` : relative;
 }
 
 function isRelativeNormalized(candidate) {
   return !candidate.startsWith("/") && !/^[A-Za-z]:\//.test(candidate);
+}
+
+/** Filesystem roots ("/" and a bare drive root "C:/") must never be allowedPaths. */
+function isRootPath(normalized) {
+  return normalized === "/" || /^[A-Za-z]:\/$/.test(normalized);
 }
 
 /** Is `prefix` equal to or a segment-boundary prefix of `target`? */
@@ -162,7 +174,7 @@ export function isPathAllowed(allowedPaths, candidate) {
   if (!Array.isArray(allowedPaths)) return false;
   for (const raw of allowedPaths) {
     const allowed = normalizePath(raw);
-    if (!allowed) continue;
+    if (!allowed || isRootPath(allowed)) continue;
     if (isPrefixOf(allowed, target)) return true;
   }
   return false;

@@ -52,6 +52,7 @@ export const READ_STATE_TOOL_DEF = Object.freeze({
 const FILE_WRITE_TOOL_PATTERNS = Object.freeze([
   /^(edit|write|multiedit|notebookedit|todowrite|str_replace_based_edit_tool|write_to_file)$/i,
   /^(strreplace|str_replace_editor|apply_patch|patch|create_file|write_file|edit_file|delete_file|delete|move|rename)$/i,
+  /^(move_file|rename_file|copy_file|copy|replace_string_in_file|multi_replace_string_in_file|replace_in_file|replace_file_content|replace_content|multi_edit|notebook_edit|create_directory|delete_directory)$/i,
 ]);
 
 const SHELL_TOOL_PATTERNS = Object.freeze([

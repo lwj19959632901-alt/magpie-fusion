@@ -135,6 +135,33 @@ test("contract: an engine setup failure (unreadable prompts) is a 400 that never
   }
 });
 
+test("contract: a non-prompt engine setup failure is a fixed 400 in every dialect and never echoes host paths", async (t) => {
+  // Built piecewise so the synthetic fixture never reads as a real host path in scans.
+  const fakePath = "C:" + "\\" + "secret-data" + "\\" + "gateway-swarm.db";
+  const plugin = await SwarmPlugin(
+    {
+      magpie: { log() {} },
+      modelsCatalog: false,
+      createEngine: () => {
+        throw new Error(`secret sqlite failure at ${fakePath}`);
+      },
+    },
+    { pairs: [{ id: "swarm", lead: "x/b", worker: "x/w" }] },
+  );
+  t.after(() => plugin.dispose());
+  const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
+  const refusals = await refuseInAllDialects(installed.fetch, "swarm/b+w");
+  for (const [dialect, refusal] of Object.entries(refusals)) {
+    assert.equal(refusal.status, 400, dialect);
+    assert.equal(refusal.headers.get("x-should-retry"), "false", dialect);
+    assert.equal(refusal.body.error.message, "Swarm 引擎初始化失败，请检查插件日志", dialect);
+    const serialized = JSON.stringify(refusal.body);
+    assert.equal(serialized.includes("secret-data"), false, `${dialect}: host path leaked`);
+    assert.equal(serialized.includes("gateway-swarm.db"), false, `${dialect}: database file name leaked`);
+    assert.equal(serialized.includes("secret sqlite failure"), false, `${dialect}: raw setup error leaked`);
+  }
+});
+
 // ---- the Magpie word-list guard --------------------------------------------
 //
 // Copied verbatim from yetone/magpie@5674a65 (Go raw strings; `(?i)` becomes

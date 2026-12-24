@@ -114,6 +114,18 @@ test("property: normalizePath is idempotent and refuses relative escapes", () =>
   }
 });
 
+test("property: drive-relative paths are refused while normalized relative drive-like segments stay idempotent", () => {
+  for (const raw of ["C:foo", "c:", "C:src/a", "C:./x", "C:..", "Z:\\x"]) {
+    if (raw === "Z:\\x") assert.equal(normalizePath(raw), "Z:/x");
+    else assert.equal(normalizePath(raw), null, raw);
+  }
+  for (const raw of ["./C:foo", "a/../C:foo", "./C:", "x/./C:foo", "a/../C:"]) {
+    const norm = normalizePath(raw);
+    assert.ok(norm, `${raw} should normalize`);
+    assert.equal(normalizePath(norm), norm, `not idempotent for ${raw}`);
+  }
+});
+
 test("property: relative paths escaping above root are always null and never allowed", () => {
   const r = rng(2);
   for (let i = 0; i < 300; i += 1) {

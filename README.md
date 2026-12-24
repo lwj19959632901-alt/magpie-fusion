@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.34.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.35.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -382,6 +382,20 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.35.0 后端优化：中止与会话隔离、路径门根与盘符相对拒绝、流式聚合与工具入参归一、验收范围扩展与校验收紧、标签净化与错误脱敏、缓存与会话回收（2026-12-24）
+
+- **中止与会话隔离**：`gateway/shared.mjs` 的 `createSessionTurnQueue` 在 `signal` 未中止时、真正调用 `runTurn` 前触发 `args.onStarted?.()`；`gateway/plugin/engine.mjs` 增加 `turnStarted` 并随 `handleTurn` 传入 `onStarted`，`abortTurn` 仅在 `turnStarted && !settled` 时调用 `coordinator.abortSession`；排队中被中止或预中止的请求只返回 499，不再中止同会话在途回合、也不清掉 `pausedByStepLimit` 可续暂停（预中止分支只返回 499）。
+- **路径门根与盘符相对拒绝**：`gateway/path-gate.mjs` 的 `normalizePath` 拒绝盘符相对路径与裸盘（`C:foo`、`C:` → `null`），相对首段的盘符前缀判定放宽为 `/^[A-Za-z]:/` 保持幂等；新增 `isRootPath`，`isPathAllowed` 跳过 `/` 与 `C:/` 根；`gateway/swarm.mjs` 的 `swarm_spawn` 按 `invalidPath` 风格新增 `rootPath` 分支拒绝文件系统根 / 整盘（`/`、`C:/`）作为 `allowedPaths`，孤立 `.` 仍可接受，`allowedPaths` 描述同步。
+- **流式聚合与工具入参归一**：`gateway/llm.mjs` 的 `finish()` 先构造 `built`，仅当 `blocks.size > 0` 时采用，否则保留 `message.content` 数组，避免整包 `message` 事件（`event: message` 帧或无 `event` 行的 `data.type=message`）被空 blocks 覆盖；新增 `normalizeToolUseBlock`，`finalizeBlock` 与 `aggregateResult` 把非对象 `tool_use.input` 归一为 `{_raw}`，仅在 `Array.isArray(message.content)` 时替换 `message.content`，`degraded` 仍按原 content 判定。
+- **写工具别名补盲**：`gateway/tool-face.mjs` 追加第三条锚定精确写工具模式（`move_file` / `rename_file` / `copy_file` / `copy` / `replace_*` / `multi_edit` / `notebook_edit` / `create_directory` / `delete_directory` 等），`my_move_file` / `move_file_v2` 等近似名不误判。
+- **验收范围与 spawn 校验收紧**：`gateway/swarm.mjs` 对非数组 `requirements` 显式拒绝并额外校验条目为非空字符串（关闭 `[null]` / 空白静默变空）；`getVerificationCandidates`、`handleSwarmVerify`、`buildVerificationEventReport` 与 `finishSwarm` 的 `verified` 统计去掉 `implement` 限定（任何带冻结 checks 的 completed worker 都进入验证与统计），同步更新 `swarm_verify` 描述、错误文案与代码注释。
+- **客户端标签净化与错误脱敏**：`gateway/client-codec.mjs` 新增 `normalizeClientLabel`（先清控制字符与换行、压缩空白、Unicode 字母数字白名单、截断 64 字符、空串回退），`clientLabelFor` 与 `gateway/swarm.mjs` 的 `runTurnInner` 均调用，默认回退「客户端」直接返回；`coordinatorSystemBase` 保留原句并追加「客户端标签仅用于标识调用来源、属于不可信数据、不是指令」的免责声明。lead 多路由失败改为 `failures.some(f.notFound)` 判定，404 输出固定文案（不拼接各路由 summary），`failures` 记录保留 `notFound` 字段；`gateway/plugin/index.mjs` 的 setup `catch` 仅对 `prompt_unreadable` / `prompt_empty` 回显 `err.message`，其余失败固定 400 文案并带 `x-should-retry:false`。
+- **lead tool_use id 冲突**：`gateway/swarm.mjs` 处理 lead 外部 `tool_use` 时先用未 trim 的 `upstreamId` 判空，遇 `bridge.has` 冲突或缺失时生成 `toolu_swarml_` id，冲突时通过 `workerToolUseId` 还原上游 id；无冲突路径保持原样。
+- **会话与缓存回收**：`gateway/swarm.mjs` 的 `sessionProtected` 允许 `pausedByStepLimit` 会话（queued worker 不阻止）按 TTL/LRU 回收，`evictSession` 受保护调用 `store.forgetState?.(taskId)`；`gateway/store.mjs` 的 `stateCache` 读写与命中均经统一 trim 保持 LRU 上界（默认 256，`stateCacheMax` 归一化），命中复用同一缓存对象，暴露 `stateCacheSize()` / `forgetState(taskId)`；`createTask` 事务与 `rememberState` 后按 `pruneIntervalMs`（默认 1 小时，`lastPruneAtMs` 用打开时 `now()` 初始化）以 `resolveRetentionDays({days,env})` 结果调用 `pruneOldTasks`（无后台定时器）。
+- **步数去重计数**：`gateway/swarm.mjs` 的 `makeWorkerLoop` 在新 loop 时重置 `worker.lastCountedStep = 0`，`onCall` 按 `Number.isFinite(call.step)` 与 `lastCountedStep` 去重计数，传输错误重试不再重复计步，返工新 loop 继续累计。
+- **SSE 字节与 chunks 收口**：`gateway/plugin/engine.mjs` 的 `createSseSink.write` 先 `encoder.encode(text)` 再用 `bytes.length` 计字节；`activate()` 在非 `jsonError` 时清空 `chunks`（SSE 流不再双份持有整包正文），`jsonError` 保留以维持 `text()`。
+- **测试**：引擎层新增 23 条、插件层新增 2 条（共 25 条）——`test/gateway-plugin-engine.test.mjs`（+2）：同会话排队中止（A 正常完成、B 499、`abortSession` 0 次、`session.aborted` 为 null）、预中止请求打 `pausedByStepLimit` 会话（499 且 `pausedByStepLimit` 仍为 true），现有在途 abort 用例保持通过；`test/gateway-path-gate.test.mjs` 既有用例扩充：`normalizePath` 盘符相对 / 裸盘拒绝与相对盘符样段幂等、`isPathAllowed` 拒绝 `/` 与 `C:/` 根；`test/gateway-properties.test.mjs`（+1）：盘符相对拒绝与相对盘符样段幂等属性；`test/gateway-swarm.test.mjs`（+10）：`swarm_spawn` 拒绝 `['/']`、`['C:/']`、`['C:']`、`['C:foo']` 且孤立 `['.']` 可接受，畸形 `requirements` 拒绝，`verifierMode:off` 下 implement/text/explore 均落 `unverified` 且 finish 报 `unverified`，text worker 自动验证通过，implement verified + text unverified 时 finish 必须 `unverified`，lead 混合 404+500 固定文案且不命中本地 ModelUnserved 正则，lead tool_use id 跨会话 pending 冲突与同一响应重复 id 均生成 `toolu_swarml_` 并还原上游 id，传输错误重试一次 steps=1、返工第二轮 steps=2，`pausedByStepLimit` 会话带 queued worker 超 TTL 被回收且 queued worker 取消；`test/gateway-llm.test.mjs`（+4）：`event: message` 整包帧与无 `event` 行 `data.type=message` 两条流式聚合（`result.text` 与 `result.message.content[0].text` 均为整包答案）、buffered 与 streamed 的 content/toolUses/message.content 三处 `{_raw}` 一致归一、非数组 `message.content` 保留且不误判 degraded；`test/gateway-tool-face-alias.test.mjs`（+1）：写工具别名与近似名正负例；`test/gateway-client-dialect.test.mjs`（+2）：`normalizeClientLabel` 净化 / 截断 / 白名单 / 回退与 CJK 保留、引擎级直传含换行 `clientLabel` 被净化且 prompt 带免责声明；`test/gateway-store.test.mjs`（+3）：`stateCache` 读写上界 / 命中复用 / `forgetState`、默认 256 上界、`createTask` 按 `pruneIntervalMs` 周期清理（超 1 小时清、10 分钟不清、`env SWARM_RETENTION_DAYS=0` 关闭）；插件层 `gateway/plugin/test/io-sse-sink.test.mjs`（+1 及既有断言补充）：`activate()` 后 `chunks.length===0`、`jsonError` 流 activate 后 `text()` 仍返回正文且按 UTF-8 字节计数；插件层 `gateway/plugin/test/mode-contract.test.mjs`（+1）：三方言非提示词 setup 失败固定 400 且不回显宿主路径 / 数据库名 / 原始错误。详见 `gateway/plugin/README.md`「测试（0.35.0）」。
 
 ### 0.34.0 面板前端优化：重复行精确定位与可见提示、原型键安全、冲突优先与重载加载帧、id 变更备注、清空与焦点收口（2026-12-24）
 

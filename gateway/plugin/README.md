@@ -206,8 +206,9 @@ pairs.json 与旧选项键不再读取）。
   `out_of_scope_shell_warning` / `unguarded_write_warning` 警告回执与日志
   （参数只留截断预览）；多个 worker 的外部 tool_use 在同一客户端回合里由多 owner
   bridge 归属回各自 owner。
-- **独立批次 verifier**：`verifierMode: auto`（默认）在 completed implement worker
-  有冻结 checks 且未验证时启动（shell-only 工具面 + 批量提交）；对每个 worker 判
+- **独立批次 verifier**：`verifierMode: auto`（默认）在 completed 且带冻结 checks 的
+  worker（implement / text / explore）尚未验证时启动（shell-only 工具面 + 批量
+  提交）；对每个 worker 判
   `pass` / `fix` / `needs_human`。`fix` 自动把 findings 作为返工反馈重开同一 worker，
   最多 `maxReverify` 次，用尽转 `needs_human`；`off` 标
   `unverified(verifier_disabled)`，无 shell 工具标 `unverified(no_shell_tool)`。
@@ -578,7 +579,7 @@ workers/verifier/board、验证状态与返工轮数；分角色 usage
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.34.0）
+## 测试（0.35.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -586,6 +587,42 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-24 0.35.0 后端优化（中止与会话隔离、路径门根与盘符相对拒绝、流式整包聚合与
+工具入参归一、写工具别名补盲、验收范围扩展与 requirements 校验收紧、客户端标签净化与
+错误脱敏、lead tool_use id 冲突、stateCache 上界与保留清理、步数去重计数、SSE 字节与
+chunks 收口）本轮新增/扩展测试：
+
+- 引擎层 `test/gateway-plugin-engine.test.mjs`（+2 条）：同会话排队中止（A 正常完成、
+  B 499、`abortSession` 0 次、`session.aborted` 为 null）；预中止请求打
+  `pausedByStepLimit` 会话（499 且 `pausedByStepLimit` 仍为 true）；既有在途 abort
+  用例保持通过。
+- 引擎层 `test/gateway-path-gate.test.mjs` / `test/gateway-properties.test.mjs`：
+  `normalizePath` 拒绝 `C:foo` / `C:` 并保持相对盘符样段幂等，`isPathAllowed` 拒绝 `/`
+  与 `C:/` 根；`test/gateway-swarm.test.mjs`（+10 条）：`swarm_spawn` 拒绝
+  `['/']`、`['C:/']`、`['C:']`、`['C:foo']` 且孤立 `['.']` 可接受，畸形
+  `requirements` 拒绝，`verifierMode:off` 下 implement/text/explore 均落
+  `unverified` 且 finish 报 `unverified`，text worker 自动验证通过，implement
+  verified + text unverified 时 finish 必须 `unverified`，lead 混合 404+500 固定
+  文案且不命中本地 ModelUnserved 正则，lead tool_use id 跨会话 pending 冲突与同一
+  响应重复 id 均生成 `toolu_swarml_` 并还原上游 id，传输错误重试一次 steps=1、
+  返工第二轮 steps=2，`pausedByStepLimit` 会话带 queued worker 超 TTL 被回收且
+  queued worker 取消。
+- 引擎层 `test/gateway-llm.test.mjs`（+4 条）：`event: message` 整包帧与无 `event`
+  行 `data.type=message` 两条流式聚合（`result.text` 与
+  `result.message.content[0].text` 均为整包答案）；buffered 与 streamed 的
+  content/toolUses/message.content 三处 `{_raw}` 一致归一；非数组
+  `message.content` 保留且不误判 degraded。
+- 引擎层 `test/gateway-tool-face-alias.test.mjs`（+1 条）：写工具别名与近似名正负例；
+  `test/gateway-client-dialect.test.mjs`（+2 条）：`normalizeClientLabel` 净化 /
+  截断 / 白名单 / 回退与 CJK 保留，引擎级直传含换行 `clientLabel` 被净化且 prompt
+  带免责声明；`test/gateway-store.test.mjs`（+3 条）：`stateCache` 读写上界、命中复用
+  与 `forgetState`，默认 256 上界，`createTask` 按 `pruneIntervalMs` 周期清理（超
+  1 小时清、10 分钟不清、`env SWARM_RETENTION_DAYS=0` 关闭）。
+- 插件层 `test/io-sse-sink.test.mjs`（+1 条及既有断言补充）：`activate()` 后
+  `chunks.length===0`；`jsonError` 流 activate 后 `text()` 仍返回正文且按 UTF-8
+  字节计数。插件层 `test/mode-contract.test.mjs`（+1 条）：三方言非提示词 setup
+  失败固定 400 且不回显宿主路径 / 数据库名 / 原始错误。
 
 2026-12-24 0.34.0 面板前端优化（重复行精确定位与重复提示、原型键安全、冲突优先与重载
 加载帧、id 变更备注、最后一个组合列表步骤拒绝、确认行四态、坏行修复与「确认跟随」、

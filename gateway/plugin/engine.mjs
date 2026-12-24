@@ -19,9 +19,10 @@
 //      useless).
 //
 // Abort: init.signal is threaded into handleTurn -> the LLM calls, and an
-// abort listener runs coordinator.abortSession(sessionKey) so the suspended
-// Worker and its pending tool_use map are dropped instead of waiting for the
-// 600000 ms fuse.
+// abort listener runs coordinator.abortSession(sessionKey) ONLY for a turn
+// that has already started and is still in flight (a queued or pre-aborted
+// request never touches session state, so it cannot kill a running turn or
+// clear a resumable step-limit pause).
 //
 // Lead failover (2026-11-18): the engine takes the whole effective lead route
 // list (pairs.mjs resolveLeadRoutes) plus the per-pair leadTimeoutMs fuse, and
@@ -250,13 +251,13 @@ export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWr
         }
       }
       const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-      this.bytes += Buffer.byteLength(text);
+      const bytes = encoder.encode(text);
+      this.bytes += bytes.length;
       if (jsonError) {
         jsonErrorBody += text;
         if (!active) this.chunks.push(text);
         return true;
       }
-      const bytes = encoder.encode(text);
       if (active) {
         // Streaming: hand the chunk straight to the web stream. Retaining it in
         // this.chunks as well would grow without bound for the whole turn.
@@ -295,6 +296,10 @@ export function createSseSink({ pingIntervalMs = SSE_PING_INTERVAL_MS, onFirstWr
     activate() {
       if (active || closed) return;
       active = true;
+      // An SSE response streams straight through after activate(); keeping the
+      // pre-activate text copy in chunks[] would double-hold the whole body.
+      // A JSON error body still relies on text(), so it is kept.
+      if (!jsonError) sink.chunks.length = 0;
       enqueue(encoder.encode(PING_FRAME));
       for (const bytes of buffered.splice(0)) enqueue(bytes);
       if (closedBeforeActivate) {
@@ -558,13 +563,9 @@ export function createSwarmEngine(options = {}) {
     };
 
     // A pre-aborted signal must never start a normal turn or produce a 200
-    // empty body: answer with an explicit 499 JSON error.
+    // empty body: answer with an explicit 499 JSON error without touching the
+    // session (a queued/pre-aborted request must not abort another turn).
     if (signal?.aborted) {
-      try {
-        coordinator.abortSession?.(effectiveKey, "client_aborted");
-      } catch (err) {
-        log(`abortSession failed: ${err?.message ?? err}`);
-      }
       notifySettled();
       return new Response(errorBody(abortMessage), {
         status: 499,
@@ -590,6 +591,7 @@ export function createSwarmEngine(options = {}) {
       resolveAbortSettled = resolve;
     });
     let turnEntry = null;
+    let turnStarted = false;
 
     const sinkContentType = () =>
       String(sse.sink.headers?.["content-type"] ?? sse.sink.headers?.["Content-Type"] ?? "");
@@ -602,10 +604,12 @@ export function createSwarmEngine(options = {}) {
       if (abortHandled) return;
       abortHandled = true;
       try {
-        try {
-          coordinator.abortSession?.(effectiveKey, reason);
-        } catch (err) {
-          log(`abortSession failed: ${err?.message ?? err}`);
+        if (turnStarted && !settled) {
+          try {
+            coordinator.abortSession?.(effectiveKey, reason);
+          } catch (err) {
+            log(`abortSession failed: ${err?.message ?? err}`);
+          }
         }
         try {
           internalController.abort();
@@ -656,6 +660,9 @@ export function createSwarmEngine(options = {}) {
           dialect,
           clientLabel,
           streamDeltas: parsed.stream === true,
+          onStarted: () => {
+            turnStarted = true;
+          },
         });
       } catch (err) {
         log(`turn failed: ${err?.message ?? err}`);

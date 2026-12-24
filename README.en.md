@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.34.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.35.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -413,6 +413,119 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.35.0 Backend optimization: abort and session isolation, path-gate root and drive-relative refusal, whole-package stream and tool-input normalization, wider verification scope and stricter validation, label sanitization and error redaction, cache and session reclamation (2026-12-24)
+
+- **Abort and session isolation**: `createSessionTurnQueue` in `gateway/shared.mjs`
+  calls `args.onStarted?.()` after the `signal` check and right before `runTurn`;
+  `gateway/plugin/engine.mjs` adds `turnStarted`, passes `onStarted` through
+  `handleTurn`, and `abortTurn` calls `coordinator.abortSession` only when
+  `turnStarted && !settled`; a request aborted while queued or pre-aborted
+  returns 499 without aborting an in-flight turn or clearing a resumable
+  `pausedByStepLimit` pause (the pre-aborted branch only returns 499).
+- **Path-gate root and drive-relative refusal**: `normalizePath` in
+  `gateway/path-gate.mjs` refuses drive-relative paths and a bare drive
+  (`C:foo`, `C:` → `null`), widens the relative first-segment drive-prefix test
+  to `/^[A-Za-z]:/` so normalization stays idempotent, and a new `isRootPath`
+  makes `isPathAllowed` skip `/` and `C:/` roots; `swarm_spawn` in
+  `gateway/swarm.mjs` adds a `rootPath` branch (in the `invalidPath` style)
+  refusing filesystem roots / whole drives (`/`, `C:/`) as `allowedPaths`, while
+  a lone `.` is still accepted; the `allowedPaths` description follows.
+- **Whole-package stream aggregation and tool-input normalization**: `finish()`
+  in `gateway/llm.mjs` builds `built` first and uses it only when
+  `blocks.size > 0`, otherwise keeps the `message.content` array, so a
+  whole-package `message` event (an `event: message` frame or a bare
+  `data.type=message` line) is not overwritten by empty blocks; new
+  `normalizeToolUseBlock`, `finalizeBlock` and `aggregateResult` normalize a
+  non-object `tool_use.input` to `{_raw}`, replace `message.content` only when
+  `Array.isArray(message.content)`, and keep `degraded` based on the original
+  content.
+- **Write-tool aliases**: `gateway/tool-face.mjs` adds a third anchored exact
+  write-tool pattern (`move_file` / `rename_file` / `copy_file` / `copy` /
+  `replace_*` / `multi_edit` / `notebook_edit` / `create_directory` /
+  `delete_directory` and friends), while near-misses such as `my_move_file` /
+  `move_file_v2` are not misread.
+- **Verification scope and stricter spawn validation**: `gateway/swarm.mjs`
+  explicitly rejects a non-array `requirements` and validates every entry is a
+  non-empty string (closing `[null]` / blank entries silently becoming empty);
+  `getVerificationCandidates`, `handleSwarmVerify`,
+  `buildVerificationEventReport` and `finishSwarm`'s `verified` count drop the
+  `implement` restriction (any completed worker with frozen checks enters
+  verification and the stats), with the `swarm_verify` description, error
+  wording and comments updated.
+- **Client-label sanitization and error redaction**: `gateway/client-codec.mjs`
+  adds `normalizeClientLabel` (strip control characters and line breaks, collapse
+  whitespace, Unicode letter/digit whitelist, truncate to 64 characters, empty
+  falls back); both `clientLabelFor` and `runTurnInner` in `gateway/swarm.mjs`
+  call it, and the default fallback 「客户端」 is returned directly;
+  `coordinatorSystemBase` keeps its original sentence and appends an
+  untrusted-label disclaimer. A multi-route lead failure decides not-found via
+  `failures.some(f.notFound)` and emits fixed wording (no concatenated
+  summaries), keeping `notFound` on each failure record; the setup `catch` in
+  `gateway/plugin/index.mjs` echoes `err.message` only for `prompt_unreadable` /
+  `prompt_empty` and answers every other failure with fixed 400 wording plus
+  `x-should-retry:false`.
+- **Lead tool_use id collisions**: `gateway/swarm.mjs` checks the untrimmed
+  `upstreamId` for emptiness first when handling external lead `tool_use`, mints
+  a `toolu_swarml_` id when `bridge.has` reports a collision or the id is
+  missing, and restores the upstream id through `workerToolUseId` on collision;
+  the collision-free path is unchanged.
+- **Session and cache reclamation**: `sessionProtected` in `gateway/swarm.mjs`
+  lets a `pausedByStepLimit` session (queued workers do not block) be swept by
+  TTL/LRU, and `evictSession` calls `store.forgetState?.(taskId)` in a guarded
+  try; `gateway/store.mjs` trims `stateCache` on reads, writes and hits to keep
+  the LRU cap (default 256, `stateCacheMax` normalized), reuses the same cached
+  object on hits, and exposes `stateCacheSize()` / `forgetState(taskId)`;
+  `createTask` (after the transaction and `rememberState`) opportunistically
+  calls `pruneOldTasks` at most once per `pruneIntervalMs` (default 1 hour;
+  `lastPruneAtMs` initialized from `now()` at open) using
+  `resolveRetentionDays({days,env})`, with no background timer.
+- **Step counting dedup**: `makeWorkerLoop` in `gateway/swarm.mjs` resets
+  `worker.lastCountedStep = 0` for a new loop and `onCall` deduplicates by
+  `Number.isFinite(call.step)` and `lastCountedStep`, so a transport retry is not
+  counted twice and a rework loop keeps accumulating.
+- **SSE bytes and chunks**: `createSseSink.write` in `gateway/plugin/engine.mjs`
+  encodes `text` first and counts `bytes.length`; `activate()` clears `chunks`
+  for a non-`jsonError` stream (no double-held full body) while keeping the
+  `jsonError` body for `text()`.
+- **Tests**: the engine layer adds 23 cases and the plugin layer 2 (25 total) —
+  `test/gateway-plugin-engine.test.mjs` (+2: a queued abort returns 499 while the
+  running turn finishes, `abortSession` is never called and `session.aborted`
+  stays null; a pre-aborted request on a `pausedByStepLimit` session returns 499
+  and keeps `pausedByStepLimit` true; the existing in-flight abort case stays
+  green); `test/gateway-path-gate.test.mjs` (existing case expanded:
+  drive-relative / bare-drive refusal, relative drive-like segment idempotence
+  and root refusal in `isPathAllowed`); `test/gateway-properties.test.mjs` (+1:
+  drive-relative refusal and idempotent relative drive-like segments);
+  `test/gateway-swarm.test.mjs` (+10: `swarm_spawn` refuses `['/']`, `['C:/']`,
+  `['C:']`, `['C:foo']` while a lone `['.']` is accepted; malformed
+  `requirements` refused; with `verifierMode:off` implement/text/explore all land
+  `unverified` and finish reports `unverified`; a text worker passes automatic
+  verification; implement verified + text unverified makes finish `unverified`;
+  mixed 404+500 lead routes use fixed wording and never match the local
+  ModelUnserved regex; lead tool_use id collision across sessions' pending
+  entries and inside one response both mint `toolu_swarml_` ids and restore the
+  upstream ids; a transport retry reports steps=1 and a rework round accumulates
+  steps=2; a `pausedByStepLimit` session with a queued worker is evicted past TTL
+  and the queued worker cancelled); `test/gateway-llm.test.mjs` (+4: an
+  `event: message` whole-package frame and a bare `data.type=message` frame both
+  keep the answer in `result.text` and `result.message.content[0].text`;
+  buffered and streamed `{_raw}` normalization agrees across
+  content/toolUses/message.content; a non-array `message.content` is preserved
+  and not reported degraded); `test/gateway-tool-face-alias.test.mjs` (+1: write
+  aliases and near-miss negatives); `test/gateway-client-dialect.test.mjs` (+2:
+  `normalizeClientLabel` sanitization/truncation/whitelist/fallback and CJK
+  preservation; an engine-level direct `clientLabel` with a newline is sanitized
+  and the prompt carries the disclaimer); `test/gateway-store.test.mjs` (+3:
+  `stateCache` bounds on read/write, hit reuse and `forgetState`; default 256
+  cap; `createTask` prunes once per `pruneIntervalMs` — prunes past 1 hour, not
+  at 10 minutes, disabled by env `SWARM_RETENTION_DAYS=0`); plugin-layer
+  `gateway/plugin/test/io-sse-sink.test.mjs` (+1 and strengthened existing
+  assertions: `chunks.length===0` after `activate()`; a `jsonError` stream keeps
+  `text()` after activate and counts UTF-8 bytes once) and
+  `gateway/plugin/test/mode-contract.test.mjs` (+1: a non-prompt setup failure is
+  a fixed 400 in every dialect and never echoes host paths, database file names
+  or raw errors). See `gateway/plugin/README.md` 「测试（0.35.0）」.
 
 ### 0.34.0 Panel front-end optimization: exact duplicate-row locating and visible hints, prototype-key safety, conflict-first banner and reload frame, id-change remarks, clear and focus cleanup (2026-12-24)
 

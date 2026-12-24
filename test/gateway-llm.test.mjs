@@ -755,6 +755,52 @@ test("stream: an upstream that ignored stream:true and answered one buffered mes
   assert.deepEqual(result.usage, { input_tokens: 7, output_tokens: 9 });
 });
 
+test("stream: an event: message whole-package frame keeps its content in text and message.content", async () => {
+  const payload = {
+    id: "msg_pkg_event",
+    type: "message",
+    role: "assistant",
+    model: "m",
+    content: [{ type: "text", text: "整包答案" }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 5, output_tokens: 7 },
+  };
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    fetchImpl: sseFetch(`event: message\ndata: ${JSON.stringify(payload)}\n\n`),
+  });
+  assert.equal(result.text, "整包答案");
+  assert.deepEqual(result.content, [{ type: "text", text: "整包答案" }]);
+  assert.equal(result.message.content[0].text, "整包答案");
+  assert.equal(result.stopReason, "end_turn");
+  assert.deepEqual(result.usage, { input_tokens: 5, output_tokens: 7 });
+});
+
+test("stream: a data.type=message frame with no event line also keeps its content", async () => {
+  const payload = {
+    id: "msg_pkg_bare",
+    type: "message",
+    role: "assistant",
+    model: "m",
+    content: [{ type: "text", text: "整包答案" }],
+    stop_reason: "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: 2, output_tokens: 3 },
+  };
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    stream: true,
+    fetchImpl: sseFetch(`data: ${JSON.stringify(payload)}\n\n`),
+  });
+  assert.equal(result.text, "整包答案");
+  assert.equal(result.message.content[0].text, "整包答案");
+  assert.equal(result.message.id, "msg_pkg_bare");
+});
+
 test("stream: a body that is neither an event stream nor a message is still a stream error", async () => {
   await assert.rejects(
     callMessages({
@@ -1233,5 +1279,74 @@ test("non-stream: nothing about the buffered path changed (byte-identical reques
   assert.deepEqual(result.toolUses, [message.content[1]]);
   assert.deepEqual(result.usage, { input_tokens: 4, output_tokens: 5 });
   assert.equal(result.stopReason, "tool_use");
+  assert.equal(result.degraded, false);
+});
+
+test("non-object tool_use inputs normalize to {_raw} in content, toolUses and message.content (buffered and streamed)", async () => {
+  const bufferedMessage = {
+    id: "msg_raw_buffered",
+    type: "message",
+    role: "assistant",
+    model: "lead-model",
+    content: [
+      { type: "tool_use", id: "toolu_raw", name: "Read", input: "raw string" },
+      { type: "tool_use", id: "toolu_null", name: "Read", input: null },
+      { type: "tool_use", id: "toolu_arr", name: "Read", input: [1, 2] },
+    ],
+    stop_reason: "tool_use",
+    stop_sequence: null,
+    usage: { input_tokens: 1, output_tokens: 1 },
+  };
+  const buffered = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(bufferedMessage) }),
+  });
+  assert.deepEqual(buffered.content[0].input, { _raw: "raw string" });
+  assert.deepEqual(buffered.toolUses[0].input, { _raw: "raw string" });
+  assert.deepEqual(buffered.message.content[0].input, { _raw: "raw string" });
+  assert.deepEqual(buffered.content[1].input, { _raw: null });
+  assert.deepEqual(buffered.toolUses[1].input, { _raw: null });
+  assert.deepEqual(buffered.message.content[1].input, { _raw: null });
+  assert.deepEqual(buffered.content[2].input, { _raw: [1, 2] });
+  assert.deepEqual(buffered.toolUses[2].input, { _raw: [1, 2] });
+  assert.deepEqual(buffered.message.content[2].input, { _raw: [1, 2] });
+
+  const streamBody = [
+    frame("message_start", { type: "message_start", message: { id: "msg_raw_stream", role: "assistant", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }),
+    frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_stream", name: "Read", input: {} } }),
+    frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "\"stream raw\"" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 0 }),
+    frame("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_start_raw", name: "Read", input: "start raw" } }),
+    frame("content_block_stop", { type: "content_block_stop", index: 1 }),
+    frame("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } }),
+    frame("message_stop", { type: "message_stop" }),
+  ].join("");
+  const streamed = await callMessages({ route: ROUTE, messages: MESSAGES, stream: true, fetchImpl: sseFetch(streamBody) });
+  assert.deepEqual(streamed.content[0].input, { _raw: "stream raw" });
+  assert.deepEqual(streamed.toolUses[0].input, { _raw: "stream raw" });
+  assert.deepEqual(streamed.message.content[0].input, { _raw: "stream raw" });
+  assert.deepEqual(streamed.content[1].input, { _raw: "start raw" });
+  assert.deepEqual(streamed.toolUses[1].input, { _raw: "start raw" });
+  assert.deepEqual(streamed.message.content[1].input, { _raw: "start raw" });
+});
+
+test("a non-array message content is preserved and not misreported as degraded", async () => {
+  const message = {
+    id: "msg_string_content",
+    type: "message",
+    role: "assistant",
+    model: "m",
+    content: "plain body",
+    stop_reason: "end_turn",
+    usage: null,
+  };
+  const result = await callMessages({
+    route: ROUTE,
+    messages: MESSAGES,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(message) }),
+  });
+  assert.equal(result.message.content, "plain body");
+  assert.deepEqual(result.content, []);
   assert.equal(result.degraded, false);
 });
