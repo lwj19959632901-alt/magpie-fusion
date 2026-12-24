@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.42.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.42.1` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -434,6 +434,10 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.42.1 Icon redesign: a hub-and-spoke swarm topology (2026-12-24)
+
+- **Plugin icon redesigned**: the two crossing curves kept since the Fusion/Weave era (which read as an 「x」 with no clear meaning) are replaced by a hub-and-spoke glyph — the center node is the Coordinator, the six satellites are the named Workers, and the spokes are the shared board and the delegation links, matching the product shape (one Coordinator + N Workers). The dark rounded chip and single-color strokes are unchanged, and the glyph stays legible at 16px. The `assertValidIcon` skeleton check only pins the format (SVG data URI, ≤4KB, xmlns), not the content; root/plugin tests 388 / 277 and visual 61/61 are unchanged.
 
 ### 0.42.0 Full-stack optimization: caller reference completed in the three READMEs (worker_failures signal, x-swarm-verification enum, cached_tokens mutual-exclusion), swarm_read_state tool-face contract finalized (worker/coordinator prompts, description aligned with the payload), panel spec parity gains default and enum domains with commit dispatched by kind, shell-warning receipt command extraction aligned with the verifier's three-key rule, paintValue actionable error for unregistered keys, two inaccurate comment registrations fixed (2026-12-24)
 

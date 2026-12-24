@@ -5,6 +5,13 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-24 (0.42.1) note.** Icon only: the plugin icon becomes a
+> hub-and-spoke glyph (a center Coordinator node with six Worker satellites
+> and the delegation spokes), replacing the two crossing curves kept since
+> the Fusion/Weave era. No upstream code was copied, no new dependency was
+> added and no attribution changes; the reference rows below remain records
+> of the version at the time.
+>
 > **2026-12-24 (0.42.0) note.** Full-stack optimization, caller docs and
 > contract cleanups: the three READMEs complete their caller reference —
 > the `worker_failures` signal (`{name, reason}` on terminal workers that

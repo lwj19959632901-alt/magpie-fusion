@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.42.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.42.1`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -394,6 +394,10 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.42.1 图标重新设计：中心枢纽 + 卫星节点的蜂群拓扑（2026-12-24）
+
+- **插件图标重新设计**：沿用 Fusion/Weave 时代的两条交叉曲线（读作 x，含义不明）换为「中心枢纽 + 六个卫星节点」的拓扑图——中心点是协调者（Coordinator），卫星是命名工人（Workers），连线是共享看板与派工，与产品形态（1 个协调者 + N 个工人）一一对应；深色圆角底与单色线条不变，16px 下仍可辨。骨架断言（`test/gateway-plugin-skeleton.test.mjs` 的 `assertValidIcon`）只校验格式（SVG data URI、≤4KB、xmlns），内容不受钉，root/plugin 测试 388 / 277 与视觉 61/61 不变。
 
 ### 0.42.0 全栈优化：三份 README 补全调用者参考登记（worker_failures 信号、x-swarm-verification 枚举、cached_tokens 互斥口径）、swarm_read_state 工具面契约收尾（worker / coordinator prompt 补点、描述与 payload 对齐）、面板规格对拍补 default 与 enum 值域且 commit 按 kind 分派、shell 告警回执命令提取对齐 verifier 三键规则、paintValue 漏登记键可行动报错、两处不实注释登记修正（2026-12-24）
 

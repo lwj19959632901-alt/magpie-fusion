@@ -1,6 +1,6 @@
 {
   "name": "magpie-swarm",
-  "version": "0.42.0",
+  "version": "0.42.1",
   "description": "Swarm: the Antigravity Swarm workflow as a Magpie provider plugin — a Coordinator splits work across named Workers with a shared board and independent verification, all routed through the local Magpie gateway",
   "type": "module",
   "main": "gateway/plugin/index.mjs",
@@ -32,7 +32,7 @@
   ],
   "magpie": {
     "name": "Swarm",
-    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxMTE4MjciLz48ZyBmaWxsPSJub25lIiBzdHJva2U9IiNmOWZhZmIiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIj48cGF0aCBkPSJNMTYgMjJDMTYgMTIgMzIgMTIgMzIgMzJDMzIgNTIgNDggNTIgNDggNDIiLz48cGF0aCBkPSJNNDggMjJDNDggMTIgMzIgMTIgMzIgMzJDMzIgNTIgMTYgNTIgMTYgNDIiLz48L2c+PC9zdmc+",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxMTE4MjciLz48ZyBzdHJva2U9IiNmOWZhZmIiIHN0cm9rZS13aWR0aD0iMi41IiBvcGFjaXR5PSIwLjgiPjxsaW5lIHgxPSIzMiIgeTE9IjMyIiB4Mj0iNDcuNiIgeTI9IjIzIi8+PGxpbmUgeDE9IjMyIiB5MT0iMzIiIHgyPSIzMiIgeTI9IjE0Ii8+PGxpbmUgeDE9IjMyIiB5MT0iMzIiIHgyPSIxNi40IiB5Mj0iMjMiLz48bGluZSB4MT0iMzIiIHkxPSIzMiIgeDI9IjE2LjQiIHkyPSI0MSIvPjxsaW5lIHgxPSIzMiIgeTE9IjMyIiB4Mj0iMzIiIHkyPSI1MCIvPjxsaW5lIHgxPSIzMiIgeTE9IjMyIiB4Mj0iNDcuNiIgeTI9IjQxIi8+PC9nPjxjaXJjbGUgY3g9IjMyIiBjeT0iMzIiIHI9IjYiIGZpbGw9IiNmOWZhZmIiLz48ZyBmaWxsPSIjZjlmYWZiIj48Y2lyY2xlIGN4PSI0Ny42IiBjeT0iMjMiIHI9IjQiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjE0IiByPSI0Ii8+PGNpcmNsZSBjeD0iMTYuNCIgY3k9IjIzIiByPSI0Ii8+PGNpcmNsZSBjeD0iMTYuNCIgY3k9IjQxIiByPSI0Ii8+PGNpcmNsZSBjeD0iMzIiIGN5PSI1MCIgcj0iNCIvPjxjaXJjbGUgY3g9IjQ3LjYiIGN5PSI0MSIgcj0iNCIvPjwvZz48L3N2Zz4=",
     "summary": {
       "en": "A Swarm workflow in one Magpie provider: a Coordinator splits work across named Workers that collaborate through a shared board, then an independent Verifier checks the result (pass / fix / needs-human). A port of Google Antigravity's swarm mode.",
       "zh": "一个 Magpie 供应商内置 Swarm 工作流：协调者把任务拆给命名工人，工人通过共享看板协作，再由独立验收者检查结果（通过 / 返工 / 需人工）。移植自 Google Antigravity 的蜂群模式。"
