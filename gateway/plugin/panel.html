@@ -1,13 +1,16 @@
 <!doctype html>
 <!-- Swarm mode panel (0.30): a partitioned ledger — one column, grouped into
-     sections (更新说明 / 组合管理 / 当前组合 / 选项与状态 / 最近一次运行 / 说明).
-     更新说明 is the folded "what's new" bar at the top: it appears only when a
-     newer GitHub Release exists, opens to the release notes plus how to
-     update, and disappears once the installed version catches up. Exactly ONE
-     roaming native select covers the cell under the pointer or focus; the
-     user's own click or Alt+Down/F4/Space opens its native list. Saving is
-     explicit per column (列头「应用」) through the host's native options.set —
-     no control service, no hot file, no revision protocol.
+     sections (更新说明 / 组合管理 / 当前组合 / 选项与状态 / 最近一次运行 /
+     选模型指南). 更新说明 is the folded "what's new" bar at the top: it appears
+     only when a newer GitHub Release exists, opens to the release notes plus
+     how to update, and disappears once the installed version catches up. One
+     sentence (.intro) says what the plugin does and that it costs more; role
+     and option cells carry a short hint (.tip); 选模型指南 is folded behind one
+     button. Exactly ONE roaming native select covers the cell under the
+     pointer or focus; the user's own click or Alt+Down/F4/Space opens its
+     native list. Saving is explicit per column (表格上方「保存」) through the host's
+     native options.set — no control service, no hot file, no revision
+     protocol.
      Structure contract (pinned by the tests): exactly one viewport meta,
      exactly one RELATIVE bridge script, exactly one panel.js script, no
      inline script (CSP), one inline style element, no data URLs, and the five
@@ -47,6 +50,8 @@ body{font:13px/1.45 var(--magpie-font,system-ui,sans-serif);color:var(--fg)}
 [hidden]{display:none!important}
 button,select,input{font:inherit;color:inherit}
 .wrap{padding:6px 10px 12px}
+/* the one-line intro above 组合管理 */
+.intro{margin:6px 2px 10px;font-size:12.5px;line-height:1.55;color:var(--fg);overflow-wrap:anywhere}
 
 /* ---- banners: loading / error / no-catalog / write-conflict only ---- */
 /* banner text left edge = cell text left edge: padding = cell padding − 2px
@@ -129,6 +134,8 @@ tr.r-arm td{border-top:0}
 /* a hand-typed id that is not provider/model (or points at swarm itself) */
 .bad>.box>.v{box-shadow:inset 3px 0 0 var(--red)}
 .bad .pv{color:var(--fg)}
+/* the cell hint stays secondary, so the bad-id line above it stands out */
+.bad .tip{color:var(--sec)}
 /* the ONE native select: invisible, laid over whichever cell the pointer or focus is on */
 .roam{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;opacity:0;cursor:pointer;
   font:13px var(--magpie-font,system-ui,sans-serif)}
@@ -145,7 +152,7 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 /* focus rings */
 .cid:focus-visible,.apply:focus-visible,.undo:focus-visible,.banner button:focus-visible,.chip:focus-visible,
 .addc:focus-visible,.nt-btn:focus-visible,.hd:focus-visible,.typer:focus-visible,.upd-hd:focus-visible,
-.upd-open:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.upd-open:focus-visible,.help-hd:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .v:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 
 /* ---- the combo strip: one chip per configured combo + 新建组合 ---- */
@@ -184,8 +191,12 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 .rcpt-k{font-weight:600;color:var(--fg)}
 .rcpt-v{color:var(--fg-2);overflow-wrap:anywhere}
 
-/* ---- the 说明 section ---- */
-.help{margin:0;padding:7px 10px 8px;font-size:11.5px;line-height:1.6;color:var(--fg-2)}
+/* ---- the 选模型指南 section: one toggle, the folded list under it ---- */
+.help-hd{display:block;width:100%;text-align:left;font:inherit;font-size:12px;line-height:1.55;color:var(--fg);
+  background:none;border:0;border-radius:8px;padding:6px 10px 7px;min-height:24px;cursor:pointer;
+  overflow-wrap:anywhere}
+.help-hd:hover{color:var(--accent)}
+.help{margin:0;padding:0 10px 8px;font-size:11.5px;line-height:1.6;color:var(--fg-2);overflow-wrap:anywhere}
 .help li{margin:0 0 3px}
 .help ul{margin:0;padding-left:16px}
 
@@ -223,7 +234,8 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
   .nt-acts{gap:4px}
   tr.r-sec th{padding:4px 8px 3px}
   .rcpt-row{padding:4px 8px}
-  .help{padding:6px 8px 7px;font-size:11px}
+  .help-hd{padding:5px 8px 6px;font-size:11.5px}
+  .help{padding:0 8px 7px;font-size:11px}
   .upd>.sec-hd{padding:6px 8px 0}
   .upd-hd{padding:5px 8px 7px;font-size:11.5px}
   .upd-body{padding:0 8px 8px;font-size:11.5px}
@@ -240,7 +252,8 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
   .nt{padding:8px 14px 9px}
   tr.r-sec th{padding:6px 14px 5px}
   .rcpt-row{padding:5px 14px}
-  .help{padding:8px 14px 9px}
+  .help-hd{padding:7px 14px 8px}
+  .help{padding:0 14px 9px}
   .upd>.sec-hd{padding:8px 14px 0}
   .upd-hd{padding:7px 14px 9px}
   .upd-body{padding:0 14px 10px}
@@ -250,7 +263,7 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 </style>
 </head>
 <body>
-<main class="wrap" id="app" lang="zh-CN" aria-label="Swarm 模式">
+<main class="wrap" id="app" lang="zh-CN" aria-label="Swarm 设置">
   <div id="banner" hidden></div>
   <p class="hint" id="hint" hidden></p>
   <p id="status" role="status" aria-live="polite"></p>

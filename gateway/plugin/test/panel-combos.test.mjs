@@ -1,7 +1,7 @@
 // Multi-combo management (0.29.0): the combo strip above the ledger — one
 // chip per configured swarm combo (derived call id label), the selected chip
 // is the combo the single ledger edits, ＋ 新建组合 opens a pending empty
-// combo, 清空 removes the selected combo when another remains. Drives
+// combo, 删除 removes the selected combo when another remains. Drives
 // panel.js against the fake DOM.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -107,11 +107,11 @@ test("combo switching and 新建 are refused while the draft has unsaved edits",
   choose(env, "glm/glm-5.3");
   click(comboChips(env)[1]);
   await settle();
-  assert.equal(env.nodes.get("status").textContent, "当前组合有未应用的改动：先点「应用」或「还原」，再切换组合。");
+  assert.equal(env.nodes.get("status").textContent, "有改动还没保存。先点「保存」或「撤销」，再切换。");
   assert.equal(cellOf(env, "swarm", "lead").textContent.includes("kimi-k31"), true, "still editing the first combo");
   click(addComboButton(env));
   await settle();
-  assert.equal(env.nodes.get("status").textContent, "当前组合有未应用的改动：先点「应用」或「还原」，再新建组合。");
+  assert.equal(env.nodes.get("status").textContent, "有改动还没保存。先点「保存」或「撤销」，再新建。");
 });
 
 test("combo switching and 新建 answer on the status line while a save is in flight", async () => {
@@ -133,17 +133,17 @@ test("combo switching and 新建 answer on the status line while a save is in fl
   await settle(4);
   click(comboChips(env)[1]);
   await settle();
-  assert.equal(env.nodes.get("status").textContent, "正在保存，请稍候再切换组合。", "the chip click is answered, not swallowed");
+  assert.equal(env.nodes.get("status").textContent, "正在保存，稍等一下再切换。", "the chip click is answered, not swallowed");
   assert.equal(cellOf(env, "swarm", "lead").textContent.includes("kimi-k31"), true, "still editing the first combo");
   click(addComboButton(env));
   await settle();
-  assert.equal(env.nodes.get("status").textContent, "正在保存，请稍候再新建组合。");
+  assert.equal(env.nodes.get("status").textContent, "正在保存，稍等一下再新建。");
   setGate.resolve();
   await settle();
-  assert.equal(env.nodes.get("status").textContent, "已保存，模型列表会自动更新，下一条请求生效。", "the save lands and overwrites the hint");
+  assert.equal(env.nodes.get("status").textContent, "已保存。模型列表会自动更新，下一条请求用新设置。", "the save lands and overwrites the hint");
 });
 
-test("清空 a combo removes only that combo when another remains; the last one is still refused", async () => {
+test("删除 a combo removes only that combo when another remains; the last one is still refused", async () => {
   const env = runPanel({
     models: CATALOG,
     options: {
@@ -155,7 +155,7 @@ test("清空 a combo removes only that combo when another remains; the last one 
   });
   await settle();
   armCell(env, "swarm", "st");
-  choose(env, "清空");
+  choose(env, "删除");
   click(confirmClearButtonOf(env, "swarm"));
   applyTo(env, "swarm");
   await settle();
@@ -185,7 +185,7 @@ test("the selected chip follows the draft derived id and the call id row carries
   choose(env, "glm/glm-5.3");
   chips = comboChips(env);
   assert.match(chips[0].textContent, /kimi-k31\+glm-5\.3/, "the selected chip shows the draft derived id");
-  assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+glm-5.3（已改，未应用）");
+  assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+glm-5.3（改了还没保存）");
   assert.equal(chips[0].getAttribute("aria-pressed"), "true");
   assert.equal(chips[0].classList.contains("dirty"), true, "the selected chip carries the dirty dot while the draft is unapplied");
   assert.equal(chips[1].classList.contains("dirty"), false, "an untouched chip stays clean");
@@ -195,16 +195,16 @@ test("the selected chip follows the draft derived id and the call id row carries
   assert.match(idCell.textContent, /swarm\/kimi-k31\+glm-5\.3/);
 });
 
-test("a stored row with no derivable id shows a 未配置 chip", async () => {
+test("a stored row with no derivable id shows a 未设置 chip", async () => {
   const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: "", worker: "" }] } });
   await settle();
   const chips = comboChips(env);
   assert.equal(chips.length, 1);
-  assert.equal(chips[0].textContent, "未配置");
-  assert.equal(chips[0].getAttribute("title"), "swarm/未配置");
+  assert.equal(chips[0].textContent, "未设置");
+  assert.equal(chips[0].getAttribute("title"), "swarm/未设置");
 });
 
-test("a draft that derives no id keeps the saved chip label with the dirty dot (not 未配置)", async () => {
+test("a draft that derives no id keeps the saved chip label with the dirty dot (not 未设置)", async () => {
   // No catalog on purpose: the typer is the way to hand-clear the Lead.
   const env = runPanel({ options: { pairs: [{ lead: LEAD, worker: WORKER }] } });
   await settle();
@@ -216,11 +216,11 @@ test("a draft that derives no id keeps the saved chip label with the dirty dot (
   assert.equal(chips.length, 1);
   assert.equal(chips[0].textContent, "kimi-k31+hy4flash", "the chip falls back to the saved derived id");
   assert.equal(chips[0].classList.contains("dirty"), true, "the dirty dot marks the unapplied draft");
-  assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+hy4flash（已改，未应用）");
-  assert.doesNotMatch(chips[0].textContent, /未配置/, "未配置 is reserved for a row that never had an id");
+  assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+hy4flash（改了还没保存）");
+  assert.doesNotMatch(chips[0].textContent, /未设置/, "未设置 is reserved for a row that never had an id");
 });
 
-test("the combo section pointer counts the combos (点选切换 only when another combo exists)", async () => {
+test("the combo section pointer counts the combos (点一下切换 only when another combo exists)", async () => {
   const secXOf = (env) => walk(env.nodes.get("combos"), (n) => n.classList && n.classList.contains("sec-x"))[0];
   const two = runPanel({
     models: CATALOG,
@@ -232,7 +232,7 @@ test("the combo section pointer counts the combos (点选切换 only when anothe
     },
   });
   await settle();
-  assert.equal(secXOf(two).textContent, "共 2 个组合，点选切换");
+  assert.equal(secXOf(two).textContent, "共 2 个，点一下切换");
   const one = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: WORKER }] } });
   await settle();
   assert.equal(secXOf(one).textContent, "共 1 个组合", "a single combo has nothing to switch to");
@@ -251,7 +251,7 @@ test("while the pending new combo is selected, ＋ 新建组合 is not offered",
   assert.equal(comboChips(env).length, 2, "the pending chip is shown");
 });
 
-test("clearing a combo keeps the 调用 id 已移除 remark for the combo now shown", async () => {
+test("clearing a combo keeps the 调用 id 已删除 remark for the combo now shown", async () => {
   const env = runPanel({
     models: CATALOG,
     options: {
@@ -263,12 +263,12 @@ test("clearing a combo keeps the 调用 id 已移除 remark for the combo now sh
   });
   await settle();
   armCell(env, "swarm", "st");
-  choose(env, "清空");
+  choose(env, "删除");
   click(confirmClearButtonOf(env, "swarm"));
   applyTo(env, "swarm");
   await settle();
-  assert.match(noteTextOf(env, "swarm"), /调用 id 已移除/);
-  assert.match(noteTextOf(env, "swarm"), /swarm\/kimi-k31\+hy4flash 的配置已删除/);
+  assert.match(noteTextOf(env, "swarm"), /调用 id 已删除/);
+  assert.match(noteTextOf(env, "swarm"), /swarm\/kimi-k31\+hy4flash 的设置已删除/);
   assert.match(cellOf(env, "swarm", "lead").textContent, /glm-5\.3/, "the editor shows the remaining combo");
 });
 
@@ -299,7 +299,7 @@ test("reloading after a conflict keeps the selected combo when its derived id su
   choose(env, "4");
   applyTo(env, "swarm");
   await settle();
-  assert.match(env.nodes.get("banner").textContent, /这个组合在别处发生了变化/);
+  assert.match(env.nodes.get("banner").textContent, /这个组合刚在别处被改过/);
   click(walk(env.nodes.get("banner"), (n) => n.getAttribute && n.getAttribute("data-act") === "reload")[0]);
   await settle();
   const after = chips();
@@ -308,7 +308,7 @@ test("reloading after a conflict keeps the selected combo when its derived id su
   assert.match(cellOf(env, "swarm", "lead").textContent, /glm-5\.3/);
 });
 
-test("duplicate combo chips are marked 重复 with a title naming the earlier row, and the mark follows the draft", async () => {
+test("duplicate combo chips are marked 重名 with a title naming the earlier row, and the mark follows the draft", async () => {
   const env = runPanel({
     models: CATALOG,
     options: { pairs: [{ lead: LEAD, worker: WORKER }, { lead: LEAD, worker: WORKER }] },
@@ -316,10 +316,10 @@ test("duplicate combo chips are marked 重复 with a title naming the earlier ro
   await settle();
   let chips = comboChips(env);
   assert.equal(chips[0].getAttribute("title"), "swarm/kimi-k31+hy4flash", "a kept chip keeps its exact title");
-  assert.doesNotMatch(chips[0].textContent, /重复/);
-  assert.match(chips[1].textContent, / · 重复/);
-  assert.match(chips[1].getAttribute("title"), /第 2 条重复，引擎只认更早的第一条；这一行会被引擎丢弃/);
-  assert.match(chips[1].getAttribute("aria-label"), /重复/);
+  assert.doesNotMatch(chips[0].textContent, /重名/);
+  assert.match(chips[1].textContent, / · 重名/);
+  assert.match(chips[1].getAttribute("title"), /第 2 个同名组合：只有最早那个生效，这个不生效/);
+  assert.match(chips[1].getAttribute("aria-label"), /同名组合/);
 
   // Editing the shadowed duplicate to a unique model clears its mark.
   click(chips[1]);
@@ -327,8 +327,8 @@ test("duplicate combo chips are marked 重复 with a title naming the earlier ro
   armCell(env, "swarm", "worker");
   choose(env, "glm/glm-5.3");
   chips = comboChips(env);
-  assert.doesNotMatch(chips[1].textContent, /重复/);
-  assert.equal(chips[1].getAttribute("title"), "swarm/kimi-k31+glm-5.3（已改，未应用）");
+  assert.doesNotMatch(chips[1].textContent, /重名/);
+  assert.equal(chips[1].getAttribute("title"), "swarm/kimi-k31+glm-5.3（改了还没保存）");
 
   // A disabled first row still shadows the enabled duplicate; the stopped chip itself is not marked.
   const stopped = runPanel({
@@ -337,8 +337,8 @@ test("duplicate combo chips are marked 重复 with a title naming the earlier ro
   });
   await settle();
   const stoppedChips = comboChips(stopped);
-  assert.doesNotMatch(stoppedChips[0].textContent, /重复/);
-  assert.match(stoppedChips[1].textContent, / · 重复/);
+  assert.doesNotMatch(stoppedChips[0].textContent, /重名/);
+  assert.match(stoppedChips[1].textContent, / · 重名/);
 
   // The pending new combo that would collide with an existing combo is marked too.
   const pending = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: LEAD }] } });
@@ -348,8 +348,8 @@ test("duplicate combo chips are marked 重复 with a title naming the earlier ro
   armCell(pending, "swarm", "lead");
   choose(pending, LEAD);
   const pchip = comboChips(pending)[1];
-  assert.match(pchip.textContent, / · 重复/);
-  assert.match(pchip.getAttribute("title"), /第 2 条重复，引擎只认更早的第一条；这一行会被引擎丢弃/);
+  assert.match(pchip.textContent, / · 重名/);
+  assert.match(pchip.getAttribute("title"), /第 2 个同名组合：只有最早那个生效，这个不生效/);
 });
 
 test("an unselected chip carries its 停用 / 需修复 state word (text, title, aria-label); the selected chip does not", async () => {
@@ -414,7 +414,7 @@ test("the strip repaints when a reload only turns another combo's workflowOption
   choose(env, "4");
   applyTo(env, "swarm");
   await settle();
-  assert.match(env.nodes.get("banner").textContent, /这个组合在别处发生了变化/);
+  assert.match(env.nodes.get("banner").textContent, /这个组合刚在别处被改过/);
   click(walk(env.nodes.get("banner"), (n) => n.getAttribute && n.getAttribute("data-act") === "reload")[0]);
   await settle();
   const after = chips();

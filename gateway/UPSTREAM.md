@@ -5,6 +5,16 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-25 (0.51.0) note.** Original to this repository; no upstream
+> contract change. The local usage-record switch is renamed from its old
+> name to `localUsageStats` (Magpie's plugin health check matched the old
+> name; the SQLite schema and behavior are unchanged). The version history
+> moved to CHANGELOG.md / CHANGELOG.en.md, the panel copy was rewritten in
+> plainer words with its help list folded, and the READMEs gained a data and
+> privacy section. No upstream code was copied, no new dependency was added
+> and no attribution changes; the reference rows below remain records of the
+> version at the time.
+>
 > **2026-12-25 (0.50.0) note.** Original to this repository; no upstream
 > contract change. The panel's folded update-notes (更新说明) bar is driven by
 > a host-side read-only GitHub Releases check in updates.mjs: one GET to

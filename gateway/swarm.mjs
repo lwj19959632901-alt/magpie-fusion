@@ -1152,7 +1152,7 @@ export function createSwarmCoordinator(options = {}) {
     return taskId;
   }
 
-  // ---- telemetry / receipts ----------------------------------------------
+  // ---- local usage stats / receipts --------------------------------------
 
   function recordReceiptBestEffort(session, kind, payload) {
     if (!session?.taskId) return;
@@ -1263,7 +1263,7 @@ export function createSwarmCoordinator(options = {}) {
     }
   }
 
-  /** Best-effort telemetry write: a failure is logged, never rethrown. */
+  /** Best-effort local usage stats write: a failure is logged, never rethrown. */
   const recordUsageBestEffort = createRecordUsageBestEffort({ store, log });
 
   function usageSummary(session) {

@@ -333,7 +333,8 @@ function isPlainObject(value) {
  *                             constant pairs.mjs resolveLeadTimeoutMs (180 s);
  *                             no engine or pair option overrides it anymore
  *   dataDir / dbFile          explicit data locations (tests, overrides)
- *   telemetry                 opt in to local usage/worker_calls/receipts rows
+ *   localUsageStats           opt in to local usage stats: usage/worker_calls/
+ *                             receipts rows in SQLite, never sent anywhere
  *                             (default false; task/session persistence stays on)
  *   store                     injected gateway store (tests)
  *   callLlm                   injected LLM caller (tests)
@@ -398,9 +399,9 @@ export function createSwarmEngine(options = {}) {
     options.store ??
     createGatewayStore({
       file: dbFile,
-      // Local telemetry (usage / worker_calls / receipts) is off by default;
+      // Local usage stats (usage / worker_calls / receipts) are off by default;
       // task and session persistence remains active in the same database.
-      telemetry: options.telemetry === true,
+      localUsageStats: options.localUsageStats === true,
       // Store operational warnings (schema_version mismatch, retention sweep
       // failures) ride the host [swarm] log when the plugin host gave one;
       // without it the store keeps its console.warn fallback.

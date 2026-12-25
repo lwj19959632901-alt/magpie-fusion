@@ -328,7 +328,7 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel for t
   assert.equal(sw.verifierModel, "dumate/verifier");
 });
 
-test("plugin: ensureEngine passes telemetry:true by default and engineOptions can still override it", async (t) => {
+test("plugin: ensureEngine passes localUsageStats:true by default and engineOptions can still override it", async (t) => {
   const buildPlugin = async (engineOptions) => {
     const dir = tempDir(t);
     const captured = [];
@@ -368,9 +368,9 @@ test("plugin: ensureEngine passes telemetry:true by default and engineOptions ca
     return captured[0];
   };
   const byDefault = await buildPlugin(null);
-  assert.equal(byDefault.telemetry, true, "production plugin opts into local SQLite telemetry");
-  const overridden = await buildPlugin({ telemetry: false });
-  assert.equal(overridden.telemetry, false, "input.engineOptions still overrides the default");
+  assert.equal(byDefault.localUsageStats, true, "production plugin opts into local SQLite usage stats");
+  const overridden = await buildPlugin({ localUsageStats: false });
+  assert.equal(overridden.localUsageStats, false, "input.engineOptions still overrides the default");
 });
 
 test("plugin: engine construction wires a LIVE catalog reader so override-model output budgets follow catalog rewrites", async (t) => {

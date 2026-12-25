@@ -319,7 +319,7 @@ function buildSkeleton(env) {
     if (parent) parent.appendChild(created);
     return created;
   };
-  const app = el("main", { id: "app", className: "wrap", attrs: { lang: "zh-CN", "aria-label": "Swarm 模式" } });
+  const app = el("main", { id: "app", className: "wrap", attrs: { lang: "zh-CN", "aria-label": "Swarm 设置" } });
   el("div", { id: "banner", hidden: true }, app);
   el("p", { id: "hint", className: "hint", hidden: true }, app);
   el("p", { id: "status", attrs: { role: "status", "aria-live": "polite" } }, app);
@@ -628,7 +628,7 @@ export function applyButtonOf(env, mode) {
 export function applyTo(env, mode) {
   click(applyButtonOf(env, mode));
 }
-/** The visible second step of 清空: the confirm / cancel buttons of the arm row. */
+/** The visible second step of 删除: the confirm / cancel buttons of the arm row. */
 export function confirmClearButtonOf(env, mode) {
   return walk(env.body, (n) => n.getAttribute && n.getAttribute("data-act") === "confirm-clear" && n.getAttribute("data-mode") === mode)[0] ?? null;
 }

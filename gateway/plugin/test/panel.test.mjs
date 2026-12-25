@@ -35,6 +35,10 @@ import {
 
 const MODES = ["swarm"];
 
+const introOf = (env) => walk(env.nodes.app, (n) => n.classList && n.classList.contains("intro"))[0] ?? null;
+const helpToggleOf = (env) => walk(env.nodes.app, (n) => n.classList && n.classList.contains("help-hd"))[0] ?? null;
+const helpBodyOf = (env) => walk(env.nodes.app, (n) => n.classList && n.classList.contains("help"))[0] ?? null;
+
 // ---- the static shell contract (§2) ----------------------------------------
 
 test("panel.html: one viewport meta, one relative bridge, one deferred panel.js, no inline script, no data: URLs", () => {
@@ -71,7 +75,7 @@ test("loading: the call id is visible on the first frame, everything else is a p
     assert.equal(cellOf(env, mode, "lead").textContent.includes("…"), true, "lead cell is a placeholder");
     const copy = walk(cellOf(env, mode, "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
     assert.equal(copy.disabled, true, "copy is disabled while loading");
-    assert.equal(copy.title, "读取完成前还不能复制调用 id");
+    assert.equal(copy.title, "还在读取，稍后再复制");
     assert.equal(walk(copy, (n) => n.tagName === "SVG").length, 0, "a disabled copy carries no icon");
     const st = cellOf(env, mode, "st");
     const stCap = walk(st, (n) => n.classList && n.classList.contains("cap"))[0];
@@ -79,7 +83,7 @@ test("loading: the call id is visible on the first frame, everything else is a p
     const stValue = walk(st, (n) => n.classList && n.classList.contains("m"))[0];
     assert.equal(stValue && stValue.textContent, "…", "the loading state cell is a captioned placeholder, not a bare strip");
   }
-  assert.equal(env.nodes.get("banner").textContent, "正在读取 Swarm 模式与模型清单…");
+  assert.equal(env.nodes.get("banner").textContent, "正在读取设置和可选模型…");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), null, "loading never sets the ready signal");
   const loadingLedger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
   const loadingSecX = walk(loadingLedger, (n) => n.classList && n.classList.contains("sec-x"))[0];
@@ -90,7 +94,7 @@ test("loading: the call id is visible on the first frame, everything else is a p
   assert.equal(loadingSecX.hidden, false, "the 当前组合 pointer returns once the load lands");
   const settledCopy = walk(cellOf(env, MODES[0], "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
   assert.equal(settledCopy.disabled, true);
-  assert.equal(settledCopy.title, "先选协调者并点「应用」，才有可复制的调用 id", "the loading title does not stick after load");
+  assert.equal(settledCopy.title, "先选协调者并保存，才有调用 id 可复制", "the loading title does not stick after load");
   assert.equal(walk(settledCopy, (n) => n.tagName === "SVG").length, 0, "an unconfigured copy carries no icon either");
 });
 
@@ -100,21 +104,21 @@ test("bridge missing: the alert banner says to reopen the page, and the ready si
   const banner = env.nodes.get("banner");
   assert.equal(banner.hidden, false);
   assert.equal(banner.getAttribute("role"), "alert");
-  assert.equal(banner.textContent, "页面桥接未加载。请在 Magpie 窗口里重新打开本页。");
+  assert.equal(banner.textContent, "面板没连上 Magpie。请在 Magpie 窗口里重新打开这一页。");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 });
 
-test("handshake failure: 与 Magpie 握手失败 with the reason, ready lands, ledger never renders", async () => {
+test("handshake failure: 连接 Magpie 失败 with the reason, ready lands, ledger never renders", async () => {
   const env = runPanel({ models: CATALOG, ready: Promise.reject(new Error("boom")) });
   await settle();
-  assert.equal(env.nodes.get("banner").textContent, "与 Magpie 握手失败：boom。请重新打开本页。");
+  assert.equal(env.nodes.get("banner").textContent, "连接 Magpie 失败：boom。请重新打开这一页。");
   assert.equal(env.nodes.get("banner").getAttribute("role"), "alert");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
   const ledger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
   assert.equal(ledger.hidden, true, "the ledger stays hidden on a failed handshake");
 });
 
-test("initial options.get failure: the error banner carries 重试加载 and the retry re-runs the load", async () => {
+test("initial options.get failure: the error banner carries 重试 and the retry re-runs the load", async () => {
   const gate = { fail: true };
   const env = runPanel({
     models: CATALOG,
@@ -122,7 +126,7 @@ test("initial options.get failure: the error banner carries 重试加载 and the
   });
   await settle();
   const banner = env.nodes.get("banner");
-  assert.equal(banner.textContent, "读取 Swarm 模式失败：读取被拒。重试加载");
+  assert.equal(banner.textContent, "读取 Swarm 设置失败：读取被拒。重试");
   assert.equal(banner.getAttribute("role"), "alert");
   assert.equal(cellOf(env, "swarm", "lead").textContent.includes("不可用"), true, "cells show 不可用");
   const failedSt = cellOf(env, "swarm", "st");
@@ -134,7 +138,7 @@ test("initial options.get failure: the error banner carries 重试加载 and the
   assert.equal(failedSecX.hidden, true, "the 当前组合 pointer stays hidden on a failed read");
   const failedCopy = walk(cellOf(env, "swarm", "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
   assert.equal(failedCopy.disabled, true);
-  assert.equal(failedCopy.title, "读取失败，暂时不能复制调用 id");
+  assert.equal(failedCopy.title, "读取失败，暂时复制不了");
   assert.equal(walk(failedCopy, (n) => n.tagName === "SVG").length, 0, "a failed copy carries no icon");
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1", "a terminal error is still first-paint complete");
 
@@ -152,8 +156,8 @@ test("foreign gate: another provider gets two lines only; the whole ledger and i
   const foreign = walk(env.nodes.app, (n) => n.classList && n.classList.contains("foreign"))[0];
   assert.ok(foreign, "the foreign note exists");
   assert.equal(foreign.children.length, 2, "only the two lines");
-  assert.equal(foreign.children[0].textContent, "此面板只管理 Swarm 供应商的模式。");
-  assert.equal(foreign.children[1].textContent, "在 Magpie 里打开「供应商 → Swarm」，再配置 Swarm。");
+  assert.equal(foreign.children[0].textContent, "这个面板只用来设置 Swarm。");
+  assert.equal(foreign.children[1].textContent, "在 Magpie 里打开「供应商 → Swarm」就能设置。");
   const table = walk(env.nodes.app, (n) => n.tagName === "TABLE")[0];
   assert.equal(table.hidden, true, "the ledger is hidden");
   const ledger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
@@ -162,8 +166,9 @@ test("foreign gate: another provider gets two lines only; the whole ledger and i
   assert.equal(env.nodes.get("hint").hidden, true, "the hint is hidden");
   assert.equal(env.nodes.get("status").hidden, true, "the status line is hidden");
   assert.equal(receiptsElOf(env).hidden, true, "the receipt strip is hidden");
-  const help = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "说明")[0];
-  assert.equal(help.hidden, true, "the 说明 section is hidden");
+  const help = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "选模型指南")[0];
+  assert.equal(help.hidden, true, "the 选模型指南 section is hidden");
+  assert.equal(introOf(env).hidden, true, "the intro sentence is hidden");
   assert.equal(walk(env.nodes.app, (n) => n.tagName === "BUTTON" && !table.contains(n)).length, 0, "no buttons outside the hidden ledger");
   assert.equal(walk(foreign, (n) => n.tagName === "BUTTON" || (n.getAttribute && n.getAttribute("role") === "button")).length, 0, "no writable control in the note");
   assert.equal(env.calls.get, 0, "options.get was never reached");
@@ -202,7 +207,7 @@ test("apply: options.set gets {...current, pairs}, non-pairs keys preserved, can
     workflowOptions: { maxWorkers: 3 },
   });
   assert.deepEqual(payload.pairs[1], { id: "auto", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }, "other rows ride along untouched");
-  assert.equal(env.nodes.get("status").textContent, "已保存，模型列表会自动更新，下一条请求生效。");
+  assert.equal(env.nodes.get("status").textContent, "已保存。模型列表会自动更新，下一条请求用新设置。");
   assert.ok(!/重新获取模型/.test(PANEL_JS), "the panel never asks for a manual model refresh");
 });
 
@@ -224,14 +229,14 @@ test("apply guards: double-apply while saving is blocked; 429 keeps the draft an
   choose(env, "glm/glm-5.3");
   applyTo(env, "swarm");
   await settle(4);
-  assert.match(headOf(env, "swarm").textContent, /应用中…/, "the column shows 应用中…");
+  assert.match(headOf(env, "swarm").textContent, /保存中…/, "the column shows 保存中…");
   applyTo(env, "swarm");
   await settle(2);
-  assert.equal(setCalls, 1, "a second 应用 click during saving is blocked");
+  assert.equal(setCalls, 1, "a second 保存 click during saving is blocked");
 
   setGate.reject(new Error("429 too many requests: options.set at most once a second"));
   await settle();
-  assert.equal(env.nodes.get("status").textContent, "保存太频繁：每秒最多 1 次，请稍后再试。这一列的改动还在。");
+  assert.equal(env.nodes.get("status").textContent, "保存太快了，每秒最多 1 次，请稍等再试。你的改动还在。");
   assert.equal(setCalls, 1, "no automatic retry");
   assert.equal(cellOf(env, "swarm", "worker").classList.contains("dirty"), true, "the draft survived");
   assert.ok(applyButtonOf(env, "swarm"), "the column can be applied again");
@@ -239,11 +244,11 @@ test("apply guards: double-apply while saving is blocked; 429 keeps the draft an
   clock.value += 1200;
   applyTo(env, "swarm");
   await settle();
-  assert.equal(env.nodes.get("status").textContent, "已保存，模型列表会自动更新，下一条请求生效。");
+  assert.equal(env.nodes.get("status").textContent, "已保存。模型列表会自动更新，下一条请求用新设置。");
   armCell(env, "swarm", "worker");
   choose(env, WORKER);
   const apply = applyButtonOf(env, "swarm");
-  assert.equal(apply.disabled, true, "the cooldown disables 应用");
+  assert.equal(apply.disabled, true, "the cooldown disables 保存");
   assert.equal(apply.title, "每秒最多保存 1 次");
   clock.value += 1200;
   armCell(env, "swarm", "worker");
@@ -256,9 +261,9 @@ test("empty config: options.pairs missing/[] renders the unconfigured column + t
     const env = runPanel({ models: CATALOG, options });
     await settle();
     assert.equal(env.nodes.get("hint").hidden, false, JSON.stringify(options));
-    assert.equal(env.nodes.get("hint").textContent, "Swarm 还没配置。先选协调者，再选工人/验证者，选好后点列头的「应用」。");
+    assert.equal(env.nodes.get("hint").textContent, "还没有设置 Swarm。先选协调者，再选工人和验证者，然后点「保存」。");
     for (const mode of MODES) {
-      assert.equal(cellOf(env, mode, "st").textContent, "状态未配置");
+      assert.equal(cellOf(env, mode, "st").textContent, "状态未设置");
       const cap = walk(cellOf(env, mode, "st"), (n) => n.classList && n.classList.contains("cap"))[0];
       assert.equal(cap.textContent, "状态", "the empty state cell keeps its 状态 caption");
     }
@@ -274,7 +279,7 @@ test("empty config: options.pairs missing/[] renders the unconfigured column + t
   }
 });
 
-test("all-disabled: an enabled:false row renders struck; applying 在线 drops enabled:false", async () => {
+test("all-disabled: an enabled:false row renders struck; applying 启用 drops enabled:false", async () => {
   const env = runPanel({
     models: CATALOG,
     options: { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER, enabled: false }] },
@@ -284,12 +289,12 @@ test("all-disabled: an enabled:false row renders struck; applying 在线 drops e
   assert.equal(cellOf(env, "swarm", "lead").classList.contains("off"), true, "swarm is struck");
   assert.match(cellOf(env, "swarm", "st").textContent, /停用/);
   armCell(env, "swarm", "st");
-  choose(env, "在线");
+  choose(env, "启用");
   applyTo(env, "swarm");
   await settle();
   const payload = plainClone(env.calls.set[0]);
   assert.equal("enabled" in payload.pairs[0], false);
-  assert.match(noteTextOf(env, "swarm"), /调用 id 刚注册/);
+  assert.match(noteTextOf(env, "swarm"), /新的调用 id/);
 });
 
 test("clearing the last configured mode is refused at the list step, before confirming or writing", async () => {
@@ -299,14 +304,14 @@ test("clearing the last configured mode is refused at the list step, before conf
   });
   await settle();
   armCell(env, "swarm", "st");
-  choose(env, "清空");
-  assert.equal(env.nodes.get("status").textContent, "这是最后一个组合，清空会被拒，请改用停用。");
+  choose(env, "删除");
+  assert.equal(env.nodes.get("status").textContent, "这是最后一个组合，不能删除，可以改成停用。");
   assert.equal(confirmClearButtonOf(env, "swarm"), null, "the last combo never offers a confirm button");
   const armRow = cellOf(env, "swarm", "arm");
   assert.equal(armRow.parentNode.hidden, true, "the arm row stays hidden");
-  assert.doesNotMatch(armRow.textContent, /会移除/);
+  assert.doesNotMatch(armRow.textContent, /确认删除/);
   const stWord = walk(cellOf(env, "swarm", "st"), (n) => n.classList && n.classList.contains("m"))[0].textContent;
-  assert.equal(stWord, "在线", "the state cell stays 在线");
+  assert.equal(stWord, "启用", "the state cell stays 启用");
   assert.equal(applyButtonOf(env, "swarm").parentNode.hidden, true, "no apply appears for a refused clear");
   applyTo(env, "swarm");
   await settle();
@@ -325,7 +330,7 @@ test("options.pairs rows that fail the admission rule are invisible to the panel
   });
   await settle();
   for (const mode of MODES) {
-    assert.equal(cellOf(env, mode, "st").textContent, "状态未配置", `${mode} shows unconfigured`);
+    assert.equal(cellOf(env, mode, "st").textContent, "状态未设置", `${mode} shows unconfigured`);
   }
   assert.equal(env.nodes.get("hint").hidden, false);
 });
@@ -353,11 +358,11 @@ test("receipts: the best-effort script loads at startup; a snapshot renders one 
   assert.equal(strip.getAttribute("aria-label"), "最近一次运行");
   const swarm = receiptRowOf(env, "swarm");
   assert.ok(swarm, "swarm row");
-  assert.match(swarm.textContent, /^Swarm 最近一次：/);
+  assert.match(swarm.textContent, /^结果：/);
   assert.match(swarm.textContent, /已完成/);
-  assert.match(swarm.textContent, /自动检查共 2 项全部通过/, "a fully-passed check folds the verdict into the count line");
-  assert.equal((swarm.textContent.match(/自动检查/g) || []).length, 1, "one verdict, one 自动检查 segment");
-  assert.match(swarm.textContent, /审查已通过/);
+  assert.match(swarm.textContent, /2 项检查全部通过/, "a fully-passed check folds the verdict into the count line");
+  assert.equal((swarm.textContent.match(/项检查/g) || []).length, 1, "one verdict, one check segment");
+  assert.match(swarm.textContent, /验收通过/);
   assert.match(swarm.textContent, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
   assert.doesNotMatch(swarm.textContent, /verification|COMPLETED|phase|verified|accept|checks|goal|summary|sessionKey/);
   for (const mode of MODES) {
@@ -389,8 +394,38 @@ test("receipts: a combo id on the snapshot names the producing combination; a fa
   await settle();
   const row = receiptRowOf(env, "swarm");
   assert.match(row.textContent, /组合 kimi-k3\+flash/, "the producing combo is named");
-  assert.match(row.textContent, /原因 failed: w\/check-1/, "the real failure reason renders as text");
-  assert.match(row.textContent, /自动检查共 3 项，通过 2 项/);
+  assert.match(row.textContent, /原因：failed: w\/check-1/, "the real failure reason renders as text");
+  assert.match(row.textContent, /3 项检查，通过 2 项/);
+});
+
+test("receipts: common verifier reason codes render in Chinese; unknown codes stay visible", async () => {
+  const cases = [
+    ["verifier_report_invalid", "验证者报告格式不对"],
+    ["no_shell_tool", "验证者没有命令工具"],
+    ["verifier_incomplete", "验证者没检查完"],
+    ["verifier_step_limit", "验证者步骤用完"],
+    ["verifier_error", "验证者出错"],
+    ["future_reason_code", "future_reason_code"],
+  ];
+  for (const [failureReason, shown] of cases) {
+    const env = runPanel({
+      models: CATALOG,
+      options: { pairs: [{ lead: LEAD, worker: WORKER }] },
+      receipts: {
+        swarm: {
+          phase: "COMPLETED",
+          verification: "failed",
+          checks: { total: 1, passed: 0, failed: 1 },
+          failureReason,
+          review: null,
+          reworkRounds: 0,
+          updatedAt: "2026-12-23T00:15:00.000Z",
+        },
+      },
+    });
+    await settle();
+    assert.ok(receiptRowOf(env, "swarm").textContent.includes("原因：" + shown), failureReason);
+  }
 });
 
 test("receipts: no snapshots -> the strip stays hidden; a failed check snapshot summarizes the failure", async () => {
@@ -415,10 +450,10 @@ test("receipts: no snapshots -> the strip stays hidden; a failed check snapshot 
   });
   await settle();
   const row = receiptRowOf(env, "swarm");
-  assert.match(row.textContent, /Swarm 最近一次：/);
-  assert.doesNotMatch(row.textContent, /自动检查有失败项/, "the standalone failure verdict folds into the count line");
-  assert.match(row.textContent, /自动检查共 3 项，通过 2 项/);
-  assert.equal((row.textContent.match(/自动检查/g) || []).length, 1, "one verdict, one 自动检查 segment");
+  assert.match(row.textContent, /结果：/);
+  assert.doesNotMatch(row.textContent, /有检查没通过/, "the standalone failure verdict folds into the count line");
+  assert.match(row.textContent, /3 项检查，通过 2 项/);
+  assert.equal((row.textContent.match(/项检查|检查没通过/g) || []).length, 1, "one verdict, one check segment");
 
   const direct = runPanel({
     models: CATALOG,
@@ -427,7 +462,7 @@ test("receipts: no snapshots -> the strip stays hidden; a failed check snapshot 
   });
   await settle();
   const directRow = receiptRowOf(direct, "swarm");
-  assert.match(directRow.textContent, /已答复/);
+  assert.match(directRow.textContent, /已直接回答/);
   assert.doesNotMatch(directRow.textContent, /DIRECT|verification|unverified/);
 });
 
@@ -450,8 +485,10 @@ test("provider gate: before api.ready resolves the ledger stays hidden; only the
   await settle(6);
   const ledger = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
   assert.equal(ledger.hidden, true, "the ledger is hidden before the provider is known");
-  assert.equal(env.nodes.get("banner").textContent, "正在读取 Swarm 模式与模型清单…");
+  assert.equal(env.nodes.get("banner").textContent, "正在读取设置和可选模型…");
   assert.equal(env.calls.get, 0, "no options.get before the provider gate");
+  assert.equal(introOf(env).hidden, true, "the intro waits for the provider check");
+  assert.equal(helpToggleOf(env), null, "no 选模型指南 button before the provider check");
   gate.resolve();
   await settle();
   assert.equal(ledger.hidden, false, "the ledger appears once the provider is Swarm");
@@ -477,11 +514,11 @@ test("ledger structure: status/hint placement, section headings, band scope and 
   await settle();
   const app = env.nodes.app;
   const ledger = walk(app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "当前组合")[0];
-  const help = walk(app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "说明")[0];
+  const help = walk(app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "选模型指南")[0];
   const status = env.nodes.get("status");
   const hint = env.nodes.get("hint");
   const at = (node) => app.children.indexOf(node);
-  assert.ok(at(ledger) >= 0 && at(ledger) < at(status) && at(status) < at(help), "status sits below the ledger and before 说明");
+  assert.ok(at(ledger) >= 0 && at(ledger) < at(status) && at(status) < at(help), "status sits below the ledger and before 选模型指南");
   assert.ok(at(ledger) < at(hint), "hint follows 当前组合");
   const headings = walk(app, (n) => n.classList && n.classList.contains("sec-t"));
   assert.ok(headings.length >= 5, "every section and band title exists");
@@ -499,49 +536,125 @@ test("ledger structure: status/hint placement, section headings, band scope and 
     const th = walk(row, (n) => n.tagName === "TH")[0];
     assert.equal(th.getAttribute("scope"), "row", "the band th is a row header");
   }
-  const nw = walk(help, (n) => n.classList && n.classList.contains("nw"))[0];
-  assert.ok(nw, "the call-id token is a nowrap span");
-  assert.equal(nw.textContent, "<协调者短名>+<工人短名>");
+  assert.equal(help.getAttribute("aria-label"), "选模型指南");
 });
 
-test("说明: the beginner-friendly 15-item list keeps the derivation rule first and the pinned copy", async () => {
+test("选模型指南: folded by default; the button opens and closes it, and repaints keep it open", async () => {
   const env = runPanel({
     models: CATALOG,
     options: { pairs: [{ lead: LEAD, worker: WORKER }] },
   });
   await settle();
-  const help = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "说明")[0];
-  const lis = walk(help, (n) => n.tagName === "LI");
-  assert.equal(lis.length, 15, "the 说明 list: 15 beginner-friendly items");
-  assert.match(lis[0].textContent, /^调用 id 由模型组合派生：swarm\//, "the derivation rule stays first");
-  assert.equal(
-    lis[0].textContent,
-    "调用 id 由模型组合派生：swarm/<协调者短名>+<工人短名>；两个角色用同一个模型时只写一次。",
-  );
-  assert.equal(
-    lis[1].textContent,
-    "保存后在客户端的模型列表里选 swarm/<协调者短名>（+<工人短名>）即可调用，也可点调用 id 行复制。",
-    "the usage note follows the derivation rule",
-  );
+  const toggle = helpToggleOf(env);
+  assert.ok(toggle, "the toggle button exists");
+  assert.equal(toggle.tagName, "BUTTON");
+  assert.equal(toggle.type, "button");
+  assert.equal(toggle.textContent, "展开选模型指南");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  const body = helpBodyOf(env);
+  assert.equal(body.hidden, true, "folded by default");
+  assert.equal(walk(body, (n) => n.tagName === "LI").length, 6, "the list stays in the DOM while folded");
+
+  click(toggle);
+  assert.equal(toggle.textContent, "收起选模型指南");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(body.hidden, false, "expanded");
+
+  // A repaint (an edit) and a reload-free undo keep the reader's choice.
+  armCell(env, "swarm", "worker");
+  choose(env, "glm/glm-5.3");
+  assert.equal(cellOf(env, "swarm", "worker").classList.contains("dirty"), true, "the panel repainted");
+  assert.equal(helpToggleOf(env), toggle, "the button is not rebuilt");
+  assert.equal(body.hidden, false, "a repaint does not fold the list");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  click(toggle);
+  assert.equal(toggle.textContent, "展开选模型指南");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(body.hidden, true, "clicking again folds it");
+});
+
+test("选模型指南: the 6 items, verbatim", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER }] },
+  });
+  await settle();
+  const body = helpBodyOf(env);
+  assert.equal(body.hidden, true, "the new entries start folded");
+  const toggle = helpToggleOf(env);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  const lis = walk(body, (n) => n.tagName === "LI");
   assert.deepEqual(
-    lis.slice(2).map((li) => li.textContent),
+    lis.map((li) => li.textContent),
     [
-      "一个「组合」就是一套配置：协调者 + 工人 + 验证者；每个组合在模型列表里是一个独立的调用 id，可以并存多个。",
-      "协调者（Lead）：只读的「项目负责人」——理解需求、拆任务、派工、最后验收；调用 id 里排在前面的名字就是它。",
-      "工人（Worker）：真正动手的模型——读文件、改文件、跑命令；多个工人可以同时干活。",
-      "工人留空（〃）表示跟随协调者，验证者留空表示跟随工人。",
-      "验证者（Verifier）：独立检查工人结果的模型，判「通过 / 返工 / 转人工」；建议与工人配不同模型。",
-      "并发工人（maxWorkers，1–4）：最多同时干活的工人数；越大越快，也越费 token（每个工人一路独立开销）。",
-      "状态「在线」= 启用这个组合；「停用」= 保留配置但暂时下线（调用 id 注销）；「清空」= 真的删掉这个组合（两步确认）。",
-      "想下线一个组合请选「停用」——配置保留，调用 id 注销；「清空」会真的删掉这一行。",
-      "面板永远不会写出空的组合表：空表等于未配置。",
-      "保存会重载插件，正在运行的请求会完成；模型列表会自动更新，下一条请求生效。",
-      "最近一次运行显示上一次调用的结果（完成 / 暂停 / 失败、验证结论、失败原因、组合名等），不含任务正文。",
-      "最近一次运行显示「已暂停」时，在原会话再发一条消息可续跑；改配置或重启网关后暂停的任务不可恢复。",
-      "有新版本时，面板顶部会出现「更新说明」条：点开能看到这一版改了什么；要不要更新由你决定（GitHub 安装的插件 Magpie 默认不会自动更新），更新后它自动消失。",
+      "不想细挑就直接用默认：协调者 Claude Opus、工人 Claude Sonnet、验证者 GPT-5 mini，以后随时回「设置」改。想自己挑，再看下面各角色的说明。",
+      "在「设置」里填各厂商的 API Key（到对应厂商官网申请，如 Anthropic、OpenAI 的控制台），改完点「保存」才生效。默认组合需要 Anthropic 和 OpenAI 两个账号；想只用一个账号，三个角色可以都选同一家。",
+      "协调者：看懂需求、拆任务、派活，最后验收结果，动脑最多但不动手改文件。选推理最强的：Claude Opus、GPT-5、Gemini Pro、Kimi K2——这几个任选一个就行，推理能力都够；没有偏好就用 Claude Opus。",
+      "工人是真正干活的：读文件、改文件、跑命令都靠它。「并发工人」决定同时开几个工人干活：开 3 个就同时跑 3 份任务，开得越多越快，API 调用费用也按比例涨（费用按用量计，开几倍并发大致花几倍钱）；在「设置」里调，新手建议先开 2 个。选型：默认 Claude Sonnet，想省钱换 Claude Haiku、GPT-5 mini、Kimi K2 或各家的 Flash（Gemini Flash、DeepSeek Flash、Qwen Flash）。",
+      "验证者：单独检查工人的结果，判通过、返工，或交给你决定——验证者拿不准时会把任务停下来，在面板里标出来，等你亲自看过再继续。不用最强，但要稳。",
+      "验证者要和工人不同厂商：工人是 Claude，验证者选 GPT 或 Gemini；工人是 DeepSeek，验证者选 Claude 或 GPT。验证者和协调者同不同厂商无所谓；同一型号可以跨角色使用，只要工人和验证者不同厂商。",
     ],
-    "items 3-15 match the beginner copy verbatim",
   );
+  // The toggle still opens and closes the new list, with aria-expanded in step.
+  click(toggle);
+  assert.equal(body.hidden, false, "clicking expands the new entries");
+  assert.equal(toggle.textContent, "收起选模型指南");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  click(toggle);
+  assert.equal(body.hidden, true, "clicking again folds the new entries");
+  assert.equal(toggle.textContent, "展开选模型指南");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+});
+
+// ---- the intro sentence and the cell hints ---------------------------------
+
+const INTRO = "让几个模型组队干活：一个拆任务，几个动手，一个检查。比只用一个模型更费额度。";
+const TIPS = {
+  lead: "拆任务、做验收，建议用最聪明的模型",
+  worker: "动手干活，建议用便宜快的模型",
+  a: "检查工人的结果，建议和工人用不同模型",
+  b: "越多越快，也越费额度",
+};
+const tipLinesOf = (env, k) => walk(cellOf(env, "swarm", k), (n) => n.classList && n.classList.contains("tip"));
+const accessibleNameOf = (env, k) => cellOf(env, "swarm", k).querySelector(".v").getAttribute("aria-label");
+
+test("intro: one sentence above 组合管理 and below 更新说明", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [] } });
+  await settle();
+  const intro = introOf(env);
+  assert.equal(intro.textContent, INTRO);
+  assert.equal(intro.hidden, false);
+  const at = (node) => env.nodes.app.children.indexOf(node);
+  assert.ok(at(updatesElOf(env)) < at(intro) && at(intro) < at(env.nodes.get("combos")), "between 更新说明 and 组合管理");
+});
+
+test("cell hints: their own line in the cell and in its accessible name", async () => {
+  const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: WORKER }] } });
+  await settle();
+  for (const [k, tip] of Object.entries(TIPS)) {
+    assert.deepEqual(tipLinesOf(env, k).map((n) => n.textContent), [tip], `${k} shows its hint once`);
+    assert.ok(tipLinesOf(env, k)[0].classList.contains("pv"), `${k} hint uses the secondary text style`);
+  }
+  assert.equal(accessibleNameOf(env, "lead"), "Swarm 协调者：" + LEAD + "，" + TIPS.lead);
+  assert.equal(accessibleNameOf(env, "worker"), "Swarm 工人：" + WORKER + "，" + TIPS.worker);
+  assert.equal(accessibleNameOf(env, "a"), "Swarm 验证者：〃 同工人，现在是 " + WORKER + "，" + TIPS.a, "the 〃 verifier keeps the hint");
+  assert.equal(accessibleNameOf(env, "b"), "Swarm 并发工人：3，" + TIPS.b);
+  assert.equal(tipLinesOf(env, "st").length, 0, "the state cell has no hint");
+});
+
+test("cell hints: the loading skeleton and the unconfigured ledger carry them too", async () => {
+  const gate = deferred();
+  const loading = runPanel({ models: CATALOG, optionsGet: () => gate.promise });
+  await settle(6);
+  for (const [k, tip] of Object.entries(TIPS)) {
+    assert.deepEqual(tipLinesOf(loading, k).map((n) => n.textContent), [tip], `${k} hint in the skeleton`);
+  }
+  gate.resolve({ pairs: [] });
+  await settle();
+  for (const [k, tip] of Object.entries(TIPS)) {
+    assert.deepEqual(tipLinesOf(loading, k).map((n) => n.textContent), [tip], `${k} hint on an unconfigured ledger`);
+  }
 });
 
 // ---- the 更新说明 bar (.generated/update.js) -------------------------------
@@ -630,7 +743,7 @@ test("updates: a newer release shows a folded bar; clicking expands notes, date 
   assert.ok(header, "the folded header button exists");
   assert.equal(header.tagName, "BUTTON");
   assert.equal(header.getAttribute("aria-expanded"), "false");
-  assert.equal(header.textContent, "发现新版本 v0.50.0（当前 v0.49.0）— 点击查看更新内容");
+  assert.equal(header.textContent, "有新版本 v0.50.0（现在是 v0.49.0），点开看改了什么");
   const body = updatesBodyOf(env);
   assert.ok(body);
   assert.equal(body.hidden, true, "folded by default");
@@ -640,7 +753,7 @@ test("updates: a newer release shows a folded bar; clicking expands notes, date 
 
   click(header);
   assert.equal(header.getAttribute("aria-expanded"), "true");
-  assert.equal(header.textContent, "发现新版本 v0.50.0（当前 v0.49.0）— 点击收起");
+  assert.equal(header.textContent, "有新版本 v0.50.0（现在是 v0.49.0），点一下收起");
   assert.equal(body.hidden, false, "expanded");
   const blocks = walk(body, (n) => n.classList && n.classList.contains("upd-rel"));
   assert.equal(blocks.length, 2, "one block per newer release, newest first");
@@ -653,10 +766,10 @@ test("updates: a newer release shows a folded bar; clicking expands notes, date 
   const how = walk(body, (n) => n.classList && n.classList.contains("upd-how"))[0];
   assert.equal(
     how.textContent,
-    "更新方法：在 Magpie 的「插件」页点 Update，或运行 magpie plugin update magpie-swarm。要不要更新由你决定——GitHub 安装的插件 Magpie 默认不会自动更新。",
+    "怎么更新：在 Magpie「插件」页点 Update，或运行 magpie plugin update magpie-swarm。从 GitHub 安装的插件默认不会自动更新，更不更新你来定。",
   );
   const openBtn = updatesOpenButtonOf(env);
-  assert.equal(openBtn.textContent, "在 GitHub 查看完整发布说明");
+  assert.equal(openBtn.textContent, "去 GitHub 看完整更新说明");
   assert.equal(openBtn.tagName, "BUTTON");
 
   click(header);
@@ -697,7 +810,7 @@ test("updates: the GitHub button calls api.open synchronously with the validated
   await settle();
   click(updatesHeaderOf(noOpen));
   click(updatesOpenButtonOf(noOpen));
-  assert.equal(noOpen.nodes.get("status").textContent, "请在浏览器打开：" + UPDATE_NEWER.releases[0].url);
+  assert.equal(noOpen.nodes.get("status").textContent, "请在浏览器里打开：" + UPDATE_NEWER.releases[0].url);
 });
 
 test("updates: a foreign provider hides the 更新说明 bar", async () => {

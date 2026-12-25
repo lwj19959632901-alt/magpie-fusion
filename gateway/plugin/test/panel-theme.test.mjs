@@ -56,7 +56,7 @@ test("copy: magpie.copy runs synchronously in the click handler; the icon become
   assert.equal(walk(copyButtonOf(env, "swarm"), (n) => n.tagName === "SVG").length, 1, "the icon returns with the id");
 });
 
-test("copy: an id that is not live yet (未配置 / 已停用) copies with a warning in the status line", async () => {
+test("copy: an id that is not live yet (未设置 / 已停用) copies with a warning in the status line", async () => {
   const off = runPanel({
     models: CATALOG,
     options: { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER, enabled: false }] },
@@ -64,7 +64,7 @@ test("copy: an id that is not live yet (未配置 / 已停用) copies with a war
   await settle();
   click(copyButtonOf(off, "swarm"));
   assert.deepEqual(off.calls.copy, [CALL_ID]);
-  assert.equal(off.nodes.get("status").textContent, CALL_ID + " 还没上线（已停用）：已复制，但客户端里还调不到它。");
+  assert.equal(off.nodes.get("status").textContent, "已复制 " + CALL_ID + "，但它现在还用不了（已停用）。");
 
   const unconfigured = runPanel({ models: CATALOG, options: { pairs: [] } });
   await settle();
@@ -72,7 +72,7 @@ test("copy: an id that is not live yet (未配置 / 已停用) copies with a war
   assert.equal(copy.disabled, true, "no lead: the copy button is disabled");
   click(copy);
   assert.deepEqual(unconfigured.calls.copy, [], "the placeholder swarm/… is never copied");
-  assert.equal(unconfigured.nodes.get("status").textContent, "还没有可复制的调用 id：先选协调者，再点列头「应用」。");
+  assert.equal(unconfigured.nodes.get("status").textContent, "还没有调用 id 可复制。先选协调者，再点「保存」。");
 });
 
 test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fallback", async () => {
@@ -82,10 +82,10 @@ test("copy: without magpie.copy the click selects the id and shows the Ctrl+C fa
   assert.equal(env.selection.ranges.length, 1);
   const t = walk(cellOf(env, "swarm", "id"), (n) => n.classList && n.classList.contains("t"))[0];
   assert.equal(env.selection.ranges[0].node, t, "the call id text is selected");
-  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 " + CALL_ID + "，按 Ctrl+C（Mac 为 ⌘C）复制。");
+  assert.equal(env.nodes.get("status").textContent, "没法自动复制，已选中 " + CALL_ID + "，按 Ctrl+C（Mac 按 ⌘C）复制。");
 });
 
-test("copy: a throwing magpie.copy falls back to selection plus the 无法写入剪贴板 wording", async () => {
+test("copy: a throwing magpie.copy falls back to selection plus the 没法自动复制 wording", async () => {
   const env = runPanel({
     models: CATALOG,
     options: swarmOnly(),
@@ -95,20 +95,20 @@ test("copy: a throwing magpie.copy falls back to selection plus the 无法写入
   });
   await settle();
   click(copyButtonOf(env, "swarm"));
-  assert.equal(env.nodes.get("status").textContent, "无法写入剪贴板，已选中 " + CALL_ID + "，按 Ctrl+C（Mac 为 ⌘C）复制。");
+  assert.equal(env.nodes.get("status").textContent, "没法自动复制，已选中 " + CALL_ID + "，按 Ctrl+C（Mac 按 ⌘C）复制。");
   assert.equal(env.selection.ranges.length, 1, "the id is selected for the manual copy");
 });
 
-test("copy: a saved row the engine refuses warns 引擎不会接纳 instead of claiming it is live", async () => {
+test("copy: a saved row the engine refuses warns 设置有问题 instead of claiming it is live", async () => {
   const env = runPanel({ models: CATALOG, options: { pairs: [{ lead: LEAD, worker: WORKER, workflow: 42 }] } });
   await settle();
   assert.match(cellOf(env, "swarm", "st").textContent, /需修复/);
   click(copyButtonOf(env, "swarm"));
   assert.deepEqual(env.calls.copy, [CALL_ID]);
-  assert.equal(env.nodes.get("status").textContent, CALL_ID + " 还没上线（引擎不会接纳）：已复制，但客户端里还调不到它。");
+  assert.equal(env.nodes.get("status").textContent, "已复制 " + CALL_ID + "，但它现在还用不了（设置有问题）。");
 });
 
-test("copy: a draft edit that is not saved yet copies with a 未保存 warning", async () => {
+test("copy: a draft edit that is not saved yet copies with a 还没保存 warning", async () => {
   const env = runPanel({ models: CATALOG, options: swarmOnly() });
   await settle();
   armCell(env, "swarm", "lead");
@@ -116,10 +116,10 @@ test("copy: a draft edit that is not saved yet copies with a 未保存 warning",
   click(copyButtonOf(env, "swarm"));
   const draftId = "swarm/glm-5.3+hy4flash";
   assert.deepEqual(env.calls.copy, [draftId]);
-  assert.equal(env.nodes.get("status").textContent, draftId + " 还没上线（未保存）：已复制，但客户端里还调不到它。");
+  assert.equal(env.nodes.get("status").textContent, "已复制 " + draftId + "，但它现在还用不了（还没保存）。");
 });
 
-test("copy: a draft that fails admission copies with a 草稿还不能用 warning", async () => {
+test("copy: a draft that fails admission copies with a 当前改动有问题 warning", async () => {
   const env = runPanel({ options: { pairs: [] } });
   await settle();
   click(cellOf(env, "swarm", "lead").querySelector(".v"));
@@ -128,7 +128,7 @@ test("copy: a draft that fails admission copies with a 草稿还不能用 warnin
   fireKey(typer, "Enter");
   click(copyButtonOf(env, "swarm"));
   assert.deepEqual(env.calls.copy, ["swarm/auto"]);
-  assert.match(env.nodes.get("status").textContent, /草稿还不能用/);
+  assert.match(env.nodes.get("status").textContent, /当前改动有问题/);
   assert.match(env.nodes.get("status").textContent, /swarm\/auto/);
 });
 
@@ -163,10 +163,10 @@ test("copy: a duplicate whose only other row is disabled warns 已停用", async
   await settle();
   const st = cellOf(env, "swarm", "st").textContent;
   assert.match(st, /需修复/, "the shadowed enabled duplicate is not shown as online");
-  assert.match(st, /该行已停用，调用 id 当前未提供/, "the hint names the stopped shadowing row");
+  assert.match(st, /它已停用，这个调用 id 现在用不了/, "the hint names the stopped shadowing row");
   click(copyButtonOf(env, "swarm"));
   assert.deepEqual(env.calls.copy, [CALL_ID]);
-  assert.equal(env.nodes.get("status").textContent, CALL_ID + " 还没上线（已停用）：已复制，但客户端里还调不到它。");
+  assert.equal(env.nodes.get("status").textContent, "已复制 " + CALL_ID + "，但它现在还用不了（已停用）。");
 });
 
 test("copy: a non-ASCII model short name derives no id: the button is disabled and explains why", async () => {
@@ -174,10 +174,10 @@ test("copy: a non-ASCII model short name derives no id: the button is disabled a
   await settle();
   const copy = copyButtonOf(env, "swarm");
   assert.equal(copy.disabled, true);
-  assert.equal(copy.title, "这个模型短名派生不出调用 id，请换一个含字母或数字的模型");
+  assert.equal(copy.title, "这个模型名里没有字母或数字，生成不了调用 id，请换一个模型");
   click(copy);
   assert.deepEqual(env.calls.copy, [], "the placeholder id is never copied");
-  assert.equal(env.nodes.get("status").textContent, "这个模型短名派生不出调用 id：请换一个含字母或数字的模型，再点列头「应用」。");
+  assert.equal(env.nodes.get("status").textContent, "这个模型名里没有字母或数字，生成不了调用 id。请换一个模型，再点「保存」。");
 });
 
 // ---- the zh-CN pin -------------------------------------------------------------
@@ -225,7 +225,7 @@ test("no inner scrolling and no height cap: the panel reports its natural height
 
 test("a long unbreakable id wraps inside the banner, the remark row and the status line (no 300px blowout)", () => {
   // The 70-char "swarm/<64>" tokens land in these three containers (a refused
-  // dup write, the 撞号 remark, the copied-id warning); each must wrap.
+  // dup write, the 重名 remark, the copied-id warning); each must wrap.
   assert.match(STYLE, /\.banner\{[^}]*overflow-wrap:anywhere/, "the banner wraps");
   assert.match(STYLE, /\.nt\{[^}]*overflow-wrap:anywhere/, "the remark row wraps");
   assert.match(STYLE, /#status\{[^}]*overflow-wrap:anywhere/, "the status line wraps");
@@ -240,7 +240,7 @@ test("the status line and the hint keep a bottom margin off whatever section fol
 
 test("every focusable element has a focus ring rule (column head and typer included)", () => {
   assert.match(STYLE, /\.hd:focus-visible[^{]*\{outline:2px solid var\(--accent\)/, "the .hd column head shows a ring when apply/undo moves focus onto it");
-  for (const cls of ["cid", "apply", "undo", "chip", "addc", "nt-btn", "v", "typer"]) {
+  for (const cls of ["cid", "apply", "undo", "chip", "addc", "nt-btn", "v", "typer", "upd-hd", "help-hd"]) {
     assert.ok(STYLE.includes(`.${cls}:focus-visible`), `.${cls} has a focus ring rule`);
   }
   assert.match(STYLE, /td:has\(>\.roam:focus-visible\)\{outline:2px solid var\(--accent\);outline-offset:-2px\}/, "the roaming select paints its cell ring via :has() as its own rule");
@@ -284,5 +284,5 @@ test("the host contract statics: one roaming select at build, dot/dot-free state
   assert.ok(/\.chip\.dirty \.ct::after\{content:"";display:inline-block;width:6px;height:6px/.test(STYLE), "a dirty chip carries the same drawn disc");
   assert.ok(/\.chip\.on\.dirty \.ct::after\{background:currentColor\}/.test(STYLE), "the disc stays visible on the filled selected chip");
   assert.ok(/\.off \.m:not\(\.ditto\):not\(\.na\),\.off \.cid \.t\{text-decoration:line-through/.test(STYLE), "the strike is text-decoration");
-  assert.match(cellOf(env, "swarm", "st").textContent, /在线/, "the state is a word");
+  assert.match(cellOf(env, "swarm", "st").textContent, /启用/, "the state is a word");
 });

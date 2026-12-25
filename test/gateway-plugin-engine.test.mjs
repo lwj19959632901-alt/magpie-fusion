@@ -442,22 +442,22 @@ test("pre-aborted request returns 499 and leaves a step-limit paused session res
     engine.close();
   }
 });
-test("engine-created store disables local telemetry by default (opt-in telemetry:true writes usage)", async () => {
+test("engine-created store disables local usage stats by default (opt-in localUsageStats:true writes usage)", async () => {
   const runTurn = async (extra = {}) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-engine-telemetry-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-engine-usage-stats-"));
     const dbFile = path.join(dir, "gateway-swarm.db");
     const engine = createSwarmEngine({
       leadModel: LEAD,
       workerModel: WORKER,
       dataDir: dir,
-      callLlm: textLlm("no telemetry"),
+      callLlm: textLlm("no usage stats"),
       log: () => {},
       ...extra,
     });
     try {
       const response = await engine.respond({
         body: { model: "auto", stream: false, max_tokens: 16, messages: [{ role: "user", content: "hi" }] },
-        sessionKey: extra.sessionKey ?? "telemetry-off",
+        sessionKey: extra.sessionKey ?? "usage-stats-off",
       });
       assert.equal(response.status, 200);
       await response.text();
@@ -485,9 +485,9 @@ test("engine-created store disables local telemetry by default (opt-in telemetry
   assert.equal(off.workerCalls, 0, "worker calls are not written by default");
   assert.equal(off.receipts, 0, "receipts are not written by default");
 
-  const on = await runTurn({ telemetry: true, sessionKey: "telemetry-on" });
+  const on = await runTurn({ localUsageStats: true, sessionKey: "usage-stats-on" });
   assert.ok(on.tasks > 0);
-  assert.ok(on.usage > 0, "telemetry:true opts back into usage rows");
+  assert.ok(on.usage > 0, "localUsageStats:true opts back into usage rows");
 });
 
 test("B8 engine: lead max_tokens passes through and JSON/SSE usage includes worker and verifier tokens", async () => {
@@ -650,7 +650,7 @@ test("B8 engine: lead max_tokens passes through and JSON/SSE usage includes work
   }
 });
 
-test("B4 telemetry:false engine still writes events/work orders and the panel receipt carries checks/review/reworkRounds", async () => {
+test("B4 localUsageStats:false engine still writes events/work orders and the panel receipt carries checks/review/reworkRounds", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-b4-"));
   const dbFile = path.join(dir, "gateway-swarm.db");
   const receiptFile = path.join(dir, "receipt-swarm.js");
@@ -814,9 +814,9 @@ test("B4 telemetry:false engine still writes events/work orders and the panel re
     const count = (table) => Number(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n);
     try {
       assert.ok(count("gateway_tasks") > 0);
-      assert.ok(count("gateway_events") > 0, "events persist even with telemetry:false");
-      assert.ok(count("gateway_work_orders") > 0, "work orders persist even with telemetry:false");
-      assert.equal(count("gateway_receipts"), 0, "telemetry:false still writes no per-receipt rows");
+      assert.ok(count("gateway_events") > 0, "events persist even with localUsageStats:false");
+      assert.ok(count("gateway_work_orders") > 0, "work orders persist even with localUsageStats:false");
+      assert.equal(count("gateway_receipts"), 0, "localUsageStats:false still writes no per-receipt rows");
       assert.equal(count("gateway_usage"), 0);
       assert.equal(count("gateway_worker_calls"), 0);
     } finally {

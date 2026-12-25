@@ -1,7 +1,7 @@
 // gateway/shared.mjs — the machinery the Swarm coordinator (swarm.mjs) shares
 // with the rest of the Swarm gateway.
 //
-// The 0.22 audit found the session / telemetry / serialization machinery
+// The 0.22 audit found the session / local usage stats / serialization machinery
 // triplicated across the three coordinators that existed then (Fusion, Swarm,
 // Advisor), and drift between the copies had already produced one real bug.
 // This file is the merge destination for the pieces that are identical today;
@@ -57,8 +57,8 @@ export function usageIdentity(route) {
 }
 
 /**
- * Best-effort telemetry write: a failure is logged, never rethrown. The store
- * and log are the caller's closure values, so each engine keeps its own.
+ * Best-effort local usage stats write: a failure is logged, never rethrown. The
+ * store and log are the caller's closure values, so each engine keeps its own.
  */
 export function createRecordUsageBestEffort({ store, log }) {
   return function recordUsageBestEffort(entry) {

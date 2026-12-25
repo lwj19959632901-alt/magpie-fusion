@@ -5,11 +5,14 @@
 // The plugin is Swarm-only: one ledger column — call id, the two roles
 // (协调者 / 工人), the two options (验证者 / 并发工人), the state and the
 // remark — grouped into labelled sections (更新说明 / 组合管理 / 当前组合 /
-// 选项与状态 / 最近一次运行 / 说明). 更新说明 is the folded "what's new" bar
-// at the top: it appears only when .generated/update.js reports a newer GitHub
-// Release than the installed version, opens to the release notes plus how to
-// update, and disappears once the installed version catches up. Exactly ONE
-// roaming native <select> covers the cell
+// 选项与状态 / 最近一次运行 / 选模型指南). 更新说明 is the folded "what's new"
+// bar at the top: it appears only when .generated/update.js reports a newer
+// GitHub Release than the installed version, opens to the release notes plus
+// how to update, and disappears once the installed version catches up. Below
+// it, one sentence (导语) says what the plugin does and that it costs more.
+// Each role and option cell carries a short hint on its own line (tipOf).
+// 选模型指南 is folded behind one button; its six short tips stay in the DOM
+// and no repaint folds them back. Exactly ONE roaming native <select> covers the cell
 // under the pointer or focus (showPicker() throws in a cross-origin iframe):
 // the user's own click or Alt+Down/F4/Space opens its native list. Classic
 // script (no modules), zero dependencies, no markup injection anywhere: every
@@ -17,7 +20,7 @@
 // signature changes.
 //
 // options.pairs is the ONLY source of truth: saving is explicit per column
-// (列头「应用」) through the host's native options.get/options.set.
+// (表格上方「保存」) through the host's native options.get/options.set.
 // options.set replaces the WHOLE options object, so an apply re-reads first
 // and carries every non-pairs key back verbatim. It also re-locates the row
 // it edits by the DERIVED call id (never by object identity — every get
@@ -54,18 +57,19 @@
   });
   // ---- 触点清单：加一行选项 / 加一个状态词要碰的地方（登记在此，不靠记忆兜底）----
   // 新增选项行：MODES[].options、OPT、ROWS、ORDER、keyOf、dirtyCol（DIRTY_SLOTS）、
-  // editable、paintValue（漏加分支会抛「paintValue 未登记选项键」并指回本清单）、
-  // listSpec、commit（新的 model 键要跟随工人重置，见 commit 的 follows）、pairFor、
-  // slotBad、undo、isModelCell、bad-id 的 fields 表。
+  // editable、tipOf（格内短提示）、paintValue（漏加分支会抛「paintValue 未登记
+  // 选项键」并指回本清单）、listSpec、commit（新的 model 键要跟随工人重置，见 commit
+  // 的 follows）、pairFor、slotBad、undo、isModelCell、bad-id 的 fields 表。
   // 测试钉点：panel-write.test.mjs 的 payload 断言、panel-parity.test.mjs 的
   // ADMISSION_CASES 与 MODES.options ↔ WORKFLOW_OPTION_SPECS 规格对拍、pairs.test.mjs
   // 的 WORKFLOW_OPTION_SPECS 钉点。
-  // 用户文案中点名选项标签的措辞：noteFor/admissionNote 的 empty-lead 与
-  // bad-options 两条、paintHead 的 bad-options title、空态 hint、mousedown 处的
-  // statusLine（三处『工人/验证者』、两处『验证者』或『并发工人』），以及说明卡
-  // help 的两条 li（验证者留空表示跟随工人／验证者独立检查工人结果）。按措辞
-  // grep 定位，不写行号——本清单自身在 51-58 插行即令行号作废。
-  // 新增状态词：stateWord、listSpec 的 st items、test/visual/run.mjs 的 P4 词表。
+  // 用户文案中点名选项标签的措辞：admissionNote 的 empty-lead 与 bad-options 两条、
+  // paintHead 的 bad-options title、空态 hint、点击未就绪格子时的 statusLine（三处
+  // 『工人和验证者』、两处『验证者』或『并发工人』）、tipOf 的验证者提示，以及选模型
+  // 指南列表里讲「〃 同工人」、验证者和并发工人的几条 li。按措辞 grep 定位，不写
+  // 行号——本清单自身插行即令行号作废。
+  // 新增状态词：stateWord、listSpec 的 st items、commit 与 paintStatus 的 st 分支、
+  // test/visual/run.mjs 的 P4 词表。
   // The two option rows: 验证者 sits right under 工人 so its 〃 literally means
   // "same as the cell above".
   var OPT = { swarm: { a: "verifierModel", b: "maxWorkers" } };
@@ -204,6 +208,16 @@
     if (k === "worker") return m.roles.worker;
     var key = keyOf(mode, k);
     return key ? specOf(mode, key).label : "";
+  }
+  /** The short hint a ledger cell shows on its own line and carries in its
+   *  accessible name; "" for rows without one. */
+  function tipOf(mode, k) {
+    if (k === "lead") return "拆任务、做验收，建议用最聪明的模型";
+    if (k === "worker") return "动手干活，建议用便宜快的模型";
+    var key = keyOf(mode, k);
+    if (key === "verifierModel") return "检查工人的结果，建议和工人用不同模型";
+    if (key === "maxWorkers") return "越多越快，也越费额度";
+    return "";
   }
   function isModelCell(mode, k) {
     return k === "lead" || k === "worker" || keyOf(mode, k) === "verifierModel";
@@ -402,13 +416,13 @@
   }
   /** The one display word shared by the status cell and its dirty dot. */
   function stateWord(mode, s) {
-    if (s.cleared) return "清空";
+    if (s.cleared) return "删除";
     if (!s.lead) return "";
     if (s.enabled === false) return "停用";
     if (s.enabled !== true) return "需修复";
     if (slotBad(s)) return "需修复";
     if (slotVerdict(mode, s)) return "需修复";
-    return "在线";
+    return "启用";
   }
   function displayName(mode, s) {
     var l = short(s.lead);
@@ -444,14 +458,20 @@
   var copyTimers = {};
   var RECEIPTS = {};
   var receiptsEl = null;
+  var introEl = null;
+  // 选模型指南 — folded by default. The list is built once and only hidden;
+  // helpOpen changes on the toggle alone, so no repaint or reload folds it back.
   var helpEl = null;
+  var helpBtn = null;
+  var helpBody = null;
+  var helpOpen = false;
   var ledgerEl = null;
   var ledgerSecX = null;
   var providerConfirmed = false;
   var PRE_NOTE = {
     kind: "pre",
-    head: "待应用",
-    text: "点列头「应用」保存这一列。保存会重载插件，正在运行的请求会完成；模型列表会自动更新，下一条请求生效。",
+    head: "还没保存",
+    text: "点「保存」后生效。保存时插件会重新加载，正在跑的请求会先跑完；模型列表自动更新，下一条请求用新设置。",
   };
   var combos = [];
   var selIdx = 0;
@@ -490,14 +510,14 @@
     var mode = MODES[0].id;
     if (lock) return;
     if (anySaving()) {
-      statusLine("正在保存，请稍候再切换组合。");
+      statusLine("正在保存，稍等一下再切换。");
       return;
     }
     if (!(idx >= 0 && idx <= combos.length)) return;
     disarm();
     if (idx === selIdx) return;
     if (dirtyCol(mode)) {
-      statusLine("当前组合有未应用的改动：先点「应用」或「还原」，再切换组合。");
+      statusLine("有改动还没保存。先点「保存」或「撤销」，再切换。");
       return;
     }
     conflict = "";
@@ -510,12 +530,12 @@
     var mode = MODES[0].id;
     if (lock) return;
     if (anySaving()) {
-      statusLine("正在保存，请稍候再新建组合。");
+      statusLine("正在保存，稍等一下再新建。");
       return;
     }
     disarm();
     if (dirtyCol(mode)) {
-      statusLine("当前组合有未应用的改动：先点「应用」或「还原」，再新建组合。");
+      statusLine("有改动还没保存。先点「保存」或「撤销」，再新建。");
       return;
     }
     if (selIdx === combos.length) return; // already on the pending new combo
@@ -543,8 +563,8 @@
     var selDirty = selIdx < combos.length && dirtyCol(mode);
     // A draft that derives no id (a hand-cleared Lead, a non-ASCII short name)
     // still edits the combo it came from: fall back to the saved derived id
-    // (with the dirty dot) instead of claiming the combo is 未配置.
-    var selDraftLabel = comboOf(d.lead, effWorker(d)) || comboOf(sv.lead, effWorker(sv)) || "未配置";
+    // (with the dirty dot) instead of claiming the combo is 未设置.
+    var selDraftLabel = comboOf(d.lead, effWorker(d)) || comboOf(sv.lead, effWorker(sv)) || "未设置";
     var pending = selIdx >= combos.length;
     var draftClash = pending || selDirty ? slotClash(mode, d) : null;
     var chips = [];
@@ -553,13 +573,13 @@
       var p = combos[i];
       var on = i === selIdx;
       var changed = on && selDirty;
-      var label = changed ? selDraftLabel : comboOf(p.lead, p.worker || p.lead) || "未配置";
+      var label = changed ? selDraftLabel : comboOf(p.lead, p.worker || p.lead) || "未设置";
       var dup = changed ? draftClash : null;
       if (!changed && shadowAt(combos, i)) dup = { kind: "dup-id", ord: dupOrdinal(combos, i, derivedId(p)) };
       // A light per-chip state word from the RAW pair (slotVerdict reads the
       // selected combo by index, so it cannot serve the other chips). A dup
       // row is admitted by definition, so this can never add 需修复 on top of
-      // its 「· 重复」 mark — only 停用 can coincide. The word joins the sig:
+      // its 「· 重名」 mark — only 停用 can coincide. The word joins the sig:
       // a reload that only turns another row's workflowOptions bad (or its
       // enabled non-boolean) must repaint the strip, not early-return.
       var stWord = "";
@@ -577,13 +597,13 @@
     var hd = el("div", "sec-hd");
     hd.appendChild(secTitle("组合管理"));
     hd.appendChild(
-      el("span", "sec-x", combos.length > 1 ? "共 " + combos.length + " 个组合，点选切换" : combos.length === 1 ? "共 1 个组合" : "还没有组合"),
+      el("span", "sec-x", combos.length > 1 ? "共 " + combos.length + " 个，点一下切换" : combos.length === 1 ? "共 1 个组合" : "还没有组合"),
     );
     combosEl.appendChild(hd);
     var strip = el("div", "combos");
     for (var j = 0; j < chips.length; j += 1) {
       var c = chips[j];
-      var dupNote = c.dup ? "第 " + c.dup.ord + " 条重复，引擎只认更早的第一条；这一行会被引擎丢弃" : "";
+      var dupNote = c.dup ? "第 " + c.dup.ord + " 个同名组合：只有最早那个生效，这个不生效" : "";
       // The selected combo's state lives in its 状态 cell (stateWord); only the
       // other chips carry the word on the chip itself.
       var stText = c.stWord && !c.on ? c.stWord : "";
@@ -594,9 +614,9 @@
       b.setAttribute("data-idx", String(j));
       b.setAttribute("data-fk", "combo-" + j);
       b.setAttribute("aria-pressed", c.on ? "true" : "false");
-      b.setAttribute("aria-label", "组合 " + c.label + (c.on ? (c.changed ? "（当前，已改未应用）" : "（当前）") : "") + (dupNote ? "（" + dupNote + "）" : "") + (stText ? "（" + stAria + "）" : ""));
-      b.setAttribute("title", "swarm/" + c.label + (dupNote ? " · " + dupNote : "") + (stText ? " · " + stAria : "") + (c.changed ? "（已改，未应用）" : ""));
-      b.appendChild(el("span", "ct", c.label + (c.dup ? " · 重复" : "") + (stText ? " · " + stText : "")));
+      b.setAttribute("aria-label", "组合 " + c.label + (c.on ? (c.changed ? "（当前，改了还没保存）" : "（当前）") : "") + (dupNote ? "（" + dupNote + "）" : "") + (stText ? "（" + stAria + "）" : ""));
+      b.setAttribute("title", "swarm/" + c.label + (dupNote ? " · " + dupNote : "") + (stText ? " · " + stAria : "") + (c.changed ? "（改了还没保存）" : ""));
+      b.appendChild(el("span", "ct", c.label + (c.dup ? " · 重名" : "") + (stText ? " · " + stText : "")));
       strip.appendChild(b);
     }
     if (pending) {
@@ -606,10 +626,10 @@
       bp.setAttribute("data-idx", String(combos.length));
       bp.setAttribute("data-fk", "combo-pending");
       bp.setAttribute("aria-pressed", "true");
-      var pdup = draftClash ? "第 " + draftClash.ord + " 条重复，引擎只认更早的第一条；这一行会被引擎丢弃" : "";
-      bp.setAttribute("aria-label", "新组合（未应用）" + (pdup ? "（" + pdup + "）" : ""));
-      bp.setAttribute("title", pdup ? "swarm/" + newLabel + " · " + pdup : "新组合：选好协调者与工人后点「应用」");
-      bp.appendChild(el("span", "ct", newLabel + (draftClash ? " · 重复" : "")));
+      var pdup = draftClash ? "第 " + draftClash.ord + " 个同名组合：只有最早那个生效，这个不生效" : "";
+      bp.setAttribute("aria-label", "新组合（还没保存）" + (pdup ? "（" + pdup + "）" : ""));
+      bp.setAttribute("title", pdup ? "swarm/" + newLabel + " · " + pdup : "新组合：选好协调者和工人后点「保存」");
+      bp.appendChild(el("span", "ct", newLabel + (draftClash ? " · 重名" : "")));
       strip.appendChild(bp);
     } else {
       var add = el("button", "addc", "＋ 新建组合");
@@ -657,32 +677,32 @@
     var idChanged = !!(idBefore && idAfter && idBefore !== idAfter);
     if (idChanged) {
       // One save can remove the old id and register the new one at once: the
-      // remark names both so "照常可用" is never claimed for a moved id.
+      // remark names both so "照常能用" is never claimed for a moved id.
       var oldGone = !!servedBefore[idBefore] && !servedAfter[idBefore];
       var newServed = !!servedAfter[idAfter];
       if (newServed && oldGone) {
         return {
           kind: "must",
-          head: "调用 id 已变更",
+          head: "调用 id 变了",
           text:
             callIdOfSlot(before) +
-            " 已移除，" +
+            " 换成了 " +
             callIdOfSlot(after) +
-            " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到新 id，旧 id 的调用会收到明确的报错。",
+            "。模型列表会自动更新，下一条请求生效。更新完之前看不到新 id；再用旧 id 调用会收到报错。",
         };
       }
       if (newServed) {
         return {
           kind: "must",
-          head: "调用 id 刚注册",
-          text: callIdOfSlot(after) + " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。",
+          head: "新的调用 id",
+          text: callIdOfSlot(after) + " 已保存。模型列表会自动更新，下一条请求生效；更新完之前客户端里暂时看不到它。",
         };
       }
       if (oldGone) {
         return {
           kind: "must",
-          head: "调用 id 已移除",
-          text: callIdOfSlot(before) + " 已移除；这一行改成了停用，新组合不会注册。模型列表会自动更新；在那之前调用会收到明确的报错。",
+          head: "调用 id 已停用",
+          text: callIdOfSlot(before) + " 已失效；这个组合改成了停用，新 id 不会出现。模型列表会自动更新，在那之前调用会收到报错。",
         };
       }
       return null;
@@ -693,29 +713,29 @@
       if (willServe) {
         return {
           kind: "must",
-          head: "调用 id 刚注册",
-          text: callIdOfSlot(after) + " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。",
+          head: "新的调用 id",
+          text: callIdOfSlot(after) + " 已保存。模型列表会自动更新，下一条请求生效；更新完之前客户端里暂时看不到它。",
         };
       }
       if (after.lead) {
         return {
           kind: "must",
           head: "调用 id 已停用",
-          text: callIdOfSlot(after) + " 已停用。模型列表会自动更新，它随即从客户端消失；在那之前调用会收到明确的报错。",
+          text: callIdOfSlot(after) + " 已停用。它会自动从模型列表里消失，在那之前调用会收到报错。",
         };
       }
       if (idBefore && servedAfter[idBefore]) {
         // The cleared row was the one being served: another row takes over.
         return {
           kind: "must",
-          head: "调用 id 仍在线",
-          text: callIdOfSlot(before) + " 已移除先保存的这一条；调用 id 由另一行接管（仍在线）。",
+          head: "调用 id 还能用",
+          text: "删掉了 " + callIdOfSlot(before) + " 排在前面的那个组合，现在由另一个组合接着提供。",
         };
       }
       return {
         kind: "must",
-        head: "调用 id 已移除",
-        text: callIdOfSlot(before) + " 的配置已删除。模型列表会自动更新；在那之前调用会收到明确的报错。",
+        head: "调用 id 已删除",
+        text: callIdOfSlot(before) + " 的设置已删除。模型列表会自动更新，在那之前调用会收到报错。",
       };
     }
     if (!willServe) {
@@ -725,15 +745,15 @@
         if (registered(before) && servedAfter[idB]) {
           return {
             kind: "must",
-            head: "调用 id 仍在线",
-            text: callIdOfSlot(before) + " 已移除这一条重复行；调用 id 仍由另一行提供。",
+            head: "调用 id 还能用",
+            text: "删掉了重名的组合，" + callIdOfSlot(before) + " 仍由另一个组合提供。",
           };
         }
         if (!servedBefore[idB] && servedAfter[idB]) {
           return {
             kind: "must",
-            head: "调用 id 刚注册",
-            text: callIdOfSlot(before) + " 已保存。模型列表会自动更新，下一条请求生效；自动刷新完成前，客户端里还看不到它。",
+            head: "新的调用 id",
+            text: callIdOfSlot(before) + " 已保存。模型列表会自动更新，下一条请求生效；更新完之前客户端里暂时看不到它。",
           };
         }
       }
@@ -743,13 +763,13 @@
     if (displayName(mode, before) !== displayName(mode, after)) what.push("显示名");
     var cb = ctxOf(before.lead);
     var ca = ctxOf(after.lead);
-    if (cb !== ca) what.push("上下文窗口（" + fmtCtx(cb) + "→" + fmtCtx(ca) + "）");
-    if (inputsOf(before.lead) !== inputsOf(after.lead)) what.push("输入模态");
+    if (cb !== ca) what.push("上下文长度（" + fmtCtx(cb) + "→" + fmtCtx(ca) + "）");
+    if (inputsOf(before.lead) !== inputsOf(after.lead)) what.push("支持的输入类型");
     if (!what.length) return null; // only options changed: nothing in the host's list moves
     return {
       kind: "should",
-      head: "清单稍后更新",
-      text: "调用 id 照常可用，下一条请求用新配置。模型列表里的" + what.join("、") + "会自动更新。",
+      head: "模型列表稍后更新",
+      text: "调用 id 照常能用，下一条请求就用新设置。模型列表里的" + what.join("、") + "会自动更新。",
     };
   }
   /** A newer apply replaces the column's remark, except that a pending
@@ -775,7 +795,7 @@
     if (!dirty && savedRow && !d.clearArm && d.storedBad && d.storedBad.workflow) return workflowNote();
     var n = notes[mode];
     if (n && n.kind === "must") return n;
-    // While the save runs the 应用 button is busy: the 待应用 pointer would
+    // While the save runs the 保存 button is busy: the 还没保存 pointer would
     // send the user to a control that cannot fire, so the remark steps back.
     if (dirty && phase[mode] !== "saving") return PRE_NOTE;
     return n || null;
@@ -783,11 +803,11 @@
   function workflowNote() {
     return {
       kind: "must",
-      head: "工作流会按 swarm 保存",
-      text: "这一行的工作流（workflow）不是 swarm 规范值：点列头「应用」会按 swarm 规范保存（workflow 缺省即 swarm）。",
+      head: "保存时会改成 swarm",
+      text: "这个组合的 workflow 写的不是 swarm。点「保存」会改成 swarm。",
     };
   }
-  /** The remark for a draft the engine would refuse to serve (or a 清空 the
+  /** The remark for a draft the engine would refuse to serve (or a 删除 the
    *  empty-table guard would refuse). */
   function admissionNote(mode, bad) {
     var d = draft[mode];
@@ -796,28 +816,28 @@
       return {
         kind: "must",
         head: "调用 id 太长",
-        text: "swarm/" + id + " 超过 64 个字符：引擎会整行丢弃它，保存了也调不到。请换一个更短的模型名。",
+        text: "swarm/" + id + " 超过 64 个字符，保存了也用不了。请换名字短一点的模型。",
       };
     }
     if (bad === "empty-id") {
       return {
         kind: "must",
-        head: "派生不出调用 id",
-        text: "模型短名里没有 A-Za-z0-9._+- 字符，派生不出调用 id。请换一个模型或路由组名。",
+        head: "生成不了调用 id",
+        text: "模型名里没有英文字母、数字或 . _ + - 这些字符。请换一个模型或路由组。",
       };
     }
     if (bad === "last-combo") {
       return {
         kind: "must",
         head: "最后一个组合",
-        text: "这是最后一个组合，清空会被拒，请改用停用：停用会保留配置并注销调用 id。",
+        text: "这是最后一个组合，不能删除。可以改成停用：设置会保留，调用 id 从模型列表里消失。",
       };
     }
     if (bad === "empty-lead") {
       return {
         kind: "must",
         head: "先选协调者",
-        text: "先选协调者，再选工人/验证者；选好后列头「应用」才会启用。",
+        text: "先选协调者，再选工人和验证者，点「保存」后才会启用。",
       };
     }
     if (bad === "bad-id") {
@@ -833,7 +853,7 @@
         var v = f[0] === "verifier" ? d.options.verifierModel : d[f[0]];
         if (v === undefined || v === null) return;
         if (typeof v !== "string") {
-          parts.push(label + " 的值不是字符串（要写成 provider/model 或路由组名）");
+          parts.push(label + " 写法不对（要写成 provider/model 或路由组名）");
           selfOnly = false;
           return;
         }
@@ -843,65 +863,65 @@
           parts.push(label + "「" + raw + "」不是 provider/model 或路由组名");
           selfOnly = false;
         } else if (selfRef(raw)) {
-          parts.push(label + "「" + raw + "」不能指向 swarm 自身");
+          parts.push(label + "「" + raw + "」不能选 swarm 自己");
         }
       });
       var fix = selfOnly
-        ? "请换成其它模型后再点「应用」。"
-        : "请改写成 provider/model（如 dumate/kimi-k31）或路由组名（如 opus-anywhere）后再点「应用」。";
+        ? "请换一个模型，再点「保存」。"
+        : "请改成 provider/model（如 dumate/kimi-k31）或路由组名（如 opus-anywhere），再点「保存」。";
       return {
         kind: "must",
-        head: "模型 id 格式不对",
-        text: (parts.length ? parts.join("；") + "。" : "有格子的模型 id 格式不对。") + fix,
+        head: "模型写法不对",
+        text: (parts.length ? parts.join("；") + "。" : "有模型写法不对。") + fix,
       };
     }
     if (bad === "bad-options") {
       return {
         kind: "must",
-        head: "工作流选项格式不对",
-        text: "工作流选项（workflowOptions）必须是对象，不能是数组或别的值。请改选一次「验证者」或「并发工人」，再点「应用」。",
+        head: "选项格式不对",
+        text: "设置里的 workflowOptions 格式不对。请重新选一次「验证者」或「并发工人」，再点「保存」。",
       };
     }
     if (bad === "bad-workflow") {
       return {
         kind: "must",
-        head: "工作流不是 swarm 规范值",
-        text: "这一行的工作流（workflow）不是 swarm 规范值，引擎会整行丢弃；点列头「应用」会按 swarm 规范保存（workflow 缺省即 swarm）。请先在「状态」里重新选「在线」或「停用」，再点「应用」。",
+        head: "workflow 写错了",
+        text: "这个组合的 workflow 写的不是 swarm，现在不生效。先在「状态」里选「启用」或「停用」，再点「保存」，会按 swarm 保存。",
       };
     }
     if (bad === "bad-worker") {
       return {
         kind: "must",
-        head: "工人没有写出模型",
-        text: "这一行的工人（worker）在文件里是空的（〃 只是界面写法），引擎会整行丢弃。请先选一个具体工人，再选回「〃 跟随」确认跟随（或点「确认跟随」），再点「应用」。",
+        head: "没写工人模型",
+        text: "设置文件里这个组合的工人是空的（面板上的 〃 只是显示方式），现在不生效。先选一个模型，再选回「〃 同协调者」（或直接点「改为同协调者」），然后点「保存」。",
         act: "confirm-follow",
       };
     }
     if (bad === "bad-enabled") {
       return {
         kind: "must",
-        head: "状态值不对",
-        text: "这一行的状态（enabled）不是布尔值，引擎会整行丢弃。请在「状态」里重新选「在线」或「停用」，再点「应用」。",
+        head: "状态写错了",
+        text: "enabled 只能是 true 或 false，现在写的不是，所以这个组合不生效。请在「状态」里重新选「启用」或「停用」，再点「保存」。",
       };
     }
     if (bad === "dup-displace") {
       return {
         kind: "must",
-        head: "调用 id 撞号",
-        text: "swarm/" + id + " 和另一个组合撞号：引擎只认先保存的那一个；这一行排在前面，保存后另一个组合会被静默丢弃。请改模型组合或清空这一行。",
+        head: "调用 id 重名",
+        text: "swarm/" + id + " 和另一个组合重名，只有排在前面的生效。本组合排在前面，保存后另一个会悄悄失效。请换模型或删除本组合。",
       };
     }
     if (bad === "dup-id") {
       return {
         kind: "must",
-        head: "调用 id 撞号",
-        text: "swarm/" + id + " 已被另一个组合占用：引擎只认先保存的那一个，这一条会被静默丢弃。请改模型组合或清空这一行。",
+        head: "调用 id 重名",
+        text: "swarm/" + id + " 已被另一个组合用了，只有排在前面的生效，本组合会被忽略。请换模型或删除本组合。",
       };
     }
     return {
       kind: "must",
-      head: "这一行引擎不接纳",
-      text: "这一行还没通过引擎的准入检查：保存了也调不到。请修正后点「应用」。",
+      head: "这个组合有问题",
+      text: "保存了也用不了，请改好后点「保存」。",
     };
   }
 
@@ -910,12 +930,12 @@
     var d = draft[mode];
     var s = saved[mode];
     if (k === "st") {
-      if (d.clearArm) return false; // a pending 清空确认 stages nothing yet
+      if (d.clearArm) return false; // a pending 删除确认 stages nothing yet
       // A hand-cleared Lead falls back to the saved word: the state itself is
       // not changing, so the status cell carries no dot for it.
       return (stateWord(mode, d) || stateWord(mode, s)) !== stateWord(mode, s) || !!d.stTouched !== !!s.stTouched;
     }
-    if (d.cleared) return false; // a staged 清空 is carried by the 状态 cell alone
+    if (d.cleared) return false; // a staged 删除 is carried by the 状态 cell alone
     if (k === "lead") return d.lead !== s.lead || !!d.storedBad.lead !== !!s.storedBad.lead;
     if (k === "worker") return d.worker !== s.worker || !!d.storedBad.worker !== !!s.storedBad.worker;
     var key = keyOf(mode, k);
@@ -1082,8 +1102,8 @@
     var k = td.getAttribute("data-k");
     if (phase[mode] === "saving") return false;
     var d = draft[mode];
-    if (k === "st") return !!(d.lead || saved[mode].lead); // a hand-cleared Lead still leaves the 清空 path open
-    if (d.cleared) return false; // struck until 在线 / 停用 or 还原
+    if (k === "st") return !!(d.lead || saved[mode].lead); // a hand-cleared Lead still leaves the 删除 path open
+    if (d.cleared) return false; // struck until 启用 / 停用 or 撤销
     if (k === "lead") return true;
     if (!d.lead) return false; // the Lead comes first
     if (k === "worker") return true;
@@ -1120,6 +1140,11 @@
     updatesEl.appendChild(updHd);
     app.insertBefore(updatesEl, hintEl);
 
+    // 导语 — what the plugin does and that it costs more, above 组合管理.
+    introEl = el("p", "intro", "让几个模型组队干活：一个拆任务，几个动手，一个检查。比只用一个模型更费额度。");
+    introEl.hidden = true;
+    app.insertBefore(introEl, hintEl);
+
     // 组合管理
     combosEl = el("section", "sec");
     combosEl.id = "combos";
@@ -1132,12 +1157,12 @@
     ledgerEl.setAttribute("aria-label", "当前组合");
     var ledgerHd = el("div", "sec-hd");
     ledgerHd.appendChild(secTitle("当前组合"));
-    ledgerSecX = el("span", "sec-x", "点格子改这一列，列头「应用」保存");
+    ledgerSecX = el("span", "sec-x", "点格子修改，改完点「保存」");
     ledgerHd.appendChild(ledgerSecX);
     ledgerEl.appendChild(ledgerHd);
     var card = el("div", "card");
     table = document.createElement("table");
-    table.setAttribute("aria-label", "Swarm 配置");
+    table.setAttribute("aria-label", "Swarm 设置");
     var thead = document.createElement("thead");
     var htr = document.createElement("tr");
     MODES.forEach(function (m) {
@@ -1193,45 +1218,33 @@
     receiptsEl.setAttribute("aria-label", "最近一次运行");
     receiptsEl.hidden = true;
 
-    // 说明 — the rules the panel enforces, in the user's words
+    // 选模型指南 — six short model-picking tips; folded
     helpEl = el("section", "sec");
-    helpEl.setAttribute("aria-label", "说明");
+    helpEl.setAttribute("aria-label", "选模型指南");
     var helpHd = el("div", "sec-hd");
-    helpHd.appendChild(secTitle("说明"));
+    helpHd.appendChild(secTitle("选模型指南"));
     helpEl.appendChild(helpHd);
     var helpCard = el("div", "card");
-    var help = el("div", "help");
+    helpBody = el("div", "help");
+    helpBody.hidden = true;
     var ul = document.createElement("ul");
-    var firstLi = document.createElement("li");
-    firstLi.appendChild(document.createTextNode("调用 id 由模型组合派生：swarm/"));
-    firstLi.appendChild(el("span", "nw", "<协调者短名>+<工人短名>"));
-    firstLi.appendChild(document.createTextNode("；两个角色用同一个模型时只写一次。"));
-    ul.appendChild(firstLi);
     [
-      "保存后在客户端的模型列表里选 swarm/<协调者短名>（+<工人短名>）即可调用，也可点调用 id 行复制。",
-      "一个「组合」就是一套配置：协调者 + 工人 + 验证者；每个组合在模型列表里是一个独立的调用 id，可以并存多个。",
-      "协调者（Lead）：只读的「项目负责人」——理解需求、拆任务、派工、最后验收；调用 id 里排在前面的名字就是它。",
-      "工人（Worker）：真正动手的模型——读文件、改文件、跑命令；多个工人可以同时干活。",
-      "工人留空（〃）表示跟随协调者，验证者留空表示跟随工人。",
-      "验证者（Verifier）：独立检查工人结果的模型，判「通过 / 返工 / 转人工」；建议与工人配不同模型。",
-      "并发工人（maxWorkers，1–4）：最多同时干活的工人数；越大越快，也越费 token（每个工人一路独立开销）。",
-      "状态「在线」= 启用这个组合；「停用」= 保留配置但暂时下线（调用 id 注销）；「清空」= 真的删掉这个组合（两步确认）。",
-      "想下线一个组合请选「停用」——配置保留，调用 id 注销；「清空」会真的删掉这一行。",
-      "面板永远不会写出空的组合表：空表等于未配置。",
-      "保存会重载插件，正在运行的请求会完成；模型列表会自动更新，下一条请求生效。",
-      "最近一次运行显示上一次调用的结果（完成 / 暂停 / 失败、验证结论、失败原因、组合名等），不含任务正文。",
-      "最近一次运行显示「已暂停」时，在原会话再发一条消息可续跑；改配置或重启网关后暂停的任务不可恢复。",
-      "有新版本时，面板顶部会出现「更新说明」条：点开能看到这一版改了什么；要不要更新由你决定（GitHub 安装的插件 Magpie 默认不会自动更新），更新后它自动消失。",
+      "不想细挑就直接用默认：协调者 Claude Opus、工人 Claude Sonnet、验证者 GPT-5 mini，以后随时回「设置」改。想自己挑，再看下面各角色的说明。",
+      "在「设置」里填各厂商的 API Key（到对应厂商官网申请，如 Anthropic、OpenAI 的控制台），改完点「保存」才生效。默认组合需要 Anthropic 和 OpenAI 两个账号；想只用一个账号，三个角色可以都选同一家。",
+      "协调者：看懂需求、拆任务、派活，最后验收结果，动脑最多但不动手改文件。选推理最强的：Claude Opus、GPT-5、Gemini Pro、Kimi K2——这几个任选一个就行，推理能力都够；没有偏好就用 Claude Opus。",
+      "工人是真正干活的：读文件、改文件、跑命令都靠它。「并发工人」决定同时开几个工人干活：开 3 个就同时跑 3 份任务，开得越多越快，API 调用费用也按比例涨（费用按用量计，开几倍并发大致花几倍钱）；在「设置」里调，新手建议先开 2 个。选型：默认 Claude Sonnet，想省钱换 Claude Haiku、GPT-5 mini、Kimi K2 或各家的 Flash（Gemini Flash、DeepSeek Flash、Qwen Flash）。",
+      "验证者：单独检查工人的结果，判通过、返工，或交给你决定——验证者拿不准时会把任务停下来，在面板里标出来，等你亲自看过再继续。不用最强，但要稳。",
+      "验证者要和工人不同厂商：工人是 Claude，验证者选 GPT 或 Gemini；工人是 DeepSeek，验证者选 Claude 或 GPT。验证者和协调者同不同厂商无所谓；同一型号可以跨角色使用，只要工人和验证者不同厂商。",
     ].forEach(function (line) {
       var li = document.createElement("li");
       li.textContent = line;
       ul.appendChild(li);
     });
-    help.appendChild(ul);
-    helpCard.appendChild(help);
+    helpBody.appendChild(ul);
+    helpCard.appendChild(helpBody);
     helpEl.appendChild(helpCard);
 
-    // Feedback (#status) sits right under the ledger, before 说明; the
+    // Feedback (#status) sits right under the ledger, before 选模型指南; the
     // unconfigured hint follows 当前组合. Both keep their mount points.
     app.insertBefore(statusEl, hintEl);
     app.appendChild(receiptsEl);
@@ -1312,12 +1325,13 @@
     // The 当前组合 pointer promises editable cells: while locked (loading or a
     // failed read) every cell is a placeholder, so the pointer steps back.
     if (ledgerSecX) ledgerSecX.hidden = !!lock;
-    if (helpEl) helpEl.hidden = !providerConfirmed;
+    if (introEl) introEl.hidden = !providerConfirmed;
+    paintHelp();
     var none = !lock && combos.length === 0 && MODES.every(function (m) {
       return !draft[m.id].lead && !saved[m.id].lead;
     });
     hintEl.hidden = !providerConfirmed || !none;
-    if (none) hintEl.textContent = "Swarm 还没配置。先选协调者，再选工人/验证者，选好后点列头的「应用」。";
+    if (none) hintEl.textContent = "还没有设置 Swarm。先选协调者，再选工人和验证者，然后点「保存」。";
     if (fk && focusLost(document.activeElement)) {
       var again = app.querySelector('[data-fk="' + fk + '"]');
       if (!again) again = app.querySelector('[data-fk="hd-' + MODES[0].id + '"]');
@@ -1344,6 +1358,18 @@
       return "";
     }
   }
+  /** Common verifier reason codes in the panel's language; unknown codes stay
+   *  visible as-is so a new host code is never hidden. */
+  function failureReasonText(reason) {
+    var labels = {
+      verifier_report_invalid: "验证者报告格式不对",
+      no_shell_tool: "验证者没有命令工具",
+      verifier_incomplete: "验证者没检查完",
+      verifier_step_limit: "验证者步骤用完",
+      verifier_error: "验证者出错",
+    };
+    return Object.prototype.hasOwnProperty.call(labels, reason) ? labels[reason] : reason;
+  }
   /** One user-language line for a receipt snapshot: no internal field names. */
   function receiptSummary(r) {
     var phaseWord = String((r && r.phase) || "");
@@ -1351,13 +1377,13 @@
       phaseWord === "COMPLETED"
         ? "已完成"
         : phaseWord === "DIRECT"
-          ? "已答复"
+          ? "已直接回答"
           : phaseWord === "PAUSED"
             ? "已暂停"
             : phaseWord === "CANCELLED"
               ? "已取消"
               : phaseWord === "NEEDS_DECISION"
-                ? "等待人工决定"
+                ? "等你决定"
                 : phaseWord === "STOPPING"
                   ? "正在停止"
                   : "进行中";
@@ -1370,19 +1396,19 @@
     var verification = String((r && r.verification) || "");
     var checks = r && r.checks && typeof r.checks === "object" ? r.checks : null;
     var total = checks ? Number(checks.total) || 0 : 0;
-    // One 自动检查 segment: with counts the verdict folds into the count line
-    // instead of repeating "全部通过"/"有失败项" ahead of it.
-    if (verification === "verified") parts.push(total > 0 ? "自动检查共 " + total + " 项全部通过" : "自动检查全部通过");
-    else if (verification === "failed") parts.push(total > 0 ? "自动检查共 " + total + " 项，通过 " + (Number(checks.passed) || 0) + " 项" : "自动检查有失败项");
-    else if (phaseWord === "COMPLETED") parts.push("未运行或未完成自动检查");
+    // One check segment: with counts the verdict folds into the count line
+    // instead of repeating "全部通过"/"没通过" ahead of it.
+    if (verification === "verified") parts.push(total > 0 ? total + " 项检查全部通过" : "检查全部通过");
+    else if (verification === "failed") parts.push(total > 0 ? total + " 项检查，通过 " + (Number(checks.passed) || 0) + " 项" : "有检查没通过");
+    else if (phaseWord === "COMPLETED") parts.push("没做检查，或检查没做完");
     // The real failure cause (verification report reason: the batch outcome
     // plus failed-check ids or a batch reason code — never report text).
     var failureReason = String((r && r.failureReason) || "").trim();
-    if (failureReason && verification !== "verified") parts.push("原因 " + failureReason);
+    if (failureReason && verification !== "verified") parts.push("原因：" + failureReasonText(failureReason));
     var review = String((r && r.review) || "");
-    if (review === "accept") parts.push("审查已通过");
-    else if (review === "rework") parts.push("已要求返工");
-    else if (review === "needs-decision") parts.push("审查需人工决定");
+    if (review === "accept") parts.push("验收通过");
+    else if (review === "rework") parts.push("要求返工");
+    else if (review === "needs-decision") parts.push("验收结果需要你决定");
     var rounds = Number(r && r.reworkRounds) || 0;
     if (rounds > 0) parts.push("返工 " + rounds + " 轮");
     var when = fmtWhen(r && r.updatedAt);
@@ -1403,7 +1429,7 @@
       if (!r || typeof r !== "object") return;
       var row = el("div", "rcpt-row");
       row.setAttribute("data-mode", m.id);
-      row.appendChild(el("span", "rcpt-k", m.name + " 最近一次："));
+      row.appendChild(el("span", "rcpt-k", "结果："));
       row.appendChild(el("span", "rcpt-v", receiptSummary(r)));
       rows.push(row);
     });
@@ -1476,7 +1502,7 @@
     updatesEl.hidden = false;
     var latest = String(UPD.latest);
     var current = String(UPD.current);
-    var headText = "发现新版本 v" + latest + "（当前 v" + current + "）" + (updatesOpen ? "— 点击收起" : "— 点击查看更新内容");
+    var headText = "有新版本 v" + latest + "（现在是 v" + current + "）" + (updatesOpen ? "，点一下收起" : "，点开看改了什么");
     if (!updatesBuilt) {
       updatesBuilt = true;
       updatesBtn = el("button", "upd-hd");
@@ -1509,10 +1535,10 @@
         el(
           "p",
           "upd-how",
-          "更新方法：在 Magpie 的「插件」页点 Update，或运行 magpie plugin update magpie-swarm。要不要更新由你决定——GitHub 安装的插件 Magpie 默认不会自动更新。"
+          "怎么更新：在 Magpie「插件」页点 Update，或运行 magpie plugin update magpie-swarm。从 GitHub 安装的插件默认不会自动更新，更不更新你来定。"
         )
       );
-      var openBtn = el("button", "upd-open", "在 GitHub 查看完整发布说明");
+      var openBtn = el("button", "upd-open", "去 GitHub 看完整更新说明");
       openBtn.type = "button";
       openBtn.setAttribute("data-act", "open-release");
       updatesBody.appendChild(openBtn);
@@ -1520,26 +1546,46 @@
     updatesBody.hidden = !updatesOpen;
   }
 
+  // ---- 选模型指南: the folded six-tip list ----
+  function paintHelp() {
+    if (!helpEl) return;
+    helpEl.hidden = !providerConfirmed;
+    // Built only for the Swarm editor: another provider's page gets no button.
+    if (!providerConfirmed) return;
+    if (!helpBtn) {
+      helpBtn = el("button", "help-hd");
+      helpBtn.type = "button";
+      helpBtn.setAttribute("data-act", "toggle-help");
+      helpBtn.setAttribute("data-fk", "toggle-help");
+      helpBody.parentNode.insertBefore(helpBtn, helpBody);
+    }
+    var expanded = helpOpen ? "true" : "false";
+    var headText = helpOpen ? "收起选模型指南" : "展开选模型指南";
+    if (helpBtn.getAttribute("aria-expanded") !== expanded) helpBtn.setAttribute("aria-expanded", expanded);
+    if (helpBtn.textContent !== headText) helpBtn.textContent = headText;
+    helpBody.hidden = !helpOpen;
+  }
+
   function paintBanner() {
     var view = null;
-    if (lock === "error-bridge") view = { kind: "alert", text: "页面桥接未加载。请在 Magpie 窗口里重新打开本页。" };
-    else if (lock === "error-ready") view = { kind: "alert", text: "与 Magpie 握手失败：" + errorReason + "。请重新打开本页。" };
-    else if (lock === "error-load") view = { kind: "alert", text: "读取 Swarm 模式失败：" + errorReason + "。", act: "retry-load", actText: "重试加载" };
-    else if (lock === "loading") view = { kind: "info", text: "正在读取 Swarm 模式与模型清单…" };
+    if (lock === "error-bridge") view = { kind: "alert", text: "面板没连上 Magpie。请在 Magpie 窗口里重新打开这一页。" };
+    else if (lock === "error-ready") view = { kind: "alert", text: "连接 Magpie 失败：" + errorReason + "。请重新打开这一页。" };
+    else if (lock === "error-load") view = { kind: "alert", text: "读取 Swarm 设置失败：" + errorReason + "。", act: "retry-load", actText: "重试" };
+    else if (lock === "loading") view = { kind: "info", text: "正在读取设置和可选模型…" };
     else if (!lock && conflict) {
       // A refused write outranks the no-catalog hint: reload re-reads the
       // catalog too, so the retry entry returns once the conflict clears.
-      view = { kind: "alert", text: conflict, act: anySaving() ? "" : "reload", actText: "重新加载（会放弃草稿）" };
+      view = { kind: "alert", text: conflict, act: anySaving() ? "" : "reload", actText: "重新读取（放弃我的改动）" };
     } else if (!lock && NO_CAT) {
       if (catalogRetrying) {
         // No act while the retry runs: the sig only covers kind|text|act, so
         // the text must change for the button to actually disappear.
-        view = { kind: "info", text: "正在重试读取模型清单…" };
+        view = { kind: "info", text: "正在重新读取可选模型…" };
       } else {
         var catText =
           NO_CAT_REASON === "empty"
-            ? "模型清单里还没有可用模型。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。"
-            : "模型清单还没生成。点格子直接手填 provider/model 或路由组名，例如 dumate/kimi-k31。";
+            ? "还没有可选的模型。点格子直接输入 provider/model 或路由组名，例如 dumate/kimi-k31。"
+            : "可选模型还没准备好。点格子直接输入 provider/model 或路由组名，例如 dumate/kimi-k31。";
         view = { kind: "info", text: catText, act: "retry-catalog", actText: "重试" };
       }
     }
@@ -1573,23 +1619,23 @@
       if (phase[mode] === "saving") acts = "busy";
       else if (dirtyCol(mode)) {
         var bad = invalidCol(mode);
-        if (bad === "bad-id") title = "有格子的 id 不是 provider/model 或路由组名";
-        else if (bad === "empty-lead") title = "应用前要先选" + (/^[A-Za-z]/.test(m.roles.lead) ? " " : "") + m.roles.lead;
-        else if (bad === "long-id") title = "调用 id 超过 64 个字符，引擎会丢弃这一行";
-        else if (bad === "empty-id") title = "模型短名里没有可用的字符，派生不出调用 id";
-        else if (bad === "dup-id" || bad === "dup-displace") title = "调用 id 和另一个组合撞号，引擎只认先保存的那个";
-        else if (bad === "last-combo") title = "这是最后一个组合，清空会被拒，请改用停用";
-        else if (bad === "bad-options") title = "工作流选项（workflowOptions）必须是对象，先改选一次「验证者」或「并发工人」";
-        else if (bad === "bad-workflow") title = "工作流（workflow）不是 swarm 规范值，先在「状态」里选「在线」或「停用」";
-        else if (bad === "bad-worker") title = "工人（worker）是空的（〃 只是界面写法），先选具体工人再选回「〃 跟随」确认跟随";
-        else if (bad === "bad-enabled") title = "状态（enabled）不是布尔值，请重新选「在线」或「停用」";
-        else if (bad) title = "这一行还没通过引擎的准入检查";
+        if (bad === "bad-id") title = "有模型写法不对";
+        else if (bad === "empty-lead") title = "先选" + (/^[A-Za-z]/.test(m.roles.lead) ? " " : "") + m.roles.lead + "才能保存";
+        else if (bad === "long-id") title = "调用 id 超过 64 个字符，保存了也用不了";
+        else if (bad === "empty-id") title = "模型名里没有可用的字符，生成不了调用 id";
+        else if (bad === "dup-id" || bad === "dup-displace") title = "和另一个组合重名，只有排在前面的生效";
+        else if (bad === "last-combo") title = "最后一个组合不能删除，可以改成停用";
+        else if (bad === "bad-options") title = "workflowOptions 格式不对，先重新选一次「验证者」或「并发工人」";
+        else if (bad === "bad-workflow") title = "workflow 写的不是 swarm，先在「状态」里选「启用」或「停用」";
+        else if (bad === "bad-worker") title = "设置文件里工人是空的，先选一个模型，再选回「〃 同协调者」";
+        else if (bad === "bad-enabled") title = "状态写错了（enabled），请重新选「启用」或「停用」";
+        else if (bad) title = "这个组合有问题，保存了也用不了";
         else if (anySaving() || cooling()) title = "每秒最多保存 1 次";
         acts = "apply:" + (title ? "off:" + title : "on");
       } else if (phase[mode] === "applied") acts = "done";
     }
     // The head's nodes stay in place across paints: a blur-triggered commit
-    // must never replace the 应用 button under a mousedown (the click would
+    // must never replace the 保存 button under a mousedown (the click would
     // land on a dead node). Only visibility, disabled and the title change.
     var box = cell.firstElementChild;
     var parts = box._hd;
@@ -1598,26 +1644,26 @@
       hd.setAttribute("tabindex", "-1");
       hd.setAttribute("data-fk", "hd-" + mode);
       hd.appendChild(el("span", "nm", m.name));
-      var busy = el("span", "busy", "应用中…");
+      var busy = el("span", "busy", "保存中…");
       busy.setAttribute("role", "status");
       hd.appendChild(busy);
       var wrap = el("span", "acts");
-      var apply = el("button", "apply", "应用");
+      var apply = el("button", "apply", "保存");
       apply.type = "button";
       apply.setAttribute("data-act", "apply");
       apply.setAttribute("data-mode", mode);
       apply.setAttribute("data-fk", "apply-" + mode);
-      apply.setAttribute("aria-label", "应用 " + m.name);
-      var undo = el("button", "undo", "还原");
+      apply.setAttribute("aria-label", "保存 " + m.name);
+      var undo = el("button", "undo", "撤销");
       undo.type = "button";
       undo.setAttribute("data-act", "undo");
       undo.setAttribute("data-mode", mode);
       undo.setAttribute("data-fk", "undo-" + mode);
-      undo.setAttribute("aria-label", "还原 " + m.name);
+      undo.setAttribute("aria-label", "撤销 " + m.name);
       wrap.appendChild(apply);
       wrap.appendChild(undo);
       hd.appendChild(wrap);
-      var done = el("span", "done", "已应用");
+      var done = el("span", "done", "已保存");
       done.setAttribute("role", "status");
       hd.appendChild(done);
       box.appendChild(hd);
@@ -1653,13 +1699,13 @@
       var canCopy = !lock && hasLead && !!combo;
       var copyTitle =
         lock === "loading"
-          ? "读取完成前还不能复制调用 id"
+          ? "还在读取，稍后再复制"
           : lock
-            ? "读取失败，暂时不能复制调用 id"
+            ? "读取失败，暂时复制不了"
             : !hasLead
-              ? "先选协调者并点「应用」，才有可复制的调用 id"
+              ? "先选协调者并保存，才有调用 id 可复制"
               : !combo
-                ? "这个模型短名派生不出调用 id，请换一个含字母或数字的模型"
+                ? "这个模型名里没有字母或数字，生成不了调用 id，请换一个模型"
                 : "";
       setBox(cell, idCls.join(" "), mode + "|id|" + idText + "|" + (!lock && copied[mode] ? "1" : "0") + "|" + idCls.join(",") + "|" + (canCopy ? "1" : "0") + "|" + copyTitle, function (box) {
         var b = el("button", "cid");
@@ -1705,6 +1751,9 @@
         } else {
           v.appendChild(el("span", "cap", capOf(mode, k)));
           v.appendChild(el("span", "m na", word));
+          // The hint is static, so the skeleton matches the ready cell.
+          var tip = tipOf(mode, k);
+          if (tip) v.appendChild(el("span", "pv tip", tip));
         }
         box.appendChild(v);
       });
@@ -1724,7 +1773,7 @@
     return {
       cap: cap,
       main: bad || self ? id : short(id),
-      pv: bad ? "要写成 provider/model 或路由组名" : self ? "不能指向 swarm 自身" : prov(id),
+      pv: bad ? "要写成 provider/model 或路由组名" : self ? "不能选 swarm 自己" : prov(id),
       bad: bad || self,
       label: label + id,
     };
@@ -1743,8 +1792,8 @@
     var bad = false;
     if (k === "lead") {
       if (!d.lead) {
-        view = { cap: cap, main: can ? "选模型" : "未配置", mainCls: can ? "ph" : "na", pv: null };
-        label += "未配置";
+        view = { cap: cap, main: can ? "选模型" : "未设置", mainCls: can ? "ph" : "na", pv: null };
+        label += "未设置";
       } else {
         view = modelView(cap, d.lead, label);
         bad = view.bad;
@@ -1752,9 +1801,9 @@
       }
     } else if (k === "worker") {
       if (!d.worker && d.storedBad && d.storedBad.worker) {
-        view = { cap: cap, main: "〃", mainCls: "ditto", pv: "这一行引擎不接纳：请先选一个具体工人，再选回「〃 跟随」确认跟随", bad: true };
+        view = { cap: cap, main: "〃", mainCls: "ditto", pv: "设置文件里工人是空的：先选一个模型，再选回「〃 同协调者」", bad: true };
         bad = true;
-        label += "〃 " + tong(m.roles.lead) + "（这一行引擎不接纳：请先选一个具体工人，再选回「〃 跟随」确认跟随）";
+        label += "〃 " + tong(m.roles.lead) + "（设置文件里工人是空的：先选一个模型，再选回「〃 同协调者」）";
       } else if (!d.worker) {
         view = { cap: cap, ditto: true, pv: tong(m.roles.lead) };
         label += "〃 " + tong(m.roles.lead) + (d.lead ? "，现在是 " + d.lead : "");
@@ -1778,18 +1827,20 @@
         label = view.label;
       }
     } else if (key === "maxWorkers") {
-      view = { cap: cap, main: String(d.options.maxWorkers), pv: "每个工人一路独立 token 开销" };
-      label += d.options.maxWorkers + "，每个工人一路独立 token 开销";
+      view = { cap: cap, main: String(d.options.maxWorkers), pv: null };
+      label += d.options.maxWorkers;
     } else {
       // A registered option key without a paint branch: fail loud with a
       // pointer to the touch-point list instead of a bare TypeError on
       // view.cap below.
       throw new Error("paintValue 未登记选项键 " + key + "：见 panel.js 触点清单新增选项行一节");
     }
+    var tip = tipOf(mode, k);
+    if (tip) label += "，" + tip;
     if (bad) cls.push("bad");
-    if (dirty) label += "（已改，未应用）";
+    if (dirty) label += "（改了还没保存）";
     var armedHere = armed === cell;
-    var sig = [mode, k, cls.join(","), can ? "1" : "0", armedHere ? "1" : "0", label, view.cap || "", view.main || "", view.mainCls || "", view.pv || "", view.ditto ? "1" : "0"].join("|");
+    var sig = [mode, k, cls.join(","), can ? "1" : "0", armedHere ? "1" : "0", label, view.cap || "", view.main || "", view.mainCls || "", view.pv || "", view.ditto ? "1" : "0", tip].join("|");
     setBox(cell, cls.join(" "), sig, function (box) {
       var v = el("div", "v");
       if (can) {
@@ -1803,6 +1854,7 @@
       main.textContent = view.ditto ? "〃" : view.main;
       v.appendChild(main);
       if (view.pv) v.appendChild(el("span", "pv", view.pv));
+      if (tip) v.appendChild(el("span", "pv tip", tip));
       if (can) {
         var chev = el("span", "chev", "▾");
         chev.setAttribute("aria-hidden", "true");
@@ -1815,34 +1867,34 @@
   function paintStatus(cell, mode, cls) {
     var d = draft[mode];
     // A hand-cleared Lead shows the saved word (the registration is still
-    // there until applied) and keeps the cell clickable — 清空 stays the
+    // there until saved) and keeps the cell clickable — 删除 stays the
     // sanctioned way out.
     var cur = stateWord(mode, d) || stateWord(mode, saved[mode]);
     var shown = d.lead ? d : saved[mode];
     var hint = null;
-    if (d.clearArm) hint = "在下方确认。"; // the confirm row below carries the full wording
-    else if (!saved[mode].lead && savedRow) hint = "这一行引擎不接纳，请先修复并「应用」";
-    else if (!saved[mode].lead && d.lead) hint = "还没保存：先点列头「应用」，保存后才能清空";
+    if (d.clearArm) hint = "请在下面确认。"; // the confirm row below carries the full wording
+    else if (!saved[mode].lead && savedRow) hint = "这个组合有问题，请改好后保存";
+    else if (!saved[mode].lead && d.lead) hint = "还没保存，保存后才能删除";
     else if (cur === "需修复" && !slotBad(shown) && shown.enabled === true) {
       // Explain why a valid-looking row is not served: shadowed by an earlier
       // kept combo (first wins) or displacing a later one on save.
       var clash = slotVerdict(mode, shown);
       if (clash && clash.kind === "dup-id" && clash.shadow) {
         hint =
-          "调用 id 由更早的第 " +
+          "和第 " +
           (clash.shadow.index + 1) +
-          " 个组合占位（" +
-          (clash.shadow.enabled ? "那一行在线，调用 id 由它提供" : "该行已停用，调用 id 当前未提供") +
-          "）；这一行会被静默丢弃，请改模型组合或清空这一行。";
+          " 个组合重名（" +
+          (clash.shadow.enabled ? "它已启用，这个调用 id 归它" : "它已停用，这个调用 id 现在用不了") +
+          "）。本组合不生效，请换模型或删除本组合。";
       } else if (clash && clash.kind === "dup-displace" && clash.displaced) {
-        hint = "调用 id 撞号：保存后第 " + (clash.displaced.index + 1) + " 个组合会被静默丢弃，请改模型组合或清空这一行。";
+        hint = "和第 " + (clash.displaced.index + 1) + " 个组合重名，保存后它会失效。请换模型或删除本组合。";
       }
     }
     if (!cur && !d.clearArm) {
       setBox(cell, "", mode + "|st|none|" + (hint || ""), function (box) {
         var v = el("div", "v");
         v.appendChild(el("span", "cap", "状态"));
-        v.appendChild(el("span", "m na", "未配置"));
+        v.appendChild(el("span", "m na", "未设置"));
         if (hint) v.appendChild(el("span", "pv", hint));
         box.appendChild(v);
       });
@@ -1854,9 +1906,9 @@
     cls.push("stv");
     if (can) cls.push("ed");
     if (dirty) cls.push("dirty");
-    if (d.clearArm) cur = "清空";
+    if (d.clearArm) cur = "删除";
     var pv = hint;
-    var label = MODE[mode].name + " 状态：" + cur + (pv ? "，" + pv : "") + (dirty ? "（已改，未应用）" : "");
+    var label = MODE[mode].name + " 状态：" + cur + (pv ? "，" + pv : "") + (dirty ? "（改了还没保存）" : "");
     var armedHere = armed === cell;
     var sig = [mode, "st", cls.join(","), can ? "1" : "0", armedHere ? "1" : "0", label, pv || ""].join("|");
     setBox(cell, cls.join(" "), sig, function (box) {
@@ -1878,7 +1930,7 @@
     });
   }
 
-  /** The visible second step of 清空: a confirm button and a cancel button,
+  /** The visible second step of 删除: a confirm button and a cancel button,
    *  outside the cell the roaming select covers. */
   function paintArm(mode) {
     var cell = cells[mode + ".arm"];
@@ -1892,20 +1944,20 @@
     setBox(cell, "", mode + "|arm|" + (on ? "1" : "0") + "|" + (stillServed ? "still" : "") + "|" + (servedBefore ? "before" : ""), function (box) {
       if (!on) return;
       var s = el("span", "nt arm");
-      s.appendChild(el("b", null, "确认清空这个组合？"));
+      s.appendChild(el("b", null, "删除这个组合？"));
       var line;
       if (stillServed && servedBefore) {
-        line = "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除；调用 id 仍由另一行提供。选其它状态或点「取消」都不动它。";
+        line = "点「确认删除」后还要点「保存」才会真正删掉。删掉后，这个调用 id 仍由另一个组合提供。点「取消」或改选其他状态就保留。";
       } else if (stillServed) {
-        line = "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除；移除后由另一行提供（将重新注册）。选其它状态或点「取消」都不动它。";
+        line = "点「确认删除」后还要点「保存」才会真正删掉。删掉后，改由另一个组合提供这个调用 id（它会重新出现在模型列表里）。点「取消」或改选其他状态就保留。";
       } else if (servedBefore) {
-        line = "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除，调用 id 注销。选其它状态或点「取消」都不动它。";
+        line = "点「确认删除」后还要点「保存」才会真正删掉。删掉后，这个调用 id 会从模型列表里消失。点「取消」或改选其他状态就保留。";
       } else {
-        line = "点「确认清空」才会移除，点列头「应用」前不会删除：这一行会从组合表里移除，调用 id 保持未注册。选其它状态或点「取消」都不动它。";
+        line = "点「确认删除」后还要点「保存」才会真正删掉。删掉后，这个调用 id 仍然不在模型列表里。点「取消」或改选其他状态就保留。";
       }
       s.appendChild(document.createTextNode(line));
       var acts = el("span", "nt-acts");
-      var yes = el("button", "nt-btn danger", "确认清空（移除这个组合）");
+      var yes = el("button", "nt-btn danger", "确认删除");
       yes.type = "button";
       yes.setAttribute("data-act", "confirm-clear");
       yes.setAttribute("data-mode", mode);
@@ -1932,7 +1984,7 @@
       s.appendChild(document.createTextNode(n.text));
       if (n.act === "confirm-follow") {
         var acts = el("span", "nt-acts");
-        var btn = el("button", "nt-btn", "确认跟随");
+        var btn = el("button", "nt-btn", "改为同协调者");
         btn.type = "button";
         btn.setAttribute("data-act", "confirm-follow");
         btn.setAttribute("data-mode", mode);
@@ -2004,23 +2056,23 @@
       var badWorker = !!(d.storedBad && d.storedBad.worker);
       spec.head.push({
         v: "",
-        t: "〃 跟随" + (/^[A-Za-z]/.test(leadCap) ? " " : "") + leadCap + (d.lead ? "（" + short(d.lead) + "）" : "") + (badWorker ? "（这一行引擎不接纳，请先选一个具体工人，再选回「〃 跟随」确认跟随）" : ""),
+        t: "〃 " + tong(leadCap) + (d.lead ? "（" + short(d.lead) + "）" : "") + (badWorker ? "（暂时不能选：先选一个模型，再回来选这一项）" : ""),
         off: badWorker,
       });
-      if (d.lead) spec.marks[d.lead] = "（= " + leadCap + "，记为 〃，之后跟着它变）";
+      if (d.lead) spec.marks[d.lead] = "（和" + leadCap + "一样，显示为 〃，跟着" + leadCap + "变）";
       if (s.worker && s.worker !== d.worker && s.worker !== d.lead) spec.marks[s.worker] = "（已保存）";
     } else if (key === "verifierModel") {
       spec.value = typeof d.options.verifierModel === "string" ? d.options.verifierModel.trim() : d.options.verifierModel;
       spec.head.push({ v: "", t: "〃 " + tong(workerCap) + "（" + short(effWorker(d)) + "）" });
-      if (effWorker(d)) spec.marks[effWorker(d)] = "（= " + workerCap + "，记为 〃）";
+      if (effWorker(d)) spec.marks[effWorker(d)] = "（和" + workerCap + "一样，显示为 〃）";
     } else if (k === "st") {
       spec = {
         kind: "status",
-        value: d.cleared || d.clearArm ? "清空" : d.enabled === false ? "停用" : d.enabled === true ? "在线" : "",
+        value: d.cleared || d.clearArm ? "删除" : d.enabled === false ? "停用" : d.enabled === true ? "启用" : "",
         items: [
-          { v: "在线", t: "在线" },
-          { v: "停用", t: "停用（保留配置）" },
-          { v: "清空", t: "清空（移除这个组合）", off: !saved[mode].lead },
+          { v: "启用", t: "启用" },
+          { v: "停用", t: "停用（保留设置）" },
+          { v: "删除", t: "删除这个组合", off: !saved[mode].lead },
         ],
       };
     } else {
@@ -2058,7 +2110,7 @@
       });
       marked = [];
       var first = roam.firstChild;
-      if (spec.value && !catOpt[spec.value]) spec.head.push({ v: spec.value, t: short(spec.value) + "（不在模型清单里）" });
+      if (spec.value && !catOpt[spec.value]) spec.head.push({ v: spec.value, t: short(spec.value) + "（可选列表里没有）" });
       spec.head.forEach(function (h) {
         var o = new Option(h.t, h.v);
         if (h.off) o.disabled = true;
@@ -2168,15 +2220,15 @@
         if (!d.options.verifierModel) follows.push("a");
       }
     } else if (k === "st") {
-      if (value === "清空") {
-        // Step one only: the visible 确认清空 button is the second step.
+      if (value === "删除") {
+        // Step one only: the visible 确认删除 button is the second step.
         if (d.cleared || d.clearArm) return;
         if (!saved[mode].lead) {
           // Nothing saved to remove yet: explain instead of silently ignoring.
           statusLine(
             savedRow
-              ? "这一行引擎不接纳：请先修复并点列头「应用」保存后再清空。"
-              : "这个组合还没保存：先选好协调者并点「应用」，保存后才能清空。",
+              ? "这个组合有问题，请先改好并保存，然后才能删除。"
+              : "这个组合还没保存。先选协调者并保存，然后才能删除。",
           );
           paint();
           return;
@@ -2184,7 +2236,7 @@
         if (admittedOthers() === 0) {
           // The last combo can never be cleared (the empty-table guard refuses
           // it): stop before arming instead of offering a doomed confirmation.
-          statusLine("这是最后一个组合，清空会被拒，请改用停用。");
+          statusLine("这是最后一个组合，不能删除，可以改成停用。");
           paint();
           return;
         }
@@ -2192,7 +2244,7 @@
       } else {
         d.clearArm = false;
         d.cleared = false;
-        d.enabled = value === "在线";
+        d.enabled = value === "启用";
         if (d.storedBad && d.storedBad.workflow) d.stTouched = true; // explicit state choice normalizes workflow on save
       }
     } else {
@@ -2240,7 +2292,7 @@
   }
 
   // ---- apply one column (the ONLY write path) ----
-  var CONFLICT_TEXT = "这个组合在别处发生了变化：已拒绝保存，没有覆盖任何改动。请点「重新加载（会放弃草稿）」重新读取最新配置。";
+  var CONFLICT_TEXT = "这个组合刚在别处被改过，所以没有保存，也没有覆盖任何内容。请点「重新读取（放弃我的改动）」拿最新设置。";
   /** A conflict is carried by the banner alone (one wording, one action). */
   function refuse(mode, conflictText) {
     phase[mode] = "";
@@ -2249,7 +2301,7 @@
     paint();
   }
   /** 429 is a rate-limit only with rate-limit wording; a bare 429 number in
-   *  an unrelated error must not be mislabelled 保存太频繁. */
+   *  an unrelated error must not be mislabelled 保存太快了. */
   function isRateLimitMessage(msg) {
     var text = String(msg || "");
     if (/once a second|每秒|rate[\s_-]*limit|too many requests|throttl|限流|per second/i.test(text)) return true;
@@ -2333,7 +2385,7 @@
         if (written && !admits(written)) {
           phase[mode] = "";
           paint();
-          statusLine("这一列还没通过引擎的准入检查，已拒绝保存。请先修正后再点「应用」。");
+          statusLine("这个组合有问题，没有保存。改好后再点「保存」。");
           return;
         }
         if (written) {
@@ -2348,8 +2400,8 @@
             refuse(
               mode,
               dup === "dup-id"
-                ? "swarm/" + wid + " 已被另一个组合占用，本次保存已拒绝。请点「重新加载（会放弃草稿）」重新读取最新配置。"
-                : "swarm/" + wid + " 和另一个组合撞号：保存后另一个组合会被引擎静默丢弃，本次保存已拒绝。请点「重新加载（会放弃草稿）」重新读取最新配置。",
+                ? "swarm/" + wid + " 和另一个组合重名，没有保存。请点「重新读取（放弃我的改动）」拿最新设置。"
+                : "swarm/" + wid + " 和另一个组合重名，保存会让那个组合失效，所以没有保存。请点「重新读取（放弃我的改动）」拿最新设置。",
             );
             return;
           }
@@ -2366,7 +2418,7 @@
           // it drops remain).
           phase[mode] = "";
           paint();
-          statusLine("这是最后一个组合：清空会把配置表写空（等于未配置），已拒绝。想让它下线请选「停用」——配置保留，调用 id 注销。");
+          statusLine("这是最后一个组合，删掉就等于没设置，所以没有删除。想暂时不用，请选「停用」：设置会保留，调用 id 从模型列表里消失。");
           return;
         }
         // options.set replaces the WHOLE options object: carry every non-pairs
@@ -2377,9 +2429,9 @@
         paint();
         var msg = String((err && err.message) || err || "未知错误");
         if (isRateLimitMessage(msg)) {
-          statusLine("保存太频繁：每秒最多 1 次，请稍后再试。这一列的改动还在。");
+          statusLine("保存太快了，每秒最多 1 次，请稍等再试。你的改动还在。");
         } else {
-          statusLine("保存失败：" + msg + "。这一列的改动还在，可再点「应用」。");
+          statusLine("保存失败：" + msg + "。你的改动还在，可以再点「保存」。");
         }
         return; // the draft stays as it was; never retried automatically
       }
@@ -2398,7 +2450,7 @@
         var idChanged = idChangedOf(before, afterSlot);
         if (!written) {
           // the current combo was removed: show the combo now at selIdx and
-          // keep the 调用 id 已移除 remark that was computed for this apply.
+          // keep the 调用 id 已删除 remark that was computed for this apply.
           // loadSel runs first so a throwing remark cannot leave the old combo's
           // saved state behind ("保留已保存状态" must hold).
           loadSel(mode);
@@ -2415,7 +2467,7 @@
         }
         conflict = "";
         phase[mode] = "applied";
-        statusLine("已保存，模型列表会自动更新，下一条请求生效。");
+        statusLine("已保存。模型列表会自动更新，下一条请求用新设置。");
         paint();
         setTimeout(function () {
           if (phase[mode] !== "applied") return;
@@ -2423,14 +2475,14 @@
           paint();
         }, 2400);
         setTimeout(function () {
-          paint(); // the 每秒最多保存 1 次 cooldown lifts the disabled 应用s
+          paint(); // the 每秒最多保存 1 次 cooldown lifts the disabled 保存 buttons
         }, 1150);
       } catch (e) {
         // The write already succeeded: a throwing refresh step must never
-        // leave the column stuck on 应用中… or a stale conflict banner.
+        // leave the column stuck on 保存中… or a stale conflict banner.
         phase[mode] = "";
         conflict = "";
-        statusLine("已保存，但界面刷新失败，请重新加载。");
+        statusLine("已保存，但面板没刷新成功，请重新打开这一页。");
         try {
           paint();
         } catch (e2) {}
@@ -2461,25 +2513,25 @@
       }
     }
     for (var j = 0; j < combos.length; j += 1) {
-      if (derivedId(combos[j]) === combo) return "引擎不会接纳";
+      if (derivedId(combos[j]) === combo) return "设置有问题";
     }
-    if (s && typeof s.lead === "string" && comboOf(s.lead, effWorker(s)) === combo) return "引擎不会接纳";
-    return "未保存";
+    if (s && typeof s.lead === "string" && comboOf(s.lead, effWorker(s)) === combo) return "设置有问题";
+    return "还没保存";
   }
   function copyId(mode) {
     var d = draft[mode];
     var s = saved[mode];
     if (lock) {
-      statusLine("读取完成前还不能复制调用 id。");
+      statusLine("还在读取，稍后再复制。");
       return;
     }
     if (typeof d.lead !== "string" || !d.lead.trim()) {
-      statusLine("还没有可复制的调用 id：先选协调者，再点列头「应用」。");
+      statusLine("还没有调用 id 可复制。先选协调者，再点「保存」。");
       return;
     }
     var combo = comboOf(d.lead, effWorker(d));
     if (!combo) {
-      statusLine("这个模型短名派生不出调用 id：请换一个含字母或数字的模型，再点列头「应用」。");
+      statusLine("这个模型名里没有字母或数字，生成不了调用 id。请换一个模型，再点「保存」。");
       return;
     }
     var id = callIdOf(d.lead, effWorker(d));
@@ -2501,9 +2553,9 @@
         var bad = invalidCol(mode);
         var draftBad = !!bad && bad !== "dup-id" && bad !== "dup-displace" && bad !== "last-combo" && dirtyCol(mode);
         if (draftBad) {
-          statusLine("草稿还不能用：" + id + " 还没通过引擎的准入检查，已复制，但保存后也调不到它。");
+          statusLine("已复制 " + id + "。但当前改动有问题，保存后也用不了。");
         } else {
-          statusLine(id + " 还没上线（" + liveReason(combo, s) + "）：已复制，但客户端里还调不到它。");
+          statusLine("已复制 " + id + "，但它现在还用不了（" + liveReason(combo, s) + "）。");
         }
       }
       paint();
@@ -2530,9 +2582,9 @@
       selected = false;
     }
     if (selected) {
-      statusLine("无法写入剪贴板，已选中 " + id + "，按 Ctrl+C（Mac 为 ⌘C）复制。");
+      statusLine("没法自动复制，已选中 " + id + "，按 Ctrl+C（Mac 按 ⌘C）复制。");
     } else {
-      statusLine("无法自动复制 " + id + "，请手动选中复制。");
+      statusLine("没法自动复制，请手动选中 " + id + " 复制。");
     }
   }
 
@@ -2587,6 +2639,9 @@
       else if (act === "toggle-updates") {
         updatesOpen = !updatesOpen;
         paintUpdates();
+      } else if (act === "toggle-help") {
+        helpOpen = !helpOpen;
+        paintHelp();
       } else if (act === "open-release") {
         var releaseUrl = UPD && UPD.releases && UPD.releases[0] ? releaseUrlOf(UPD.releases[0]) : RELEASES_PAGE_URL;
         var bridge = window.magpie;
@@ -2594,10 +2649,10 @@
           try {
             bridge.open(releaseUrl); // synchronous on purpose: the host reads the user gesture
           } catch (err) {
-            statusLine("无法打开浏览器：" + (err && err.message ? err.message : err));
+            statusLine("打不开浏览器：" + (err && err.message ? err.message : err));
           }
         } else {
-          statusLine("请在浏览器打开：" + releaseUrl);
+          statusLine("请在浏览器里打开：" + releaseUrl);
         }
       } else if (act === "retry-load" || act === "reload") startLoad();
       else if (act === "retry-catalog") retryCatalog();
@@ -2612,7 +2667,7 @@
       var mode = td.getAttribute("data-mode");
       var k = td.getAttribute("data-k");
       if (!lock && k !== "st" && !draft[mode].cleared && (typeof draft[mode].lead !== "string" || !draft[mode].lead)) {
-        statusLine("先选协调者，再选工人/验证者。");
+        statusLine("请先选协调者，再选工人和验证者。");
       }
       return;
     }
@@ -2644,10 +2699,10 @@
     var leadCell = k === "lead";
     typing = td;
     typer.value = leadCell ? d.lead : k === "worker" ? d.worker : d.options[key] || "";
-    typer.placeholder = leadCell ? "provider/model" : "留空 = 〃";
+    typer.placeholder = leadCell ? "provider/model" : "留空 = 和上面一样";
     typer.setAttribute(
       "aria-label",
-      MODE[mode].name + " " + capOf(mode, k) + "，写成 provider/model 或路由组名" + (leadCell ? "" : "，留空 = 〃")
+      MODE[mode].name + " " + capOf(mode, k) + "，填 provider/model 或路由组名" + (leadCell ? "" : "，留空就和上面一样")
     );
     td.appendChild(typer);
     typer.focus();
@@ -2875,13 +2930,14 @@
           if (ledgerEl) ledgerEl.hidden = true;
           if (combosEl) combosEl.hidden = true;
           if (receiptsEl) receiptsEl.hidden = true;
+          if (introEl) introEl.hidden = true;
           if (helpEl) helpEl.hidden = true;
           if (updatesEl) updatesEl.hidden = true;
           hintEl.hidden = true;
           statusEl.hidden = true;
           var f = el("div", "foreign");
-          f.appendChild(el("p", null, "此面板只管理 Swarm 供应商的模式。"));
-          f.appendChild(el("p", "sub", "在 Magpie 里打开「供应商 → Swarm」，再配置 Swarm。"));
+          f.appendChild(el("p", null, "这个面板只用来设置 Swarm。"));
+          f.appendChild(el("p", "sub", "在 Magpie 里打开「供应商 → Swarm」就能设置。"));
           app.insertBefore(f, statusEl);
           setReady();
           return;

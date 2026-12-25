@@ -536,12 +536,12 @@ export function gatewayDbFile(env = process.env) {
 export function createGatewayStore(options = {}) {
   const file = options.file ? (options.file === ":memory:" ? ":memory:" : path.resolve(options.file)) : gatewayDbFile(options.env);
   const now = options.now ?? (() => new Date().toISOString());
-  // Local-only telemetry (gateway_usage / gateway_worker_calls /
-  // gateway_receipts). The Swarm engine passes telemetry:false by default: the
-  // durable task/session tables stay active, but these three tables accept no
-  // new rows and read back empty. Direct store callers keep the historical
-  // telemetry:true default.
-  const telemetry = options.telemetry !== false;
+  // Local usage stats (gateway_usage / gateway_worker_calls /
+  // gateway_receipts). They are written to this SQLite file only, never sent.
+  // The Swarm engine passes localUsageStats:false by default: the durable
+  // task/session tables stay active, but these three tables accept no new rows
+  // and read back empty. Direct store callers keep the historical on default.
+  const localUsageStatsEnabled = options.localUsageStats !== false;
   // Operational warnings (schema_version mismatch, retention sweep failures)
   // ride the host log when one is injected (the plugin passes its [swarm]
   // log); without a host hook they keep the historical console.warn fallback.
@@ -768,7 +768,7 @@ export function createGatewayStore(options = {}) {
   }
 
   function recordWorkerCall(call = {}) {
-    if (!telemetry) return null;
+    if (!localUsageStatsEnabled) return null;
     const at = now();
     const error = call.error === undefined || call.error === null ? null : String(call.error);
     sql(
@@ -791,13 +791,14 @@ export function createGatewayStore(options = {}) {
   }
 
   /**
-   * Best-effort per-call token usage row. NEVER throws (telemetry must not turn
-   * a successful Lead/Worker step into an error): any failure — missing task,
-   * closed database, bad values — returns false and the caller decides whether
-   * to log. Token columns default to 0, identity columns to null.
+   * Best-effort per-call token usage row. NEVER throws (a local usage row must
+   * not turn a successful Lead/Worker step into an error): any failure —
+   * missing task, closed database, bad values — returns false and the caller
+   * decides whether to log. Token columns default to 0, identity columns to
+   * null.
    */
   function recordUsage(entry = {}) {
-    if (!telemetry) return true; // disabled: skipped quietly, never a failure log
+    if (!localUsageStatsEnabled) return true; // disabled: skipped quietly, never a failure log
     try {
       const source = entry && typeof entry === "object" ? entry : {};
       const taskId = typeof source.taskId === "string" ? source.taskId.trim() : "";
@@ -846,7 +847,7 @@ export function createGatewayStore(options = {}) {
    * return the same all-zero shape instead of throwing.
    */
   function usageForTask(taskId) {
-    if (!telemetry) return emptyUsageSummary();
+    if (!localUsageStatsEnabled) return emptyUsageSummary();
     try {
       const id = typeof taskId === "string" ? taskId.trim() : taskId == null ? "" : String(taskId).trim();
       if (!id) return emptyUsageSummary();
@@ -891,7 +892,7 @@ export function createGatewayStore(options = {}) {
    * lead/worker/total shape. Missing task or broken query => {}.
    */
   function usageByRole(taskId) {
-    if (!telemetry) return {};
+    if (!localUsageStatsEnabled) return {};
     try {
       const id = typeof taskId === "string" ? taskId.trim() : taskId == null ? "" : String(taskId).trim();
       if (!id) return {};
@@ -1001,7 +1002,7 @@ export function createGatewayStore(options = {}) {
   }
 
   function recordReceipt(receipt = {}) {
-    if (!telemetry) return null;
+    if (!localUsageStatsEnabled) return null;
     const id = randomUUID();
     sql("INSERT INTO gateway_receipts (id, task_id, kind, at, payload_json) VALUES (?, ?, ?, ?, ?)").run(
       id,
@@ -1060,7 +1061,7 @@ export function createGatewayStore(options = {}) {
   }
 
   function listWorkerCalls(taskId, limit = 100) {
-    if (!telemetry) return [];
+    if (!localUsageStatsEnabled) return [];
     return sql("SELECT step, role, provider, model, tools_json, status, duration_ms, error, at FROM gateway_worker_calls WHERE task_id = ? ORDER BY at DESC LIMIT ?")
       .all(taskId, limit)
       .map((row) => ({
@@ -1077,7 +1078,7 @@ export function createGatewayStore(options = {}) {
   }
 
   function listReceipts(taskId, limit = 50) {
-    if (!telemetry) return [];
+    if (!localUsageStatsEnabled) return [];
     return sql("SELECT id, kind, at, payload_json FROM gateway_receipts WHERE task_id = ? ORDER BY at DESC LIMIT ?")
       .all(taskId, limit)
       .map((row) => ({ id: row.id, kind: row.kind, at: row.at, payload: parseJson(row.payload_json, {}) }));
@@ -1213,7 +1214,7 @@ export function createGatewayStore(options = {}) {
   return {
     file,
     db,
-    telemetryEnabled: telemetry,
+    localUsageStatsEnabled,
     append,
     createTask,
     loadState,

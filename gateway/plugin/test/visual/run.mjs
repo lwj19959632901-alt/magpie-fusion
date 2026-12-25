@@ -14,10 +14,10 @@
 // draft (options.set 429 keeps the draft), saved (a successful apply),
 // s-receipts (a failed-checks receipt: needs-decision, many rework rounds),
 // s-error (options.get refused: the error banner), s-dup (two combos on one
-// derived id: chip 「· 重复」 + 需修复), s-longid (a 64-letter derived id at
+// derived id: chip 「· 重名」 + 需修复), s-longid (a 64-letter derived id at
 // 300px: the dup remark and the copied-id status line carry the 70-char
 // token), s-update (a newer GitHub Release: the folded 更新说明 bar at the top,
-// expanded at 300px).
+// expanded at 300px), s-help (the 选模型指南 list opened: 300px light, 480 dark).
 // Checks: P1 no h-scroll, P2 no clipped
 // text, P3 call ids first-frame visible, P4 states not color-only, P5
 // contrast, P6 m2 height at 300px, P7 loading==ready geometry, P8 host theme,
@@ -105,8 +105,8 @@ const FIXTURES = {
   "s-draft": { pairs: M1_PAIRS, drive: "apply-fail", setError: { message: "rate limited: at most once a second (429)" }, ditto: ["swarm"] },
   "s-saved": { pairs: M1_PAIRS, drive: "apply-swarm", ditto: ["swarm"] },
   "s-multi": { pairs: [SWARM_PAIR, { id: "swarm", lead: "glm/glm-5.3", worker: "glm/glm-5.3" }], ditto: [] },
-  // 0.30: the arm step of 清空 (the visible confirm row) and a refused write
-  // (the row moved under the panel: banner + 重新加载). Clearing needs another
+  // 0.30: the arm step of 删除 (the visible confirm row) and a refused write
+  // (the row moved under the panel: banner + 重新读取). Clearing needs another
   // admitted combo to remain, so s-arm/s-cleared use two combos; s-last pins
   // the single-combo refusal at the list step.
   "s-arm": { pairs: TWO_PAIRS, drive: "arm-clear", ditto: [] },
@@ -137,7 +137,7 @@ const FIXTURES = {
     },
   },
   // 0.36: the error banner (options.get refused), a duplicate-id clash (chip
-  // 「· 重复」 + 状态格「需修复」) and the 64-letter derived id at 300px (the
+  // 「· 重名」 + 状态格「需修复」) and the 64-letter derived id at 300px (the
   // dup remark + the copied-id status line carry the 70-char token).
   "s-error": {
     pairs: M1_PAIRS,
@@ -147,6 +147,7 @@ const FIXTURES = {
   "s-dup": { pairs: [SWARM_PAIR, { ...SWARM_PAIR }], drive: "pick-dup", ditto: [] },
   "s-longid": { pairs: [SWARM_LONGID_OFF, SWARM_LONGID], drive: "longid", ditto: ["swarm"] },
   "s-update": { pairs: M1_PAIRS, update: UPDATE_NEWER, ditto: [] },
+  "s-help": { pairs: M1_PAIRS, receipts: M1_RECEIPTS, drive: "expand-help", ditto: [] },
 };
 
 // -------------------------------------------------- the in-page check script --
@@ -310,7 +311,7 @@ function panelChecks(args) {
   // loading fixture shows the transient "…" instead, by design.
   if (tableShown) {
     const fail = fails("P4");
-    const words = ["在线", "停用", "未配置", "清空", "需修复"];
+    const words = ["启用", "停用", "未设置", "删除", "需修复"];
     if (!args.loading) {
       for (const mode of ["swarm"]) {
         const td = cell(mode, "st");
@@ -467,12 +468,12 @@ function panelChecks(args) {
   if (tableShown) {
     const fail = fails("IA-SECTIONS");
     const titles = [...document.querySelectorAll(".sec > .sec-hd > .sec-t")].filter(visible).map((el) => el.textContent.trim());
-    for (const want of ["当前组合", "说明"]) {
+    for (const want of ["当前组合", "选模型指南"]) {
       if (!titles.includes(want)) fail(`the ${want} section is missing (${titles.join(" / ")})`);
     }
     if (!args.loading && !titles.includes("组合管理")) fail(`the 组合管理 section is missing (${titles.join(" / ")})`);
     const at = (title) => titles.indexOf(title);
-    if (at("当前组合") >= 0 && at("说明") >= 0 && at("当前组合") > at("说明")) fail(`当前组合 must precede 说明 (${titles.join(" / ")})`);
+    if (at("当前组合") >= 0 && at("选模型指南") >= 0 && at("当前组合") > at("选模型指南")) fail(`当前组合 must precede 选模型指南 (${titles.join(" / ")})`);
     if (!args.loading && at("组合管理") >= 0 && at("当前组合") >= 0 && at("组合管理") > at("当前组合")) {
       fail(`组合管理 must precede 当前组合 (${titles.join(" / ")})`);
     }
@@ -480,10 +481,20 @@ function panelChecks(args) {
       if (at("最近一次运行") < 0) fail(`the 最近一次运行 section is missing (${titles.join(" / ")})`);
       else {
         if (at("当前组合") >= 0 && at("最近一次运行") < at("当前组合")) fail("最近一次运行 must follow 当前组合");
-        if (at("最近一次运行") > at("说明")) fail("最近一次运行 must precede 说明");
+        if (at("最近一次运行") > at("选模型指南")) fail("最近一次运行 must precede 选模型指南");
       }
     } else if (at("最近一次运行") >= 0) {
       fail("最近一次运行 should stay hidden without a receipt snapshot");
+    }
+    // The intro sits below 更新说明 (when shown) and above 组合管理.
+    const intro = document.querySelector(".intro");
+    if (!intro || !visible(intro)) fail("the intro sentence is missing");
+    else {
+      const introRect = intro.getBoundingClientRect();
+      const update = document.querySelector('section[aria-label="更新说明"]');
+      if (update && visible(update) && introRect.top < update.getBoundingClientRect().bottom - 0.5) fail("the intro must follow 更新说明");
+      const combos = document.getElementById("combos");
+      if (combos && visible(combos) && introRect.bottom > combos.getBoundingClientRect().top + 0.5) fail("the intro must precede 组合管理");
     }
     if (!document.querySelector(".card")) fail("the ledger card is missing");
     // Section titles are headings and the ledger/说明 sections carry names.
@@ -492,7 +503,7 @@ function panelChecks(args) {
         fail(`title "${heading.textContent.trim()}" is not a level-2 heading`);
       }
     }
-    for (const label of ["当前组合", "说明"]) {
+    for (const label of ["当前组合", "选模型指南"]) {
       if (!document.querySelector(`section[aria-label="${label}"]`)) fail(`the ${label} section lacks an accessible name`);
     }
     // The two bands keep their anchors: 角色 / 选项与状态, no data-mode/data-k.
@@ -522,7 +533,7 @@ function panelChecks(args) {
       const header = section && section.querySelector(".upd-hd");
       if (!header) fail("the folded header button is missing");
       else {
-        if (!header.textContent.includes("发现新版本 v0.50.0")) fail(`the header says "${header.textContent.slice(0, 60)}"`);
+        if (!header.textContent.includes("有新版本 v0.50.0")) fail(`the header says "${header.textContent.slice(0, 60)}"`);
         if (header.getAttribute("aria-expanded") !== (args.updateExpanded ? "true" : "false")) {
           fail(`aria-expanded is ${header.getAttribute("aria-expanded")}`);
         }
@@ -544,6 +555,38 @@ function panelChecks(args) {
       }
     } else if (shown) {
       fail("the 更新说明 section should stay hidden without update data");
+    }
+  }
+
+  // HELP: 选模型指南 starts folded behind one button; opened, its 6 items stack
+  // inside the section without overlapping and nothing covers them.
+  if (tableShown) {
+    const fail = fails("HELP");
+    const section = document.querySelector('section[aria-label="选模型指南"]');
+    const toggle = section && section.querySelector(".help-hd");
+    const body = section && section.querySelector(".help");
+    if (!toggle || !body) fail("the toggle or the list is missing");
+    else {
+      if (toggle.getAttribute("aria-expanded") !== (args.helpExpanded ? "true" : "false")) fail(`aria-expanded is ${toggle.getAttribute("aria-expanded")}`);
+      if (toggle.textContent !== (args.helpExpanded ? "收起选模型指南" : "展开选模型指南")) fail(`toggle says "${toggle.textContent}"`);
+      if (toggle.getBoundingClientRect().height < 24) fail("the toggle is under 24px");
+      if (!args.helpExpanded) {
+        if (visible(body)) fail("the folded list is visible");
+      } else {
+        const items = [...body.querySelectorAll("li")];
+        if (items.length !== 6) fail(`${items.length} items`);
+        const box = section.getBoundingClientRect();
+        let bottom = toggle.getBoundingClientRect().bottom;
+        for (const li of items) {
+          const rect = li.getBoundingClientRect();
+          const label = li.textContent.slice(0, 14);
+          if (rect.top < bottom - 0.5) fail(`"${label}" overlaps the line above`);
+          if (rect.left < box.left - 0.5 || rect.right > box.right + 0.5 || rect.bottom > box.bottom + 0.5) fail(`"${label}" leaves the section`);
+          const hit = document.elementFromPoint(rect.left + 3, rect.top + 6);
+          if (!hit || !(li === hit || li.contains(hit))) fail(`"${label}" is covered by ${hit ? hit.tagName : "nothing"}`);
+          bottom = rect.bottom;
+        }
+      }
     }
   }
 
@@ -570,7 +613,7 @@ function panelChecks(args) {
     }
   }
 
-  for (const name of ["P1", "P2", "P3", "P4", "P5", "P8", "P9", "P12", "ONE-SELECT", "DITTO", "IA-SECTIONS", "UPDATE-BAR"]) {
+  for (const name of ["P1", "P2", "P3", "P4", "P5", "P8", "P9", "P12", "ONE-SELECT", "DITTO", "IA-SECTIONS", "UPDATE-BAR", "HELP"]) {
     if (!out[name]) out[name] = { pass: true, details: [] };
   }
   return out;
@@ -805,6 +848,9 @@ async function main() {
   shots.push({ fixture: "s-update", width: 480, theme: "light" });
   shots.push({ fixture: "s-update", width: 480, theme: "dark" });
   shots.push({ fixture: "s-update", width: 300, theme: "light", drive: "expand-update", name: "s-update-300-light-expanded" });
+  // 0.51.0: the opened 选模型指南 list at the narrowest width and in dark.
+  shots.push({ fixture: "s-help", width: 300, theme: "light" });
+  shots.push({ fixture: "s-help", width: 480, theme: "dark" });
 
   const runShot = async (shot) => {
     const fixture = FIXTURES[shot.fixture];
@@ -951,25 +997,26 @@ async function main() {
           const shown = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
           const note = document.querySelector(".foreign");
           return {
+            intro: shown(document.querySelector(".intro")),
             ledger: shown(document.querySelector('section[aria-label="当前组合"]')),
             table: shown(document.querySelector("table")),
             combos: shown(document.getElementById("combos")),
-            help: shown(document.querySelector('section[aria-label="说明"]')),
+            help: shown(document.querySelector('section[aria-label="选模型指南"]')),
             status: shown(document.getElementById("status")),
             lines: note ? note.children.length : 0,
             text: note ? note.textContent : "",
           };
         })()`);
         record.checks["FOREIGN-ONLY"] =
-          !foreignState.ledger && !foreignState.table && !foreignState.combos && !foreignState.help && !foreignState.status &&
-          foreignState.lines === 2 && foreignState.text.includes("此面板只管理 Swarm 供应商的模式。")
+          !foreignState.intro && !foreignState.ledger && !foreignState.table && !foreignState.combos && !foreignState.help && !foreignState.status &&
+          foreignState.lines === 2 && foreignState.text.includes("这个面板只用来设置 Swarm。")
             ? { pass: true, details: [] }
             : { pass: false, details: [JSON.stringify(foreignState)] };
       } else if (shot.fixture === "s-nocatalog") {
         // The catalog retry ladder (250+750+1500+2500ms) runs before NO_CAT.
         await waitFor(async () => {
           const banner = await evalCtx(frame, bannerTextExpr);
-          return banner.includes("模型清单还没生成");
+          return banner.includes("可选模型还没准备好");
         }, { timeoutMs: 15000, label: "the no-catalog banner" });
         await waitFor(() => evalCtx(frame, readyExpr), { label: "the ready signal" });
       } else {
@@ -986,10 +1033,10 @@ async function main() {
       }
 
       // P11 (m1-480-light only), two phases around the swarm draft drive:
-      // phase 1 (before the draft, no 应用 enabled yet) tabs the keyboard flow:
+      // phase 1 (before the draft, no 保存 enabled yet) tabs the keyboard flow:
       // every stop shows a visible focus ring and the roaming select takes
       // focus on editable cells; phase 2 (after the draft) saves with Enter on
-      // 应用 and the focus lands on the column head.
+      // 保存 and the focus lands on the column head.
       const focusExpr = `JSON.stringify((() => {
         const el = document.activeElement;
         const ringOwner = el && el.matches && el.matches("select.roam") ? el.closest("td") : el;
@@ -1096,37 +1143,37 @@ async function main() {
         if (drive === "apply-swarm") {
           await waitFor(async () => (await evalCtx(frame, statusTextExpr)).startsWith("已保存"), { label: "the save to finish" });
         } else {
-          await waitFor(async () => (await evalCtx(frame, statusTextExpr)).includes("保存太频繁"), { label: "the 429 status" });
+          await waitFor(async () => (await evalCtx(frame, statusTextExpr)).includes("保存太快了"), { label: "the 429 status" });
           const stillDirty = await evalCtx(frame, `(() => { const td = document.querySelector('td[data-mode="swarm"][data-k="lead"]'); return td && td.classList.contains("dirty"); })()`);
           if (!stillDirty) throw new Error("the 429 dropped the swarm draft");
           record.checks["DRAFT-KEPT"] = { pass: true, details: [] };
         }
       }
       if (drive === "arm-clear") {
-        // The arm step of 清空: the status list stages nothing, the visible
+        // The arm step of 删除: the status list stages nothing, the visible
         // confirm row is the second step.
         const armed = await evalCtx(frame, `(() => {
           const td = document.querySelector('td[data-mode="swarm"][data-k="st"]');
           td.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
           const roam = document.querySelector("select.roam");
           if (!roam || roam.hidden) return "not armed";
-          roam.value = "清空";
+          roam.value = "删除";
           roam.dispatchEvent(new Event("change", { bubbles: true }));
           return document.querySelector('[data-act="confirm-clear"]') ? true : "no confirm button";
         })()`);
-        if (armed !== true) throw new Error(`the 清空 arm drive failed: ${armed}`);
+        if (armed !== true) throw new Error(`the 删除 arm drive failed: ${armed}`);
         await waitFor(() => evalCtx(frame, `(() => { const b = document.querySelector('[data-act="confirm-clear"]'); return Boolean(b && b.getBoundingClientRect().height > 0); })()`), { label: "the visible confirm row" });
         record.checks["ARM-VISIBLE"] = { pass: true, details: [] };
       }
       if (drive === "confirm-clear") {
-        // Stage 清空 and confirm it on a combo that is not the last one: the
-        // column is struck and 应用 appears (the write is still a separate step).
+        // Stage 删除 and confirm it on a combo that is not the last one: the
+        // column is struck and 保存 appears (the write is still a separate step).
         const staged = await evalCtx(frame, `(() => {
           const td = document.querySelector('td[data-mode="swarm"][data-k="st"]');
           td.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
           const roam = document.querySelector("select.roam");
           if (!roam || roam.hidden) return "not armed";
-          roam.value = "清空";
+          roam.value = "删除";
           roam.dispatchEvent(new Event("change", { bubbles: true }));
           const yes = document.querySelector('[data-act="confirm-clear"]');
           if (!yes) return "no confirm button";
@@ -1141,13 +1188,13 @@ async function main() {
           return { enabled: Boolean(apply && !apply.disabled && apply.parentNode && !apply.parentNode.hidden), note: note ? note.textContent : "" };
         })()`);
         record.checks["CLEAR-STAGED"] =
-          state.enabled && state.note.includes("待应用")
+          state.enabled && state.note.includes("还没保存")
             ? { pass: true, details: [] }
             : { pass: false, details: [`apply enabled=${state.enabled}, note="${state.note.slice(0, 80)}"`] };
       }
       if (drive === "last-clear") {
         // The last combo never arms a confirmation: the list step refuses it.
-        const result = await evalCtx(frame, chooseExpr("swarm", "st", "清空"));
+        const result = await evalCtx(frame, chooseExpr("swarm", "st", "删除"));
         if (result !== true) throw new Error(`the last-clear drive failed: ${result}`);
         const state = await evalCtx(frame, `(() => {
           const status = document.getElementById("status");
@@ -1163,7 +1210,7 @@ async function main() {
           };
         })()`);
         record.checks["LAST-REFUSED"] =
-          state.status.includes("这是最后一个组合，清空会被拒，请改用停用。") && !state.confirm && !state.off && !state.applyShown && state.armHidden
+          state.status.includes("这是最后一个组合，不能删除，可以改成停用。") && !state.confirm && !state.off && !state.applyShown && state.armHidden
             ? { pass: true, details: [] }
             : { pass: false, details: [JSON.stringify(state)] };
       }
@@ -1176,7 +1223,7 @@ async function main() {
         }
         const applied = await evalCtx(frame, applyExpr("swarm"));
         if (applied !== true) throw new Error(`swarm apply failed: ${applied}`);
-        await waitFor(async () => (await evalCtx(frame, bannerTextExpr)).includes("重新加载"), { label: "the conflict refusal" });
+        await waitFor(async () => (await evalCtx(frame, bannerTextExpr)).includes("重新读取"), { label: "the conflict refusal" });
         const stillDirty = await evalCtx(frame, `(() => { const td = document.querySelector('td[data-mode="swarm"][data-k="lead"]'); return td && td.classList.contains("dirty"); })()`);
         if (!stillDirty) throw new Error("the conflict dropped the swarm draft");
         const conflictState = await evalCtx(frame, `(() => {
@@ -1186,8 +1233,8 @@ async function main() {
           return { banner: b && !b.hidden ? b.textContent : "", status: s ? s.textContent : "", reload: reload ? reload.textContent : "" };
         })()`);
         record.checks["CONFLICT-REFUSED"] =
-          conflictState.reload === "重新加载（会放弃草稿）" &&
-          conflictState.banner.includes("这个组合在别处发生了变化") &&
+          conflictState.reload === "重新读取（放弃我的改动）" &&
+          conflictState.banner.includes("这个组合刚在别处被改过") &&
           conflictState.status === ""
             ? { pass: true, details: [] }
             : { pass: false, details: [`reload="${conflictState.reload}" banner="${conflictState.banner.slice(0, 80)}" status="${conflictState.status}"`] };
@@ -1220,7 +1267,7 @@ async function main() {
 
       if (shot.fixture === "s-error") {
         // options.get refused: the alert banner names the failure and offers
-        // 重试加载; every cell is a 不可用 placeholder (the lock skeleton).
+        // 重试; every cell is a 不可用 placeholder (the lock skeleton).
         const scene = JSON.parse(await evalCtx(frame, `JSON.stringify((() => {
           const b = document.getElementById("banner");
           const lead = document.querySelector('td[data-mode="swarm"][data-k="lead"]');
@@ -1233,13 +1280,13 @@ async function main() {
           };
         })())`));
         record.checks["ERROR-BANNER"] =
-          scene.role === "alert" && scene.banner.includes("读取 Swarm 模式失败：") && scene.banner.includes("重试加载") && scene.lead.includes("不可用") && scene.combosHidden === true
+          scene.role === "alert" && scene.banner.includes("读取 Swarm 设置失败：") && scene.banner.includes("重试") && scene.lead.includes("不可用") && scene.combosHidden === true
             ? { pass: true, details: [] }
             : { pass: false, details: [JSON.stringify(scene).slice(0, 240)] };
       }
       if (drive === "pick-dup" || drive === "longid") {
-        // Select the shadowed duplicate: its chip keeps 「· 重复」, the status
-        // cell says 需修复 and the remark row names the 撞号.
+        // Select the shadowed duplicate: its chip keeps 「· 重名」, the status
+        // cell says 需修复 and the remark row names the 重名.
         const picked = await evalCtx(frame, `(() => {
           const chip = document.querySelector('[data-fk="combo-1"]');
           if (!chip) return "no second chip";
@@ -1258,13 +1305,13 @@ async function main() {
           return { chips, st: st ? st.textContent : "", note: note ? note.textContent : "" };
         })())`));
         record.checks["DUP-SCENE"] =
-          dupScene.chips.some((t) => t.includes(" · 重复")) && dupScene.st.includes("需修复") && dupScene.note.includes("调用 id 撞号")
+          dupScene.chips.some((t) => t.includes(" · 重名")) && dupScene.st.includes("需修复") && dupScene.note.includes("调用 id 重名")
             ? { pass: true, details: [] }
             : { pass: false, details: [JSON.stringify(dupScene).slice(0, 240)] };
       }
       if (drive === "longid") {
         // Copy the not-yet-live long id: the status line then carries the
-        // 70-char unbreakable token next to the 撞号 remark — both must wrap.
+        // 70-char unbreakable token next to the 重名 remark — both must wrap.
         const copied = await evalCtx(frame, `(() => {
           const btn = document.querySelector('[data-fk="copy-swarm"]');
           if (!btn || btn.disabled) return "copy disabled";
@@ -1272,7 +1319,7 @@ async function main() {
           return true;
         })()`);
         if (copied !== true) throw new Error(`the long-id copy drive failed: ${copied}`);
-        await waitFor(async () => (await evalCtx(frame, statusTextExpr)).includes("还没上线"), { label: "the copy warning" });
+        await waitFor(async () => (await evalCtx(frame, statusTextExpr)).includes("还用不了"), { label: "the copy warning" });
         const longScene = JSON.parse(await evalCtx(frame, `JSON.stringify((() => {
           const status = document.getElementById("status");
           const note = document.querySelector('td[data-mode="swarm"][data-k="nt"]');
@@ -1280,9 +1327,22 @@ async function main() {
         })())`));
         const token = "swarm/" + "a".repeat(64);
         record.checks["LONGID-SCENE"] =
-          longScene.status.includes(token) && longScene.note.includes(token) && longScene.note.includes("调用 id 撞号")
+          longScene.status.includes(token) && longScene.note.includes(token) && longScene.note.includes("调用 id 重名")
             ? { pass: true, details: [] }
             : { pass: false, details: [`status="${longScene.status.slice(0, 90)}" note="${longScene.note.slice(0, 90)}"`] };
+      }
+
+      if (drive === "expand-help") {
+        // 0.51.0: open the folded 选模型指南 list, then give the host frame the
+        // new height so the HELP hit test sees every item.
+        const clicked = await evalCtx(frame, `(() => {
+          const btn = document.querySelector(".help-hd");
+          if (!btn) return "no toggle";
+          btn.click();
+          return btn.getAttribute("aria-expanded") === "true" ? true : "not expanded";
+        })()`);
+        if (clicked !== true) throw new Error(`the expand-help drive failed: ${clicked}`);
+        await syncFrameHeight();
       }
 
       if (drive === "expand-update") {
@@ -1350,6 +1410,7 @@ async function main() {
         receiptsExpected: Boolean(fixture.receipts && Object.keys(fixture.receipts).length),
         updateExpected: Boolean(fixture.update),
         updateExpanded: drive === "expand-update",
+        helpExpanded: drive === "expand-help",
       };
       const checks = await evalCtx(frame, `(${panelChecks.toString()})(${JSON.stringify(checkArgs)})`);
       Object.assign(record.checks, checks);
