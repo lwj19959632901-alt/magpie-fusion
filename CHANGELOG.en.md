@@ -1,5 +1,7 @@
 # Changelog
 
+## 0.52.0 (2026-12-25) Full visual redesign of the panel: unified type scale, spacing, components and breakpoints; functionality and text unchanged.
+
 ## 0.51.0 (2026-12-25) Panel notes fold away, wording rewritten, "Data and privacy" added
 
 ## 0.50.0 (2026-12-25) Collapsible "Update notes" bar in the panel; help card grows to 15 notes

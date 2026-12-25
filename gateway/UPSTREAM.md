@@ -5,6 +5,11 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-25 (0.52.0) note.** Original to this repository; no upstream
+> contract change: the panel received a full visual redesign (unified type
+> scale, spacing, components and breakpoints) with functionality and text
+> unchanged.
+>
 > **2026-12-25 (0.51.0) note.** Original to this repository; no upstream
 > contract change. The local usage-record switch is renamed from its old
 > name to `localUsageStats` (Magpie's plugin health check matched the old

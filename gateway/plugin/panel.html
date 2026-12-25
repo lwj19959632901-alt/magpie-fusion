@@ -30,15 +30,24 @@
   --fg:var(--magpie-fg,CanvasText);--fg-2:var(--magpie-fg-2,var(--magpie-muted,GrayText));
   --accent:var(--magpie-accent,Highlight);--accent-fg:var(--magpie-accent-fg,HighlightText);
   --accent-soft:var(--magpie-accent-soft,var(--magpie-accent,Highlight));
-  --red:var(--magpie-red,CanvasText);
+  /* --red is a graphic-only token (alert bars, the danger border); --red-tx is
+     the danger TEXT color: plain --red misses 4.5:1 as text, the 72% mix
+     towards fg clears it on both themes */
+  --red:var(--magpie-red,CanvasText);--red-tx:var(--red);
   --serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif}
 @supports (color:color-mix(in srgb,red 50%,transparent)){
-  :root{--tint:color-mix(in srgb,var(--magpie-fg,CanvasText) 5%,transparent)}
-  /* the host's line token vanishes on the frosted cards (#e3e3e8 on #e1e1e2) */
+  :root{--tint:color-mix(in srgb,var(--magpie-fg,CanvasText) 5%,transparent);
+    --red-tx:color-mix(in srgb,var(--red) 72%,var(--fg))}
+  /* the host's line token vanishes on the frosted cards */
   html[data-magpie-wall]{--rule:color-mix(in srgb,var(--magpie-fg,CanvasText) 15%,transparent)}
   html[data-theme=dark]{--tint:color-mix(in srgb,var(--magpie-fg,CanvasText) 8%,transparent)}
   /* accent text on the frosted light tint (4.38:1) is nudged towards fg (4.89:1) */
   html[data-magpie-wall][data-theme=light]{--accent:color-mix(in srgb,var(--magpie-accent,Highlight) 90%,var(--magpie-fg,CanvasText))}
+  /* hovers that need a computed mix; without color-mix the resting color
+     simply stays (same as no hover rule at all) */
+  .apply:not(:disabled):hover,.chip.on:hover{background:color-mix(in srgb,var(--accent) 88%,var(--fg))}
+  .banner button:hover{color:color-mix(in srgb,var(--accent) 75%,var(--fg))}
+  .nt-btn.danger:hover{background:color-mix(in srgb,var(--red) 8%,transparent)}
 }
 /* muted is 4.23:1 on the frosted light card and 3.64:1 on the dark tint:
    secondary text falls back to fg-2 wherever it would miss 4.5:1 */
@@ -49,75 +58,76 @@ html,body{margin:0;padding:0;background:transparent}
 body{font:13px/1.45 var(--magpie-font,system-ui,sans-serif);color:var(--fg)}
 [hidden]{display:none!important}
 button,select,input{font:inherit;color:inherit}
-.wrap{padding:6px 10px 12px}
+/* one left-aligned ledger column on an 8px grid */
+.wrap{max-width:640px;margin:0;padding:8px 10px 4px}
 /* the one-line intro above 组合管理 */
-.intro{margin:6px 2px 10px;font-size:12.5px;line-height:1.55;color:var(--fg);overflow-wrap:anywhere}
+.intro{margin:4px 2px 12px;font-size:12px;line-height:1.55;color:var(--fg);overflow-wrap:anywhere}
 
 /* ---- banners: loading / error / no-catalog / write-conflict only ---- */
-/* banner text left edge = cell text left edge: padding = cell padding − 2px
-   (the 3px border bar vs the card's 1px edge), kept in step at each breakpoint */
-.banner{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;margin:6px 0 8px;padding:7px 8px 8px;
+/* the two strips (.banner/.upd) align their text with the ledger cells: the
+   strip's inner horizontal padding = cell padding − 2px (the 3px border bar
+   vs the card's 1px edge), kept in step at each breakpoint */
+.banner{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:4px 0 12px;padding:8px;
   border-left:3px solid var(--red);border-radius:0 6px 6px 0;background:var(--tint);
-  font-size:12.5px;line-height:1.55;color:var(--fg);overflow-wrap:anywhere}
+  font-size:12px;line-height:1.55;color:var(--fg);overflow-wrap:anywhere}
 .banner.info{border-left-color:var(--accent)}
-.banner button{font:inherit;font-size:12.5px;color:var(--accent);background:none;border:0;padding:0 2px;
+.banner button{font:inherit;font-size:12px;color:var(--accent);background:none;border:0;padding:0 2px;
   min-height:24px;min-width:24px;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
 
 /* ---- sections: every block is a labelled ledger section ---- */
 .sec{margin:0 0 12px}
-.sec:last-of-type{margin-bottom:2px}
-.sec-hd{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 8px;
-  margin:0 0 5px;padding:0 2px}
+.sec-hd{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 8px;
+  margin:0 0 4px;padding:0 2px}
 .sec-t{font-size:11.5px;font-weight:700;letter-spacing:.09em;line-height:1.4;color:var(--sec)}
-.sec-x{font-size:11px;line-height:1.4;color:var(--sec)}
+.sec-x{font-size:11.5px;line-height:1.4;color:var(--sec)}
 
 /* ---- the ledger card ---- */
 .card{border:1px solid var(--rule);border-radius:9px;background:var(--tint)}
 table{width:100%;table-layout:fixed;border-collapse:collapse}
 th,td{padding:0;text-align:left;vertical-align:top;font-weight:normal}
-thead th{padding:8px 10px 7px}
+thead th{padding:8px 10px}
 td{position:relative;border-top:1px solid var(--rule)}
 tr.r-id td{border-top:0}
 tr.r-nt td{border-top:1px solid var(--rule)}
-tr.r-nt[hidden]{display:none}
 /* a section band inside the ledger: 角色 / 选项与状态 */
-tr.r-sec th{padding:5px 10px 4px;border-top:1px solid var(--rule);background:transparent;
+tr.r-sec th{padding:4px 10px;border-top:1px solid var(--rule);background:transparent;
   font-size:11.5px;font-weight:700;letter-spacing:.09em;line-height:1.4;color:var(--sec)}
 tr.r-arm td{border-top:0}
-.hd{display:flex;flex-wrap:wrap;align-items:center;gap:3px 8px;min-height:26px}
+.hd{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-height:26px}
 .nm{font-family:var(--serif);font-size:16px;font-weight:600;line-height:1.25;color:var(--fg);letter-spacing:.01em}
 .acts{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
 .apply{font:inherit;font-size:12px;font-weight:600;line-height:1;min-height:24px;min-width:24px;padding:0 12px;
   border:0;border-radius:12px;background:var(--accent);color:var(--accent-fg);cursor:pointer}
 .apply:disabled{background:var(--tint);color:var(--fg-2);cursor:default}
-.undo{font:inherit;font-size:12px;min-height:24px;min-width:24px;padding:0 8px;border:1px solid var(--rule);
-  border-radius:12px;background:none;color:var(--fg-2);cursor:pointer;text-decoration:underline;
-  text-underline-offset:2px}
+.undo{font:inherit;font-size:12px;font-weight:500;line-height:1.2;min-height:24px;min-width:24px;padding:4px 10px;
+  border:1px solid var(--rule);border-radius:12px;background:none;color:var(--fg);cursor:pointer}
+.undo:hover{background:var(--tint)}
 .busy,.done{font-size:12px;line-height:24px;color:var(--fg-2)}
 .done::before{content:"✓ ";color:var(--accent)}
 
-.cid{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;width:100%;min-height:26px;margin:0;padding:6px 10px 8px;
+.cid{display:flex;flex-wrap:wrap;align-items:center;gap:0 6px;width:100%;min-height:26px;margin:0;padding:8px 10px;
   border:0;background:none;text-align:left;font-family:var(--magpie-code,ui-monospace,monospace);font-size:12px;
   line-height:1.35;color:var(--fg-2);cursor:copy}
 .cid .t{overflow-wrap:anywhere}
 .cid:hover{color:var(--fg)}
-/* a disabled copy id must not pose as clickable (same cursor as .apply:disabled) */
-.cid:disabled{cursor:default}
-.cid:disabled:hover{color:var(--fg-2)}
+/* a disabled copy id must not pose as clickable: the default cursor and the
+   weaker secondary color say so, and the hover recolor is switched off */
+.cid:disabled{cursor:default;color:var(--sec)}
+.cid:disabled:hover{color:var(--sec)}
 .cid svg{flex:none;width:12px;height:12px;color:var(--sec)}
-.cid .ok{font-family:var(--magpie-font,system-ui,sans-serif);font-size:11px;color:var(--accent)}
+.cid .ok{font-family:var(--magpie-font,system-ui,sans-serif);font-size:11.5px;color:var(--accent)}
 
-.v{display:block;position:relative;padding:7px 10px 8px;outline:0}
+.v{display:block;position:relative;padding:8px 10px;outline:0}
 .ed>.box>.v{cursor:pointer}
 .ed:hover>.box>.v,.ed:focus-within>.box>.v{background:var(--tint)}
-.cap{display:block;font-size:12px;line-height:1.3;color:var(--sec);margin-bottom:1px}
+.cap{display:block;font-size:12px;line-height:1.3;color:var(--sec);margin-bottom:2px}
 .m{display:block;font-size:13px;line-height:1.35;font-weight:500;color:var(--fg);overflow-wrap:anywhere}
 .pv{display:block;font-size:12px;line-height:1.35;color:var(--sec);overflow-wrap:anywhere}
-.ditto{font-size:18px;line-height:18px;font-weight:400;color:var(--fg-2)}
+.ditto{font-size:13px;line-height:1.35;font-weight:400;color:var(--fg-2)}
 .ph{color:var(--accent)}
 .na{font-weight:400;color:var(--sec)}
 /* the chevron only shows on the cell under the pointer or focus */
-.chev{position:absolute;top:6px;right:8px;font-size:9px;line-height:1;color:var(--sec);opacity:0}
+.chev{position:absolute;top:7px;right:8px;font-size:9px;line-height:1;color:var(--sec);opacity:0}
 .ed:hover .chev,.ed:focus-within .chev{opacity:1}
 .stv .m{display:inline}
 /* a changed, not yet applied cell: a dot after its value */
@@ -146,7 +156,7 @@ td.focused .chev{opacity:1}
 td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 /* no catalog: one roaming text field instead */
 .typer{position:absolute;left:2px;right:2px;top:2px;bottom:2px;width:calc(100% - 4px);margin:0;padding:0 6px;
-  border:1px solid var(--accent);border-radius:4px;background:var(--magpie-card,Field);color:var(--fg);
+  border:1px solid var(--accent);border-radius:6px;background:var(--magpie-card,Field);color:var(--fg);
   font:12px var(--magpie-code,ui-monospace,monospace);outline:0}
 
 /* focus rings */
@@ -156,8 +166,7 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 .v:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 
 /* ---- the combo strip: one chip per configured combo + 新建组合 ---- */
-.combos{display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:0}
-.combos[hidden]{display:none}
+.combos{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0}
 .chip{font:inherit;font-size:12px;line-height:1.3;display:inline-flex;align-items:center;justify-content:center;
   min-height:24px;min-width:24px;max-width:100%;padding:2px 10px;border:1px solid var(--rule);border-radius:12px;
   background:none;color:var(--fg);cursor:pointer}
@@ -169,52 +178,54 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 .addc:hover{background:var(--tint)}
 
 /* ---- the remarks row: what the host's model list needs, under the column it is about ---- */
-.nt{display:block;padding:7px 10px 8px;font-size:12px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere;animation:rise 220ms ease-out}
-.nt b{display:block;font-size:11.5px;font-weight:700;color:var(--fg)}
+.nt{display:block;padding:8px 10px;font-size:12px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere;animation:rise 220ms ease-out}
+.nt b{display:block;font-size:12px;font-weight:600;color:var(--fg)}
 .nt.must b{color:var(--accent)}
-.nt.arm b{color:var(--accent)}
+.nt.arm b{color:var(--red-tx)}
 .nt-acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
-.nt-btn{font:inherit;font-size:12px;line-height:1.2;min-height:24px;min-width:24px;padding:4px 10px;
+.nt-btn{font:inherit;font-size:12px;font-weight:500;line-height:1.2;min-height:24px;min-width:24px;padding:4px 10px;
   border:1px solid var(--rule);border-radius:12px;background:none;color:var(--fg);cursor:pointer}
 .nt-btn:hover{background:var(--tint)}
-.nt-btn.danger{border-color:var(--accent);color:var(--accent)}
+.nt-btn.danger{border-color:var(--red);color:var(--red-tx)}
 .hint{margin:8px 2px;font-size:12px;line-height:1.55;color:var(--fg-2)}
-#status{margin:8px 2px;font-size:12px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere}
-#status:empty{display:none}
-.foreign{padding:22px 6px 18px}
+/* one reserved line: empty and one-line statuses take the same height, so a
+   reply never shifts the sections below it */
+#status{margin:8px 2px;min-height:1.5em;padding:0;font-size:12px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere}
+.foreign{margin:16px 2px}
 .foreign p{margin:0 0 6px;font-size:13px;color:var(--fg)}
 .foreign .sub{font-size:12px;color:var(--fg-2)}
 
 /* ---- the latest-run receipt strip: one row per mode ---- */
-.rcpt-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 8px;padding:5px 10px;font-size:11.5px;line-height:1.45}
+.rcpt-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 8px;padding:6px 10px;font-size:12px;line-height:1.45}
 .rcpt-row+.rcpt-row{border-top:1px solid var(--rule)}
 .rcpt-k{font-weight:600;color:var(--fg)}
 .rcpt-v{color:var(--fg-2);overflow-wrap:anywhere}
 
 /* ---- the 选模型指南 section: one toggle, the folded list under it ---- */
+/* the two folded toggles (.help-hd/.upd-hd) share one spec: a block-level row
+   with prose line-height (the label may wrap), radius 6, hover to accent */
 .help-hd{display:block;width:100%;text-align:left;font:inherit;font-size:12px;line-height:1.55;color:var(--fg);
-  background:none;border:0;border-radius:8px;padding:6px 10px 7px;min-height:24px;cursor:pointer;
+  background:none;border:0;border-radius:6px;padding:8px 10px;min-height:24px;cursor:pointer;
   overflow-wrap:anywhere}
 .help-hd:hover{color:var(--accent)}
-.help{margin:0;padding:0 10px 8px;font-size:11.5px;line-height:1.6;color:var(--fg-2);overflow-wrap:anywhere}
-.help li{margin:0 0 3px}
+.help{margin:0;padding:0 10px 8px;font-size:12px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere}
+.help li{margin:0 0 2px}
 .help ul{margin:0;padding-left:16px}
 
 /* ---- the 更新说明 strip: a folded status bar shown only when a newer release exists ---- */
 .upd{border-left:3px solid var(--accent);border-radius:0 6px 6px 0;background:var(--tint);padding:0}
-.upd[hidden]{display:none}
-.upd>.sec-hd{margin:0;padding:7px 10px 0}
+.upd>.sec-hd{margin:0;padding:6px 8px 0}
 .upd-hd{display:block;width:100%;text-align:left;font:inherit;font-size:12px;line-height:1.55;color:var(--fg);
-  background:none;border:0;padding:6px 10px 8px;min-height:24px;cursor:pointer;overflow-wrap:anywhere}
+  background:none;border:0;border-radius:6px;padding:8px 8px;min-height:24px;cursor:pointer;overflow-wrap:anywhere}
 .upd-hd:hover{color:var(--accent)}
-.upd-body{padding:0 10px 9px;font-size:12px;line-height:1.6;color:var(--fg-2);overflow-wrap:anywhere}
-.upd-rel{padding:7px 0;border-top:1px solid var(--rule)}
-.upd-ver{margin:0 0 3px;font-size:11.5px;font-weight:700;color:var(--fg)}
-.upd-notes{margin:0;font-size:11.5px;line-height:1.6;color:var(--fg-2);white-space:pre-wrap;overflow-wrap:anywhere}
-.upd-how{margin:8px 0 0;padding-top:7px;border-top:1px solid var(--rule);font-size:11.5px;line-height:1.55;
+.upd-body{padding:0 8px 8px;font-size:12px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere}
+.upd-rel{padding:8px 0;border-top:1px solid var(--rule)}
+.upd-ver{margin:0 0 2px;font-size:12px;font-weight:600;color:var(--fg)}
+.upd-notes{margin:0;font-size:12px;line-height:1.55;color:var(--fg-2);white-space:pre-wrap;overflow-wrap:anywhere}
+.upd-how{margin:8px 0 0;padding-top:8px;border-top:1px solid var(--rule);font-size:12px;line-height:1.55;
   color:var(--fg-2);overflow-wrap:anywhere}
-.upd-open{font:inherit;font-size:12px;line-height:1.2;min-height:24px;min-width:24px;padding:4px 10px;margin-top:7px;
-  border:1px solid var(--rule);border-radius:12px;background:none;color:var(--accent);cursor:pointer}
+.upd-open{font:inherit;font-size:12px;font-weight:500;line-height:1.2;min-height:24px;min-width:24px;padding:4px 10px;margin-top:8px;
+  border:1px solid var(--rule);border-radius:12px;background:none;color:var(--fg);cursor:pointer}
 .upd-open:hover{background:var(--tint)}
 
 .fl>.box>.v{animation:follow 380ms ease-out}
@@ -223,42 +234,37 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 
 @media (max-width:400px){
-  .wrap{padding:4px 6px 10px}
-  thead th{padding:7px 8px 6px}
-  .nm{font-size:15px}
-  .banner{padding:6px 6px 7px}
-  .cid{padding:5px 8px 7px;font-size:11px}
-  .v{padding:6px 8px 7px}
-  .m{font-size:12.5px}
-  .nt{padding:6px 8px 7px;font-size:11.5px}
+  .wrap{padding:4px 6px 4px}
+  thead th{padding:6px 8px}
+  .banner{padding:8px 6px}
+  .cid{padding:6px 8px}
+  .v{padding:6px 8px}
+  .nt{padding:6px 8px}
   .nt-acts{gap:4px}
-  tr.r-sec th{padding:4px 8px 3px}
+  tr.r-sec th{padding:4px 8px}
   .rcpt-row{padding:4px 8px}
-  .help-hd{padding:5px 8px 6px;font-size:11.5px}
-  .help{padding:0 8px 7px;font-size:11px}
-  .upd>.sec-hd{padding:6px 8px 0}
-  .upd-hd{padding:5px 8px 7px;font-size:11.5px}
-  .upd-body{padding:0 8px 8px;font-size:11.5px}
-  .upd-notes,.upd-how{font-size:11px}
-  .chev{right:5px}
-  .apply{padding:0 10px}
+  .help-hd{padding:8px 8px}
+  .help{padding:0 8px 8px}
+  .upd>.sec-hd{padding:6px 6px 0}
+  .upd-hd{padding:8px 6px}
+  .upd-body{padding:0 6px 8px}
+  .chev{top:5px;right:6px}
 }
 @media (min-width:600px){
-  .wrap{padding:8px 14px 14px}
-  thead th{padding:10px 14px 8px}
-  .banner{padding:8px 12px 9px}
-  .cid{padding:6px 14px 9px}
-  .v{padding:8px 14px 9px}
-  .nt{padding:8px 14px 9px}
-  tr.r-sec th{padding:6px 14px 5px}
-  .rcpt-row{padding:5px 14px}
-  .help-hd{padding:7px 14px 8px}
-  .help{padding:0 14px 9px}
-  .upd>.sec-hd{padding:8px 14px 0}
-  .upd-hd{padding:7px 14px 9px}
-  .upd-body{padding:0 14px 10px}
-  .upd-notes,.upd-how{font-size:12px}
-  .nm{font-size:17px}
+  .wrap{padding:12px 14px 8px}
+  thead th{padding:10px 14px}
+  .banner{padding:8px 12px}
+  .cid{padding:10px 14px}
+  .v{padding:10px 14px}
+  .nt{padding:10px 14px}
+  tr.r-sec th{padding:6px 14px}
+  .rcpt-row{padding:6px 14px}
+  .help-hd{padding:8px 14px}
+  .help{padding:0 14px 8px}
+  .upd>.sec-hd{padding:6px 12px 0}
+  .upd-hd{padding:8px 12px}
+  .upd-body{padding:0 12px 8px}
+  .chev{top:9px;right:12px}
 }
 </style>
 </head>

@@ -594,10 +594,10 @@ at 0 rows during the isolated smoke.
 
 ## Changelog
 
+- 0.52.0 (2026-12-25) Full visual redesign of the panel: unified type scale, spacing, components and breakpoints; functionality and text unchanged.
 - 0.51.0 (2026-12-25) Panel notes fold away, wording rewritten, "Data and privacy" added
 - 0.50.0 (2026-12-25) Collapsible "Update notes" bar in the panel; help card grows to 15 notes
 - 0.49.0 (2026-12-25) Verification-failure receipts carry the real reason and combo; failure reasons pinned to a 32-value vocabulary
 - 0.48.0 (2026-12-25) Magpie 0.1.7503 adaptation: model-catalog paging and unified effort on outbound calls
-- 0.47.0 (2026-12-25) Panel interaction catch-up: retry double-click protection and in-save status feedback
 
 All versions are listed in [CHANGELOG.en.md](CHANGELOG.en.md).

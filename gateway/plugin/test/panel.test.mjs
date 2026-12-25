@@ -92,6 +92,7 @@ test("loading: the call id is visible on the first frame, everything else is a p
   await settle();
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1", "the first full paint sets the ready signal");
   assert.equal(loadingSecX.hidden, false, "the 当前组合 pointer returns once the load lands");
+  assert.equal(loadingSecX.textContent, "点格子修改，改完点「保存」", "the 当前组合 pointer carries its text verbatim");
   const settledCopy = walk(cellOf(env, MODES[0], "id"), (n) => n.getAttribute && n.getAttribute("data-act") === "copy")[0];
   assert.equal(settledCopy.disabled, true);
   assert.equal(settledCopy.title, "先选协调者并保存，才有调用 id 可复制", "the loading title does not stick after load");
