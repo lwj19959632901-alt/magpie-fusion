@@ -5,6 +5,30 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-25 (0.49.0) note.** Verification failures now carry their real
+> reason into the panel receipt — the batch outcome plus the failed
+> worker/check identities, or the machine-readable batch reason code,
+> never report or summary text (the receipts privacy boundary is
+> unchanged) — and receipts name the producing combination. The
+> worker_failures reason is pinned to a frozen 32-value vocabulary with
+> off-vocabulary values normalized to worker_error (the detail survives
+> in worker.error), and a combo list whose every row fails to parse
+> refuses with the new swarm_pairs_all_invalid code, distinct from the
+> unconfigured swarm_mode_not_configured but under the same 400 +
+> x-should-retry: false contract. Security review: Anthropic-shaped
+> image blocks pass through unvalidated on four paths (the anthropic
+> identity dialect in plugin/index.mjs, and the already-Anthropic
+> passthrough branches of the OpenAI/Responses codecs in
+> client-codec.mjs and responses-codec.mjs); this is deliberate — the
+> plugin never dereferences an image URL, its only egress is the
+> loopback Magpie host, and the host's netguard.Public judges the
+> resolved address at fetch time, so the codec's public-URL check stays
+> an early courtesy for the image_url/input_image fields it rewrites,
+> not a duplicated security boundary. Each path now pins that reasoning
+> in a code comment. No upstream code was copied, no new dependency was
+> added and no attribution changes; the reference rows below remain
+> records of the version at the time.
+>
 > **2026-12-25 (0.48.0) note.** Magpie 0.1.7482-baseline adaptation and
 > icon polish: the four plugin contracts were pinned from Magpie
 > v0.1.7482 — `/v1/models` paging (PageLimit 1000, modelPages 20), the

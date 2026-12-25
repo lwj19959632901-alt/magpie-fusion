@@ -15,6 +15,7 @@ import {
   SWARM_COORDINATOR_TOOLS,
   SWARM_TOOL_NAMES,
   SWARM_VERIFY_SUBMIT_TOOL,
+  SWARM_WORKER_REASONS,
   verifierToolsFor,
 } from "../gateway/swarm.mjs";
 import { GATEWAY_SCHEMA_VERSION, createGatewayStore, reduceAll } from "../gateway/store.mjs";
@@ -8554,6 +8555,242 @@ test("B11 defensive scheduler path: queued dependency_failed and waiting_tool us
     const failedPostA = posts.find((post) => post.kind === "worker_failed" && /worker a/.test(String(post.content)));
     assert.ok(failedPostA, "the waiting_tool path posts a worker_failed board note");
     assert.ok(logs.some((line) => line.includes("swarm worker b") && line.includes("dependency_failed")));
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+// ---- C1: worker_failures reason vocabulary ---------------------------------
+
+test("C1: SWARM_WORKER_REASONS is the exported fixed vocabulary every terminal worker reason stays inside", () => {
+  assert.ok(Array.isArray(SWARM_WORKER_REASONS), "exported");
+  assert.equal(SWARM_WORKER_REASONS.length, new Set(SWARM_WORKER_REASONS).size, "no duplicates");
+  assert.ok(Object.isFrozen(SWARM_WORKER_REASONS), "frozen");
+  // The closed list (the worker_failures {name,reason} signal projects this).
+  for (const value of [
+    "worker_loop_missing",
+    "worker_step_limit",
+    "worker_ended_without_report",
+    "internal_step_limit",
+    "step_exception",
+    "path_gate_violation",
+    "report_invalid",
+    "tool_result_missing",
+    "dependency_failed",
+    "path_overlap",
+    "scheduler_stuck",
+    "worker_error",
+    "blocked",
+    "needs_decision",
+    "verifier_fix",
+    "reverify_exhausted",
+    "verifier_needs_human",
+    "llm_upstream_status",
+    "llm_upstream_unreachable",
+    "llm_upstream_invalid_json",
+    "llm_upstream_stream_error",
+    "llm_timeout",
+    "aborted",
+    "already-finished",
+    "client_aborted",
+    "client_write_failed",
+    "pending_timeout",
+    "session_ttl",
+    "session_lru",
+    "gateway_closed",
+    "scheduler_loop",
+    "plugin_disposed",
+  ]) {
+    assert.ok(SWARM_WORKER_REASONS.includes(value), `vocabulary includes ${value}`);
+  }
+  assert.equal(SWARM_WORKER_REASONS.length, 32, "the vocabulary is exactly the closed list");
+});
+
+test("C1: failWorker normalizes an off-vocabulary thrown code to worker_error; worker_failures never emits an ad-hoc reason", async () => {
+  const state = { lead: 0, waitSummary: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(tu("swarm_spawn", { workers: [{ name: "a", mode: "text", goal: "写", brief: "只写" }] }, "sp"));
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) {
+          state.waitSummary = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_finish", { summary: "记录归一化" }, "fin"));
+        }
+        if (state.lead === 4) return reply("完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        // A thrown code outside the vocabulary: failWorker must normalize the
+        // reason to worker_error (the detail survives in worker.error).
+        throw swarmError("some_unlisted_code", "a bespoke failure nobody registered", { detail: "x" });
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写" }] });
+    assert.equal(turn.sink.status, 200);
+    const waited = state.waitSummary.workers[0];
+    assert.equal(waited.state, "failed");
+    assert.equal(waited.reason, "worker_error", "off-vocabulary code normalized to worker_error");
+    assert.ok(SWARM_WORKER_REASONS.includes(waited.reason), "in vocabulary");
+    assert.match(waited.error, /a bespoke failure nobody registered/, "the original detail survives in error");
+    const info = h.coordinator.stateInfo("sess-swarm");
+    const receipts = h.store.listReceipts(info.taskId, 100).filter((receipt) => receipt.kind === "swarm_worker_failed");
+    assert.equal(receipts[0].payload.reason, "worker_error");
+    assert.ok(SWARM_WORKER_REASONS.includes(receipts[0].payload.reason), "the receipt reason is in the vocabulary");
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("C1: a self-reported blocked worker keeps the fixed machine-readable reason 'blocked' in worker_failures", async () => {
+  const state = { lead: 0, waitSummary: null };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(tu("swarm_spawn", { workers: [{ name: "a", mode: "text", goal: "写", brief: "只写" }] }, "sp"));
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) {
+          state.waitSummary = JSON.parse(toolResultBlocksOf(entry)[0].content);
+          return reply(tu("swarm_finish", { summary: "记录 blocked" }, "fin"));
+        }
+        if (state.lead === 4) return reply("完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        return reply(tu("swarm_submit_result", { status: "blocked", summary: "被外部依赖挡住", unresolved: ["依赖未就绪"] }, "a-sub"));
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "写" }] });
+    assert.equal(turn.sink.status, 200);
+    const waited = state.waitSummary.workers[0];
+    assert.equal(waited.state, "blocked");
+    assert.equal(waited.reason, "blocked", "self-reported blocked keeps the fixed reason");
+    assert.ok(SWARM_WORKER_REASONS.includes(waited.reason), "in vocabulary");
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+// ---- A1: the real verification failure reason reaches the receipt ----------
+
+test("A1: a failed verification lands its real reason (outcome + failed check ids) in state.verificationReport", async () => {
+  const state = { lead: 0, worker: 0, verifier: 0 };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu(
+              "swarm_spawn",
+              { workers: [{ name: "w", goal: "实现", brief: "只改 src", allowedPaths: ["src"], checks: [{ id: "check-1", command: "npm test" }] }] },
+              "sp",
+            ),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) {
+          // needs_human from the verifier: no rework path; finish completes.
+          return reply(tu("swarm_finish", { summary: "验收判需人工" }, "fin"));
+        }
+        if (state.lead === 4) return reply("交付完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        state.worker += 1;
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "worker 完成" }, "w-sub"));
+      }
+      if (entry.role === "verifier") {
+        state.verifier += 1;
+        if (state.verifier === 1) return reply(tu("Bash", { command: "npm test" }, "v-bash"));
+        return reply(
+          tu(
+            "swarm_submit_verification",
+            {
+              summary: "测试失败",
+              workers: [{ name: "w", checks: [{ id: "check-1", status: "failed", exitCode: 1, summary: "SECRET CHECK DETAIL" }], verdict: "needs_human" }],
+            },
+            "v-sub",
+          ),
+        );
+      }
+      throw new Error(`unexpected role ${entry.role}`);
+    },
+  });
+  try {
+    const messages = [{ role: "user", content: "实现功能" }];
+    const t1 = await sendTurn(h, { messages });
+    assert.equal(t1.sink.status, 200);
+    const bash = toolUseBlocks(t1)[0];
+    const t2 = await sendTurn(h, { messages: withResume(messages, t1, [tr(bash.id, "1 test failed")]) });
+    assert.equal(t2.sink.status, 200);
+    const info = h.coordinator.stateInfo("sess-swarm");
+    const report = h.store.loadState(info.taskId).verificationReport;
+    assert.ok(report, "verificationReport recorded");
+    assert.equal(report.outcome, "failed");
+    assert.equal(report.reason, "failed: w/check-1", "the real reason: outcome + failed check ids");
+    // Privacy: no check summary / task text enters the reason field.
+    assert.equal(String(report.reason).includes("SECRET"), false, "no task content summary in the reason");
+  } finally {
+    h.coordinator.close();
+    h.store.close();
+  }
+});
+
+test("A1: a verifier batch failure lands its reason code in state.verificationReport.reason (not a placeholder)", async () => {
+  const state = { lead: 0, verifier: 0 };
+  const h = makeHarness({
+    handler: async (entry) => {
+      if (entry.role === "lead") {
+        state.lead += 1;
+        if (state.lead === 1) {
+          return reply(
+            tu(
+              "swarm_spawn",
+              { workers: [{ name: "w", goal: "实现", brief: "只改 src", allowedPaths: ["src"], checks: [{ id: "check-1", command: "npm test" }] }] },
+              "sp",
+            ),
+          );
+        }
+        if (state.lead === 2) return reply(tu("swarm_wait", {}, "wait"));
+        if (state.lead === 3) return reply(tu("swarm_finish", { summary: "验收器报错" }, "fin"));
+        if (state.lead === 4) return reply("交付完成。");
+        throw new Error(`unexpected lead ${state.lead}`);
+      }
+      if (entry.role === "worker") {
+        return reply(tu("swarm_submit_result", { status: "completed", summary: "worker 完成" }, "w-sub"));
+      }
+      if (entry.role === "verifier") {
+        // A swarmError from the verifier loop: the code rides the batch
+        // failure, and the report must carry it as its reason.
+        throw swarmError("llm_upstream_status", "p-verifier/verifier-model 返回 HTTP 429", { status: 429 });
+      }
+      throw new Error("unexpected role");
+    },
+  });
+  try {
+    const turn = await sendTurn(h, { messages: [{ role: "user", content: "实现功能" }] });
+    assert.equal(turn.sink.status, 200);
+    const info = h.coordinator.stateInfo("sess-swarm");
+    const report = h.store.loadState(info.taskId).verificationReport;
+    assert.ok(report, "verificationReport recorded");
+    assert.equal(report.outcome, "unverified");
+    assert.equal(report.reason, "verifier_error", "the batch-failure reason code reaches the report");
   } finally {
     h.coordinator.close();
     h.store.close();

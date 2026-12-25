@@ -373,6 +373,10 @@ export function createSwarmEngine(options = {}) {
     );
   }
   const workflow = requestedWorkflow;
+  // The producing combo's derived call-id suffix (the pair id, e.g.
+  // "kimi-k3+flash"), carried into the latest-run receipt so the panel can
+  // name the combination that produced it.
+  const comboId = typeof options.comboId === "string" ? options.comboId.trim() || null : null;
   const workflowOptions = normalizeWorkflowOptions(workflow, options.workflowOptions);
   const leadRoute = resolveMagpieRoute(primaryLeadModel, { role: "lead" });
   // Every route in the list gets the self-loop sentinel again at resolution
@@ -607,7 +611,7 @@ export function createSwarmEngine(options = {}) {
         return;
       }
       if (!task) return;
-      writeReceiptForTask({ mode: workflow, task, file: receiptFileFor(workflow), fsImpl: options.receiptFs, log });
+      writeReceiptForTask({ mode: workflow, task, file: receiptFileFor(workflow), comboId, fsImpl: options.receiptFs, log });
     };
 
     // A pre-aborted signal must never start a normal turn or produce a 200

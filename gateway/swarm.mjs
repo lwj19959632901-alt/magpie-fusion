@@ -378,6 +378,90 @@ const SWITCHABLE_ERROR_CODES = new Set([
 
 const OVERRIDE_PLACEHOLDER_PATTERN = /^(placeholder|todo|tbd|ok|done|n\/a|待定|占位)$/i;
 
+/**
+ * The fixed machine-readable vocabulary of terminal worker reasons
+ * (worker.reason). The turn's worker_failures {name, reason} signal
+ * (workerFailuresOf) projects this field directly, so EVERY write of a
+ * terminal worker reason must stay inside this closed list (failWorker is the
+ * single funnel for the failure paths; the three abort-path direct writes in
+ * cancelNonTerminalWorkers / advanceWorker also pass through
+ * normalizeWorkerReason, so every terminal reason normalizes to this list).
+ *
+ * The vocabulary (snake_case, machine-readable):
+ *   worker_loop_missing        the worker loop was not prepared
+ *   worker_step_limit          the worker loop reached its step budget
+ *   worker_ended_without_report  the worker ended without submitting a report
+ *   internal_step_limit        one wave exceeded the internal-tool step fuse
+ *   step_exception             a worker loop step threw unexpectedly
+ *   path_gate_violation        repeated out-of-allowedPaths writes rejected
+ *   report_invalid             the submitted worker report failed validation
+ *   tool_result_missing        a suspended worker's client tool_result never came
+ *   dependency_failed          a dependency never completed (blocked)
+ *   path_overlap               allowedPaths overlap with an active worker (blocked)
+ *   scheduler_stuck            the wave loop found a stalled running worker
+ *   worker_error               any other failure (the normalization catch-all)
+ *   blocked                    the worker self-reported blocked in its report
+ *   needs_decision             the worker self-reported a decision need
+ *   verifier_fix               the verifier asked for a fix (requeued)
+ *   reverify_exhausted         the re-verify budget ran out (needs human)
+ *   verifier_needs_human       the verifier asked for a human decision
+ *   llm_upstream_status        the upstream answered a non-2xx status
+ *   llm_upstream_unreachable   the upstream was unreachable
+ *   llm_upstream_invalid_json  the upstream answered a non-JSON body
+ *   llm_upstream_stream_error  the upstream stream failed mid-way
+ *   llm_timeout                the upstream did not answer within the fuse
+ *   aborted / already-finished client/loop aborts (llm_aborted normalizes here)
+ *   client_aborted / client_write_failed / pending_timeout / session_ttl /
+ *   session_lru / gateway_closed / scheduler_loop / plugin_disposed
+ *                              session-scoped cancel reasons (host or scheduler)
+ */
+export const SWARM_WORKER_REASONS = Object.freeze([
+  "worker_loop_missing",
+  "worker_step_limit",
+  "worker_ended_without_report",
+  "internal_step_limit",
+  "step_exception",
+  "path_gate_violation",
+  "report_invalid",
+  "tool_result_missing",
+  "dependency_failed",
+  "path_overlap",
+  "scheduler_stuck",
+  "worker_error",
+  "blocked",
+  "needs_decision",
+  "verifier_fix",
+  "reverify_exhausted",
+  "verifier_needs_human",
+  "llm_upstream_status",
+  "llm_upstream_unreachable",
+  "llm_upstream_invalid_json",
+  "llm_upstream_stream_error",
+  "llm_timeout",
+  "aborted",
+  "already-finished",
+  "client_aborted",
+  "client_write_failed",
+  "pending_timeout",
+  "session_ttl",
+  "session_lru",
+  "gateway_closed",
+  "scheduler_loop",
+  "plugin_disposed",
+]);
+
+const SWARM_WORKER_REASON_SET = new Set(SWARM_WORKER_REASONS);
+
+/**
+ * Keep a terminal worker reason inside the fixed vocabulary: a recognized
+ * value passes through, anything else (e.g. an unexpected thrown code) becomes
+ * the machine-readable catch-all "worker_error" — the detail stays in
+ * worker.error, so worker_failures never emits an ad-hoc reason.
+ */
+function normalizeWorkerReason(reason) {
+  return typeof reason === "string" && SWARM_WORKER_REASON_SET.has(reason) ? reason : "worker_error";
+}
+
 const WORKER_REASON_TEXT = Object.freeze({
   worker_step_limit: "步数上限",
   llm_upstream_status: "上游返回错误",
@@ -1138,7 +1222,11 @@ export function createSwarmCoordinator(options = {}) {
    */
   function failWorker(session, worker, { state = "failed", reason, error, truncated, needsHuman = false } = {}) {
     worker.state = state;
-    worker.reason = reason ?? null;
+    // failWorker is the single funnel for terminal worker reasons: an
+    // off-vocabulary reason normalizes to worker_error (the machine-readable
+    // catch-all) so the turn's worker_failures signal stays inside
+    // SWARM_WORKER_REASONS. The thrown code's detail survives in worker.error.
+    worker.reason = reason == null ? null : normalizeWorkerReason(reason);
     worker.error = error ?? null;
     worker.needsHuman = needsHuman;
     const errorText = workerErrorText(worker.error);
@@ -2126,7 +2214,7 @@ export function createSwarmCoordinator(options = {}) {
           // Already aborted.
         }
         worker.state = "cancelled";
-        worker.reason = reason;
+        worker.reason = normalizeWorkerReason(reason);
         worker.needsHuman = false;
       }
     }
@@ -2259,7 +2347,7 @@ export function createSwarmCoordinator(options = {}) {
   async function advanceWorker({ session, worker, parsed, emit, signal }) {
     if (isAborted(session, signal)) {
       worker.state = "cancelled";
-      worker.reason = session.aborted ?? "aborted";
+      worker.reason = normalizeWorkerReason(session.aborted ?? "aborted");
       return;
     }
     if (!worker.loop) {
@@ -2279,7 +2367,7 @@ export function createSwarmCoordinator(options = {}) {
     }
     if (isAborted(session, signal) || outcome.kind === "aborted") {
       worker.state = "cancelled";
-      worker.reason = session.aborted ?? outcome.reason ?? "aborted";
+      worker.reason = normalizeWorkerReason(session.aborted ?? outcome.reason ?? "aborted");
       return;
     }
     if (outcome.kind === "tools") {
@@ -2654,6 +2742,12 @@ export function createSwarmCoordinator(options = {}) {
 
   function buildVerificationEventReport(session, { workOrderId, revision, verification, summary, batchWorkers }) {
     const checks = [];
+    // The real failure cause for the receipt projection (receipts.mjs carries
+    // only this field, not report text): the batch outcome + the failed checks
+    // (worker + frozen check id), or the batch-failure reason code parsed off
+    // the failVerifierBatch "verification unavailable (<reason>)" summary.
+    let reason = null;
+    const failedChecks = [];
     for (const worker of session.workers.values()) {
       if (!worker.checks.length) continue;
       const verificationState = worker.verification;
@@ -2666,6 +2760,7 @@ export function createSwarmCoordinator(options = {}) {
             exitCode: check.exitCode ?? null,
             summary: String(check.summary ?? "").slice(0, 200),
           });
+          if (check.status === "failed" || check.status === "error") failedChecks.push(`${worker.name}/${check.id}`);
         }
       } else {
         for (const check of worker.checks) {
@@ -2692,12 +2787,24 @@ export function createSwarmCoordinator(options = {}) {
           })),
         }))
       : [];
+    if (verification !== "verified") {
+      if (failedChecks.length) {
+        // Verification ran and checks failed: name the outcome and the failed
+        // check identities — never check summary text (task content).
+        reason = `${verification}: ${failedChecks.slice(0, 10).join(", ")}`;
+      } else {
+        // A verifier batch failure path names its machine-readable reason in
+        // the failVerifierBatch summary "verification unavailable (<reason>)".
+        const match = /^verification unavailable \(([^):]+)/.exec(String(summary ?? ""));
+        if (match) reason = match[1];
+      }
+    }
     return {
       schemaVersion: 1,
       workOrderId,
       revision,
       outcome: verification,
-      reason: null,
+      reason,
       summary: String(summary ?? "").slice(0, 1000),
       checks,
       workers,

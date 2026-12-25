@@ -19,7 +19,7 @@ import os from "node:os";
 import path from "node:path";
 
 import SwarmPlugin from "../index.mjs";
-import { MODE_ERROR_CODE } from "../pairs.mjs";
+import { MODE_ERROR_CODE, PAIRS_ALL_INVALID_ERROR_CODE } from "../pairs.mjs";
 import { loadPrompts } from "../../prompts.mjs";
 
 async function makePlugin(t, pairs) {
@@ -122,6 +122,39 @@ test("contract: an unconfigured mode and a disabled mode refuse in every dialect
     const message = assertContract(refusal, dialect);
     assert.match(message, /Swarm 组合 b\+w 已停用（调用 id swarm\/b\+w）/, dialect);
     assert.match(message, /已配置的调用 id：无/, dialect);
+  }
+});
+
+test("contract: every configured row malformed refuses as all-invalid (distinct from unconfigured)", async (t) => {
+  // Every option row fails validatePair (malformed lead/worker), so loadPairs
+  // admits none: the refusal names the configured-but-unparseable state, NOT
+  // the "not configured at all" wording, and carries its own code.
+  const { fetch } = await makePlugin(t, [{ lead: "dumate/", worker: "/x" }, { lead: "swarm/auto", worker: "swarm/auto" }]);
+  const refusals = await refuseInAllDialects(fetch, "swarm/anything");
+  for (const [dialect, refusal] of Object.entries(refusals)) {
+    assert.equal(refusal.status, 400, dialect);
+    assert.equal(refusal.headers.get("x-should-retry"), "false", dialect);
+    assert.equal(refusal.headers.get("retry-after"), null, `${dialect}: no Retry-After`);
+    const error = refusal.body.error;
+    assert.equal(error.code, PAIRS_ALL_INVALID_ERROR_CODE, dialect);
+    assert.match(error.message, /已配置 2 个组合，但全部无效、无法解析/, dialect);
+    assert.doesNotMatch(error.message, /Swarm 还没有配置任何组合/, dialect);
+  }
+  assert.equal(PAIRS_ALL_INVALID_ERROR_CODE, "swarm_pairs_all_invalid");
+  assert.notEqual(PAIRS_ALL_INVALID_ERROR_CODE, MODE_ERROR_CODE);
+});
+
+test("contract: a partially malformed list still serves the valid rows (current behavior unchanged)", async (t) => {
+  // One valid combo + one malformed row: the valid one is admitted, so the
+  // refusal for an UNKNOWN id is the ordinary unknown-mode shape (never the
+  // all-invalid one), and the configured list names the valid combo's id.
+  const { fetch } = await makePlugin(t, [{ lead: "x/b", worker: "x/w" }, { lead: "dumate/", worker: "/x" }]);
+  const refusals = await refuseInAllDialects(fetch, "swarm/not-the-combo");
+  for (const [dialect, refusal] of Object.entries(refusals)) {
+    const message = assertContract(refusal, dialect);
+    assert.match(message, /没有这个调用 id 对应的组合/, dialect);
+    assert.match(message, /已配置的调用 id：b\+w/, dialect);
+    assert.doesNotMatch(message, /全部无效/, dialect);
   }
 });
 

@@ -622,22 +622,26 @@ export function servedPairs(pairs) {
  *   pairs  the plugin option array (anything else means "not configured")
  *   log    one-line logger for dropped/skipped entries
  *
- * Returns { pairs }. A missing, non-array, empty or fully-filtered option all
- * mean "not configured" — there is no fallback lane and no sentinel. Never
- * throws and never touches the disk.
+ * Returns { pairs, droppedCount }: pairs is the admitted list; droppedCount is
+ * how many option rows failed validation and were skipped. A missing,
+ * non-array or empty option means "not configured" — there is no fallback
+ * lane and no sentinel. A non-empty option whose EVERY row failed to parse
+ * (pairs empty, droppedCount > 0) is "configured but all invalid" — callers
+ * distinguish that from "not configured" (see index.mjs pairForRequest).
+ * Never throws and never touches the disk.
  */
 export function loadPairs({ pairs, log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   if (!Array.isArray(pairs)) {
     emit("pairs: options 中没有组合；Swarm 未配置（0.23 起旧 pairs.json 不再读取）");
-    return { pairs: [] };
+    return { pairs: [], droppedCount: 0 };
   }
   const sanitized = sanitizePairs(pairs, { log: emit });
   const filtered = strictSwarmFilter(sanitized, { log: emit });
   if (filtered.length === 0 && sanitized.length === 0 && pairs.length === 0) {
     emit("pairs: options 中没有组合；Swarm 未配置（0.23 起旧 pairs.json 不再读取）");
   }
-  return { pairs: filtered };
+  return { pairs: filtered, droppedCount: pairs.length - filtered.length };
 }
 
 /**
@@ -734,6 +738,15 @@ export function engineCacheKey(pair, { log, routes, budgets } = {}) {
  * no model bench.
  */
 export const MODE_ERROR_CODE = "swarm_mode_not_configured";
+
+/**
+ * The error code for "combos ARE configured but every row failed to parse"
+ * (loadPairs dropped every option row): a distinct refusal from the
+ * unconfigured swarm_mode_not_configured so the user is told to fix the
+ * existing rows, not to create a combo. Same 400 + x-should-retry: false
+ * contract (index.mjs providerFetch maps it identically).
+ */
+export const PAIRS_ALL_INVALID_ERROR_CODE = "swarm_pairs_all_invalid";
 
 /** A swarm_mode_not_configured Error: refusal kind + user-facing message. */
 function modeError(kind, message) {

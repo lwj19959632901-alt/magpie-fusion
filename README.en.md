@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.48.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.49.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -332,6 +332,34 @@ and `verifierModel`, both at construction and before every outbound
 HTTP write. Outbound calls follow the host's `MAGPIE_ADDR` (default
 `http://127.0.0.1:3425`) over `node:http`.
 
+## Repository layout
+
+```
+magpie-swarm/
+├── package.json             # Magpie plugin package manifest (the magpie block, name Swarm)
+├── src/
+│   ├── paths.mjs            # shared paths / typed errors (~/.magpie-swarm)
+│   └── state.mjs            # node:sqlite open/transaction helpers (openDb/withTransaction)
+├── gateway/
+│   ├── swarm.mjs            # the Swarm workflow (Coordinator / named workers / board / batch verifier)
+│   ├── tool-face.mjs        # tool-face classification and internal tool definitions (Lead/Worker/verifier faces, write/shell judgement)
+│   ├── shared.mjs           # shared coordinator machinery (cloneTool / session / telemetry / turn queue)
+│   ├── worker.mjs           # the Worker tool loop (custom submit tools and internal tool handlers)
+│   ├── path-gate.mjs        # allowedPaths normalization / overlap checks / write-path extraction
+│   ├── context-budget.mjs   # in-turn transcript tool_result content-budget elision (high/low watermarks + keep window)
+│   ├── session-bridge.mjs   # the client tool_use/tool_result continue-request protocol (multi-owner)
+│   ├── llm.mjs              # anthropic-messages upstream calls (Lead SSE parsing included)
+│   ├── sse-pump.mjs         # incremental SSE frame pump (shared by the upstream and both dialect codecs; CRLF normalization, linear scan)
+│   ├── store.mjs            # gateway SQLite store (event sourcing, board, per-role usage)
+│   ├── client-codec.mjs     # Anthropic / OpenAI Chat dual-dialect codec
+│   ├── responses-codec.mjs  # OpenAI Responses protocol codec (JSON / SSE / error envelope)
+│   ├── prompts.mjs          # prompt loading (the 3 Swarm prompts + sha256 digests)
+│   ├── UPSTREAM.md          # reference sources and attribution records
+│   ├── prompts/*.md         # the prompt masters (swarm-coordinator/worker/verifier)
+│   └── plugin/              # the Magpie plugin face (index/engine/routes/models/pairs/panel…)
+└── test/                    # engine and workflow tests (gateway/plugin has its own test/)
+```
+
 ## Tests
 
 ```bash
@@ -469,6 +497,64 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.49.0 Verification failures carry their real reason and the producing combo into the panel receipt, the worker_failures reason is pinned to a frozen 32-value vocabulary, an all-unparseable combo list refuses as swarm_pairs_all_invalid, and the image-block passthrough rationale is pinned in comments (2026-12-25)
+
+- **Verification failures show their real reason on the panel receipt**: the
+  verification report gains a `reason` field (`buildVerificationEventReport` in
+  `gateway/swarm.mjs`) — when checks fail it is the batch outcome plus the failed
+  check identities (shaped like `failed: w/check-1`, at most 10, naming the
+  worker/check without quoting any check summary text), and when the verifier
+  batch itself fails it is the batch's machine-readable reason code (parsed off
+  the failVerifierBatch summary 「verification unavailable (<reason>)」, e.g.
+  `verifier_error`). A non-verified verification projects `failureReason` (capped
+  at 300 chars) into the receipt, and the panel's "latest run" strip shows
+  「原因 …」. The receipt still carries metadata only — never task content or
+  report text; the privacy boundary is unchanged.
+- **Receipts name the producing combination**: the engine is built with a
+  `comboId` (the combo's derived call-id suffix), the receipt projection carries
+  a `combo` field and the panel strip shows 「组合 <combo>」 — with several
+  combos side by side you can tell which one produced the receipt. Snapshots
+  written before 0.49.0 have no such field and stay as they were.
+- **The worker_failures reason is pinned to a frozen 32-value vocabulary**: the
+  new exported constant `SWARM_WORKER_REASONS` (`gateway/swarm.mjs`) freezes 32
+  machine-readable values; `failWorker` (the single funnel for terminal worker
+  reasons) and the three abort-path direct writes all pass through
+  `normalizeWorkerReason` — a recognized value passes through, anything else
+  (e.g. an unexpected thrown code) normalizes to the machine-readable catch-all
+  `worker_error`, with the original detail kept in `worker.error`. The
+  `worker_failures` signal never emits an ad-hoc reason; a self-reported blocked
+  worker keeps the fixed `"blocked"`.
+- **An all-unparseable combo list is distinct from "not configured"**:
+  `loadPairs` now returns a `droppedCount`; when combo rows ARE configured but
+  every row fails to parse, the refusal carries the new code
+  `swarm_pairs_all_invalid` (「Swarm 已配置 N 个组合，但全部无效、无法解析。请打开
+  Swarm 面板，修正各组合的 lead/worker（provider/model 全限定 id 或路由组名）后
+  重试。」 — fix the existing combo rows in the panel instead of creating a first
+  combo), under the same 400 + `x-should-retry: false` contract as the
+  unconfigured `swarm_mode_not_configured` (each error body carries its own
+  code); the unconfigured and partially-malformed error shapes are unchanged to
+  the byte.
+- **The image-block passthrough rationale is pinned in comments**: the security
+  review conclusion — the four paths where Anthropic-shaped image blocks pass
+  through unvalidated (the anthropic identity dialect in
+  `gateway/plugin/index.mjs`, and the already-Anthropic passthrough branches of
+  the OpenAI/Responses codecs in `gateway/client-codec.mjs` and
+  `gateway/responses-codec.mjs`) do not re-validate `source.url` on purpose: the
+  plugin never dereferences an image URL, its only egress is the loopback Magpie
+  host, and the host's `netguard.Public` judges the resolved address at fetch
+  time, so the codec's public-URL check stays an early courtesy for the
+  `image_url`/`input_image` fields it rewrites, not a duplicated security
+  boundary. Each path pins that reasoning in a comment; no behavior change.
+- **Tests**: root 422 → 427 (+5: gateway-swarm 115 → 120); plugin 297 → 303 (+6:
+  mode-contract 5 → 7, pairs 31 → 32, panel 19 → 20, receipts 8 → 10); network
+  only through a fake fetch and files only in temp dirs, no real gateway; the
+  panel change is receipt-strip text only (the new combo and failure-reason
+  segments). See `gateway/plugin/README.md` 「测试（0.49.0）」.
+- **Docs**: the plugin README's two receipt field descriptions gain `combo` /
+  `failureReason`; this README gains a "Repository layout" section (the missing
+  translation of the Chinese 「仓库布局」); `gateway/UPSTREAM.md` gains the
+  0.49.0 note.
 
 ### 0.48.0 Magpie 0.1.7503 adaptation: /v1/models paging (1000 per page, at most 20 pages), variants follow the Lead's catalog levels, X-Magpie-Effort becomes thinking + output_config.effort on the worker/verifier/lead outbound calls, and localFolder and the risk ban flag stay undeclared on purpose (2026-12-25)
 

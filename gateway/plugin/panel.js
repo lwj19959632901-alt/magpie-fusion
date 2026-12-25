@@ -1330,6 +1330,11 @@
                   ? "正在停止"
                   : "进行中";
     var parts = [word];
+    // The producing combination's short name (the pair id carried on the
+    // receipt since 0.49.0): metadata, shown so the reader knows which combo
+    // ran. Absent on snapshots written before the field existed.
+    var combo = String((r && r.combo) || "").trim();
+    if (combo) parts.push("组合 " + combo);
     var verification = String((r && r.verification) || "");
     var checks = r && r.checks && typeof r.checks === "object" ? r.checks : null;
     var total = checks ? Number(checks.total) || 0 : 0;
@@ -1338,6 +1343,10 @@
     if (verification === "verified") parts.push(total > 0 ? "自动检查共 " + total + " 项全部通过" : "自动检查全部通过");
     else if (verification === "failed") parts.push(total > 0 ? "自动检查共 " + total + " 项，通过 " + (Number(checks.passed) || 0) + " 项" : "自动检查有失败项");
     else if (phaseWord === "COMPLETED") parts.push("未运行或未完成自动检查");
+    // The real failure cause (verification report reason: the batch outcome
+    // plus failed-check ids or a batch reason code — never report text).
+    var failureReason = String((r && r.failureReason) || "").trim();
+    if (failureReason && verification !== "verified") parts.push("原因 " + failureReason);
     var review = String((r && r.review) || "");
     if (review === "accept") parts.push("审查已通过");
     else if (review === "rework") parts.push("已要求返工");

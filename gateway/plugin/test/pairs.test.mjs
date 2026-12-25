@@ -233,11 +233,11 @@ test("admission rule: strictSwarmFilter admits exactly the swarm-workflow rows; 
 test("loadPairs: a missing, non-array or empty options.pairs means unconfigured (one log line, no throw)", () => {
   for (const pairs of [undefined, null, "nope", 42, {}]) {
     const [lines, log] = collectLog();
-    assert.deepEqual(loadPairs({ pairs, log }), { pairs: [] });
+    assert.deepEqual(loadPairs({ pairs, log }), { pairs: [], droppedCount: 0 });
     assert.deepEqual(lines, ["pairs: options 中没有组合；Swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
   }
   const [lines, log] = collectLog();
-  assert.deepEqual(loadPairs({ pairs: [], log }), { pairs: [] });
+  assert.deepEqual(loadPairs({ pairs: [], log }), { pairs: [], droppedCount: 0 });
   assert.deepEqual(lines, ["pairs: options 中没有组合；Swarm 未配置（0.23 起旧 pairs.json 不再读取）"]);
 });
 
@@ -257,6 +257,20 @@ test("loadPairs: sanitize + strict filter; garbage never throws; disabled rows l
   assert.deepEqual(servedPairs(pairs).map((pair) => pair.id), ["kimi-k31+hy4flash", "other+hy4flash"], "…but only enabled rows serve");
   assert.ok(lines.some((line) => /跳过一条：条目必须是对象/.test(line)));
   assert.deepEqual(loadPairs({ pairs: [null, 42, "x", []] }).pairs, [], "all-garbage loads as unconfigured");
+});
+
+test("loadPairs: droppedCount counts the rows validation dropped (all-invalid vs partially malformed)", () => {
+  // All-invalid: every row fails validatePair -> droppedCount === input length.
+  const allBad = loadPairs({ pairs: [{ lead: "dumate/", worker: "/x" }, null], log: () => {} });
+  assert.deepEqual(allBad.pairs, []);
+  assert.equal(allBad.droppedCount, 2, "every configured row failed to parse");
+  // Partially malformed: only the bad rows count; the valid ones are admitted.
+  const partial = loadPairs({ pairs: [{ lead: LEAD, worker: WORKER }, null, { lead: "swarm/auto", worker: WORKER }], log: () => {} });
+  assert.equal(partial.pairs.length, 1);
+  assert.equal(partial.droppedCount, 2, "only the dropped rows count");
+  // All valid: nothing dropped.
+  const allGood = loadPairs({ pairs: [{ lead: LEAD, worker: WORKER }], log: () => {} });
+  assert.equal(allGood.droppedCount, 0);
 });
 
 test("isPairEnabled/servedPairs: absent means enabled, only false parks a mode", () => {

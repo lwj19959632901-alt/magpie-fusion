@@ -244,6 +244,10 @@ function copyAnthropicBlock(block) {
   if (!isPlainObject(block)) return null;
   if (block.type === "text") return { ...block, type: "text", text: String(block.text ?? "") };
   if (block.type === "image") {
+    // Copied verbatim, source.url included: already-Anthropic blocks keep their
+    // shape. Swarm never fetches the URL — the Magpie host's netguard judges it
+    // at download time — so the placeholder substitution above stays scoped to
+    // the image_url/input_image fields the codec itself rewrites.
     const out = { ...block, type: "image" };
     if (isPlainObject(block.source)) out.source = { ...block.source };
     return out;

@@ -185,6 +185,10 @@ function openAiPartToBlock(part) {
     return imageBlockFromUrl(url) ?? { type: "text", text: "[image omitted: image_url is missing]" };
   }
   // Already-anthropic blocks (text/image/tool_use/tool_result) pass through.
+  // A source.url here is NOT re-validated (unlike image_url above): shape
+  // fidelity for mixed-dialect bodies. The codec's placeholder substitution
+  // is an early courtesy for the fields it rewrites, not a security boundary
+  // — the fetch-time gate is the Magpie host's netguard.
   if (typeof part.type === "string" && ["image", "tool_use", "tool_result"].includes(part.type)) return { ...part };
   return { type: "text", text: typeof part.text === "string" ? part.text : "" };
 }
@@ -238,7 +242,10 @@ function toolMessageToBlock(message) {
     content = raw;
     if (raw.startsWith(TOOL_ERROR_PREFIX) || raw.startsWith(TOOL_CANCEL_PREFIX)) isError = true;
   } else if (Array.isArray(raw)) {
-    // Already block-shaped content passes through untouched.
+    // Block-array content passes through untouched — nested image blocks with
+    // URL sources included. Not re-validated for the same reason as the
+    // already-anthropic parts in openAiPartToBlock: the host's netguard is the
+    // fetch-time gate; the codec never dereferences the URL.
     content = raw;
   } else if (isPlainObject(raw)) {
     if (raw.is_error === true || raw.error != null || raw.status === "error") isError = true;

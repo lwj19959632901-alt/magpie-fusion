@@ -78,6 +78,46 @@ test("buildReceiptMeta: fixed metadata shape only (no goal/summary/sessionKey/ta
   }
 });
 
+test("buildReceiptMeta: a verified report carries no failureReason; a failed report carries the real reason", () => {
+  const verified = buildReceiptMeta(
+    "swarm",
+    taskWith({
+      state: {
+        phase: "COMPLETED",
+        verification: "verified",
+        verificationReport: { outcome: "verified", reason: "should-not-appear", summary: "S", checks: [] },
+      },
+    }),
+  );
+  assert.equal("failureReason" in verified, false, "a verified receipt omits failureReason even when the report has a reason");
+
+  const failed = buildReceiptMeta(
+    "swarm",
+    taskWith({
+      state: {
+        phase: "COMPLETED",
+        verification: "failed",
+        verificationReport: {
+          outcome: "failed",
+          reason: "failed: w/check-1",
+          summary: "SECRET REPORT SUMMARY",
+          checks: [{ id: "check-1", status: "failed", summary: "SECRET CHECK SUMMARY" }],
+        },
+      },
+    }),
+  );
+  assert.equal(failed.failureReason, "failed: w/check-1", "the real failure reason rides the receipt");
+  const serialized = JSON.stringify(failed);
+  assert.equal(serialized.includes("SECRET"), false, "no task/report/summary text enters the receipt");
+});
+
+test("buildReceiptMeta: comboId projects as combo; absent comboId omits the field", () => {
+  const withCombo = buildReceiptMeta("swarm", taskWith(), { comboId: "kimi-k3+flash" });
+  assert.equal(withCombo.combo, "kimi-k3+flash");
+  const without = buildReceiptMeta("swarm", taskWith());
+  assert.equal("combo" in without, false, "no comboId -> no combo field");
+});
+
 test("buildReceiptMeta: defaults and projection normalization (review/rework/verification normalised)", () => {
   const paused = buildReceiptMeta("swarm", {
     updatedAt: "2026-12-22T08:05:00.000Z",

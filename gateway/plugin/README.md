@@ -510,10 +510,13 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   provider 上下文时进入显式错误态并说明原因，写控件不可用，绝不盲写。
 - **最近一次运行回执条（只读）**：每回合收尾时，引擎按**本引擎本回合的
   session→task** 关系取任务状态元数据（phase、验证状态与检查通过/失败计数、
-  审查结论、reworkRounds、updatedAt；绝不含 goal / summary / sessionKey /
-  report 正文），原子写入插件目录 `.generated/receipt-swarm.js`（内容不变不重写，
+  审查结论、reworkRounds、updatedAt；0.49.0 起另带产生该回执的组合名 `combo`
+  与验证失败的真实原因 `failureReason`——失败检查标识或批次失败原因码，验证
+  通过时省略；绝不含 goal / summary / sessionKey / report 正文），原子写入插件
+  目录 `.generated/receipt-swarm.js`（内容不变不重写，
   写失败静默降级、不影响回合）。面板启动时尽力加载该脚本，在「最近一次运行」
-  分区单独成卡显示一行用户语言摘要（`fmtWhen` 带 try/catch：宿主无可用 Date
+  分区单独成卡显示一行用户语言摘要（含「组合 …」与「原因 …」两段；`fmtWhen`
+  带 try/catch：宿主无可用 Date
   构造器或时间戳畸形时只丢时间，不让面板挂掉）；没有快照则不显示，也不新增
   任何 HTTP/控制服务/协议。
 - **主题与动效**：只用 Magpie 主题令牌（`--magpie-*`，浅色/深色/壁纸都
@@ -617,7 +620,8 @@ verdict 在数据库 `~/.magpie-swarm/gateway-swarm.db`，运行日志写入 Mag
 `[swarm-plugin]` 仅宿主无 log 挂钩时的 console 回落前缀）。面板台账下方有一行只读的
 「最近一次」运行回执条，来自插件目录 `.generated/receipt-swarm.js` 的元数据快照
 （无快照则隐藏；只含 phase、验证状态、检查通过/失败计数、审查结论、返工轮数与
-updatedAt，不含 goal/summary/sessionKey）。0.23 起
+updatedAt，0.49.0 起另带组合名 combo 与验证失败原因 failureReason，不含
+goal/summary/sessionKey/报告正文）。0.23 起
 控制服务已删除，不再有 `GET /state` 端点（Swarm 状态看数据库与日志：
 workers/verifier/board、验证状态与返工轮数；分角色 usage
 见本地统计表（0.36.0 起默认写入；0.20.1-0.35.x 默认关闭时为全零/空））。旧的 3426
@@ -704,7 +708,7 @@ dependency_failed/path_overlap 的 blocked 亦走此形）、`swarm_worker_faile
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.48.0）
+## 测试（0.49.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -712,6 +716,28 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-25 0.49.0 验证失败回执真实原因与组合名、worker_failures reason 32 值机读
+词表、swarm_pairs_all_invalid（组合行全部无效与未配置区分）、image 块透传注释钉点
+本轮新增测试（网络一律假 fetch、文件一律临时目录，不起真实网关）：
+
+- 引擎层 `test/gateway-swarm.test.mjs`（115 → 120，+5 条）：`SWARM_WORKER_REASONS`
+  导出词表钉死（冻结 32 值，每个终态 worker reason 都在表内）；`failWorker` 把词表外
+  抛出码归一为 `worker_error`（`worker_failures` 不出现临时词，细节留在
+  `worker.error`）；自报 blocked 的 reason 保持固定 `"blocked"`；验证失败把真实原因
+  （批次结论 + 失败检查标识）写进 `state.verificationReport.reason`；验证器批次失败把
+  机器原因码写进同一字段（非占位符）。
+- 插件层 `test/mode-contract.test.mjs`（5 → 7，+2 条）：组合行全部畸形拒绝为
+  all-invalid（新 code `swarm_pairs_all_invalid`，与 unconfigured 区分）；部分畸形的
+  列表仍服务有效行（既有行为不变）。
+- 插件层 `test/pairs.test.mjs`（31 → 32，+1 条）：`loadPairs` 的 `droppedCount`
+  计数校验丢掉的行（all-invalid vs 部分畸形）。
+- 插件层 `test/receipts.test.mjs`（8 → 10，+2 条）：verified 报告不带
+  `failureReason`、failed 报告带真实原因；`comboId` 投影为 `combo`、缺省时省略字段。
+- 插件层 `test/panel.test.mjs`（19 → 20，+1 条）：快照带组合 id 时回执条显示组合名、
+  `failureReason` 渲染为文本。
+
+root 422 → 427 / plugin 297 → 303 / 面板仅回执条文本变化（新增组合名与失败原因两段）。
 
 2026-12-25 0.48.0 Magpie 0.1.7503 适配（`/v1/models` 分页续翻、variants 跟随 Lead 目录
 档位、X-Magpie-Effort 贯穿 worker/verifier/lead 出站、有意不声明 localFolder / risk）

@@ -71,6 +71,7 @@ import {
   DEFAULT_CONTEXT_LIMIT,
   DEFAULT_OUTPUT_LIMIT,
   MODE_ERROR_CODE,
+  PAIRS_ALL_INVALID_ERROR_CODE,
   catalogEntryFor,
   engineCacheKey,
   isRoutingGroupRef,
@@ -381,8 +382,19 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
     const second = resolveModePair(pairsState.pairs, wanted);
     if (second.pair) return second.pair;
     // An unconfigured, disabled or unknown mode is an explicit refusal, never
-    // a fallback to another combo. providerFetch maps it to the 400
-    // swarm_mode_not_configured contract.
+    // a fallback to another combo. providerFetch maps it to the 400 contract
+    // (swarm_mode_not_configured / swarm_pairs_all_invalid).
+    if (second.error.modeErrorKind === "unconfigured" && (pairsState?.droppedCount ?? 0) > 0) {
+      // Combos ARE configured but every option row failed to parse: say so
+      // distinctly (new code + message, same 400 + x-should-retry: false) —
+      // the fix is repairing the existing rows, not creating a first combo.
+      const allInvalid = new Error(
+        `Swarm 已配置 ${pairsState.droppedCount} 个组合，但全部无效、无法解析。请打开 Swarm 面板，修正各组合的 lead/worker（provider/model 全限定 id 或路由组名）后重试。`,
+      );
+      allInvalid.code = PAIRS_ALL_INVALID_ERROR_CODE;
+      allInvalid.modeErrorKind = "all-invalid";
+      throw allInvalid;
+    }
     throw second.error;
   };
 
@@ -472,6 +484,9 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
         workflow,
         workflowOptions,
         verifierModel,
+        // The pair's derived call-id suffix rides into the latest-run receipt
+        // so the panel can name the combination that produced it.
+        comboId: id,
         // Production troubleshooting relies on the local SQLite telemetry rows
         // (usage / worker_calls / receipts); they stay local, never networked.
         telemetry: true,
@@ -622,6 +637,10 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
     // byte-identical), openai (Chat Completions) or responses (OpenAI
     // Responses API), both normalized into the internal shape.
     const dialect = detectDialect({ headers, body: parsed, path: requestUrl });
+    // Image blocks ride the anthropic identity path unvalidated on purpose:
+    // byte-equality is the contract for the native dialect. Swarm never fetches
+    // an image URL — the Magpie host's netguard judges the resolved address at
+    // download time (see "Image URLs" in responses-codec.mjs).
     const normalized =
       dialect === "openai"
         ? normalizeRequest(parsed)
@@ -642,13 +661,14 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
       lease = acquireEngine(pair);
     } catch (err) {
       if (err?.code === "plugin_disposed") return dialectError(503, "Swarm 插件正在关闭，已拒绝新请求", dialect);
-      if (err?.code === MODE_ERROR_CODE) {
+      if (err?.code === MODE_ERROR_CODE || err?.code === PAIRS_ALL_INVALID_ERROR_CODE) {
         // Plain 400, code in the OpenAI/Responses bodies, x-should-retry:
         // false, no Retry-After: Magpie passes it to the client untouched (no
         // failover, no bench — retryable() at yetone/magpie@5674a65
         // internal/gateway/fallback.go:2826 treats 404 as retryable and would
-        // bench the whole swarm account).
-        return dialectError(400, String(err?.message ?? err), dialect, { code: MODE_ERROR_CODE, headers: { "x-should-retry": "false" } });
+        // bench the whole swarm account). The all-invalid refusal shares the
+        // exact same contract, only its code/message differ.
+        return dialectError(400, String(err?.message ?? err), dialect, { code: err.code, headers: { "x-should-retry": "false" } });
       }
       // Local troubleshooting detail (absolute prompt path etc.) belongs in the
       // host log only. Prompt-file failures keep their basename-safe message;

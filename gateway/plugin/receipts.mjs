@@ -12,6 +12,13 @@
 //     verification, checks: { total, passed, failed }, review, reworkRounds,
 //     updatedAt }
 //
+// Two optional fields ride the same projection when present:
+//   combo          the producing combination's derived call-id suffix (the pair
+//                  id); only when the engine was built with a comboId
+//   failureReason  the real failure cause (batch outcome + failed-check ids, or
+//                  a batch reason code — never report/summary text); only when
+//                  verification is not "verified" AND the report has a reason
+//
 // Privacy boundary: ONLY task-state metadata. Never goal, summary,
 // sessionKey, taskId, report text or advice — anything a user would not want
 // one glance at the provider panel to expose. The projection is asserted in
@@ -60,23 +67,33 @@ function checkCounts(report) {
   return { total: checks.length, passed, failed };
 }
 
+/** One real failure cause from the verification report: batch reason or failed-check ids (no report text). */
+function verificationFailureReason(report) {
+  const reason = typeof report?.reason === "string" ? report.reason.trim() : "";
+  return reason ? reason.slice(0, 300) : null;
+}
+
 /**
  * Task -> the receipt projection. Metadata ONLY (no goal/summary/sessionKey/
  * taskId/report text); the field set is fixed so the panel and tests can
  * depend on its exact shape.
  */
-export function buildReceiptMeta(mode, task) {
+export function buildReceiptMeta(mode, task, { comboId } = {}) {
   const state = task?.state && typeof task.state === "object" ? task.state : {};
   const phase = typeof state.phase === "string" && state.phase ? state.phase : typeof task?.phase === "string" ? task.phase : "READY";
   const verification = ["verified", "failed", "unverified"].includes(state.verification) ? state.verification : "unverified";
   const decision = ["accept", "rework", "needs-decision"].includes(state.review?.decision) ? state.review.decision : null;
   const reworkRounds = Number.isFinite(state.reworkRounds) ? Math.max(0, Math.trunc(state.reworkRounds)) : 0;
+  const combo = typeof comboId === "string" && comboId.trim() ? comboId.trim() : null;
+  const failureReason = verification !== "verified" ? verificationFailureReason(state.verificationReport) : null;
   return {
     schemaVersion: 1,
     mode: String(mode),
+    ...(combo ? { combo } : {}),
     phase,
     verification,
     checks: checkCounts(state.verificationReport),
+    ...(failureReason ? { failureReason } : {}),
     review: decision,
     reworkRounds,
     updatedAt: typeof task?.updatedAt === "string" ? task.updatedAt : null,
@@ -153,12 +170,14 @@ export function writeReceiptFile(file, content, { fsImpl = fs } = {}) {
  * Build + write one task's receipt. Returns { changed, file, meta } or null
  * when there is no task state; write failures are logged and swallowed (a
  * receipt is best effort and must never break the turn that produced it).
+ * `comboId` (the producing pair's derived call-id suffix) is carried so the
+ * panel can name the combo that produced the snapshot.
  */
-export function writeReceiptForTask({ mode, task, file = defaultReceiptFile(mode), fsImpl = fs, log } = {}) {
+export function writeReceiptForTask({ mode, task, file = defaultReceiptFile(mode), comboId, fsImpl = fs, log } = {}) {
   const emit = typeof log === "function" ? log : () => {};
   try {
     if (!task || typeof task !== "object" || !task.state || typeof task.state !== "object") return null;
-    const meta = buildReceiptMeta(mode, task);
+    const meta = buildReceiptMeta(mode, task, { comboId });
     const content = renderReceiptJs(mode, meta);
     const result = writeReceiptFile(file, content, { fsImpl });
     return { ...result, meta };

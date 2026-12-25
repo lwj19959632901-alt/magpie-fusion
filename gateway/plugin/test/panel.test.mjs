@@ -363,6 +363,32 @@ test("receipts: the best-effort script loads at startup; a snapshot renders one 
   assert.equal(env.documentElement.getAttribute("data-swarm-ready"), "1");
 });
 
+test("receipts: a combo id on the snapshot names the producing combination; a failureReason renders as text", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ id: "swarm", lead: LEAD, worker: WORKER }] },
+    receipts: {
+      swarm: {
+        schemaVersion: 1,
+        mode: "swarm",
+        combo: "kimi-k3+flash",
+        phase: "COMPLETED",
+        verification: "failed",
+        checks: { total: 3, passed: 2, failed: 1 },
+        failureReason: "failed: w/check-1",
+        review: null,
+        reworkRounds: 0,
+        updatedAt: "2026-12-23T00:15:00.000Z",
+      },
+    },
+  });
+  await settle();
+  const row = receiptRowOf(env, "swarm");
+  assert.match(row.textContent, /组合 kimi-k3\+flash/, "the producing combo is named");
+  assert.match(row.textContent, /原因 failed: w\/check-1/, "the real failure reason renders as text");
+  assert.match(row.textContent, /自动检查共 3 项，通过 2 项/);
+});
+
 test("receipts: no snapshots -> the strip stays hidden; a failed check snapshot summarizes the failure", async () => {
   const none = runPanel({ models: CATALOG, options: {} });
   await settle();
