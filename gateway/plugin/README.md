@@ -6,9 +6,10 @@
 一组 Coordinator+Worker 组合对应一个调用 id；多个不同模型组合可并存，各自一个调用 id（0.28.0 起 `id` 字段废弃、由模型短名自动派生）。
 它是 Google Antigravity 蜂群模式的移植。请求进入 Magpie 后，插件在本进程内完成编排：
 拆片、命名工人并行、共享看板、独立验收；工具调用以 `tool_use` 注入客户端，由客户端
-原生执行后以 `tool_result` 续请求，最后自己产出 Anthropic Messages 响应。插件不会
-连接任何远程端点：`api` 字段是不可达哨兵 `http://127.0.0.1:1/swarm`，所有响应由
-`loader.fetch` 自产。
+原生执行后以 `tool_result` 续请求，最后自己产出 Anthropic Messages 响应。插件除本机
+回环 Magpie 网关外，唯一的对外网络是只读 GET GitHub Releases 公开元数据（无凭据、
+无本机数据、失败静默，见「更新说明机制（0.50.0）」）；`api` 字段仍是不可达哨兵
+`http://127.0.0.1:1/swarm`，所有响应仍由 `loader.fetch` 自产。
 
 > 0.26.0 起只保留 Swarm。Fusion（强 Lead + 便宜 Worker）与 Advisor（主模型 + 无工具
 > 顾问）两套编排已删除；旧调用 id `weave/fusion`、`weave/advisor` 得到明确 400。
@@ -434,12 +435,18 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
 
 `package.json` 的 `magpie.panels` 在**供应商编辑页**（`slot: "provider"`）
 里挂了一块标题为「Swarm」的面板（`panel.html` + `panel.js`，经典脚本、零
-依赖、无构建、无内联脚本）。0.30.0 起是一张**分区台账**，自上而下五个分区：
-**组合管理 / 当前组合 / 选项与状态 / 最近一次运行 / 说明**，每区带小标题与右侧
-摘要；台账与回执装进 `.card` 卡片，台账内以「角色」「选项与状态」两条分隔带分区，
-状态格带「状态」小标。说明区用用户语言写清调用 id 派生规则、〃 语义、停用与清空
-的区别、永不写空表与保存会重载插件（0.26 起曾是单列 Swarm 台账）：
+依赖、无构建、无内联脚本）。0.30.0 起是一张**分区台账**，0.50.0 起自上而下六个分区：
+**更新说明 / 组合管理 / 当前组合 / 选项与状态 / 最近一次运行 / 说明**，每区带小标题
+与右侧摘要；台账与回执装进 `.card` 卡片，台账内以「角色」「选项与状态」两条分隔带
+分区，状态格带「状态」小标。说明区用用户语言写清调用 id 派生规则、〃 语义、停用与
+清空的区别、永不写空表与保存会重载插件（0.26 起曾是单列 Swarm 台账；0.50.0 起
+说明扩到 15 条小白解释）：
 
+- **更新说明条（0.50.0）**：分区顶部一条折叠的「更新说明」条，只在有新版本时出现、
+  默认折叠；点开显示每个 Release 的版本/日期/纯文本 notes/更新方法与 GitHub 按钮
+  （`api.open` 同步打开，非 `https://github.com/` 链接回退到 Releases 页，宿主没有
+  `open` 时状态行提示手动打开）；更新到最新版本后自动消失；loading / error / 外来
+  provider 时隐藏；数据来自 `.generated/update.js`（见「更新说明机制（0.50.0）」）。
 - **组合管理区（0.29.0 起）**：台账上方一行「组合」条——每个已配置组合一枚 chip
   （标签为派生调用 id 后缀、title 完整调用 id、当前编辑的 chip 高亮、`aria-pressed`），
   点 chip 切换；「＋ 新建组合」开一条空草稿（应用后追加进 `options.pairs`）；有未应用
@@ -505,8 +512,8 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   统一带字段名「状态（enabled）」「工人（worker）」「工作流（workflow）」
   「工作流选项（workflowOptions）」。
 - **渲染源只有 options**：面板经 `window.magpie.options.get` 读组合；没有
-  feed、没有文件、没有控制服务（模型清单与只读回执是插件目录 `.generated/` 下的
-  同源脚本，只用于展示，不参与配置写回）。`options.get` 失败或拿不到 Swarm
+  feed、没有文件、没有控制服务（模型清单、只读回执与更新说明是插件目录
+  `.generated/` 下的同源脚本，只用于展示，不参与配置写回）。`options.get` 失败或拿不到 Swarm
   provider 上下文时进入显式错误态并说明原因，写控件不可用，绝不盲写。
 - **最近一次运行回执条（只读）**：每回合收尾时，引擎按**本引擎本回合的
   session→task** 关系取任务状态元数据（phase、验证状态与检查通过/失败计数、
@@ -552,8 +559,9 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   点开头的 `.generated/` 子目录里，是因为 Magpie 的 pathsStamp 热重载
   巡检会跳过点开头目录（yetone/magpie#7198），避免 TTL 写盘触发宿主
   重启循环；`.generated/` 已在仓库 `.gitignore` 里，也不进 package.json
-  的 `files` 打包清单。`.generated/` 下的生成物只有 `models.js` 与只读回执
-  `receipt-swarm.js`（旧 `pairs.js`/`control.js` 随控制服务一并删除）。
+  的 `files` 打包清单。`.generated/` 下的生成物只有 `models.js`、只读回执
+  `receipt-swarm.js` 与更新说明快照 `update.js`（旧 `pairs.js`/`control.js` 随控制
+  服务一并删除）。
 - **清单没生成时**：面板重试（带 cache-bust），仍失败就退化成两个
   可编辑文本框（提示填 `provider/model`），不会留死下拉；坏字段给**行内可见
   错误**，修正前应用被拒。0.30.1 起 `typer` 支持 Enter/Space/F2 打开、Enter
@@ -590,6 +598,74 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   模型条目声明的上下文上限驱动，所以面板里没有那一栏，只有一行静态说明；模型也
   不声明 Magpie 的 `compaction` / `seals` 能力。
 
+## 更新说明机制（0.50.0）
+
+面板运行在 Magpie 的沙箱里（`connect-src 'none'`），自己不能访问 GitHub；但它能加载
+插件目录里的脚本。宿主侧 `gateway/plugin/updates.mjs` 因此每 6 小时做一次**只读 GET
+GitHub Releases 公开元数据**，把快照写到 `.generated/update.js`，面板启动时尽力加载
+并渲染顶部折叠的「更新说明」条。这是插件除本机回环 Magpie 网关外唯一的对外网络；
+GitHub 安装的插件默认不自动更新，Magpie 社区插件列表的「What's new」（`changes.json`）
+也不覆盖它，所以由插件自己补上等价提示。
+
+**导出常量**（`updates.mjs`）：
+
+- `UPDATE_GLOBAL`（`"MAGPIE_SWARM_UPDATE"`）、`UPDATE_FILENAME`（`"update.js"`）、
+  `RELEASES_API_URL`（`https://api.github.com/repos/lwj19959632901-alt/magpie-swarm/releases?per_page=20`）、
+  `RELEASES_PAGE_URL`（GitHub Releases 页面）；
+- `UPDATE_TTL_MS` 6 小时（成功后的复查间隔）、`UPDATE_RETRY_MS` 1 小时（失败后的重试
+  间隔）、`UPDATE_REQUEST_TIMEOUT_MS` 8 秒、`UPDATE_MAX_BYTES` 512 KiB、
+  `UPDATE_MAX_RELEASES` 10（快照最多带几个新版本）、`UPDATE_NOTES_MAX_CHARS` 4000
+  （每版 notes 上限，超出加省略号）、`UPDATE_INITIAL_DELAY_MS` 1500（宿主启动后延迟
+  首次检查，让 `config()` 先返回）。
+
+**文件与渲染**：
+
+- `defaultUpdateFile()` 返回 `import.meta.url` 旁的 `.generated/update.js`（与
+  `models.mjs` 相同的目录规则：点开头目录被 Magpie pathsStamp 跳过、已 gitignore、
+  不进 `files` 打包清单）。
+- `parseVersion` / `compareVersions`：只认 `X.Y.Z`（容忍单个前导 `v`），预发布/构建
+  元数据/其它形状返回 `null`；比较返回 `-1/0/1`。
+- `plainNotes(markdown)`：CRLF/CR 归一为 LF，去掉标题标记、`**` 与反引号，3 个以上
+  连续空行压成一个空行，trim 后按 `UPDATE_NOTES_MAX_CHARS` 截断加 `…`。
+- `selectUpdateInfo(payload, currentVersion, nowMs)`：payload 不是数组则抛错（调用方
+  按失败处理，绝不写假的「已是最新」）；跳过 draft、prerelease、非法或非更新的 tag；
+  新版本按版本号降序、按版本去重（先到先得）、最多 10 个；`html_url`/`url` 只保留
+  `https://github.com/` 链接，否则回退 `RELEASES_PAGE_URL`；返回
+  `{ current, latest, upToDate, releases, checkedAt }`。
+- `renderUpdateJs(data)`：`window.MAGPIE_SWARM_UPDATE = <json>;\n`，JSON 里的 `<` `>`
+  `&` 与 U+2028/U+2029 转义成 `\uXXXX`（避免 `</script>` 逃逸与行分隔符问题）。
+- `writeUpdateFile(file, data, fsImpl)`：内容与现有文件相同直接返回 `false`；否则
+  `mkdir -p` 后写同目录临时文件再 `rename` 原子覆盖，失败清理临时文件并抛出；返回
+  `true`。`fsImpl` 可注入（测试用）。
+
+**请求门禁**：
+
+- `assertSafeUpdateUrl(url)`：仅 `https:`；拒绝 userinfo（username/password）与
+  fragment；hostname 必须精确 `api.github.com`（大小写不敏感）；pathname 必须精确
+  `/repos/lwj19959632901-alt/magpie-swarm/releases`；query 只允许空或
+  `?per_page=20`；另以 `isPrivateOrReservedHostname` 拒绝 localhost / 环回 / 私有 /
+  link-local / CGNAT / 组播 / 保留地址（含 IPv6、IPv4-mapped 与整数/十六进制写法）。
+- `fetchReleasesJson({ url, userAgent, timeoutMs, maxBytes, requestImpl, signal })`：
+  默认传输用 `node:https`（不用被 Magpie 补丁过的全局 `fetch`）；请求头只有
+  `Accept: application/vnd.github+json`、`User-Agent: magpie-swarm/<版本>`、
+  `X-GitHub-Api-Version: 2022-11-28`——无凭据、无本机数据；只接受 HTTP 200，不跟随
+  3xx；响应超过 `maxBytes` 或 8 秒超时即中止；`requestImpl` 可注入（测试用假响应），
+  外层 `signal` 一并传播。
+
+**检查器与宿主接线**：
+
+- `createUpdateChecker({ log, fetchImpl, file, currentVersion, now, ttlMs, retryMs,
+  scheduleImpl, clearImpl, initialDelayMs, requestTimeoutMs, maxBytes, fsImpl })`：
+  - `touch()` 同步写基线 `{ current, latest: null, upToDate: false, releases: [],
+    checkedAt: null }`（文件缺失或 `current` 变化才重写），到期后延迟
+    `initialDelayMs` 调度一次检查；`check()` 单飞，成功写数据并按 `ttlMs` 再查，
+    失败只记一行日志（`update check failed: ...`）、保留旧快照并按 `retryMs` 重试，
+    永不抛出；`read()` 返回最近快照；`close()` 清 timer、中止在途请求、幂等，close
+    后不再写文件。所有 timer 都 `unref()`。
+- `index.mjs` 接线：`config()` 里调 `touchUpdates()`（`input.updateCheck === false`
+  禁用）；构造时注入 `updateCheckFetch`、`updateFile`、`now`；返回对象暴露 `updates`；
+  `dispose()` 调 `updates.close()`。`currentVersion` 取根 `package.json` 的 `version`。
+
 ## 数据目录
 
 0.27.0 起数据目录是 `~/.magpie-swarm/`（旧 `~/.magpie-fusion/` 硬改名、不迁移、
@@ -608,9 +684,10 @@ Magpie、也不需要手动刷新模型**。引擎签名按 **解析后的有效
   当前/最近一个 work order，历史以事件表为准。
 - `gateway-samples/`（保留位，插件不写样本）
 
-除此之外插件不读写任何其他数据目录（插件目录 `.generated/` 下的 `models.js` 与
-只读回执 `receipt-swarm.js` 是面板资源，不属于用户数据目录）。Swarm 沿用原有
-SQLite schema、未新增迁移版本（数据库文件随 0.27.0 改名新建，旧库不读取）。
+除此之外插件不读写任何其他数据目录（插件目录 `.generated/` 下的 `models.js`、
+只读回执 `receipt-swarm.js` 与更新说明快照 `update.js` 是面板资源，不属于用户
+数据目录）。Swarm 沿用原有 SQLite schema、未新增迁移版本（数据库文件随 0.27.0
+改名新建，旧库不读取）。
 
 ## 状态在哪看
 
@@ -708,7 +785,7 @@ dependency_failed/path_overlap 的 blocked 亦走此形）、`swarm_worker_faile
   （纯文本 Coordinator ⇒ 调用 id 纯文本），旧的 `resolveImageForward`
   已删除——声明与运行时能力一致，没有遗留的不一致。
 
-## 测试（0.49.0）
+## 测试（0.50.0）
 
 ```bash
 # 仓库根：引擎/工作流层
@@ -716,6 +793,28 @@ node --test test/*.test.mjs
 # 本目录：插件层
 node --test test/*.test.mjs
 ```
+
+2026-12-25 0.50.0 面板顶部「更新说明」折叠条、说明卡扩到 15 条小白解释、更新检查安全
+口径本轮新增测试（网络一律假 fetch、文件一律临时目录，不起真实网关）：
+
+- 插件层 `test/updates.test.mjs`（新增 27 条）：版本比较（`parseVersion` /
+  `compareVersions`）；`plainNotes` 去标记/压空行/截断；`selectUpdateInfo` 跳过
+  draft/prerelease/非更新 tag、排序去重、链接回退；`renderUpdateJs` 转义；
+  `writeUpdateFile` 原子写/内容相同跳过；`assertSafeUpdateUrl` 接受常量 URL 并拒绝
+  所有越界形状（http、localhost、环回/私网/保留 IP 与 IPv6、外部域名、仿冒域名、
+  userinfo、其它仓库/路径、超页数 query、fragment、非 URL）；`fetchReleasesJson`
+  注入 `requestImpl`（头、仅 200、不跟重定向、超时、字节上限、非 JSON）；
+  `createUpdateChecker`（基线、单飞、TTL/重试、失败一行日志、close 幂等与中止）；
+  `SwarmPlugin` 集成（`config()` 写基线、暴露 `updates`、`updateCheck:false` 关闭）。
+- 插件层 `test/panel.test.mjs`（20 → 24，+4 条）：说明 15 条；更新条在无数据/已是最新
+  /加载中隐藏；有新版本时折叠、点开展开 notes/日期/更新方法与 GitHub 按钮；GitHub
+  按钮同步调 `api.open`（非 github.com 回退、无 `open` 时状态行提示）；外来 provider
+  隐藏更新条。
+- 面板视觉 `test/visual/run.mjs`（61 → 64，+3 张）：s-update 480 light/dark +
+  300 expanded（UPDATE-BAR 检查）。
+- 既有调用 `config()` 的 lead-failover / models / workflow 测试补 `updateCheck:false`，
+  不写真实 `.generated/update.js`；root 427 不变 / plugin 303 → 334（+31）/
+  visual 61 → 64（+3）。
 
 2026-12-25 0.49.0 验证失败回执真实原因与组合名、worker_failures reason 32 值机读
 词表、swarm_pairs_all_invalid（组合行全部无效与未配置区分）、image 块透传注释钉点

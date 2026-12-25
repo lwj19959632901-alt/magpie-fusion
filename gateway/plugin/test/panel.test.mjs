@@ -26,6 +26,10 @@ import {
   receiptsElOf,
   runPanel,
   settle,
+  updatesBodyOf,
+  updatesElOf,
+  updatesHeaderOf,
+  updatesOpenButtonOf,
   walk,
 } from "./fake-dom.mjs";
 
@@ -500,7 +504,7 @@ test("ledger structure: status/hint placement, section headings, band scope and 
   assert.equal(nw.textContent, "<协调者短名>+<工人短名>");
 });
 
-test("说明: the usage, verifier and paused-run notes sit among the pinned rules", async () => {
+test("说明: the beginner-friendly 15-item list keeps the derivation rule first and the pinned copy", async () => {
   const env = runPanel({
     models: CATALOG,
     options: { pairs: [{ lead: LEAD, worker: WORKER }] },
@@ -508,22 +512,202 @@ test("说明: the usage, verifier and paused-run notes sit among the pinned rule
   await settle();
   const help = walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "说明")[0];
   const lis = walk(help, (n) => n.tagName === "LI");
-  assert.equal(lis.length, 8, "the 说明 list: the pinned rules plus the usage, verifier and paused-run notes");
+  assert.equal(lis.length, 15, "the 说明 list: 15 beginner-friendly items");
   assert.match(lis[0].textContent, /^调用 id 由模型组合派生：swarm\//, "the derivation rule stays first");
+  assert.equal(
+    lis[0].textContent,
+    "调用 id 由模型组合派生：swarm/<协调者短名>+<工人短名>；两个角色用同一个模型时只写一次。",
+  );
   assert.equal(
     lis[1].textContent,
     "保存后在客户端的模型列表里选 swarm/<协调者短名>（+<工人短名>）即可调用，也可点调用 id 行复制。",
     "the usage note follows the derivation rule",
   );
-  assert.equal(lis[2].textContent, "工人留空（〃）表示跟随协调者，验证者留空表示跟随工人。", "the follow rule keeps its place");
-  assert.equal(
-    lis[3].textContent,
-    "验证者是独立检查工人结果的模型（判通过/返工/转人工），建议与工人配不同模型。",
-    "the verifier note is its own item right after the follow rule",
+  assert.deepEqual(
+    lis.slice(2).map((li) => li.textContent),
+    [
+      "一个「组合」就是一套配置：协调者 + 工人 + 验证者；每个组合在模型列表里是一个独立的调用 id，可以并存多个。",
+      "协调者（Lead）：只读的「项目负责人」——理解需求、拆任务、派工、最后验收；调用 id 里排在前面的名字就是它。",
+      "工人（Worker）：真正动手的模型——读文件、改文件、跑命令；多个工人可以同时干活。",
+      "工人留空（〃）表示跟随协调者，验证者留空表示跟随工人。",
+      "验证者（Verifier）：独立检查工人结果的模型，判「通过 / 返工 / 转人工」；建议与工人配不同模型。",
+      "并发工人（maxWorkers，1–4）：最多同时干活的工人数；越大越快，也越费 token（每个工人一路独立开销）。",
+      "状态「在线」= 启用这个组合；「停用」= 保留配置但暂时下线（调用 id 注销）；「清空」= 真的删掉这个组合（两步确认）。",
+      "想下线一个组合请选「停用」——配置保留，调用 id 注销；「清空」会真的删掉这一行。",
+      "面板永远不会写出空的组合表：空表等于未配置。",
+      "保存会重载插件，正在运行的请求会完成；模型列表会自动更新，下一条请求生效。",
+      "最近一次运行显示上一次调用的结果（完成 / 暂停 / 失败、验证结论、失败原因、组合名等），不含任务正文。",
+      "最近一次运行显示「已暂停」时，在原会话再发一条消息可续跑；改配置或重启网关后暂停的任务不可恢复。",
+      "有新版本时，面板顶部会出现「更新说明」条：点开能看到这一版改了什么；要不要更新由你决定（GitHub 安装的插件 Magpie 默认不会自动更新），更新后它自动消失。",
+    ],
+    "items 3-15 match the beginner copy verbatim",
   );
+});
+
+// ---- the 更新说明 bar (.generated/update.js) -------------------------------
+
+const UPDATE_NEWER = {
+  current: "0.49.0",
+  latest: "0.50.0",
+  upToDate: false,
+  releases: [
+    {
+      version: "0.50.0",
+      name: "Swarm 0.50.0",
+      notes: "本次更新：\n- 新手说明更清楚\n- 有新版本时面板顶部会提示更新内容",
+      url: "https://github.com/lwj19959632901-alt/magpie-swarm/releases/tag/v0.50.0",
+      publishedAt: "2026-12-26T00:00:00Z",
+    },
+    {
+      version: "0.49.5",
+      name: "v0.49.5",
+      notes: "小修复",
+      url: "https://github.com/lwj19959632901-alt/magpie-swarm/releases",
+      publishedAt: "",
+    },
+  ],
+  checkedAt: "2026-12-26T00:00:00.000Z",
+};
+const RELEASES_PAGE = "https://github.com/lwj19959632901-alt/magpie-swarm/releases";
+
+test("updates: the bar stays hidden without update data, while up to date, and while loading", async () => {
+  const none = runPanel({ models: CATALOG, options: { pairs: [] } });
+  await settle();
+  assert.equal(updatesElOf(none).hidden, true, "no update.js: the section stays hidden");
+  assert.equal(updatesHeaderOf(none), null, "no header button is built without update data");
+  assert.ok(none.scripts.some((src) => src.startsWith("./.generated/update.js?t=")), "update.js is requested at startup");
+
+  const upToDate = runPanel({
+    models: CATALOG,
+    options: { pairs: [] },
+    update: { current: "0.50.0", latest: "0.50.0", upToDate: true, releases: [], checkedAt: "2026-12-26T00:00:00.000Z" },
+  });
+  await settle();
+  assert.equal(updatesElOf(upToDate).hidden, true, "up to date: no bar");
+
+  const flaggedButEmpty = runPanel({
+    models: CATALOG,
+    options: { pairs: [] },
+    update: { current: "0.50.0", latest: "0.50.0", upToDate: true, releases: UPDATE_NEWER.releases },
+  });
+  await settle();
+  assert.equal(updatesElOf(flaggedButEmpty).hidden, true, "upToDate:true always hides the bar");
+
+  const notNewer = runPanel({
+    models: CATALOG,
+    options: { pairs: [] },
+    update: { current: "0.50.0", latest: "0.49.0", upToDate: false, releases: UPDATE_NEWER.releases },
+  });
+  await settle();
+  assert.equal(updatesElOf(notNewer).hidden, true, "latest <= current hides the bar");
+
+  const gate = deferred();
+  const loading = runPanel({
+    models: CATALOG,
+    options: { pairs: [] },
+    update: UPDATE_NEWER,
+    optionsGet: () => gate.promise,
+  });
+  await settle(6);
+  assert.equal(updatesElOf(loading).hidden, true, "hidden during loading");
+  gate.resolve({ pairs: [] });
+  await settle();
+  assert.equal(updatesElOf(loading).hidden, false, "shown once the normal loaded state lands");
+});
+
+test("updates: a newer release shows a folded bar; clicking expands notes, date and how-to", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER }] },
+    update: UPDATE_NEWER,
+  });
+  await settle();
+  const section = updatesElOf(env);
+  assert.ok(section, "the 更新说明 section exists");
+  assert.equal(section.hidden, false);
+  assert.equal(section.getAttribute("aria-label"), "更新说明");
+  const header = updatesHeaderOf(env);
+  assert.ok(header, "the folded header button exists");
+  assert.equal(header.tagName, "BUTTON");
+  assert.equal(header.getAttribute("aria-expanded"), "false");
+  assert.equal(header.textContent, "发现新版本 v0.50.0（当前 v0.49.0）— 点击查看更新内容");
+  const body = updatesBodyOf(env);
+  assert.ok(body);
+  assert.equal(body.hidden, true, "folded by default");
+  // The bar sits at the top of #app, before 组合管理.
+  const combos = env.nodes.get("combos");
+  assert.ok(env.nodes.app.children.indexOf(section) < env.nodes.app.children.indexOf(combos), "更新说明 precedes 组合管理");
+
+  click(header);
+  assert.equal(header.getAttribute("aria-expanded"), "true");
+  assert.equal(header.textContent, "发现新版本 v0.50.0（当前 v0.49.0）— 点击收起");
+  assert.equal(body.hidden, false, "expanded");
+  const blocks = walk(body, (n) => n.classList && n.classList.contains("upd-rel"));
+  assert.equal(blocks.length, 2, "one block per newer release, newest first");
+  const versions = walk(body, (n) => n.classList && n.classList.contains("upd-ver"));
+  assert.equal(versions[0].textContent, "v0.50.0 · 2026-12-26");
+  assert.equal(versions[1].textContent, "v0.49.5", "an empty publishedAt omits the date");
+  const notes = walk(body, (n) => n.classList && n.classList.contains("upd-notes"));
+  assert.equal(notes[0].textContent, UPDATE_NEWER.releases[0].notes, "notes render as textContent (pre-wrap)");
+  assert.equal(notes[1].textContent, "小修复");
+  const how = walk(body, (n) => n.classList && n.classList.contains("upd-how"))[0];
   assert.equal(
-    lis[7].textContent,
-    "最近一次运行显示「已暂停」时，在原会话再发一条消息可续跑；改配置或重启网关后暂停的任务不可恢复。",
-    "the paused-run note closes the list",
+    how.textContent,
+    "更新方法：在 Magpie 的「插件」页点 Update，或运行 magpie plugin update magpie-swarm。要不要更新由你决定——GitHub 安装的插件 Magpie 默认不会自动更新。",
   );
+  const openBtn = updatesOpenButtonOf(env);
+  assert.equal(openBtn.textContent, "在 GitHub 查看完整发布说明");
+  assert.equal(openBtn.tagName, "BUTTON");
+
+  click(header);
+  assert.equal(header.getAttribute("aria-expanded"), "false");
+  assert.equal(body.hidden, true, "clicking again folds it");
+});
+
+test("updates: the GitHub button calls api.open synchronously with the validated release url (page fallback)", async () => {
+  const env = runPanel({
+    models: CATALOG,
+    options: { pairs: [{ lead: LEAD, worker: WORKER }] },
+    update: UPDATE_NEWER,
+  });
+  await settle();
+  click(updatesHeaderOf(env));
+  click(updatesOpenButtonOf(env));
+  assert.deepEqual(env.calls.open, [UPDATE_NEWER.releases[0].url], "api.open got the release URL");
+
+  const fallback = runPanel({
+    models: CATALOG,
+    options: { pairs: [] },
+    update: {
+      ...UPDATE_NEWER,
+      releases: [{ ...UPDATE_NEWER.releases[0], url: "https://evil.example/release" }],
+    },
+  });
+  await settle();
+  click(updatesHeaderOf(fallback));
+  click(updatesOpenButtonOf(fallback));
+  assert.deepEqual(fallback.calls.open, [RELEASES_PAGE], "a non-github URL falls back to the releases page");
+
+  const noOpen = runPanel({
+    models: CATALOG,
+    options: { pairs: [] },
+    update: UPDATE_NEWER,
+    open: false,
+  });
+  await settle();
+  click(updatesHeaderOf(noOpen));
+  click(updatesOpenButtonOf(noOpen));
+  assert.equal(noOpen.nodes.get("status").textContent, "请在浏览器打开：" + UPDATE_NEWER.releases[0].url);
+});
+
+test("updates: a foreign provider hides the 更新说明 bar", async () => {
+  const foreign = runPanel({
+    provider: { id: "dumate", name: "DuMate" },
+    models: CATALOG,
+    update: UPDATE_NEWER,
+  });
+  await settle();
+  assert.equal(updatesElOf(foreign).hidden, true, "the foreign gate hides the update bar");
+  assert.equal(updatesHeaderOf(foreign), null, "no button is built for a foreign provider");
+  assert.equal(foreign.calls.open.length, 0);
 });

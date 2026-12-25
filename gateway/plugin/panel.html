@@ -1,6 +1,9 @@
 <!doctype html>
 <!-- Swarm mode panel (0.30): a partitioned ledger — one column, grouped into
-     sections (组合管理 / 当前组合 / 选项与状态 / 最近一次运行 / 说明). Exactly ONE
+     sections (更新说明 / 组合管理 / 当前组合 / 选项与状态 / 最近一次运行 / 说明).
+     更新说明 is the folded "what's new" bar at the top: it appears only when a
+     newer GitHub Release exists, opens to the release notes plus how to
+     update, and disappears once the installed version catches up. Exactly ONE
      roaming native select covers the cell under the pointer or focus; the
      user's own click or Alt+Down/F4/Space opens its native list. Saving is
      explicit per column (列头「应用」) through the host's native options.set —
@@ -141,7 +144,8 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 
 /* focus rings */
 .cid:focus-visible,.apply:focus-visible,.undo:focus-visible,.banner button:focus-visible,.chip:focus-visible,
-.addc:focus-visible,.nt-btn:focus-visible,.hd:focus-visible,.typer:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.addc:focus-visible,.nt-btn:focus-visible,.hd:focus-visible,.typer:focus-visible,.upd-hd:focus-visible,
+.upd-open:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .v:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 
 /* ---- the combo strip: one chip per configured combo + 新建组合 ---- */
@@ -185,6 +189,23 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
 .help li{margin:0 0 3px}
 .help ul{margin:0;padding-left:16px}
 
+/* ---- the 更新说明 strip: a folded status bar shown only when a newer release exists ---- */
+.upd{border-left:3px solid var(--accent);border-radius:0 6px 6px 0;background:var(--tint);padding:0}
+.upd[hidden]{display:none}
+.upd>.sec-hd{margin:0;padding:7px 10px 0}
+.upd-hd{display:block;width:100%;text-align:left;font:inherit;font-size:12px;line-height:1.55;color:var(--fg);
+  background:none;border:0;padding:6px 10px 8px;min-height:24px;cursor:pointer;overflow-wrap:anywhere}
+.upd-hd:hover{color:var(--accent)}
+.upd-body{padding:0 10px 9px;font-size:12px;line-height:1.6;color:var(--fg-2);overflow-wrap:anywhere}
+.upd-rel{padding:7px 0;border-top:1px solid var(--rule)}
+.upd-ver{margin:0 0 3px;font-size:11.5px;font-weight:700;color:var(--fg)}
+.upd-notes{margin:0;font-size:11.5px;line-height:1.6;color:var(--fg-2);white-space:pre-wrap;overflow-wrap:anywhere}
+.upd-how{margin:8px 0 0;padding-top:7px;border-top:1px solid var(--rule);font-size:11.5px;line-height:1.55;
+  color:var(--fg-2);overflow-wrap:anywhere}
+.upd-open{font:inherit;font-size:12px;line-height:1.2;min-height:24px;min-width:24px;padding:4px 10px;margin-top:7px;
+  border:1px solid var(--rule);border-radius:12px;background:none;color:var(--accent);cursor:pointer}
+.upd-open:hover{background:var(--tint)}
+
 .fl>.box>.v{animation:follow 380ms ease-out}
 @keyframes follow{from{background:var(--accent-soft)}to{background:transparent}}
 @keyframes rise{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
@@ -203,6 +224,10 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
   tr.r-sec th{padding:4px 8px 3px}
   .rcpt-row{padding:4px 8px}
   .help{padding:6px 8px 7px;font-size:11px}
+  .upd>.sec-hd{padding:6px 8px 0}
+  .upd-hd{padding:5px 8px 7px;font-size:11.5px}
+  .upd-body{padding:0 8px 8px;font-size:11.5px}
+  .upd-notes,.upd-how{font-size:11px}
   .chev{right:5px}
   .apply{padding:0 10px}
 }
@@ -216,6 +241,10 @@ td:has(>.roam:open)>.box>.v{background:var(--accent-soft)}
   tr.r-sec th{padding:6px 14px 5px}
   .rcpt-row{padding:5px 14px}
   .help{padding:8px 14px 9px}
+  .upd>.sec-hd{padding:8px 14px 0}
+  .upd-hd{padding:7px 14px 9px}
+  .upd-body{padding:0 14px 10px}
+  .upd-notes,.upd-how{font-size:12px}
   .nm{font-size:17px}
 }
 </style>

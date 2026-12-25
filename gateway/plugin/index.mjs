@@ -46,6 +46,16 @@
 // pathsStamp walk skips — yetone/magpie#7198), refreshed off the request path
 // by models.mjs.
 //
+// The panel's update-notes bar lives in .generated/update.js (same directory
+// rule), written by updates.mjs. That is the plugin's ONLY outbound network
+// beyond the loopback Magpie gateway: one read-only GET to the public GitHub
+// Releases API every 6 hours (1 hour after a failure), carrying no credentials
+// and no local data — public release metadata only, URL validated/allowlisted,
+// redirects never followed, 8 s timeout, 512 KiB cap, failures silent (one log
+// line). It powers the folded 更新说明 bar: newer release -> notes + how to
+// update; up to date -> bar hidden. Tests inject updateCheckFetch / updateFile
+// or disable it with updateCheck:false; there is no user option for it.
+//
 // Engine behavior constants (pairs.mjs): the per-lead-call fuse (180 s), the
 // per-segment Lead step budget (8), the lead-route cooldown (60 s), the Lead
 // context budget (1 MB) and the (absent) tool ceilings are built-in constants
@@ -67,6 +77,7 @@ import { errorTypeForStatus } from "../llm.mjs";
 import { responsesErrorBody } from "../responses-codec.mjs";
 import { createSwarmEngine, resolveClientLabel } from "./engine.mjs";
 import { createModelsCatalogRefresher, defaultModelsFile, deleteLegacyGeneratedFiles, readModelsSnapshotFile } from "./models.mjs";
+import { createUpdateChecker } from "./updates.mjs";
 import {
   DEFAULT_CONTEXT_LIMIT,
   DEFAULT_OUTPUT_LIMIT,
@@ -274,6 +285,22 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
   const touchCatalog = () => {
     if (input?.modelsCatalog === false) return;
     catalog.touch();
+  };
+
+  // The panel's update-notes snapshot (.generated/update.js). Fire-and-forget
+  // like the catalog: touch() writes the baseline synchronously and schedules
+  // one read-only GitHub Releases check on a timer; config() never waits on
+  // it. See updates.mjs for the request gate, TTL and privacy rules.
+  const updates = createUpdateChecker({
+    log,
+    fetchImpl: input?.updateCheckFetch,
+    file: input?.updateFile,
+    currentVersion: String(ROOT_MANIFEST?.version ?? ""),
+    now,
+  });
+  const touchUpdates = () => {
+    if (input?.updateCheck === false) return;
+    updates.touch();
   };
 
   // The options.pairs state, re-resolved whenever the options signature
@@ -824,6 +851,7 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
       };
       // The panel's model list is refreshed off the request path.
       touchCatalog();
+      touchUpdates();
     },
 
     auth: {
@@ -898,6 +926,7 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
 
     /** Exposed for tests and host lifecycle integration. */
     catalog,
+    updates,
     dispose() {
       if (disposePromise) return disposePromise;
       disposed = true;
@@ -905,6 +934,9 @@ export const SwarmPlugin = async (input = {}, options = {}) => {
         // Drop the catalog refresher's pending timer (it is fire-and-forget, but
         // a disposed plugin must leave no scheduled fetch behind).
         catalog.close();
+        // Same for the update-notes checker: drop its timer and abort any
+        // in-flight release check.
+        updates.close();
         // Stop new leases (disposed is already true) and actively abort
         // in-flight sessions before waiting for the bounded drain.
         for (const record of [...liveRecords]) {

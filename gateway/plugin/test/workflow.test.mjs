@@ -288,6 +288,7 @@ test("plugin: ensureEngine forwards workflow/workflowOptions/verifierModel for t
       magpie: {},
       modelsCatalogFile: path.join(dir, "models.js"),
       modelsCatalog: false,
+      updateCheck: false,
       createEngine(options) {
         captured.push(options);
         return {
@@ -336,6 +337,7 @@ test("plugin: ensureEngine passes telemetry:true by default and engineOptions ca
         magpie: {},
         modelsCatalogFile: path.join(dir, "models.js"),
         modelsCatalog: false,
+        updateCheck: false,
         ...(engineOptions ? { engineOptions } : {}),
         createEngine(options) {
           captured.push(options);
@@ -381,6 +383,7 @@ test("plugin: engine construction wires a LIVE catalog reader so override-model 
       magpie: {},
       modelsCatalogFile: modelsFile,
       modelsCatalog: false,
+      updateCheck: false,
       createEngine(options) {
         captured.push(options);
         return {

@@ -4,8 +4,12 @@
 //
 // The plugin is Swarm-only: one ledger column — call id, the two roles
 // (协调者 / 工人), the two options (验证者 / 并发工人), the state and the
-// remark — grouped into labelled sections (组合管理 / 当前组合 / 选项与状态 /
-// 最近一次运行 / 说明). Exactly ONE roaming native <select> covers the cell
+// remark — grouped into labelled sections (更新说明 / 组合管理 / 当前组合 /
+// 选项与状态 / 最近一次运行 / 说明). 更新说明 is the folded "what's new" bar
+// at the top: it appears only when .generated/update.js reports a newer GitHub
+// Release than the installed version, opens to the release notes plus how to
+// update, and disappears once the installed version catches up. Exactly ONE
+// roaming native <select> covers the cell
 // under the pointer or focus (showPicker() throws in a cross-origin iframe):
 // the user's own click or Alt+Down/F4/Space opens its native list. Classic
 // script (no modules), zero dependencies, no markup injection anywhere: every
@@ -453,6 +457,14 @@
   var selIdx = 0;
   var savedRow = null; // the raw options row the editor column was loaded from
   var combosEl = null;
+  // 更新说明 — the folded update-notes bar (host-written .generated/update.js).
+  var UPD = null;
+  var updatesEl = null;
+  var updatesBtn = null;
+  var updatesBody = null;
+  var updatesOpen = false;
+  var updatesBuilt = false;
+  var RELEASES_PAGE_URL = "https://github.com/lwj19959632901-alt/magpie-swarm/releases";
 
   // ---- combos: options.pairs may hold several swarm combos ----
   /** Every swarm-workflow row in a raw options.pairs list, in order. */
@@ -1096,6 +1108,18 @@
   var ntRow;
   var armRow;
   function build() {
+    // 更新说明 — the folded update-notes bar. Built lazily by paintUpdates():
+    // the section exists at the top of the panel, but no button/body is
+    // created unless a newer release actually exists.
+    updatesEl = el("section", "sec upd");
+    updatesEl.id = "updates";
+    updatesEl.setAttribute("aria-label", "更新说明");
+    updatesEl.hidden = true;
+    var updHd = el("div", "sec-hd");
+    updHd.appendChild(secTitle("更新说明"));
+    updatesEl.appendChild(updHd);
+    app.insertBefore(updatesEl, hintEl);
+
     // 组合管理
     combosEl = el("section", "sec");
     combosEl.id = "combos";
@@ -1185,12 +1209,19 @@
     ul.appendChild(firstLi);
     [
       "保存后在客户端的模型列表里选 swarm/<协调者短名>（+<工人短名>）即可调用，也可点调用 id 行复制。",
+      "一个「组合」就是一套配置：协调者 + 工人 + 验证者；每个组合在模型列表里是一个独立的调用 id，可以并存多个。",
+      "协调者（Lead）：只读的「项目负责人」——理解需求、拆任务、派工、最后验收；调用 id 里排在前面的名字就是它。",
+      "工人（Worker）：真正动手的模型——读文件、改文件、跑命令；多个工人可以同时干活。",
       "工人留空（〃）表示跟随协调者，验证者留空表示跟随工人。",
-      "验证者是独立检查工人结果的模型（判通过/返工/转人工），建议与工人配不同模型。",
+      "验证者（Verifier）：独立检查工人结果的模型，判「通过 / 返工 / 转人工」；建议与工人配不同模型。",
+      "并发工人（maxWorkers，1–4）：最多同时干活的工人数；越大越快，也越费 token（每个工人一路独立开销）。",
+      "状态「在线」= 启用这个组合；「停用」= 保留配置但暂时下线（调用 id 注销）；「清空」= 真的删掉这个组合（两步确认）。",
       "想下线一个组合请选「停用」——配置保留，调用 id 注销；「清空」会真的删掉这一行。",
       "面板永远不会写出空的组合表：空表等于未配置。",
       "保存会重载插件，正在运行的请求会完成；模型列表会自动更新，下一条请求生效。",
+      "最近一次运行显示上一次调用的结果（完成 / 暂停 / 失败、验证结论、失败原因、组合名等），不含任务正文。",
       "最近一次运行显示「已暂停」时，在原会话再发一条消息可续跑；改配置或重启网关后暂停的任务不可恢复。",
+      "有新版本时，面板顶部会出现「更新说明」条：点开能看到这一版改了什么；要不要更新由你决定（GitHub 安装的插件 Magpie 默认不会自动更新），更新后它自动消失。",
     ].forEach(function (line) {
       var li = document.createElement("li");
       li.textContent = line;
@@ -1276,6 +1307,7 @@
     ntRow.hidden = !anyNote;
     armRow.hidden = !anyArm;
     paintReceipts();
+    paintUpdates();
     if (ledgerEl) ledgerEl.hidden = !providerConfirmed;
     // The 当前组合 pointer promises editable cells: while locked (loading or a
     // failed read) every cell is a placeholder, so the pointer steps back.
@@ -1387,6 +1419,105 @@
     }
     receiptsEl.hidden = rows.length === 0 || !providerConfirmed;
     receiptsEl._sig = sig;
+  }
+
+  // ---- 更新说明: the folded release-notes bar (.generated/update.js) ----
+  function verParts(v) {
+    var m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(String(v == null ? "" : v).trim());
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  }
+  function verNewer(latest, current) {
+    var a = verParts(latest);
+    var b = verParts(current);
+    if (!a || !b) return false;
+    if (a[0] !== b[0]) return a[0] > b[0];
+    if (a[1] !== b[1]) return a[1] > b[1];
+    return a[2] > b[2];
+  }
+  function isoDay(iso) {
+    var raw = String(iso || "").trim();
+    if (!raw) return "";
+    try {
+      var d = new Date(raw);
+      if (!d || typeof d.getTime !== "function" || isNaN(d.getTime())) return "";
+      function p(n) {
+        return (n < 10 ? "0" : "") + n;
+      }
+      return d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate());
+    } catch (err) {
+      return "";
+    }
+  }
+  function updateShown() {
+    return !!(
+      providerConfirmed &&
+      !lock &&
+      !foreignShown &&
+      UPD &&
+      typeof UPD === "object" &&
+      Array.isArray(UPD.releases) &&
+      UPD.releases.length > 0 &&
+      UPD.latest &&
+      UPD.current &&
+      UPD.upToDate !== true &&
+      verNewer(UPD.latest, UPD.current)
+    );
+  }
+  function releaseUrlOf(r) {
+    var url = r && typeof r.url === "string" ? r.url : "";
+    return url.indexOf("https://github.com/") === 0 ? url : RELEASES_PAGE_URL;
+  }
+  function paintUpdates() {
+    if (!updatesEl) return;
+    if (!updateShown()) {
+      updatesEl.hidden = true;
+      return;
+    }
+    updatesEl.hidden = false;
+    var latest = String(UPD.latest);
+    var current = String(UPD.current);
+    var headText = "发现新版本 v" + latest + "（当前 v" + current + "）" + (updatesOpen ? "— 点击收起" : "— 点击查看更新内容");
+    if (!updatesBuilt) {
+      updatesBuilt = true;
+      updatesBtn = el("button", "upd-hd");
+      updatesBtn.type = "button";
+      updatesBtn.setAttribute("data-act", "toggle-updates");
+      updatesBtn.setAttribute("data-fk", "toggle-updates");
+      updatesBtn.setAttribute("aria-expanded", "false");
+      updatesEl.appendChild(updatesBtn);
+      updatesBody = el("div", "upd-body");
+      updatesBody.hidden = true;
+      updatesEl.appendChild(updatesBody);
+    }
+    var expanded = updatesOpen ? "true" : "false";
+    if (updatesBtn.getAttribute("aria-expanded") !== expanded) updatesBtn.setAttribute("aria-expanded", expanded);
+    if (updatesBtn.textContent !== headText) updatesBtn.textContent = headText;
+    var sig = JSON.stringify(UPD);
+    if (updatesBody._sig !== sig) {
+      updatesBody._sig = sig;
+      updatesBody.textContent = "";
+      for (var i = 0; i < UPD.releases.length; i += 1) {
+        var r = UPD.releases[i];
+        if (!r || typeof r !== "object") continue;
+        var block = el("div", "upd-rel");
+        var day = isoDay(r.publishedAt);
+        block.appendChild(el("div", "upd-ver", "v" + String(r.version || "") + (day ? " · " + day : "")));
+        block.appendChild(el("div", "upd-notes", String(r.notes || "")));
+        updatesBody.appendChild(block);
+      }
+      updatesBody.appendChild(
+        el(
+          "p",
+          "upd-how",
+          "更新方法：在 Magpie 的「插件」页点 Update，或运行 magpie plugin update magpie-swarm。要不要更新由你决定——GitHub 安装的插件 Magpie 默认不会自动更新。"
+        )
+      );
+      var openBtn = el("button", "upd-open", "在 GitHub 查看完整发布说明");
+      openBtn.type = "button";
+      openBtn.setAttribute("data-act", "open-release");
+      updatesBody.appendChild(openBtn);
+    }
+    updatesBody.hidden = !updatesOpen;
   }
 
   function paintBanner() {
@@ -2453,7 +2584,22 @@
       else if (act === "confirm-clear") confirmClear(mode);
       else if (act === "cancel-clear") cancelClear(mode);
       else if (act === "confirm-follow") commit(mode, "worker", "");
-      else if (act === "retry-load" || act === "reload") startLoad();
+      else if (act === "toggle-updates") {
+        updatesOpen = !updatesOpen;
+        paintUpdates();
+      } else if (act === "open-release") {
+        var releaseUrl = UPD && UPD.releases && UPD.releases[0] ? releaseUrlOf(UPD.releases[0]) : RELEASES_PAGE_URL;
+        var bridge = window.magpie;
+        if (bridge && typeof bridge.open === "function") {
+          try {
+            bridge.open(releaseUrl); // synchronous on purpose: the host reads the user gesture
+          } catch (err) {
+            statusLine("无法打开浏览器：" + (err && err.message ? err.message : err));
+          }
+        } else {
+          statusLine("请在浏览器打开：" + releaseUrl);
+        }
+      } else if (act === "retry-load" || act === "reload") startLoad();
       else if (act === "retry-catalog") retryCatalog();
       return;
     }
@@ -2623,6 +2769,18 @@
       })
     );
   }
+  function loadUpdate() {
+    // Optional: no snapshot (fresh install, check not yet run, failure) simply
+    // leaves the 更新说明 bar hidden.
+    return loadScript("./.generated/update.js?t=" + Date.now(), "update.js")
+      .then(function () {
+        var data = window.MAGPIE_SWARM_UPDATE;
+        if (data && typeof data === "object" && !Array.isArray(data)) UPD = data;
+      })
+      .catch(function () {
+        // Missing/failed: no update notes to show.
+      });
+  }
   function retryCatalog() {
     if (catalogRetrying) return;
     catalogRetrying = true;
@@ -2656,6 +2814,8 @@
     NO_CAT = false;
     NO_CAT_REASON = "";
     conflict = "";
+    UPD = null;
+    updatesOpen = false;
     paint();
     Promise.all([
       loadCatalog().catch(function () {
@@ -2664,6 +2824,7 @@
       }),
       api.options.get(),
       loadReceipts(),
+      loadUpdate(),
     ]).then(
       function (results) {
         var options = results[1] || {};
@@ -2715,6 +2876,7 @@
           if (combosEl) combosEl.hidden = true;
           if (receiptsEl) receiptsEl.hidden = true;
           if (helpEl) helpEl.hidden = true;
+          if (updatesEl) updatesEl.hidden = true;
           hintEl.hidden = true;
           statusEl.hidden = true;
           var f = el("div", "foreign");

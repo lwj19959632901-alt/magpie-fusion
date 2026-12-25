@@ -441,6 +441,7 @@ test("pathsStamp view: the TTL refresh leaves no stamp-visible trace", async (t)
         return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
       },
       modelsCatalogFile: path.join(dir, ".generated", "models.js"),
+      updateCheck: false,
     },
     {},
   );
@@ -1087,7 +1088,7 @@ test("plugin wiring: config() touches the catalog, provider.models() does NOT fe
     calls += 1;
     return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
   };
-  const plugin = await SwarmPlugin({ magpie: {}, modelsCatalogFetch: fetchImpl, modelsCatalogFile: file }, {});
+  const plugin = await SwarmPlugin({ magpie: {}, modelsCatalogFetch: fetchImpl, modelsCatalogFile: file, updateCheck: false }, {});
 
   // The provider-listing hook runs inside magpie's own provider path; fetching
   // the gateway from there is the wait loop P1-3 forbids.
@@ -1120,6 +1121,7 @@ test("plugin wiring: modelsCatalog:false disables the refresher entirely", async
         return { ok: true, status: 200, text: async () => JSON.stringify(sample) };
       },
       modelsCatalogFile: path.join(dir, "models.js"),
+      updateCheck: false,
     },
     {},
   );
@@ -1137,6 +1139,7 @@ test("plugin wiring: provider.models() refreshes the map IN PLACE — ghost ids 
       magpie: { log() {}, option: (_provider, name) => live[name] },
       modelsCatalog: false,
       modelsCatalogFile: path.join(dir, "models.js"),
+      updateCheck: false,
     },
     {},
   );
@@ -1173,6 +1176,7 @@ describe("config() model declarations", () => {
         magpie: {},
         modelsCatalog: false,
         modelsCatalogFile: path.join(dir, "models.js"),
+        updateCheck: false,
       },
       { pairs: [{ lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
     );
@@ -1199,7 +1203,7 @@ describe("config() model declarations", () => {
     );
     const logs = [];
     const plugin = await SwarmPlugin(
-      { magpie: { log: (message) => logs.push(message) }, modelsCatalog: false, modelsCatalogFile: file },
+      { magpie: { log: (message) => logs.push(message) }, modelsCatalog: false, modelsCatalogFile: file, updateCheck: false },
       {
         pairs: [
           { lead: "team-pol", worker: "p/known" },
@@ -1224,7 +1228,7 @@ describe("config() model declarations", () => {
 
   const declaredModel = async (t, modelsCatalogFile) => {
     const plugin = await SwarmPlugin(
-      { magpie: {}, modelsCatalog: false, modelsCatalogFile },
+      { magpie: {}, modelsCatalog: false, modelsCatalogFile, updateCheck: false },
       { pairs: [{ lead: "dumate/kimi-k31", worker: "workbuddy/hy4flash" }] },
     );
     t.after(async () => {

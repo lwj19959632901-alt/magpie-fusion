@@ -334,17 +334,21 @@ function buildSkeleton(env) {
  * retry backoff then lands in no-catalog). `ready` / `optionsGet` let tests
  * hold or fail the handshake / hydration; `bridge: false` runs the panel
  * with no `window.magpie` at all. `clock` (a {value} ref in ms) replaces
- * Date.now for cooldown assertions.
+ * Date.now for cooldown assertions. `update` serves `.generated/update.js`
+ * (window.MAGPIE_SWARM_UPDATE = <object>); absent/undefined is a 404. `open`
+ * controls the magpie.open spy (default true; false omits the bridge method).
  */
 export function runPanel({
   provider = { id: "swarm", name: "Swarm" },
   options = {},
   models,
   receipts,
+  update,
   ready = Promise.resolve(),
   optionsGet,
   optionsSet,
   copy = true,
+  open = true,
   bridge = true,
   clock,
   scriptLoader,
@@ -376,7 +380,7 @@ export function runPanel({
     park,
   };
   let storedOptions = JSON.parse(JSON.stringify(options));
-  const calls = { get: 0, set: [], copy: [] };
+  const calls = { get: 0, set: [], copy: [], open: [] };
   const scripts = [];
   const timers = new Map();
   let timerSeq = 0;
@@ -448,6 +452,15 @@ export function runPanel({
           Promise.resolve().then(() => {
             if (data !== undefined && data !== null) {
               sandbox[`MAGPIE_SWARM_RECEIPT_${mode.toUpperCase()}`] = data;
+              if (typeof child.onload === "function") child.onload();
+            } else if (typeof child.onerror === "function") {
+              child.onerror(new Error("404"));
+            }
+          });
+        } else if (/update\.js/.test(src)) {
+          Promise.resolve().then(() => {
+            if (update !== undefined && update !== null) {
+              sandbox.MAGPIE_SWARM_UPDATE = update;
               if (typeof child.onload === "function") child.onload();
             } else if (typeof child.onerror === "function") {
               child.onerror(new Error("404"));
@@ -529,6 +542,16 @@ export function runPanel({
       sandbox.magpie.copy = (text) => {
         calls.copy.push(text);
         copy(text);
+      };
+    }
+    if (open === true) {
+      sandbox.magpie.open = (url) => {
+        calls.open.push(url);
+      };
+    } else if (typeof open === "function") {
+      sandbox.magpie.open = (url) => {
+        calls.open.push(url);
+        open(url);
       };
     }
   }
@@ -625,6 +648,24 @@ export function receiptRowOf(env, mode) {
   const root = receiptsElOf(env);
   if (!root) return null;
   return walk(root, (n) => n.getAttribute && n.getAttribute("data-mode") === mode)[0] ?? null;
+}
+export function updatesElOf(env) {
+  return walk(env.nodes.app, (n) => n.tagName === "SECTION" && n.getAttribute("aria-label") === "更新说明")[0] ?? null;
+}
+export function updatesHeaderOf(env) {
+  const root = updatesElOf(env);
+  if (!root) return null;
+  return walk(root, (n) => n.classList && n.classList.contains("upd-hd"))[0] ?? null;
+}
+export function updatesBodyOf(env) {
+  const root = updatesElOf(env);
+  if (!root) return null;
+  return walk(root, (n) => n.classList && n.classList.contains("upd-body"))[0] ?? null;
+}
+export function updatesOpenButtonOf(env) {
+  const root = updatesElOf(env);
+  if (!root) return null;
+  return walk(root, (n) => n.getAttribute && n.getAttribute("data-act") === "open-release")[0] ?? null;
 }
 
 export const CATALOG = [

@@ -47,8 +47,8 @@ function assertValidIcon(icon) {
 test("plugin package.json: magpie manifest, module entry and options", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "package.json"), "utf8"));
   const rootManifest = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8"));
-  assert.equal(manifest.version, "0.49.0");
-  assert.equal(rootManifest.version, "0.49.0");
+  assert.equal(manifest.version, "0.50.0");
+  assert.equal(rootManifest.version, "0.50.0");
   assert.equal(manifest.name, "magpie-swarm");
   assert.equal(
     manifest.description,
@@ -106,7 +106,7 @@ test("PROVIDER_WEBSITE matches the root package.json repository URL", () => {
 // ---- config / auth / provider hooks ---------------------------------------
 
 test("plugin config registers swarm without injecting a default auto model", async () => {
-  const plugin = await SwarmPlugin({ magpie: {} }, {});
+  const plugin = await SwarmPlugin({ magpie: {}, updateCheck: false }, {});
   const config = {};
   await plugin.config(config);
   const provider = config.provider[PROVIDER_ID];
@@ -166,7 +166,7 @@ test("plugin config registers swarm without injecting a default auto model", asy
 });
 
 test("keyless loader: no account returns {}, an account returns the sentinel fetch", async () => {
-  const plugin = await SwarmPlugin({ magpie: {} }, {});
+  const plugin = await SwarmPlugin({ magpie: {}, updateCheck: false }, {});
   assert.deepEqual(await plugin.auth.loader(async () => null), {});
   assert.deepEqual(await plugin.auth.loader(async () => undefined), {});
   assert.deepEqual(await plugin.auth.loader(async () => { throw new Error("not signed in"); }), {});
@@ -178,7 +178,7 @@ test("keyless loader: no account returns {}, an account returns the sentinel fet
 });
 
 test("plugin fetch without any configured mode refuses with the 400 contract instead of connecting anywhere", async () => {
-  const plugin = await SwarmPlugin({ magpie: {} }, {});
+  const plugin = await SwarmPlugin({ magpie: {}, updateCheck: false }, {});
   const installed = await plugin.auth.loader(async () => ({ type: "api", key: "local" }));
   const res = await installed.fetch("http://127.0.0.1:1/swarm/v1/messages", {
     method: "POST",

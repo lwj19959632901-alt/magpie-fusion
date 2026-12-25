@@ -155,6 +155,7 @@ async function cacheKeyPlugin(t, { pairs, catalog }) {
     {
       magpie: { log() {}, option: (_provider, name) => live[name] },
       modelsCatalogFile: catalogFile,
+      updateCheck: false,
       createEngine(options) {
         builds.push(options.config ?? null);
         return createSwarmEngine({ ...options, store: memoryStore(), callLlm: async () => ({ content: [] }) });

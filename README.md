@@ -11,7 +11,7 @@
 
 **第一次用？先看下面的「新手入门」一节。**
 
-- 版本：`0.49.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
+- 版本：`0.50.0`（对外名称 **Swarm（蜂群）**；仓库/包名 `magpie-swarm`、provider id
   `swarm`、模型前缀 `swarm/*`；0.26.0 起只保留 Swarm 一个模式，Fusion 与 Advisor
   已移除；0.23.0 起配置只保存在 Magpie 的 Swarm 插件选项里，旧
   `~/.magpie-fusion/pairs.json` 与旧选项键不再读取——断代声明见下；0.27.0 起数据
@@ -53,7 +53,7 @@
 1. **安装（只需一次）**：`magpie plugin add github:lwj19959632901-alt/magpie-swarm`
 2. **登录一次**：`magpie plugin login swarm`；或在 Magpie UI 里点 Swarm → 使用「本机 Swarm（无需密钥）」。
 3. **重启 Magpie 一次**（仅首次安装需要）。
-4. **配置 Swarm**：打开 Magpie 里的 Swarm 面板（供应商编辑页）。只有一列 Swarm：选好 Coordinator（Lead 槽）与 Worker 模型（两者可以选同一个，显示 〃 表示跟随），按需调 `maxWorkers` 等选项，然后点列头的「应用」。**只有已配置且已启用的模式才会注册到模型列表。**verifierMode、maxWorkerSteps、maxReverify、maxReworkRounds、maxCoordinatorSteps、workerMaxTokens、verifierMaxTokens 面板无控件，要在 Magpie 原生选项 JSON 里手改，面板「应用」会原样保留。
+4. **配置 Swarm**：打开 Magpie 里的 Swarm 面板（供应商编辑页）。只有一列 Swarm：选好 Coordinator（Lead 槽）与 Worker 模型（两者可以选同一个，显示 〃 表示跟随），按需调 `maxWorkers` 等选项，然后点列头的「应用」。**只有已配置且已启用的模式才会注册到模型列表。**verifierMode、maxWorkerSteps、maxReverify、maxReworkRounds、maxCoordinatorSteps、workerMaxTokens、verifierMaxTokens 面板无控件，要在 Magpie 原生选项 JSON 里手改，面板「应用」会原样保留。面板自上而下分区为 更新说明 / 组合管理 / 当前组合 / 选项与状态 / 最近一次运行 / 说明；有新版本时顶部会多出「更新说明」折叠条。
 5. **开始调用**：在客户端（接 Magpie）的模型选择器里选 `swarm/<模型组合>`（调用 id 由面板里选好的 Coordinator/Worker 模型短名自动拼出，如 `swarm/kimi-k3+flash`，显示名 `Swarm · kimi-k3+flash`），然后像平时一样发消息；或者直接调 Magpie 的接口，`model` 字段填这个调用 id：
    - Anthropic Messages：`POST http://127.0.0.1:3425/v1/messages`
    - OpenAI Chat 兼容：`POST http://127.0.0.1:3425/v1/chat/completions`
@@ -62,6 +62,17 @@
    验证是否注册成功：`curl http://127.0.0.1:3425/v1/models | grep swarm`。
 
 > 改配置不用重启：面板点「应用」后插件会自动重载并刷新模型列表；正在进行的请求按旧配置跑完，下一条请求用新配置。
+
+### 面板每一格是什么意思（小白版）
+
+打开 Magpie 里的 Swarm 面板，从上到下看到的每一块分别是：
+
+- **组合管理**：最上面一排小标签（chip）是你已保存的模型组合——每个 chip 就是一个已保存组合，点它切换当前编辑的组合；点「＋ 新建组合」开一条空草稿，配好协调者和工人后点「应用」才会保存。
+- **当前组合**：正在编辑的这一组配置。「调用 id」是你在客户端模型列表里选的名字（如 `swarm/kimi-k3+flash`），点一行就能复制；「协调者（Lead）」负责理解需求、拆任务和验收，「工人（Worker）」负责真正动手干活，「验证者（Verifier）」是独立的验收模型。
+- **选项与状态**：验证者选谁、同时最多几个工人干活（`maxWorkers`，1–4），以及这个组合的状态——「在线」表示已启用并注册调用 id；「停用」保留配置但注销调用 id；「清空」会真的删掉这个组合，需要两步确认。
+- **最近一次运行**：上一次调用留下的结果回执（完成 / 暂停 / 失败、验证结论、失败原因、组合名等），只含状态元数据，不含你的任务正文。
+- **说明**：面板自带的 15 条白话说明，随时解释各个格子的意思。
+- **更新说明**：有新版本时面板顶部才会出现的折叠条。它相当于 Magpie 社区插件列表底部「What's new」折叠条——社区 npm 插件由 Magpie 读 `changes.json` 显示；从 GitHub 安装的 Swarm 不在 `changes.json` 里，所以面板自己读 GitHub Releases 的公开元数据来显示。Magpie 最顶部的紫色更新条是 Magpie 宿主自己的更新提示，和 Swarm 插件无关。
 
 ### 常见问题（小白版）
 
@@ -81,7 +92,10 @@ A：可以。Worker 与 Coordinator 相同时是「跟随」，面板里显示 �
 A：会——Swarm 一次对话会调用 Coordinator + 每个 Worker + Verifier。省钱配法：Coordinator 这个「动脑」的槽配擅长拆解仲裁的强模型，Worker 槽配更快更便宜的模型；验证者建议配与工人不同的模型以保持对抗。短任务别开 Swarm。
 
 **Q：Swarm 会把我的数据发到别处吗？**
-A：插件本身不联网、不向外部发送任何统计；所有模型调用都走本机 Magpie 网关，发给你在面板里自己选的模型。本地状态（任务、事件、看板）存在本机 SQLite（`~/.magpie-swarm/`）；0.36.0 起 usage 与回执统计默认也写入这个本地库，仅用于本机排障、不出本机（0.20.1-0.35.x 默认不写入）。
+A：平时只走本机 Magpie 网关，发给你在面板里自己选的模型；插件不向任何第三方发送统计或任务内容。唯一的对外网络是插件每 6 小时一次只读 GET GitHub Releases 的公开元数据（不带任何本机数据、不带凭据、失败静默只记一行日志），只用于面板顶部的「更新说明」条。本地状态（任务、事件、看板）仍存在本机 SQLite（`~/.magpie-swarm/`）；0.36.0 起 usage 与回执统计默认也写入这个本地库，仅用于本机排障、不出本机（0.20.1-0.35.x 默认不写入）。
+
+**Q：有新版本怎么知道？会不会自动更新？**
+A：从 GitHub 安装的插件 Magpie 默认不自动更新（除非你自己改了 autoupdate）。Swarm 插件宿主侧每 6 小时只读检查一次 GitHub Releases：发现比当前版本新的 Release，就在面板顶部显示折叠的「更新说明」条；点开能看到每一版改了什么和更新方法（在 Magpie「插件」页点 Update，或运行 `magpie plugin update magpie-swarm`）。要不要更新由你决定；更新到最新版后说明条自动消失。Magpie 最顶部的紫色更新条是 Magpie 宿主自己的更新提示，和插件无关。
 
 **Q：支持哪些客户端和协议？**
 A：只要客户端能连 Magpie 就能用。原生支持 Anthropic Messages（默认）、OpenAI Chat Completions 兼容、OpenAI Responses（`/v1/responses`）。读写文件、跑命令这些工具是借用你客户端的原生工具执行的，Swarm 插件自己不执行命令。
@@ -107,6 +121,8 @@ A：只保存在 Magpie 的 Swarm 插件选项 `options.pairs` 里（0.23.0 起�
 | 冻结 checks | spawn 工人时就固定下来的验收命令，Worker 改不了，验收器照此执行 |
 | 验收结果 | Verifier 给出的 `pass` / `fix` / `needs_human`（通过 / 返工 / 转人工） |
 | 路由组 | Magpie 的模型分组引用（`group/<id>`、`auto/<model>` 或组名），可以填进 Lead/Worker 槽（裸组名不在面板下拉里——手改 `options.pairs` 录入，或在模型清单缺失/为空时经面板手填框录入）；但别选包含 swarm 自身的组 |
+| 更新说明 | 面板顶部折叠的更新提示条，有新版本才出现，更新后消失 |
+| 最近一次运行 | 面板里显示上一次调用结果与失败原因的回执区，不含任务正文 |
 
 ## Swarm 工作流（技术细节）
 
@@ -316,7 +332,7 @@ magpie-swarm/
 │   ├── prompts.mjs        # 提示词装载（3 份 Swarm 提示词 + sha256 摘要）
 │   ├── UPSTREAM.md        # 参考来源与归属记录
 │   ├── prompts/*.md       # 提示词正本（swarm-coordinator/worker/verifier）
-│   └── plugin/            # Magpie 插件面（index/engine/routes/models/pairs/panel…）
+│   └── plugin/            # Magpie 插件面（index/engine/routes/models/pairs/panel/updates…）
 └── test/                  # 引擎与工作流测试（gateway/plugin 还有自己的 test/）
 ```
 
@@ -326,6 +342,14 @@ magpie-swarm/
 node --test test/*.test.mjs                         # 引擎/工作流层
 cd gateway/plugin && node --test test/*.test.mjs    # 插件层
 ```
+
+0.50.0 实测（2026-12-25）：面板顶部「更新说明」折叠条（宿主侧 updates.mjs 只读 GitHub
+Releases，6h/1h TTL，`.generated/update.js`，仅新版本显示、更新后消失）、说明卡扩到
+15 条小白解释、README/面板同步小白说明、安全口径（https + 精确 host/path 白名单、
+拒绝环回/私有/保留地址、不跟随重定向、8s 超时、512KiB 上限、无凭据/无本机数据、失败
+一行日志静默）后四门禁全绿——引擎/工作流层 `427/427`、插件层 `334/334`、视觉
+`64/64`、`git diff --check` 干净。新增 `updates.test.mjs` 27 条、`panel.test.mjs`
+20→24（+4）、visual 61→64（+3：s-update 480 light/dark + 300 expanded）。
 
 0.30.1 实测（2026-12-23）：面板前端优化（深色/暗壁纸对比度与 P5 真实宿主卡面、provider
 门禁前置与外来台账隐藏、反馈位置与冲突文案收敛、准入/清空/重复 id/字符串/429 边界、
@@ -415,6 +439,29 @@ Responses JSON/SSE、多段上游文本合并、工具往返、流式工具调�
 均为 0 行。
 
 ## 版本记录（更新日志）
+
+### 0.50.0 面板顶部「更新说明」折叠条、说明卡扩到 15 条小白解释、更新检查安全口径钉死、四份文档同步（2026-12-25）
+
+- **面板顶部「更新说明」折叠条**：宿主侧 `updates.mjs` 只读 GitHub Releases 公开
+  元数据（每 6 小时一次，成功后 6h / 失败后 1h 再查，写
+  `.generated/update.js` 的 `window.MAGPIE_SWARM_UPDATE`）；仅当存在比当前版本新的
+  Release 时显示，默认折叠，点开显示每个 Release 的版本/日期/纯文本 notes/更新方法
+  与 GitHub 按钮（`api.open` 同步打开，非 github.com 链接回退到 Releases 页），更新
+  到最新版后自动消失；loading / error / 外来 provider 隐藏。
+- **说明卡扩到 15 条小白解释**：面板「说明」区补全调用 id 派生、组合 chip、停用与
+  清空、最近一次运行、更新说明等白话解释；README.md 与 README.en.md 新增「面板每
+  一格是什么意思（小白版）」/ 对应英文节。
+- **安全口径**：更新检查仅允许 https，hostname 精确 `api.github.com`，path 精确
+  `/repos/lwj19959632901-alt/magpie-swarm/releases`，拒绝 userinfo 与 fragment，
+  另拒 localhost/环回/私有/保留地址；不跟随重定向（仅接受 200）；8 秒超时；
+  512KiB 响应上限；请求不带凭据、不带本机数据（只有固定公开 URL 与带插件版本的
+  User-Agent）；失败只记一行日志并静默保留旧快照。
+- **测试**：root 427 不变；plugin 303 → 334（+31：`updates.test.mjs` 27 条新增 +
+  `panel.test.mjs` 20 → 24（+4））；visual 61 → 64（+3：s-update 480 light/dark +
+  300 expanded，UPDATE-BAR 检查）；`git diff --check` 干净。
+- **文档同步**：README.md、README.en.md、gateway/plugin/README.md、
+  gateway/UPSTREAM.md 四份文档同步 0.50.0 规格（面板分区、更新说明机制、测试数字
+  与更新检查口径）。
 
 ### 0.49.0 验证失败回执带真实原因与组合名、worker_failures reason 钉 32 值机读词表、组合行全部无法解析拒绝为 swarm_pairs_all_invalid、image 块透传设计理由钉注释（2026-12-25）
 

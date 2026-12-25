@@ -5,6 +5,17 @@ This file records what was adapted, consulted, or written fresh, per the
 Stage 1 and Stage 2 task books (PLAN-2026-11-18, sections "Stage 1"/"Stage 2" +
 预审修订).
 
+> **2026-12-25 (0.50.0) note.** Original to this repository; no upstream
+> contract change. The panel's folded update-notes (更新说明) bar is driven by
+> a host-side read-only GitHub Releases check in updates.mjs: one GET to
+> api.github.com every 6 hours (6h TTL after a success, 1h after a failure),
+> https plus an exact host/path allowlist, no redirect following, an 8s
+> timeout, a 512 KiB response cap, no credentials and no local data, and a
+> failed check logs one line and keeps the previous snapshot. The panel's
+> help card grew to 15 plain-language notes. No upstream code was copied, no
+> new dependency was added and no attribution changes; the reference rows
+> below remain records of the version at the time.
+>
 > **2026-12-25 (0.49.0) note.** Verification failures now carry their real
 > reason into the panel receipt — the batch outcome plus the failed
 > worker/check identities, or the machine-readable batch reason code,

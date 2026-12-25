@@ -14,7 +14,7 @@ Messages response itself.
 
 **New here? Read the "Beginner's guide" section right below first.**
 
-- Version: `0.49.0` (user-facing name **Swarm**; repo/package name
+- Version: `0.50.0` (user-facing name **Swarm**; repo/package name
   `magpie-swarm`, provider id `swarm`, model prefix `swarm/*`; since 0.26.0
   only the Swarm mode remains — Fusion and Advisor were removed; since 0.23.0
   configuration lives only in Magpie's Swarm plugin options — the legacy
@@ -59,7 +59,7 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 1. **Install (once)**: `magpie plugin add github:lwj19959632901-alt/magpie-swarm`
 2. **Sign in once**: `magpie plugin login swarm`, or in the Magpie UI open Swarm → "Local Swarm (no API key)".
 3. **Restart Magpie once** (first install only).
-4. **Configure Swarm**: open the Swarm panel in Magpie (the provider editor). There is a single Swarm column: pick a Coordinator (Lead slot) and a Worker model (they may be the same; shown as 〃 = follow), tune `maxWorkers` and the other options as needed, then click "Apply" in the column header. **Only configured and enabled modes register in the model list.** verifierMode, maxWorkerSteps, maxReverify, maxReworkRounds, maxCoordinatorSteps, workerMaxTokens and verifierMaxTokens have no panel control; edit them in Magpie's native options JSON — the panel's Apply preserves these known keys verbatim.
+4. **Configure Swarm**: open the Swarm panel in Magpie (the provider editor). There is a single Swarm column: pick a Coordinator (Lead slot) and a Worker model (they may be the same; shown as 〃 = follow), tune `maxWorkers` and the other options as needed, then click "Apply" in the column header. **Only configured and enabled modes register in the model list.** verifierMode, maxWorkerSteps, maxReverify, maxReworkRounds, maxCoordinatorSteps, workerMaxTokens and verifierMaxTokens have no panel control; edit them in Magpie's native options JSON — the panel's Apply preserves these known keys verbatim. The panel is laid out top to bottom as Update notes / Combo management / Current combo / Options and status / Latest run / Help; when a newer version exists, a collapsible "Update notes" bar appears at the top.
 5. **Call it**: pick `swarm/<model combo>` in your client's model selector (the call id derives from the Coordinator/Worker short names, e.g. `swarm/kimi-k3+flash`, display name `Swarm · kimi-k3+flash`) and chat as usual — or call the Magpie API directly with `model` set to that call id:
    - Anthropic Messages: `POST http://127.0.0.1:3425/v1/messages`
    - OpenAI Chat compatible: `POST http://127.0.0.1:3425/v1/chat/completions`
@@ -68,6 +68,17 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
    Check registration with `curl http://127.0.0.1:3425/v1/models | grep swarm`.
 
 > Editing the config needs no restart: clicking "Apply" reloads the plugin and refreshes the model list automatically; an in-flight request finishes on the old config and the next one uses the new one.
+
+### What every part of the panel means (plain words)
+
+Open the Swarm panel in Magpie. From top to bottom:
+
+- **Combo management**: the row of small chips at the top are your saved model combos — each chip is one saved combo, and clicking it switches the current combo; clicking "＋ 新建组合" (New combo) opens an empty draft, which is saved only when you click "Apply".
+- **Current combo**: the combo you are editing. The "call id" is the name you pick in your client's model list (e.g. `swarm/kimi-k3+flash`); click its row to copy it. "Coordinator (Lead)" understands the request, splits the task and owns the verdict; "Worker" does the hands-on work; "Verifier" is the independent checker.
+- **Options and status**: who verifies, how many workers may run at once (`maxWorkers`, 1–4), and the combo's state — "Online" means enabled and registered as a call id; "Disabled" keeps the configuration but unregisters the call id; "Clear" really removes the combo and asks for a two-step confirmation.
+- **Latest run**: the receipt from your last call (completed / paused / failed, verification verdict, failure reason, combo name, ...); it carries status metadata only and never your task text.
+- **Help**: the panel's 15 plain-language notes explaining each part.
+- **Update notes**: a collapsible bar at the top of the panel that appears only when a newer version exists. It is the equivalent of the "What's new" fold at the bottom of Magpie's community plugin list — community npm plugins are shown by Magpie reading `changes.json`; a GitHub-installed Swarm is not in `changes.json`, so the panel reads the public GitHub Releases metadata itself. The purple update bar at the very top of Magpie is Magpie's own update notice, unrelated to the plugin.
 
 ### FAQ (for newcomers)
 
@@ -81,7 +92,9 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 
 **Q: Is it slower or more expensive than a plain model?** Yes — a Swarm turn calls the Coordinator + every Worker + the Verifier. To save cost: put a strong model good at splitting and judging in the Coordinator slot and a faster, cheaper model in the Worker slot; give the verifier a different model than the workers so it stays adversarial. Skip Swarm for short tasks.
 
-**Q: Does Swarm send my data anywhere else?** No. The plugin itself makes no outbound calls and sends no statistics anywhere; model calls go through your local Magpie gateway to the models you chose in the panel. Local state (tasks, events, board) lives in local SQLite (`~/.magpie-swarm/`); since 0.36.0 usage and receipt statistics are also written to that local database by default — local troubleshooting only, never networked (0.20.1-0.35.x wrote none by default).
+**Q: Does Swarm send my data anywhere else?** Model calls go only through your local Magpie gateway to the models you chose in the panel; the plugin sends no statistics or task content to any third party. Its only outbound network request is a read-only GET of public GitHub Releases metadata once every 6 hours (no local data, no credentials, failures stay silent apart from one log line), used solely for the panel's "Update notes" bar. Local state (tasks, events, board) stays in local SQLite (`~/.magpie-swarm/`); since 0.36.0 usage and receipt statistics are also written to that local database by default — local troubleshooting only, never networked (0.20.1-0.35.x wrote none by default).
+
+**Q: How do I know a new version is out? Will it update itself?** GitHub-installed plugins are not auto-updated by Magpie by default (unless you change `autoupdate` yourself). The plugin host checks GitHub Releases read-only once every 6 hours: when a release newer than the installed version exists, a collapsible "Update notes" bar appears at the top of the panel; open it to see what changed in each version and how to update (click Update on Magpie's Plugins page, or run `magpie plugin update magpie-swarm`). Whether to update is your call; once you are on the latest version the bar disappears automatically. The purple update bar at the very top of Magpie is Magpie's own update notice, not the plugin's.
 
 **Q: Which clients and protocols are supported?** Any client connected to Magpie. Native support: Anthropic Messages (default), OpenAI Chat Completions compatible, and OpenAI Responses (`/v1/responses`). File/shell tools are executed by your client's native tools; the Swarm plugin never runs commands itself.
 
@@ -104,6 +117,8 @@ Good for several unrelated pieces that can be done at the same time (multiple fi
 | frozen checks | Verification commands fixed when the worker is spawned; the Worker cannot change them; the verifier runs them as-is |
 | verification result | `pass` / `fix` / `needs_human`, recorded by the Verifier |
 | routing group | A Magpie model-group reference (`group/<id>`, `auto/<model>` or a group name) usable in the Lead/Worker slots (a bare group name is not in the panel dropdown — hand-edit `options.pairs`, or type it into the panel's free-text field when the model catalog is missing/empty); keep swarm itself out of groups you use as routes |
+| Update notes | The collapsible update bar at the top of the panel; appears only when a newer version exists and disappears after updating |
+| Latest run | The receipt area in the panel showing the last call's result and failure reason; never the task text |
 
 ## The Swarm workflow (technical details)
 
@@ -356,7 +371,7 @@ magpie-swarm/
 │   ├── prompts.mjs          # prompt loading (the 3 Swarm prompts + sha256 digests)
 │   ├── UPSTREAM.md          # reference sources and attribution records
 │   ├── prompts/*.md         # the prompt masters (swarm-coordinator/worker/verifier)
-│   └── plugin/              # the Magpie plugin face (index/engine/routes/models/pairs/panel…)
+│   └── plugin/              # the Magpie plugin face (index/engine/routes/models/pairs/panel/updates…)
 └── test/                    # engine and workflow tests (gateway/plugin has its own test/)
 ```
 
@@ -366,6 +381,19 @@ magpie-swarm/
 node --test test/*.test.mjs                        # engine and workflow layer
 cd gateway/plugin && node --test test/*.test.mjs   # plugin layer
 ```
+
+Measured for 0.50.0 (2026-12-25): after the collapsible "Update notes" bar at
+the top of the panel (host-side updates.mjs reads GitHub Releases read-only,
+6h/1h TTL, `.generated/update.js`, shown only for newer versions and gone
+after updating), the help card expanded to 15 plain-language notes, the
+beginner-facing panel explanations synced across the READMEs and the panel,
+and the security contract (https + exact host/path allowlist,
+loopback/private/reserved rejection, no redirect following, 8s timeout,
+512KiB cap, no credentials/local data, silent single-line failure log), all
+four gates are green — engine/workflow layer `427/427`, plugin `334/334`,
+visual `64/64`, `git diff --check` clean. New updates.test.mjs 27 cases,
+panel.test.mjs 20→24 (+4), visual 61→64 (+3: s-update 480 light/dark + 300
+expanded).
 
 Measured for 0.30.1 (2026-12-23): after the panel front-end optimization (dark/
 wallpaper contrast and P5 compositing against the real host card, provider gate
@@ -497,6 +525,37 @@ and legacy `fusion/demo` absent), with `gateway_tasks` rows present and all thre
 at 0 rows during the isolated smoke.
 
 ## Changelog
+
+### 0.50.0 Collapsible "Update notes" bar at the top of the panel, help card expanded to 15 plain-language notes, update-check security contract pinned, and all four docs synced (2026-12-25)
+
+- **Collapsible "Update notes" bar at the top of the panel**: the host-side
+  `updates.mjs` reads public GitHub Releases metadata (one check every 6 hours;
+  6h after a success / 1h after a failure) and writes
+  `.generated/update.js` (`window.MAGPIE_SWARM_UPDATE`); it is shown only when a
+  release newer than the installed version exists, folded by default, opens to
+  show each release's version/date/plain-text notes/how to update and a GitHub
+  button (`api.open` is called synchronously; a non-github.com link falls back
+  to the releases page), and disappears once the installed version catches up;
+  hidden while loading / on error / for a foreign provider.
+- **Help card expanded to 15 plain-language notes**: the panel's Help section
+  now explains the call-id derivation, combo chips, disable vs clear, latest
+  run and update notes in plain words; README.md and README.en.md gain the
+  "What every part of the panel means (plain words)" section (and its Chinese
+  counterpart).
+- **Security contract**: the update check allows only https, hostname exactly
+  `api.github.com`, path exactly
+  `/repos/lwj19959632901-alt/magpie-swarm/releases`, rejects userinfo and
+  fragments, and additionally rejects localhost/loopback/private/reserved
+  addresses; redirects are never followed (only HTTP 200 is accepted); 8s
+  timeout; 512KiB response cap; the request carries no credentials and no local
+  data (only the fixed public URL and a User-Agent naming the plugin version);
+  a failure logs one line and silently keeps the previous snapshot.
+- **Tests**: root 427 unchanged; plugin 303 → 334 (+31: `updates.test.mjs` 27
+  new cases + `panel.test.mjs` 20 → 24 (+4)); visual 61 → 64 (+3: s-update 480
+  light/dark + 300 expanded, UPDATE-BAR checks); `git diff --check` clean.
+- **Docs sync**: README.md, README.en.md, gateway/plugin/README.md and
+  gateway/UPSTREAM.md updated to the 0.50.0 spec (panel sections, update-notes
+  mechanism, test numbers and update-check contract).
 
 ### 0.49.0 Verification failures carry their real reason and the producing combo into the panel receipt, the worker_failures reason is pinned to a frozen 32-value vocabulary, an all-unparseable combo list refuses as swarm_pairs_all_invalid, and the image-block passthrough rationale is pinned in comments (2026-12-25)
 

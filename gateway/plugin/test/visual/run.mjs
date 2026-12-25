@@ -16,7 +16,8 @@
 // s-error (options.get refused: the error banner), s-dup (two combos on one
 // derived id: chip 「· 重复」 + 需修复), s-longid (a 64-letter derived id at
 // 300px: the dup remark and the copied-id status line carry the 70-char
-// token).
+// token), s-update (a newer GitHub Release: the folded 更新说明 bar at the top,
+// expanded at 300px).
 // Checks: P1 no h-scroll, P2 no clipped
 // text, P3 call ids first-frame visible, P4 states not color-only, P5
 // contrast, P6 m2 height at 300px, P7 loading==ready geometry, P8 host theme,
@@ -77,6 +78,22 @@ const M1_RECEIPTS = {
     updatedAt: "2026-12-23T00:15:00.000Z",
   },
 };
+// 0.50.0: the update-notes snapshot behind the folded 更新说明 bar.
+const UPDATE_NEWER = {
+  current: "0.49.0",
+  latest: "0.50.0",
+  upToDate: false,
+  releases: [
+    {
+      version: "0.50.0",
+      name: "Swarm 0.50.0",
+      notes: "本次更新：\n- 新手说明更清楚\n- 有新版本时面板顶部会提示更新内容\n- 其他修复",
+      url: "https://github.com/lwj19959632901-alt/magpie-swarm/releases/tag/v0.50.0",
+      publishedAt: "2026-12-26T00:00:00Z",
+    },
+  ],
+  checkedAt: "2026-12-26T00:00:00.000Z",
+};
 
 const FIXTURES = {
   m1: { pairs: M1_PAIRS, drive: "draft-swarm", ditto: ["swarm"], receipts: M1_RECEIPTS },
@@ -129,6 +146,7 @@ const FIXTURES = {
   },
   "s-dup": { pairs: [SWARM_PAIR, { ...SWARM_PAIR }], drive: "pick-dup", ditto: [] },
   "s-longid": { pairs: [SWARM_LONGID_OFF, SWARM_LONGID], drive: "longid", ditto: ["swarm"] },
+  "s-update": { pairs: M1_PAIRS, update: UPDATE_NEWER, ditto: [] },
 };
 
 // -------------------------------------------------- the in-page check script --
@@ -489,6 +507,46 @@ function panelChecks(args) {
     }
   }
 
+  // UPDATE-BAR: the 更新说明 strip appears only with newer-release data,
+  // precedes 组合管理, starts folded, and opens to notes + how-to.
+  {
+    const fail = fails("UPDATE-BAR");
+    const section = document.querySelector('section[aria-label="更新说明"]');
+    const shown = section && visible(section);
+    if (args.updateExpected) {
+      if (!shown) fail("the 更新说明 section is not visible");
+      const titles = [...document.querySelectorAll(".sec > .sec-hd > .sec-t")].filter(visible).map((el) => el.textContent.trim());
+      const at = (title) => titles.indexOf(title);
+      if (at("更新说明") < 0) fail(`the 更新说明 title is missing (${titles.join(" / ")})`);
+      else if (at("组合管理") >= 0 && at("更新说明") > at("组合管理")) fail(`更新说明 must precede 组合管理 (${titles.join(" / ")})`);
+      const header = section && section.querySelector(".upd-hd");
+      if (!header) fail("the folded header button is missing");
+      else {
+        if (!header.textContent.includes("发现新版本 v0.50.0")) fail(`the header says "${header.textContent.slice(0, 60)}"`);
+        if (header.getAttribute("aria-expanded") !== (args.updateExpanded ? "true" : "false")) {
+          fail(`aria-expanded is ${header.getAttribute("aria-expanded")}`);
+        }
+        if (header.getBoundingClientRect().height < 24) fail("the header button is under 24px");
+      }
+      const body = section && section.querySelector(".upd-body");
+      if (!body) fail("the update body is missing");
+      else if (args.updateExpanded) {
+        if (!visible(body)) fail("the expanded update body is not visible");
+        const text = body.textContent;
+        if (!text.includes("v0.50.0 · 2026-12-26")) fail("the release version/date line is missing");
+        if (!text.includes("新手说明更清楚")) fail("the release notes are missing");
+        if (!text.includes("magpie plugin update magpie-swarm")) fail("the how-to-update line is missing");
+        const open = body.querySelector(".upd-open");
+        if (!open) fail("the GitHub button is missing");
+        else if (open.getBoundingClientRect().height < 24) fail("the GitHub button is under 24px");
+      } else if (visible(body)) {
+        fail("the folded update body is visible");
+      }
+    } else if (shown) {
+      fail("the 更新说明 section should stay hidden without update data");
+    }
+  }
+
   // ONE-SELECT: exactly one native select exists (the roaming one).
   {
     const fail = fails("ONE-SELECT");
@@ -512,7 +570,7 @@ function panelChecks(args) {
     }
   }
 
-  for (const name of ["P1", "P2", "P3", "P4", "P5", "P8", "P9", "P12", "ONE-SELECT", "DITTO", "IA-SECTIONS"]) {
+  for (const name of ["P1", "P2", "P3", "P4", "P5", "P8", "P9", "P12", "ONE-SELECT", "DITTO", "IA-SECTIONS", "UPDATE-BAR"]) {
     if (!out[name]) out[name] = { pass: true, details: [] };
   }
   return out;
@@ -616,7 +674,7 @@ async function main() {
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarm-visual-profile-"));
 
   // Mutable per-shot configuration read by the static server.
-  const current = { hostConfig: {}, modelsJs: null, receiptsJs: {} };
+  const current = { hostConfig: {}, modelsJs: null, receiptsJs: {}, updateJs: null };
 
   const staticServer = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -638,6 +696,10 @@ async function main() {
       const body = current.receiptsJs[receiptMatch[1]];
       if (!body) return send(404, "no receipt");
       return send(200, body, "application/javascript; charset=utf-8");
+    }
+    if (url.pathname === "/.generated/update.js") {
+      if (!current.updateJs) return send(404, "no update notes");
+      return send(200, current.updateJs, "application/javascript; charset=utf-8");
     }
     return send(404, "not found");
   });
@@ -738,11 +800,17 @@ async function main() {
   shots.push({ fixture: "s-nocatalog", width: 300, theme: "light" });
   shots.push({ fixture: "m1", width: 480, theme: "light", gray: true, name: "m1-480-light-gray" });
   shots.push({ fixture: "m2", width: 300, theme: "wall-dark", reduced: true, name: "m2-300-wall-dark-reduced" });
+  // 0.50.0: the folded 更新说明 bar (light + dark at 480) and its expanded
+  // body at 300px (the narrowest wrap case for the notes/how-to/GitHub button).
+  shots.push({ fixture: "s-update", width: 480, theme: "light" });
+  shots.push({ fixture: "s-update", width: 480, theme: "dark" });
+  shots.push({ fixture: "s-update", width: 300, theme: "light", drive: "expand-update", name: "s-update-300-light-expanded" });
 
   const runShot = async (shot) => {
     const fixture = FIXTURES[shot.fixture];
     const theme = THEMES[shot.theme];
     const name = shot.name ?? `${shot.fixture}-${shot.width}-${shot.theme}`;
+    const drive = shot.drive ?? fixture.drive;
     const hostUrl = `http://127.0.0.1:${staticPort}/visual/host.html?w=${shot.width}&gray=${shot.gray ? 1 : 0}`;
 
     // Configure the server for this shot.
@@ -751,6 +819,7 @@ async function main() {
     for (const [mode, meta] of Object.entries(fixture.receipts ?? {})) {
       current.receiptsJs[mode] = `window.MAGPIE_SWARM_RECEIPT_${mode.toUpperCase()} = ${JSON.stringify(meta)};\n`;
     }
+    current.updateJs = fixture.update ? `window.MAGPIE_SWARM_UPDATE = ${JSON.stringify(fixture.update)};\n` : null;
     // The P7 geometry shot needs a short loading window (600 ms) inside the
     // otherwise-instant m1 fixture.
     const isP7Shot = shot.fixture === "m1" && shot.width === 480 && shot.theme === "light" && !shot.gray;
@@ -1009,7 +1078,7 @@ async function main() {
         return true;
       })()`;
 
-      if (fixture.drive === "draft-swarm") {
+      if (drive === "draft-swarm") {
         // Fill swarm's two roles: a lead-only draft would be refused at apply.
         for (const k of ["lead", "worker"]) {
           const result = await evalCtx(frame, chooseExpr("swarm", k, "glm/glm-5.3"));
@@ -1017,14 +1086,14 @@ async function main() {
         }
         await waitFor(() => evalCtx(frame, `(() => { const td = document.querySelector('td[data-mode="swarm"][data-k="lead"]'); return td && td.classList.contains("dirty"); })()`), { label: "the swarm draft" });
       }
-      if (fixture.drive === "apply-swarm" || fixture.drive === "apply-fail") {
+      if (drive === "apply-swarm" || drive === "apply-fail") {
         for (const k of ["lead", "worker"]) {
           const result = await evalCtx(frame, chooseExpr("swarm", k, "glm/glm-5.3"));
           if (result !== true) throw new Error(`swarm ${k} choose failed: ${result}`);
         }
         const applied = await evalCtx(frame, applyExpr("swarm"));
         if (applied !== true) throw new Error(`swarm apply failed: ${applied}`);
-        if (fixture.drive === "apply-swarm") {
+        if (drive === "apply-swarm") {
           await waitFor(async () => (await evalCtx(frame, statusTextExpr)).startsWith("已保存"), { label: "the save to finish" });
         } else {
           await waitFor(async () => (await evalCtx(frame, statusTextExpr)).includes("保存太频繁"), { label: "the 429 status" });
@@ -1033,7 +1102,7 @@ async function main() {
           record.checks["DRAFT-KEPT"] = { pass: true, details: [] };
         }
       }
-      if (fixture.drive === "arm-clear") {
+      if (drive === "arm-clear") {
         // The arm step of 清空: the status list stages nothing, the visible
         // confirm row is the second step.
         const armed = await evalCtx(frame, `(() => {
@@ -1049,7 +1118,7 @@ async function main() {
         await waitFor(() => evalCtx(frame, `(() => { const b = document.querySelector('[data-act="confirm-clear"]'); return Boolean(b && b.getBoundingClientRect().height > 0); })()`), { label: "the visible confirm row" });
         record.checks["ARM-VISIBLE"] = { pass: true, details: [] };
       }
-      if (fixture.drive === "confirm-clear") {
+      if (drive === "confirm-clear") {
         // Stage 清空 and confirm it on a combo that is not the last one: the
         // column is struck and 应用 appears (the write is still a separate step).
         const staged = await evalCtx(frame, `(() => {
@@ -1076,7 +1145,7 @@ async function main() {
             ? { pass: true, details: [] }
             : { pass: false, details: [`apply enabled=${state.enabled}, note="${state.note.slice(0, 80)}"`] };
       }
-      if (fixture.drive === "last-clear") {
+      if (drive === "last-clear") {
         // The last combo never arms a confirmation: the list step refuses it.
         const result = await evalCtx(frame, chooseExpr("swarm", "st", "清空"));
         if (result !== true) throw new Error(`the last-clear drive failed: ${result}`);
@@ -1098,7 +1167,7 @@ async function main() {
             ? { pass: true, details: [] }
             : { pass: false, details: [JSON.stringify(state)] };
       }
-      if (fixture.drive === "apply-conflict") {
+      if (drive === "apply-conflict") {
         // The host edited the same combo between the panel's read and its
         // write: the panel must refuse and offer a reload, never clobber.
         for (const k of ["lead", "worker"]) {
@@ -1123,7 +1192,7 @@ async function main() {
             ? { pass: true, details: [] }
             : { pass: false, details: [`reload="${conflictState.reload}" banner="${conflictState.banner.slice(0, 80)}" status="${conflictState.status}"`] };
       }
-      if (fixture.drive === "typer-bad") {
+      if (drive === "typer-bad") {
         // No catalog: the cell opens a text field; a bad id marks the cell.
         const opened = await evalCtx(frame, `(() => {
           const v = document.querySelector('td[data-mode="swarm"][data-k="lead"] .v');
@@ -1168,7 +1237,7 @@ async function main() {
             ? { pass: true, details: [] }
             : { pass: false, details: [JSON.stringify(scene).slice(0, 240)] };
       }
-      if (fixture.drive === "pick-dup" || fixture.drive === "longid") {
+      if (drive === "pick-dup" || drive === "longid") {
         // Select the shadowed duplicate: its chip keeps 「· 重复」, the status
         // cell says 需修复 and the remark row names the 撞号.
         const picked = await evalCtx(frame, `(() => {
@@ -1193,7 +1262,7 @@ async function main() {
             ? { pass: true, details: [] }
             : { pass: false, details: [JSON.stringify(dupScene).slice(0, 240)] };
       }
-      if (fixture.drive === "longid") {
+      if (drive === "longid") {
         // Copy the not-yet-live long id: the status line then carries the
         // 70-char unbreakable token next to the 撞号 remark — both must wrap.
         const copied = await evalCtx(frame, `(() => {
@@ -1214,6 +1283,22 @@ async function main() {
           longScene.status.includes(token) && longScene.note.includes(token) && longScene.note.includes("调用 id 撞号")
             ? { pass: true, details: [] }
             : { pass: false, details: [`status="${longScene.status.slice(0, 90)}" note="${longScene.note.slice(0, 90)}"`] };
+      }
+
+      if (drive === "expand-update") {
+        // 0.50.0: click the folded 更新说明 header; the body opens with the
+        // release notes, the how-to-update line and the GitHub button.
+        const clicked = await evalCtx(frame, `(() => {
+          const btn = document.querySelector(".upd-hd");
+          if (!btn) return "no header";
+          btn.click();
+          return btn.getAttribute("aria-expanded") === "true" ? true : "not expanded";
+        })()`);
+        if (clicked !== true) throw new Error(`the expand-update drive failed: ${clicked}`);
+        await waitFor(
+          () => evalCtx(frame, `(() => { const b = document.querySelector(".upd-body"); return Boolean(b && b.getBoundingClientRect().height > 0); })()`),
+          { label: "the expanded update notes" },
+        );
       }
 
       const rectDiffs = (early, settled) => {
@@ -1263,6 +1348,8 @@ async function main() {
         loading: shot.fixture === "s-loading" || shot.fixture === "s-error",
         offExpected: shot.fixture === "s-off" || shot.fixture === "s-cleared",
         receiptsExpected: Boolean(fixture.receipts && Object.keys(fixture.receipts).length),
+        updateExpected: Boolean(fixture.update),
+        updateExpanded: drive === "expand-update",
       };
       const checks = await evalCtx(frame, `(${panelChecks.toString()})(${JSON.stringify(checkArgs)})`);
       Object.assign(record.checks, checks);
